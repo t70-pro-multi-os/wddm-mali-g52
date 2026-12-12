@@ -1,0 +1,288 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] d3d10umd: event queries on fences, GetData without waiting
+
+An event query was PIPE_QUERY_GPU_FINISHED, which Panfrost does not
+implement: get_query_result fell through to "ready" with a zero result,
+so GetData answered S_OK after its one WASSTILLDRAWING whether or not the
+GPU had finished. ANGLE's fences and the frame limiters that applications
+build on event queries let the CPU run ahead of the GPU without bound.
+
+An event query now takes the fence of the first flush after its End: End
+puts it on the device's list, and the Flush DDI and Present (QueryFlush)
+hand that flush's fence to every query on the list. GetData polls the
+fence with a timeout of 0. Without DO_NOT_FLUSH an unflushed event query
+flushes the device first, as Direct3D defines it.
+
+GetData passed wait = true exactly when the application set DO_NOT_FLUSH;
+it now never asks the driver to wait, since a GetData that is not ready
+has to return WASSTILLDRAWING at once. With DO_NOT_FLUSH, a query whose
+commands were not submitted since its End answers WASSTILLDRAWING without
+flushing, which would cut the render pass in flight; after 16 such polls
+it flushes anyway, so that a program that only polls that way still
+finishes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/frontends/d3d10umd/Device.cpp  |   5 +-
+ src/gallium/frontends/d3d10umd/DxgiFns.cpp |   3 +-
+ src/gallium/frontends/d3d10umd/Query.cpp   | 116 ++++++++++++++++++++-
+ src/gallium/frontends/d3d10umd/Query.h     |   2 +
+ src/gallium/frontends/d3d10umd/State.h     |  17 +++
+ 5 files changed, 135 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index f3b3232..e38275e 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -489,6 +489,7 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
+    struct pipe_context *pipe = pDevice->pipe;
+ 
+    pipe->flush(pipe, NULL, 0);
++   pDevice->PendingEvents = NULL;
+    VideoDeviceDestroy(pDevice);
+ 
+    for (i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
+@@ -617,9 +618,7 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
+ {
+    LOG_ENTRYPOINT();
+ 
+-   struct pipe_context *pipe = CastPipeContext(hDevice);
+-
+-   pipe->flush(pipe, NULL, 0);
++   QueryFlush(CastDevice(hDevice));
+ }
+ 
+ 
+diff --git a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+index bc1bcea..ab71a72 100644
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include "DxgiFns.h"
+ #include "Format.h"
++#include "Query.h"
+ #include "State.h"
+ 
+ #include "Debug.h"
+@@ -82,7 +83,7 @@ PresentImpl(DXGI_DDI_ARG_PRESENT *pPresentData)
+ 
+    uint64_t count_t0 = mali_count_now();
+    unsigned long long t0 = d3d10_perf_now();
+-   device->pipe->flush(device->pipe, NULL, 0);
++   QueryFlush(device);
+    d3d10_perf_add(D3D10_PERF_FLUSH, t0);
+ 
+    /*
+diff --git a/src/gallium/frontends/d3d10umd/Query.cpp b/src/gallium/frontends/d3d10umd/Query.cpp
+index 665c25d..35f12e4 100644
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -115,6 +115,10 @@ CreateQuery(D3D10DDI_HDEVICE hDevice,                          // IN
+    pQuery->Flags = pCreateQuery->MiscFlags;
+ 
+    pQuery->pipe_type = TranslateQueryType(pCreateQuery->Query);
++   if (pCreateQuery->Query == D3D10DDI_QUERY_EVENT) {
++      /* A fence, not a pipe query: see QueryFlush. */
++      return;
++   }
+    if (!pDevice->has_gs &&
+        (pCreateQuery->Query == D3D10DDI_QUERY_STREAMOUTPUTSTATS ||
+         pCreateQuery->Query == D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE)) {
+@@ -147,12 +151,23 @@ DestroyQuery(D3D10DDI_HDEVICE hDevice, // IN
+ {
+    LOG_ENTRYPOINT();
+ 
+-   struct pipe_context *pipe = CastPipeContext(hDevice);
++   Device *pDevice = CastDevice(hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
+    Query *pQuery = CastQuery(hQuery);
+ 
+    if (pQuery->handle) {
+       pipe->destroy_query(pipe, pQuery->handle);
+    }
++   if (pQuery->EventPending) {
++      for (Query **p = &pDevice->PendingEvents; *p; p = &(*p)->NextEvent) {
++         if (*p == pQuery) {
++            *p = pQuery->NextEvent;
++            break;
++         }
++      }
++   }
++   if (pQuery->fence)
++      pDevice->screen->fence_reference(pDevice->screen, &pQuery->fence, NULL);
+ }
+ 
+ 
+@@ -213,6 +228,20 @@ QueryEnd(D3D10DDI_HDEVICE hDevice,  // IN
+ 
+    pQuery->SeqNo = ++pDevice->LastEmittedQuerySeqNo;
+    pQuery->GetDataCount = 0;
++   pQuery->NoFlushPolls = 0;
++   pQuery->EndFlushes = pDevice->Flushes;
++   pQuery->Flushed = false;
++
++   if (pQuery->Type == D3D10DDI_QUERY_EVENT) {
++      if (pQuery->fence)
++         pDevice->screen->fence_reference(pDevice->screen, &pQuery->fence, NULL);
++      if (!pQuery->EventPending) {
++         pQuery->NextEvent = pDevice->PendingEvents;
++         pDevice->PendingEvents = pQuery;
++         pQuery->EventPending = true;
++      }
++      return;
++   }
+ 
+    if (state) {
+       pipe->end_query(pipe, state);
+@@ -220,6 +249,55 @@ QueryEnd(D3D10DDI_HDEVICE hDevice,  // IN
+ }
+ 
+ 
++/*
++ * ----------------------------------------------------------------------
++ *
++ * QueryFlush --
++ *
++ *    Submit what the device has recorded (the Flush DDI, Present). The
++ *    event queries ended since the last flush get its fence.
++ *
++ *    An event query is done once the GPU has finished everything the
++ *    device was given before its End. It was PIPE_QUERY_GPU_FINISHED,
++ *    which Panfrost does not have: get_query_result fell through to
++ *    "ready" with a zero result, so GetData answered S_OK (after the one
++ *    WASSTILLDRAWING below) whether or not the GPU had finished, and
++ *    ANGLE's fences and the frame limiters built on event queries let
++ *    the CPU run ahead of the GPU without bound. A fence is what Gallium
++ *    has for it on every driver. It needs a flush, which Direct3D makes
++ *    only where the application flushes or asks without DO_NOT_FLUSH, so
++ *    End only puts the query on the list.
++ *
++ * ----------------------------------------------------------------------
++ */
++
++void
++QueryFlush(Device *pDevice)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_screen *screen = pDevice->screen;
++   struct pipe_fence_handle *fence = NULL;
++
++   pDevice->Flushes++;
++   if (!pDevice->PendingEvents) {
++      pipe->flush(pipe, NULL, 0);
++      return;
++   }
++   pipe->flush(pipe, &fence, 0);
++   for (Query *q = pDevice->PendingEvents, *next; q; q = next) {
++      next = q->NextEvent;
++      /* No fence: answered done, as before. */
++      if (fence)
++         screen->fence_reference(screen, &q->fence, fence);
++      q->NextEvent = NULL;
++      q->EventPending = false;
++   }
++   pDevice->PendingEvents = NULL;
++   if (fence)
++      screen->fence_reference(screen, &fence, NULL);
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -255,15 +333,45 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
+       return;
+    }
+ 
+-   bool wait = !!(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
++   /*
++    * GetData never waits: a result that is not there yet is
++    * WASSTILLDRAWING, and the application asks again. The wait was on
++    * exactly when the application asked not to be flushed for
++    * (DO_NOT_FLUSH), and Panfrost waited with no limit either way, so
++    * every GetData blocked until the GPU had finished the query's frame.
++    *
++    * DO_NOT_FLUSH: a query whose commands were not submitted since its
++    * End cannot have finished, and submitting them would cut the render
++    * pass in flight on a tiler. A program that polls only that way
++    * without ever flushing gets its flush after some polls, so that it
++    * cannot spin for ever.
++    */
++   bool unsubmitted = pQuery->Type == D3D10DDI_QUERY_EVENT ?
++      pQuery->EventPending :
++      !pQuery->Flushed && pQuery->EndFlushes == pDevice->Flushes;
++   if (unsubmitted) {
++      if ((Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) && ++pQuery->NoFlushPolls < 16) {
++         SetError(hDevice, DXGI_DDI_ERR_WASSTILLDRAWING);
++         return;
++      }
++      if (pQuery->Type == D3D10DDI_QUERY_EVENT)
++         QueryFlush(pDevice);
++      else
++         pQuery->Flushed = true;   /* get_query_result submits its batch */
++   }
++
+    union pipe_query_result result;
+ 
+    memset(&result, 0, sizeof result);
+ 
+    bool ret;
+ 
+-   if (state) {
+-      ret = pipe->get_query_result(pipe, state, wait, &result);
++   if (pQuery->Type == D3D10DDI_QUERY_EVENT) {
++      ret = !pQuery->fence ||
++            pDevice->screen->fence_finish(pDevice->screen, NULL, pQuery->fence, 0);
++      result.b = ret;
++   } else if (state) {
++      ret = pipe->get_query_result(pipe, state, false, &result);
+    } else {
+       LOG_UNSUPPORTED(true);
+       ret = true;
+diff --git a/src/gallium/frontends/d3d10umd/Query.h b/src/gallium/frontends/d3d10umd/Query.h
+index d71c130..5537b22 100644
+--- a/src/gallium/frontends/d3d10umd/Query.h
++++ b/src/gallium/frontends/d3d10umd/Query.h
+@@ -73,4 +73,6 @@ void APIENTRY CheckCounter(D3D10DDI_HDEVICE hDevice,
+ 
+ BOOL CheckPredicate(Device *pDevice);
+ 
++void QueryFlush(Device *pDevice);
++
+ #endif   /* QUERY_H */
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 2afded3..d84d6c6 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -158,6 +158,11 @@ struct Device
+ 
+    INT LastEmittedQuerySeqNo;
+    INT LastFinishedQuerySeqNo;
++   /* Event queries ended since the last flush, which takes a fence for
++    * them (QueryFlush); and the flushes so far, for the other queries'
++    * DO_NOT_FLUSH answers. */
++   Query *PendingEvents;
++   UINT Flushes;
+ 
+    Query *pPredicate;
+    BOOL PredicateValue;
+@@ -647,6 +652,18 @@ struct Query
+    INT SeqNo;
+    UINT GetDataCount;
+ 
++   /* An event query: the fence of the flush after its End, or NULL; on
++    * the device's PendingEvents list until that flush. */
++   struct pipe_fence_handle *fence;
++   Query *NextEvent;
++   bool EventPending;
++   /* Other queries: Device::Flushes at End, and whether GetData has had
++    * the driver submit the query's batch since. */
++   UINT EndFlushes;
++   bool Flushed;
++   /* GetData calls with DO_NOT_FLUSH that found the query unsubmitted. */
++   UINT NoFlushPolls;
++
+    D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS Statistics;
+ };
+ 

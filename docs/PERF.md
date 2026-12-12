@@ -59,17 +59,19 @@ user's session while a script drags an Explorer window in a circle.
   vertical blank.
 - One job chain runs at a time on the whole machine. Each render lists
   every live buffer of the device (up to 256), and the KMD patches each.
-- A window's own present (not DWM's) is a read-back present: the UMD maps
-  the back buffer (a GPU wait and an uncached read) and maliwddm copies it
-  on the CPU into DWM's redirection surface. `UmdReadbackOneCopy` removes
-  one of those passes. The rest would need DXGI 1.2 flip model or a GPU
-  copy with the blt behind the GPU queue; neither is written.
+- A window's own present in the blt model (not DWM's) is copied on the
+  GPU into a linear surface maliwddm knows (mesa-patches/0088); the UMD
+  then waits for the whole GPU, because maliwddm blts that surface into
+  DWM's redirection surface on the CPU when the present is submitted, not
+  when the jobs before it are done. Without that surface (no runtime) the
+  UMD maps the back buffer and reads it back. The wait and the CPU blt are
+  in [The D3D11 path, end to end](#the-d3d11-path-end-to-end).
 - `CopySubresourceRegion` and `CopyResource` between textures run on the
   GPU (blitter, mesa-patches/0054). Buffers, copies within one level of a
   texture, MSAA, compressed formats and incompatible format pairs still
   go to the CPU.
-- `ResolveSubresource` and DXGI's `pfnBlt` do nothing; both are counted
-  in `m5test perf`, so a caller that relies on either shows up there.
+- `ResolveSubresource` and DXGI's `pfnBlt` are GPU blits (`pfnBlt` with a
+  rotation is skipped); both are counted in `m5test perf`.
 
 Per-process switches read once per process; each one restores old
 behaviour when the file exists: `C:\mali\primary-copy` (copy the frame
@@ -338,6 +340,97 @@ label call. The writers of a texture are submitted before it turns
 linear, and the written range of SSBOs and transform feedback targets is
 whole, in 0904 and 0908 already.
 
+## The D3D11 path, end to end
+
+What DWM and a program do through the UMD each frame, and what each step
+costs. DWM is on the D3D10.1 DDI ([D3D11-UMD.md](D3D11-UMD.md)): it renders
+into primaries and flips them, and it samples the windows' redirection
+surfaces and the flip model swap chains' buffers, which are shared
+resources. A window that presents in the blt model goes through the
+UMD's present copy.
+
+| Path | Cost before | Fix | Where |
+|---|---|---|---|
+| DWM's flip of a rendered-into primary | a flush; no copy, no wait | nothing to do | done |
+| DWM's copies before a present | batched (0075) | nothing to do | done |
+| A window's blt model present | a GPU copy into the present surface, a wait for the whole GPU, then maliwddm's CPU blt of that surface at submit | the present op carried out after the job chains before it; then the UMD drops the wait | KMD core, below |
+| A window's blt model back buffer | linear: PIPE_BIND_DISPLAY_TARGET is in Panfrost's shared mask, so every frame was written uncompressed | not a display target on Panfrost: AFBC like any render target | UMD, 0922 |
+| Primaries | linear, 12.5 MB written and scanned out uncompressed a frame | AFBC primaries scanned out by OVL | display, below |
+| Shared surfaces (flip model buffers, redirection, DComp) | linear | the modifier in `SharedResourceDesc` and the opener creating with it; only once nothing reads them on the CPU or scans them out linear | later, below |
+| Event queries | S_OK whether or not the GPU had finished: frame limiters and ANGLE's fences let the CPU run ahead | the fence of the flush after End, polled | UMD, 0920 |
+| Fences and syncobj waits (Gallium) | a wait on a fence waited for the whole queue | the fence's own submission (`wfence`) | shim |
+| GetData on occlusion and timestamp queries | blocked until the GPU finished the query's frame (the wait flag was inverted, and Panfrost waited regardless) | never waits; DO_NOT_FLUSH honoured | UMD, 0920 and 0921 |
+| TIMESTAMP_DISJOINT | the counter's frequency (0 here) for values in nanoseconds | 1 GHz, disjoint while the frequency is unknown | UMD, 0921; real timestamps: KMD core, below |
+| A read map of a staging texture | AFBC or tiled: a blit to linear, a submission and a wait at map time, or a CPU detile | staging textures linear | UMD, 0923 |
+| WAIT_BO with no limit (a read map, a query result) | a wait for everything submitted, not for the BO's last job | the BO's own submission, at most 10 s | shim |
+| The CPU's read of a staging texture | write-combined memory, read a word at a time | CPU-cached staging BOs with `MW_ESCAPE_SYNC_BO`, as panvk has (the shim reports uAPI 1.1 to the Gallium drivers, so they ask for none) | UMD, next |
+| Copies between buffers | on the CPU (`util_resource_copy_region`): a wait for the source's writer and a copy out of write-combined memory | a compute copy (upstream Mesa 29e0483cc4f, a libpan kernel), above a size measured here, since each costs two submissions | UMD, next |
+| WRITE_DISCARD and NO_OVERWRITE maps of dynamic buffers | a fresh BO from the cache, or none; no wait | nothing to do | done |
+| Dynamic textures | the first 8 WRITE_DISCARD maps of an AFBC texture go through a staging blit, then Panfrost makes it linear | nothing to do | done |
+| `UpdateSubresource` on a texture a pending batch reads | a wait, a new BO, a CPU copy | [Known issues](#known-issues-and-not-done) | open |
+| `Discard` (D3D11.1 DDI processes only) | a no-op: discarded targets are still written back at the end of the pass | `invalidate_resource` for whole resources and views; Panfrost's invalidate must also mark blend and depth state dirty, or draws after it in the same batch are lost; needs a pixel check on the tablet | UMD, next |
+| `ResolveSubresource`, DXGI's `pfnBlt` | GPU blits | nothing to do | done |
+| Every render | lists every live BO (about 250), about 420 us | the D3DWDDM2_0 interface in virtual mode | KMD |
+
+Checks in CI: `tests/kmt-events` waits on a Gallium fence and on a BO
+with no time limit while four more jobs queue behind its own;
+`tests/d3d11-path` runs the D3D11 side on the emulated G57 with each job
+taking 100 ms (`MALIKM_FAKE_LATENCY_MS`): queries answer at once and
+finish with their own job, events finish in order, a WRITE_DISCARD map
+does not wait, a staging read waits for its copy only, and the blt model
+back buffer's modifier in the UMD log is not linear.
+
+### What the KMD and the display need for the rest
+
+**The blt model present in queue order** (KMD core). `MwSubmitCommand`
+carries out an `MW_PRESENT_OP` at submit, on the CPU (`DoPresent`,
+`drivers/maliwddm/command.c`), without waiting for the job chains
+submitted before it. The UMD therefore waits for the whole GPU before
+each blt model present (`d3d10_wait_idle` in `PresentImpl`), which stops
+the CPU from preparing the next frame while the GPU draws this one.
+Needed: the present op carried out once the chains submitted before it on
+that context have completed (behind the last one's fence, on the copy
+thread), with the cache clean and invalidate of the cached source as now,
+and its own fence completed after the blt. A new `MW_UMD_FLAG_*` bit,
+handed out by `MW_ESCAPE_UMD` and the adapter query as the others are,
+tells the UMD to drop the wait.
+
+**AFBC primaries** (display). The MT6789's OVL reads AFBC
+(`AFBC_V1_2_MTK_1` in `mtk_drm_6789.c` of the stock 6.12 kernel modules,
+`compr_l_config_AFBC_V1_2` in `mtk_disp_ovl.c`):
+
+- 32 x 8 superblocks, a 16-byte header each, headers in row order,
+  `pitch / 32 / Bpp * 16` header bytes a row of superblocks;
+- sparse: each superblock's body has a fixed slot of `32 * 8 * Bpp` bytes;
+- the body starts at the header size rounded up to 1024 bytes;
+- `YUV_TRANS` always set (YTR).
+
+Panfrost can render 32 x 8 sparse superblocks with YTR (it uses them for
+panvk's swap chain images), with untiled headers in row order, but it
+starts the body at the header size rounded up to 128 bytes. At 2240 x 1400
+the headers take 196,000 bytes: Panfrost's body would start at 196,096,
+OVL's at 196,608. So an AFBC primary needs a body offset Panfrost is told
+for that resource, and the order of the colour channels Panfrost writes
+for `B8G8R8A8` checked against OVL's format on the tablet. The display
+side needs a capability the UMD can read before it creates a primary,
+and its fallbacks (the CPU copy, rotation, the firmware framebuffer)
+either refuse an AFBC primary or decode it: a CPU copy of AFBC bytes is
+not a picture.
+
+**Shared surfaces in AFBC** (later). An opened shared resource is created
+again from `SharedResourceDesc` (`OpenResource`), linear. AFBC would
+need the modifier in the description, the opener creating with it, and
+none of the readers that need linear: maliwddm's CPU blt of a shared
+surface presented with the Blt flag (LogonUI), panvk's import of a D3D11
+texture, a direct flip of the buffer.
+
+**Direct flip** (display): [VULKAN.md](VULKAN.md) section 4.2.
+
+**GPU timestamps** (KMD core): the list in [VULKAN.md](VULKAN.md)
+section 11. The Gallium drivers read the counter's frequency only at uAPI
+1.3 or later, so the shim would also report 1.3 to them once maliwddm
+gives it.
+
 ## Tools
 
 All from `m5test.exe` (artifact `m3test-arm64`) unless noted. None of
@@ -452,11 +545,11 @@ After a TDR:
 - `UpdateSubresource` on a texture a pending batch reads takes Panfrost's
   shadow path (a wait, a new BO, a CPU copy): 112 us each at 1.3, 240 us
   at 2.0.
+- The rest of the D3D11 path's open items: [The D3D11 path, end to
+  end](#the-d3d11-path-end-to-end).
 - Ideas not started: Mali performance counters (PRFCNT), a shader disk
-  cache on Windows (the 40 to 50 ms compiles at process start), CPU-cached
-  staging buffers with explicit cache maintenance for the D3D and GL
-  drivers (panvk has them: [VULKAN.md](VULKAN.md) section 5), skipping a
-  redundant start-of-chain cache flush.
+  cache on Windows (the 40 to 50 ms compiles at process start), skipping
+  a redundant start-of-chain cache flush.
 - Not done on purpose: running a vertex/tiler chain beside a fragment
   chain (Panfrost shares one tiler heap between batches); the PVTPLL path
   (this TF-A ignores the OTP correction, and Windows has no SCMI client);

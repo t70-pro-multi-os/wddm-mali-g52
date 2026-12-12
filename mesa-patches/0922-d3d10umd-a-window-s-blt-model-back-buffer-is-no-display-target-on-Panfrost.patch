@@ -1,0 +1,110 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] d3d10umd: a window's blt model back buffer is no display
+ target on Panfrost
+
+D3D10_DDI_BIND_PRESENT becomes PIPE_BIND_DISPLAY_TARGET, which is in
+Panfrost's PAN_BIND_SHARED_MASK: the back buffer of every blt model swap
+chain was linear and uncompressed, and each frame drawn into it was
+written out at full size. Nothing needs it that way. Present reads it
+with a GPU copy into the surface the kernel driver blts from (0088), or
+maps it in d3d10_pan_flush_frontbuffer, which resolves AFBC and tiling.
+
+Drop the bind for a 2D texture with BIND_PRESENT that is neither a
+primary nor shared and has no misc flag but DISCARD_ON_PRESENT (a
+GDI-compatible surface keeps it), when the screen's flush_frontbuffer
+does not present a winsys display target, which the target says
+(d3d10_display_targets_needed): softpipe's does. The UMD log gives the
+modifier the buffer got.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/frontends/d3d10umd/Resource.cpp | 29 +++++++++++++++++++++
+ src/gallium/frontends/d3d10umd/State.h      |  3 +++
+ src/gallium/targets/d3d10umd/d3d10_gdi.c    | 13 +++++++++
+ 3 files changed, 45 insertions(+)
+
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 7a594c9..1e52db1 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -606,6 +606,25 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+    templat.nr_storage_samples = pCreateResource->SampleDesc.Count;
+    templat.bind       = translate_resource_flags(pCreateResource->BindFlags);
+    templat.usage      = translate_resource_usage(pCreateResource->Usage);
++
++   /*
++    * A window's back buffer in the blt model (BIND_PRESENT, neither a
++    * primary nor shared) is read at present by a GPU copy into the surface
++    * the kernel driver blts from, or by a map in flush_frontbuffer; nothing
++    * scans it out or opens it elsewhere. PIPE_BIND_DISPLAY_TARGET is in
++    * Panfrost's PAN_BIND_SHARED_MASK, which made it linear, so every frame
++    * drawn into it was written out uncompressed. Without the bind it gets
++    * the layout of any other render target, AFBC where the GPU has it.
++    * Any misc flag but DISCARD_ON_PRESENT (a GDI-compatible surface, a
++    * keyed mutex) keeps the bind.
++    */
++   bool window_back_buffer = false;
++   if ((templat.bind & PIPE_BIND_DISPLAY_TARGET) && !pCreateResource->pPrimaryDesc &&
++       (pCreateResource->MiscFlags & ~(UINT)D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT) == 0 &&
++       templat.target == PIPE_TEXTURE_2D && !d3d10_display_targets_needed(screen)) {
++      templat.bind &= ~PIPE_BIND_DISPLAY_TARGET;
++      window_back_buffer = true;
++   }
+    if (nv12) {
+       templat.height0 = templat.height0 * 3 / 2;
+       /* Sampled by the video processor whatever the application bound
+@@ -765,6 +784,16 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+       return;
+    }
+ 
++   if (window_back_buffer) {
++      uint64_t modifier = 0;
++      if (screen->resource_get_param)
++         screen->resource_get_param(screen, pipe, pResource->resource, 0, 0, 0,
++                                    PIPE_RESOURCE_PARAM_MODIFIER, 0, &modifier);
++      DebugPrintf("  window back buffer %ux%u, misc flags 0x%x: modifier 0x%llx\n",
++                  templat.width0, templat.height0, pCreateResource->MiscFlags,
++                  (unsigned long long)modifier);
++   }
++
+    if (nv12_zc) {
+       Nv12ZeroCopySetup(CastDevice(hDevice), pipe, pResource);
+       if (!pResource->nv12_zc)
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index d84d6c6..7e40cb4 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -320,6 +320,9 @@ void d3d10_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResourc
+ void d3d10_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch);
+ void d3d10_wait_idle(void *hRTDevice);
+ void d3d10_note_removed(void *hRTDevice);
++/* Whether the screen's flush_frontbuffer needs the buffer it presents to
++ * be a display target (softpipe's draws the winsys display target). */
++int d3d10_display_targets_needed(struct pipe_screen *screen);
+ unsigned long long d3d10_perf_now(void);
+ void d3d10_perf_add(unsigned stage, unsigned long long since);
+ void d3d10_perf_frame(void);
+diff --git a/src/gallium/targets/d3d10umd/d3d10_gdi.c b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+index 6ce62a2..c3b7df6 100644
+--- a/src/gallium/targets/d3d10umd/d3d10_gdi.c
++++ b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+@@ -310,6 +310,19 @@ d3d10_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource)
+ #endif
+ }
+ 
++/* softpipe presents a buffer's winsys display target; Panfrost's
++ * flush_frontbuffer maps whatever layout the buffer has. */
++int
++d3d10_display_targets_needed(struct pipe_screen *screen)
++{
++#ifdef GALLIUM_PANFROST
++   return screen->flush_frontbuffer != d3d10_pan_flush_frontbuffer;
++#else
++   (void)screen;
++   return 1;
++#endif
++}
++
+ /* Wait until everything the device has submitted is done. */
+ void
+ d3d10_wait_idle(void *hRTDevice)

@@ -34,10 +34,18 @@ Not implemented:
 
 - `UmdDdi` 110 and 111 (D3D11.0 and D3D11.1 for every process). The UMD
   treats any value of 101 or more as 101.
-- DXGI 1.2 DDI (`Present1` with dirty rects, `Blt1`, Offer/Reclaim).
-  Without it, windowed presents are read back on the CPU and blitted by
-  the KMD ([PERF.md](PERF.md)). `UmdDxgi12` is reserved for it and not
-  read by the UMD.
+- The DXGI 1.2 DDI for the processes on the D3D10.x DDIs, dwm.exe among
+  them: they have the 1.0 table, so no `Present1` with dirty rects, no
+  `Offer`/`Reclaim`, and no `CheckDirectFlipSupport` (a D3D11.1 device
+  function). The processes on the D3D11.1 DDI get a DXGI 1.2 table in its
+  plainest form: `Blt1` of a whole source only, `ResolveSharedResource`,
+  `OfferResources` and `ReclaimResources` doing nothing, no multiplane
+  overlays. `UmdDxgi12` is reserved and not read by the UMD.
+- A window's blt model present is copied on the GPU into a surface
+  maliwddm blts on the CPU, with a wait for the whole GPU before it
+  ([PERF.md](PERF.md#the-d3d11-path-end-to-end)).
+- `Discard` (D3D11.1 DDI) does nothing: discarded targets are still
+  written back.
 - Shader model 4.1 opcodes `gather4`, `sample_pos` (and `lod`,
   `sample_info`) are parsed and logged as unsupported. ES 3.0 shaders do
   not use them.
@@ -94,8 +102,12 @@ UmdDdi ..., UmdMsaa ..., ... offering D3D10.<n>`.
 
 - D3D11.0 and D3D11.1 DDIs for every process (`UmdDdi` 110, 111), with
   the 11.0 stages answered `E_NOTIMPL`.
-- DXGI 1.2 and flip model (`UmdDxgi12`), plus `pfnBlt` on the GPU. This
-  removes the CPU read-back of windowed presents.
+- DXGI 1.2 for every process (`UmdDxgi12`), and with the D3D11.1 DDI
+  for dwm.exe, `CheckDirectFlipSupport` ([VULKAN.md](VULKAN.md) section
+  4.2).
+- The blt model present without the wait, once maliwddm carries out a
+  present op after the job chains before it
+  ([PERF.md](PERF.md#what-the-kmd-and-the-display-need-for-the-rest)).
 - D3DWDDM2_0 once the KMD runs in virtual mode: residency per device and
   VAs from `pfnReserveGpuVirtualAddressCb` / `pfnMapGpuVirtualAddressCb`
   instead of the KMD's fixed addresses. The UMD picks it from

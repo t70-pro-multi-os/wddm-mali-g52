@@ -1165,6 +1165,64 @@ wring_event_for(uint64_t seq)
    return NULL;
 }
 
+/* Fences by the submission they stand for.
+ *
+ * Gallium Panfrost (the Direct3D and OpenGL drivers) makes a fence by
+ * exporting its context's syncobj to a sync file and importing that into a
+ * new syncobj (panfrost_fence_create). Here a sync file is the number of
+ * the last submission (drmSyncobjExportSyncFile), and IMPORT_SEQ files that
+ * number under the new syncobj, so that a wait on the fence is a wait for
+ * that submission, not for everything submitted after it as well. Without
+ * this a Direct3D event query answered "done" only once the whole queue
+ * was idle, never while the application kept the GPU busy. The Vulkan
+ * driver's syncobjs keep their own state instead (sync_layer). A syncobj
+ * that is not here, such as the context's own, still means the whole
+ * queue. A slot taken by a newer fence drops the older one to that too.
+ * Under wddm_lock or fake_lock, as the callers are; dev says which
+ * device's numbers they are. */
+#define WFENCE 1024
+static struct wfence {
+   uint32_t handle;
+   uint64_t seq;
+   const void *dev;
+} wfence[WFENCE];
+
+static void
+wfence_set(uint32_t handle, uint64_t seq, const void *dev)
+{
+   struct wfence *f = &wfence[handle % WFENCE];
+   f->handle = handle;
+   f->seq = seq;
+   f->dev = dev;
+}
+
+static void
+wfence_forget(uint32_t handle)
+{
+   struct wfence *f = &wfence[handle % WFENCE];
+   if (handle && f->handle == handle)
+      memset(f, 0, sizeof(*f));
+}
+
+/* The submission a wait on these syncobjs is for: with all, the newest of
+ * theirs, else the oldest. 0 if any of them is not a fence of dev's. */
+static int
+wfence_seq(const uint32_t *hs, uint32_t n, int all, const void *dev, uint64_t *seq)
+{
+   uint64_t s = all ? 0 : UINT64_MAX;
+   if (!n)
+      return 0;
+   for (uint32_t i = 0; i < n; i++) {
+      const struct wfence *f = &wfence[hs[i] % WFENCE];
+      if (!hs[i] || f->handle != hs[i] || f->dev != dev)
+         return 0;
+      if (all ? f->seq > s : f->seq < s)
+         s = f->seq;
+   }
+   *seq = s;
+   return 1;
+}
+
 /* Allocations whose BO is closed but which a job submitted earlier may
  * still use. Linux's panfrost keeps a BO alive until its jobs are done,
  * and Mesa's BO cache relies on that: it closes buffers without waiting.
@@ -2261,6 +2319,45 @@ wddm_idle_within(int64_t timeout_ns, int busy, const char *why)
    MALI_SLOW(slow_t0, why, "timeout %lld ns%s, %s", (long long)timeout_ns,
              wait_keeps_timeout() ? "" : " (not kept)", ret == busy ? "busy" : ret ? "error" : "ready");
    return ret;
+}
+
+/*
+ * Until submission seq of the current device is done: 0 then, busy when
+ * timeout_ns (relative) ran out first. A BO's last submission (WAIT_BO)
+ * and a fence's (SYNCOBJ_WAIT). The wait is on that submission's own
+ * completion event, or the next newer one kept, so work submitted after it
+ * does not lengthen it. With no limit the wait ends after 10 s as
+ * wddm_idle's does, with MK_ETIMEDOUT: a GPU that never finishes is the
+ * TDR's to handle, not a reason to hang the process. Without completion
+ * events, or with none kept at or after seq, the whole queue as before.
+ */
+static int
+wait_seq(uint64_t seq, int64_t timeout_ns, int busy, const char *why)
+{
+   uint64_t slow_t0 = mali_slow_now();
+   int forever = timeout_ns == MALIKM_TIMEOUT_INFINITE || timeout_ns >= 10000000000ll;
+   HANDLE ev;
+   DWORD w;
+
+   if (!wait_keeps_timeout() || !wevents())
+      return wddm_idle_within(timeout_ns, busy, why);
+   wring_poll();
+   if (seq <= wring.done)
+      return 0;
+   if (timeout_ns == 0)
+      return busy;
+   ev = wring_event_for(seq);
+   if (!ev)
+      return wddm_idle_within(timeout_ns, busy, why);
+   unsigned long long wait_t0 = malikm_perf_now();
+   w = forever ? WaitForSingleObject(ev, 10000) : mk_wait_ns(ev, timeout_ns);
+   malikm_perf_add(10 /* bo-wait */, wait_t0);
+   MALI_SLOW(slow_t0, why, "its own submission %llu, timeout %lld ns, %s", (unsigned long long)seq,
+             (long long)timeout_ns, w == WAIT_OBJECT_0 ? "ready" : "busy");
+   if (w != WAIT_OBJECT_0)
+      return forever ? -MK_ETIMEDOUT : busy;
+   wring_poll();
+   return 0;
 }
 
 /*
@@ -3567,31 +3664,10 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       struct wbo *bo = wddm_bo(a->handle);
       if (!bo)
          return -MK_ENOENT;
-      if (wait_keeps_timeout() && wevents()) {
-         /* Is the last submission that named this BO done? */
-         uint64_t slow_t0 = mali_slow_now();
-         HANDLE ev;
-         wring_poll();
-         if (bo->used <= wring.done)
-            return 0;
-         if (a->timeout_ns == 0)
-            return -MK_ETIMEDOUT;
-         ev = wring_event_for(bo->used);
-         if (ev && a->timeout_ns != MALIKM_TIMEOUT_INFINITE && a->timeout_ns < 10000000000ll) {
-            unsigned long long wait_t0 = malikm_perf_now();
-            DWORD w = mk_wait_ns(ev, a->timeout_ns);
-            malikm_perf_add(10 /* bo-wait */, wait_t0);
-            MALI_SLOW(slow_t0, "wait-bo", "its own submission %llu, timeout %lld ns, %s",
-                      (unsigned long long)bo->used, (long long)a->timeout_ns,
-                      w == WAIT_OBJECT_0 ? "ready" : "busy");
-            if (w != WAIT_OBJECT_0)
-               return -MK_ETIMEDOUT;
-            wring_poll();
-            return 0;
-         }
-         /* No event for it, or no limit: the whole queue, as before. */
-      }
-      return wddm_idle_within(a->timeout_ns, -MK_ETIMEDOUT, "wait-bo");
+      /* Is the last submission that named this BO done? With no limit
+       * too: a map that reads a buffer back (a staging texture, a query's
+       * result) waited for everything submitted after it as well. */
+      return wait_seq(bo->used, a->timeout_ns, -MK_ETIMEDOUT, "wait-bo");
    }
    case MALIKM_NR_PANFROST_SUBMIT: {
       struct drm_panfrost_submit *a = (void *)b;
@@ -3601,6 +3677,9 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          return -MK_EINVAL;
       if (a->bo_handle_count > walloc_size || sizeof(MW_COMMAND) > wcmd_size)
          return -MK_E2BIG;
+      /* A fence that becomes this submission's out_sync no longer stands
+       * for the submission it was imported for. */
+      wfence_forget(a->out_sync);
       c[1].jc = a->jc;
       c[1].slot = (a->requirements & PANFROST_JD_REQ_FS) ? 0 : 1;
       c[1].bos = bos;
@@ -3711,18 +3790,31 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
    }
    case MALIKM_NR_SYNCOBJ_WAIT: {
       struct drm_syncobj_wait *a = (void *)b;
+      uint64_t seq;
       a->first_signaled = 0;
+      if (wfence_seq((const uint32_t *)(b + a->handles), a->count_handles,
+                     (a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0, wactive, &seq))
+         return wait_seq(seq, a->timeout_nsec, -MK_ETIME, "fence-wait");
       return wddm_idle_within(a->timeout_nsec, -MK_ETIME, "syncobj-wait");
    }
    case MALIKM_NR_SYNCOBJ_DESTROY:
-   case MALIKM_NR_SYNCOBJ_RESET:
-   case MALIKM_NR_SYNCOBJ_SIGNAL:
+      wfence_forget(((struct drm_syncobj_destroy *)b)->handle);
       return 0;
+   case MALIKM_NR_SYNCOBJ_RESET:
+   case MALIKM_NR_SYNCOBJ_SIGNAL: {
+      const struct drm_syncobj_array *a = (const void *)b;
+      for (uint32_t i = 0; i < a->count_handles; i++)
+         wfence_forget(((const uint32_t *)(b + a->handles))[i]);
+      return 0;
+   }
    case MALIKM_NR_SYNCOBJ_EXPORT_SEQ:
       ((MALIKM_SYNCOBJ_SEQ *)b)->Seq = wseq;
       return 0;
-   case MALIKM_NR_SYNCOBJ_IMPORT_SEQ:
+   case MALIKM_NR_SYNCOBJ_IMPORT_SEQ: {
+      const MALIKM_SYNCOBJ_SEQ *q = (const void *)b;
+      wfence_set(q->Handle, q->Seq == MALIKM_SEQ_LATEST ? wseq : q->Seq, wactive);
       return 0;
+   }
    default:
       (void)size;
       return -MK_ENOSYS;
@@ -3809,12 +3901,22 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
  * are the RK3576's G52 as Linux Panfrost reported it, and every job
  * "completes" the moment it is submitted without anything running. It drives
  * Panfrost's whole Windows path (screen, compiler, command streams, the shim's
- * marshalling) short of the GPU. Pixels read back are whatever was there. */
+ * marshalling) short of the GPU. Pixels read back are whatever was there.
+ *
+ * MALIKM_FAKE_LATENCY_MS=n: a job instead completes n ms after it was
+ * submitted or after the job before it completed, whichever is later, as a
+ * queue that runs one job at a time does. WAIT_BO answers for the BO's own
+ * last job and SYNCOBJ_WAIT for a fence's own job (wfence; the context's
+ * syncobj, for everything submitted), with their timeouts kept, so a test
+ * can tell a wait for one job from a wait for the queue and a map that
+ * blocks from one that does not. The Vulkan driver's syncobjs with state
+ * (sync_layer) still complete at once. */
 
 struct fake_bo {
    void *cpu;
    uint64_t size, va;
    uint32_t flags;
+   uint64_t used;       /* fseq of the last job that named it */
 };
 static struct fake_bo *fbo;
 static uint32_t fbo_cap, fsync_next = 1;
@@ -3844,6 +3946,53 @@ static struct fake_bo *
 fake_bo(uint32_t h)
 {
    return h && h <= fbo_cap && fbo[h - 1].cpu ? &fbo[h - 1] : NULL;
+}
+
+/* MALIKM_FAKE_LATENCY_MS in ns; 0: jobs complete when submitted. */
+static int64_t
+fake_latency(void)
+{
+   static int64_t ns = -1;
+   if (ns < 0) {
+      const char *e = getenv("MALIKM_FAKE_LATENCY_MS");
+      ns = e && atoi(e) > 0 ? (int64_t)atoi(e) * 1000000 : 0;
+      if (ns)
+         fprintf(stderr, "malikm-fake: a job completes %lld ms after it starts, one at a time\n",
+                 (long long)(ns / 1000000));
+   }
+   return ns;
+}
+
+/* When each recent job completes (os_time_get_nano), by fseq. */
+#define FDONE 4096
+static int64_t fdone[FDONE];
+
+static void
+fake_queue(uint64_t seq)
+{
+   int64_t now = os_time_get_nano(), prev = seq > 1 ? fdone[(seq - 1) % FDONE] : 0;
+   fdone[seq % FDONE] = (prev > now ? prev : now) + fake_latency();
+}
+
+/* Until job seq has completed: 0, or busy when timeout_ns (relative,
+ * MALIKM_TIMEOUT_INFINITE for none) runs out first. fake_lock is let go
+ * while it sleeps, as the driver's lock is while it waits. */
+static int
+fake_wait_seq(uint64_t seq, int64_t timeout_ns, int busy)
+{
+   int64_t left;
+   if (!fake_latency() || seq == 0 || seq > fseq || fseq - seq >= FDONE)
+      return 0;
+   left = fdone[seq % FDONE] - os_time_get_nano();
+   if (left <= 0)
+      return 0;
+   if (timeout_ns == 0)
+      return busy;
+   int short_wait = timeout_ns != MALIKM_TIMEOUT_INFINITE && timeout_ns < left;
+   ReleaseSRWLockExclusive(&fake_lock);
+   mk_wait_ns(NULL, short_wait ? timeout_ns : left);
+   AcquireSRWLockExclusive(&fake_lock);
+   return short_wait ? busy : 0;
 }
 
 static int
@@ -3970,8 +4119,13 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
    case MALIKM_NR_PANFROST_MADVISE:
       ((struct drm_panfrost_madvise *)b)->retained = 1;
       return 0;
-   case MALIKM_NR_PANFROST_WAIT_BO:
-      return fake_bo(((struct drm_panfrost_wait_bo *)b)->handle) ? 0 : -MK_ENOENT;
+   case MALIKM_NR_PANFROST_WAIT_BO: {
+      const struct drm_panfrost_wait_bo *a = (const void *)b;
+      struct fake_bo *bo = fake_bo(a->handle);
+      if (!bo)
+         return -MK_ENOENT;
+      return fake_wait_seq(bo->used, a->timeout_ns, -MK_ETIMEDOUT);
+   }
    case MALIKM_NR_PANFROST_SET_LABEL_BO:
       return fake_bo(((struct drm_panfrost_set_label_bo *)b)->handle) ? 0 : -MK_ENOENT;
    case MALIKM_NR_PANFROST_QUERY_BO_INFO: {
@@ -4011,6 +4165,10 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
       if (!a->jc)
          return -MK_EINVAL;
       fseq++;
+      fake_queue(fseq);
+      for (uint32_t i = 0; i < a->bo_handle_count; i++)
+         fake_bo(bos[i])->used = fseq;
+      wfence_forget(a->out_sync);
       if (++fsubmits <= 16 || (fsubmits & 255) == 0)
          fprintf(stderr, "malikm-fake: submit %llu jc=0x%llx reqs=%u bos=%u in=%u out=%u\n",
                  (unsigned long long)fsubmits, (unsigned long long)a->jc, a->requirements,
@@ -4028,18 +4186,33 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
    case MALIKM_NR_SYNCOBJ_CREATE:
       ((struct drm_syncobj_create *)b)->handle = fsync_next++;
       return 0;
-   case MALIKM_NR_SYNCOBJ_WAIT:
-      ((struct drm_syncobj_wait *)b)->first_signaled = 0;
-      return 0;
+   case MALIKM_NR_SYNCOBJ_WAIT: {
+      struct drm_syncobj_wait *a = (void *)b;
+      uint64_t seq;
+      a->first_signaled = 0;
+      if (!wfence_seq((const uint32_t *)(b + a->handles), a->count_handles,
+                      (a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0, &fake, &seq))
+         seq = fseq;
+      return fake_wait_seq(seq, a->timeout_nsec, -MK_ETIME);
+   }
    case MALIKM_NR_SYNCOBJ_DESTROY:
-   case MALIKM_NR_SYNCOBJ_RESET:
-   case MALIKM_NR_SYNCOBJ_SIGNAL:
+      wfence_forget(((struct drm_syncobj_destroy *)b)->handle);
       return 0;
+   case MALIKM_NR_SYNCOBJ_RESET:
+   case MALIKM_NR_SYNCOBJ_SIGNAL: {
+      const struct drm_syncobj_array *a = (const void *)b;
+      for (uint32_t i = 0; i < a->count_handles; i++)
+         wfence_forget(((const uint32_t *)(b + a->handles))[i]);
+      return 0;
+   }
    case MALIKM_NR_SYNCOBJ_EXPORT_SEQ:
       ((MALIKM_SYNCOBJ_SEQ *)b)->Seq = fseq;
       return 0;
-   case MALIKM_NR_SYNCOBJ_IMPORT_SEQ:
+   case MALIKM_NR_SYNCOBJ_IMPORT_SEQ: {
+      const MALIKM_SYNCOBJ_SEQ *q = (const void *)b;
+      wfence_set(q->Handle, q->Seq == MALIKM_SEQ_LATEST ? fseq : q->Seq, &fake);
       return 0;
+   }
    default:
       (void)size;
       return -MK_ENOSYS;

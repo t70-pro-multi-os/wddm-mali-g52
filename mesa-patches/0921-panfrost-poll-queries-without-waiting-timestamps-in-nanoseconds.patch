@@ -1,0 +1,93 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: poll queries without waiting, timestamps in
+ nanoseconds
+
+get_query_result waited for the query's buffer with no time limit
+whatever the caller asked for. Gallium asks with wait = false to poll:
+GL_QUERY_RESULT_AVAILABLE, a Direct3D GetData, conditional rendering with
+a NO_WAIT mode. Each of those blocked until the GPU had finished the
+query's frame. Submit the batch that writes the query as before, then
+look at the buffer with a timeout of 0 and answer "not ready" when it is
+busy.
+
+PIPE_QUERY_TIMESTAMP_DISJOINT gave the GPU counter's frequency, but the
+timestamp and time-elapsed queries answer in nanoseconds
+(pan_gpu_time_to_ns), so a Direct3D application divided nanoseconds by
+the counter's rate; where the kernel driver reports no frequency it
+divided by zero. Report 1 GHz, and disjoint when the counter's frequency
+is unknown, since the values mean nothing then.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/panfrost/pan_context.c | 33 ++++++++++++++++------
+ 1 file changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index b5089db..a1ab58e 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -840,6 +840,18 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
+    return true;
+ }
+ 
++/* Submit the batch that writes a query's buffer, then whether the GPU is
++ * done with it. With wait false, as Gallium polls, a busy buffer is "not
++ * ready yet" rather than a wait. */
++static bool
++panfrost_query_ready(struct panfrost_context *ctx,
++                     struct panfrost_resource *rsrc, bool wait,
++                     const char *reason)
++{
++   panfrost_flush_writer(ctx, rsrc, reason);
++   return panfrost_bo_wait(rsrc->bo, wait ? INT64_MAX : 0, false) || wait;
++}
++
+ static bool
+ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+                           bool wait, union pipe_query_result *vresult)
+@@ -853,8 +865,8 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+    case PIPE_QUERY_OCCLUSION_COUNTER:
+    case PIPE_QUERY_OCCLUSION_PREDICATE:
+    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+-      panfrost_flush_writer(ctx, rsrc, "Occlusion query");
+-      panfrost_bo_wait(rsrc->bo, INT64_MAX, false);
++      if (!panfrost_query_ready(ctx, rsrc, wait, "Occlusion query"))
++         return false;
+ 
+       /* Read back the query results */
+       uint64_t *result = (uint64_t *)rsrc->bo->ptr.cpu;
+@@ -875,8 +887,8 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+       break;
+ 
+    case PIPE_QUERY_TIMESTAMP: {
+-      panfrost_flush_writer(ctx, rsrc, "Timestamp query");
+-      panfrost_bo_wait(rsrc->bo, INT64_MAX, false);
++      if (!panfrost_query_ready(ctx, rsrc, wait, "Timestamp query"))
++         return false;
+       uint64_t *timestamp = (uint64_t *)rsrc->bo->ptr.cpu;
+ 
+       vresult->u64 = pan_gpu_time_to_ns(dev, *timestamp);
+@@ -884,15 +896,18 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+    }
+ 
+    case PIPE_QUERY_TIMESTAMP_DISJOINT: {
+-      vresult->timestamp_disjoint.frequency =
+-         dev->kmod.dev->props.timestamp_frequency;
+-      vresult->timestamp_disjoint.disjoint = false;
++      /* PIPE_QUERY_TIMESTAMP and TIME_ELAPSED answer in nanoseconds
++       * (pan_gpu_time_to_ns), whatever the GPU's counter runs at. Without
++       * the counter's frequency their values mean nothing. */
++      vresult->timestamp_disjoint.frequency = 1000000000ull;
++      vresult->timestamp_disjoint.disjoint =
++         dev->kmod.dev->props.timestamp_frequency == 0;
+       break;
+    }
+ 
+    case PIPE_QUERY_TIME_ELAPSED: {
+-      panfrost_flush_writer(ctx, rsrc, "Time elapsed query");
+-      panfrost_bo_wait(rsrc->bo, INT64_MAX, false);
++      if (!panfrost_query_ready(ctx, rsrc, wait, "Time elapsed query"))
++         return false;
+       uint64_t *timestamp = (uint64_t *)rsrc->bo->ptr.cpu;
+ 
+       vresult->u64 = pan_gpu_time_to_ns(dev, timestamp[1] - timestamp[0]);
