@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * drivers/maliwddm/mtscan_calc.h and mtcolor_calc.h, the arithmetic and
+ * bookkeeping of MT6789 scan-out modes 2a and 2b and of the gamma ramp
+ * (docs/MT6789-DISPLAY.md), against a simulated panel and references
+ * written out here:
+ *
+ * - the frame phase, learned from OVL line-counter samples taken at the
+ *   driver's own tick times, with timer lateness, read jitter, long gaps
+ *   and a phase jump, and the blank it predicts against the true one;
+ * - the flips: fixed scenarios, then a long random run checking after
+ *   every event that no buffer OVL reads or is about to read is written,
+ *   that the framebuffer is never a back buffer, that an address is only
+ *   written in a blank, and that the picture never goes back to an older
+ *   flip;
+ * - the copy into a back buffer at 0, 90, 180 and 270 degrees, against a
+ *   per-pixel reference with the Basic Display Driver sample's angles;
+ * - which primaries OVL may read in place;
+ * - the ramp's classification and CCORR's and DITHER's register values.
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../../drivers/maliwddm/mtscan_calc.h"
+#include "../../drivers/maliwddm/mtcolor_calc.h"
+
+static int fails, checks;
+
+#define CHECK(cond, ...)                                                       \
+    do {                                                                       \
+        checks++;                                                              \
+        if (!(cond)) {                                                         \
+            fails++;                                                           \
+            printf("FAIL %s:%d: ", __FILE__, __LINE__);                        \
+            printf(__VA_ARGS__);                                               \
+            printf("\n");                                                      \
+        }                                                                      \
+    } while (0)
+
+static unsigned long long rng = 0x9E3779B97F4A7C15ull;
+
+static unsigned Rand(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return (unsigned)(rng >> 16);
+}
+
+/* -J .. +J */
+static long long Jitter(long long J)
+{
+    return J == 0 ? 0 : (long long)(Rand() % (unsigned)(2 * J + 1)) - J;
+}
+
+/* ---- a panel ---- */
+
+/* The T70's: 2240 x 1400 at the firmware's timing, 1670 lines a frame. */
+#define ACTIVE  1400u
+#define TOTAL   1670u
+#define LEAD    56u     /* VSA + VBP (40) + 16, as StartPhase */
+
+typedef struct {
+    double Zero0;       /* a frame's row 0, 100 ns */
+    double Frame;       /* 100 ns */
+} PANEL;
+
+/* The row OVL produces at T, as the line counter reads it; Total or more
+ * never (the blank reads as the last row, and FSM waiting). */
+static unsigned PanelRow(const PANEL *P, double T)
+{
+    double ph = fmod(T - P->Zero0, P->Frame);
+    if (ph < 0)
+        ph += P->Frame;
+    return (unsigned)(ph / (P->Frame / TOTAL));
+}
+
+/* The driver's tick loop (MwScanAim, Tick2a) over Ticks ticks from *T:
+ * returns the ticks the lock took (-1: none); counts ticks aimed into the
+ * blank that landed outside the window OVL is safe in. */
+typedef struct {
+    int LockedAt;
+    unsigned Aimed, Missed, Samples;
+} RUN;
+
+static RUN Drive(MTS_PHASE *Ph, const PANEL *P, double *T, unsigned Ticks, long long Late, long long ReadJitter)
+{
+    RUN r = { -1, 0, 0, 0 };
+    unsigned aimed = 0;
+    int sampleNext = 0, wasAim = 0;
+
+    for (unsigned i = 0; i < Ticks; i++) {
+        double t = *T;
+        unsigned row = PanelRow(P, t);
+
+        if (wasAim && !sampleNext) {
+            r.Aimed++;
+            /* The tick is in the window OVL is safe in: past the picture, at
+             * least LEAD rows before the next frame. */
+            if (row < ACTIVE || row > TOTAL - LEAD)
+                r.Missed++;
+        }
+        if (row < ACTIVE) {
+            if (MtsPhaseSample(Ph, (mts_s64)(t + Jitter(ReadJitter)), row))
+                r.Samples++;
+        }
+        if (Ph->Locked && r.LockedAt < 0)
+            r.LockedAt = (int)i;
+        /* The next tick. */
+        if (!Ph->Locked) {
+            mts_s64 period = Ph->Nominal;
+            *T = t + (double)(period + period / 8);
+            wasAim = 0;
+        } else {
+            mts_s64 now = (mts_s64)t, aim;
+            sampleNext = (++aimed % 8) == 0;
+            aim = MtsAim(Ph, now, sampleNext ? (mts_s64)ACTIVE - 32 : (mts_s64)ACTIVE + 12, 6000);
+            CHECK(aim >= now + 6000, "tick aimed %lld before the lead", (long long)(aim - now));
+            *T = (double)aim + (double)(Rand() % (unsigned)(Late + 1));
+            wasAim = 1;
+        }
+    }
+    return r;
+}
+
+static void TestPhase(double Hz, mts_s64 Nominal, const char *What)
+{
+    MTS_PHASE ph;
+    PANEL p = { 12345.0, 1e7 / Hz };
+    double t = 777.0;
+    RUN r;
+    unsigned mhz, want = (unsigned)(Hz * 1000 + 0.5);
+
+    memset(&ph, 0, sizeof(ph));
+    MtsPhaseInit(&ph, ACTIVE, TOTAL, Nominal);
+    /* Timer up to 300 us late, register reads 2 us apart. */
+    r = Drive(&ph, &p, &t, 600, 3000, 20);
+    mhz = MtsMilliHz(&ph);
+    CHECK(r.LockedAt >= 0 && r.LockedAt < 60, "%s: locked at tick %d", What, r.LockedAt);
+    CHECK(mhz + 3 >= want && mhz <= want + 3, "%s: %u mHz, panel %u", What, mhz, want);
+    CHECK(r.Missed == 0, "%s: %u of %u ticks aimed into the blank landed outside it", What, r.Missed, r.Aimed);
+    CHECK(r.Aimed > 400, "%s: only %u ticks aimed", What, r.Aimed);
+    CHECK(ph.MaxResidual <= (mts_s64)(4 * p.Frame / TOTAL), "%s: residual %lld", What, (long long)ph.MaxResidual);
+    CHECK(fabs(ph.FrameQ8 / 256.0 - p.Frame) < 4, "%s: frame %.2f, panel %.2f", What, ph.FrameQ8 / 256.0, p.Frame);
+
+    /* The predicted blank against the true one, for the next half second
+     * without a sample. */
+    {
+        unsigned bad = 0;
+        double t0 = t;
+        for (unsigned f = 0; f < 30; f++) {
+            double at = t0 + f * p.Frame + (Rand() % 1000) * p.Frame / 1000;
+            MTS_WINDOW w = MtsBlank(&ph, MtsFrameZero(&ph, (mts_s64)at), 0, LEAD);
+            unsigned ro = PanelRow(&p, (double)w.Open + 30), rc = PanelRow(&p, (double)w.Close - 30);
+            /* The window's ends, a few microseconds in, are in the true
+             * blank (rows Active .. Total - 1). */
+            if (ro < ACTIVE - 2 || rc < ACTIVE || rc > TOTAL - LEAD + 4)
+                bad++;
+            if (!MtsInBlank(&ph, (mts_s64)((w.Open + w.Close) / 2), 0, LEAD))
+                bad++;
+        }
+        CHECK(bad == 0, "%s: %u predicted blanks off", What, bad);
+    }
+
+    /* Ten seconds without a tick (the vsync off): learned again from the
+     * next samples, the period kept. */
+    t += 1e8;
+    r = Drive(&ph, &p, &t, 200, 3000, 20);
+    mhz = MtsMilliHz(&ph);
+    CHECK(r.LockedAt >= 0 && r.LockedAt < 40, "%s: after a gap locked at tick %d", What, r.LockedAt);
+    CHECK(mhz + 3 >= want && mhz <= want + 3, "%s: after a gap %u mHz", What, mhz);
+    CHECK(r.Missed == 0, "%s: after a gap %u ticks outside the blank", What, r.Missed);
+
+    /* The panel's phase jumps by a third of a frame (D3 and back): the
+     * phase is learned again and nothing is aimed wrong for long. */
+    {
+        unsigned resets = ph.Resets;
+        p.Zero0 += p.Frame / 3;
+        r = Drive(&ph, &p, &t, 300, 3000, 20);
+        CHECK(ph.Resets > resets, "%s: a phase jump is not learned again", What);
+        CHECK(ph.Locked && r.LockedAt >= 0, "%s: no lock after a phase jump", What);
+        CHECK(r.Missed <= 4, "%s: after a phase jump %u ticks outside the blank", What, r.Missed);
+    }
+
+    /* One wild sample (a read held up 300 us) does not lose the lock. */
+    {
+        mts_s64 now = (mts_s64)t;
+        unsigned row;
+        while ((row = PanelRow(&p, (double)now)) < MTS_EDGE_ROWS || row + MTS_EDGE_ROWS > ACTIVE)
+            now += 1000;
+        (void)MtsPhaseSample(&ph, now + 3000, PanelRow(&p, (double)now));
+        CHECK(ph.Locked, "%s: one outlier lost the lock", What);
+    }
+}
+
+static void TestPhaseEdges(void)
+{
+    MTS_PHASE ph;
+
+    memset(&ph, 0, sizeof(ph));
+    MtsPhaseInit(&ph, ACTIVE, TOTAL, 166667);
+    CHECK(MtsPhaseSample(&ph, 1000, 3) == 0 && ph.Skipped == 1, "a row at the top is not used");
+    CHECK(MtsPhaseSample(&ph, 1000, ACTIVE - 2) == 0 && ph.Skipped == 2, "a row at the bottom is not used");
+    CHECK(ph.Samples == 0, "skipped rows placed a row 0");
+    MtsPhaseInit(&ph, ACTIVE, TOTAL, 7);
+    CHECK(ph.Nominal == 166667, "an implausible nominal period becomes 60 Hz");
+    MtsPhaseInit(&ph, ACTIVE, ACTIVE, 166667);
+    CHECK(ph.Total > ph.Active, "a total no larger than the picture");
+    ph.FrameQ8 = (mts_s64)166589 << 8;
+    CHECK(MtsMilliHz(&ph) == 60028, "166589 x 100 ns is 60.028 Hz, got %u", MtsMilliHz(&ph));
+}
+
+static void TestAim(void)
+{
+    MTS_PHASE ph;
+    mts_s64 frame = 166589, row1412, a;
+
+    memset(&ph, 0, sizeof(ph));
+    MtsPhaseInit(&ph, ACTIVE, TOTAL, 166667);
+    ph.FrameQ8 = frame << 8;
+    ph.Anchor = 1000000;
+    ph.Locked = 1;
+    row1412 = MtsRowTime(&ph, 0, 1412);
+    CHECK(row1412 > 1412 * 99 && row1412 < 1412 * 100, "row 1412 at %lld", (long long)row1412);
+    /* Early in a frame: this frame's row. */
+    a = MtsAim(&ph, ph.Anchor + 5000, 1412, 6000);
+    CHECK(a == ph.Anchor + row1412, "this frame's blank: %lld", (long long)(a - ph.Anchor));
+    /* Too close to it: the next frame's. */
+    a = MtsAim(&ph, ph.Anchor + row1412 - 5000, 1412, 6000);
+    CHECK(a == ph.Anchor + frame + row1412, "the next frame's blank: %lld", (long long)(a - ph.Anchor));
+    /* Past it, frames later and before the anchor. */
+    a = MtsAim(&ph, ph.Anchor + 10 * frame + row1412 + 1, 1412, 0);
+    CHECK(a == ph.Anchor + 11 * frame + row1412, "eleven frames on: %lld", (long long)(a - ph.Anchor));
+    a = MtsAim(&ph, ph.Anchor - 3 * frame + 10, 1412, 6000);
+    CHECK(a == ph.Anchor - 3 * frame + row1412, "before the anchor: %lld", (long long)(a - ph.Anchor));
+    CHECK(MtsFrameZero(&ph, ph.Anchor - 1) == ph.Anchor - frame, "the frame before the anchor");
+    CHECK(MtsFrameZero(&ph, ph.Anchor + frame) == ph.Anchor + frame, "a frame's own row 0");
+}
+
+/* ---- the flips ---- */
+
+#define FB      0x7E000000ull
+static const mts_u64 BackPa[3] = { 0x81000000ull, 0x82000000ull, 0x83000000ull };
+
+static void TestFlipScenarios(void)
+{
+    MTS_FLIPS f;
+    mts_u64 pa = 0;
+    mts_u32 i, j;
+
+    MtsFlipsInit(&f, FB, BackPa, 3, 0);
+    CHECK(f.Shown.Buf == MTS_BUF_FB && f.Shown.Pa == FB && f.Pending.Buf == MTS_BUF_NONE, "starts on the framebuffer");
+    CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_NOTHING, "nothing to latch");
+
+    i = MtsPickBack(&f);
+    CHECK(i == 0, "first back buffer %u", i);
+    CHECK(MtsPickBack(&f) == MTS_NO_BACK, "a second copy while one is written");
+    CHECK(MtsFilled(&f, i, 0x1000, 1, 11) == 1 && f.Pending.Buf == MTS_BUF_BACK && f.Pending.Pa == BackPa[0],
+          "filled is pending");
+    CHECK(MtsLatch(&f, 0, &pa) == MTS_LATCH_DEFER && f.Shown.Buf == MTS_BUF_FB && f.Deferred == 1,
+          "outside the blank: deferred");
+    CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE && pa == BackPa[0] && f.Shown.Seq == 1 &&
+              f.Shown.FlipAddr == 0x1000 && f.Shown.Tick == 11 && f.Pending.Buf == MTS_BUF_NONE,
+          "in the blank: written");
+
+    i = MtsPickBack(&f);
+    CHECK(i == 1, "not the one shown: %u", i);
+    CHECK(MtsFilled(&f, i, 0x2000, 2, 0) == 1, "second filled");
+    j = MtsPickBack(&f);
+    CHECK(j == 2, "neither shown nor pending: %u", j);
+    CHECK(MtsFilled(&f, j, 0x3000, 3, 0) == 1 && f.Pending.Buf == MTS_BUF_BACK + 2 && f.Replaced == 1,
+          "a newer frame replaces the pending one");
+    CHECK(MtsPickBack(&f) == 1, "the replaced one is free again");
+    MtsFillAbandon(&f, 1);
+    CHECK(f.Filling == MTS_NO_BACK, "abandoned");
+
+    /* Two back buffers, one shown and one pending: none to copy into. */
+    MtsFlipsInit(&f, FB, BackPa, 2, 0);
+    (void)MtsFilled(&f, MtsPickBack(&f), 0x1000, 1, 0);
+    (void)MtsLatch(&f, 1, &pa);
+    (void)MtsFilled(&f, MtsPickBack(&f), 0x2000, 2, 0);
+    CHECK(MtsPickBack(&f) == MTS_NO_BACK && f.NoBack == 1, "two buffers, both in use");
+
+    /* A copy of an older flip finishing after a newer one was queued in
+     * place is dropped. */
+    MtsFlipsInit(&f, FB, BackPa, 3, 0);
+    i = MtsPickBack(&f);
+    MtsQueueDirect(&f, 0x90000000ull, 0x5000, 5, 0xABC, 0);
+    CHECK(MtsFilled(&f, i, 0x4000, 4, 0) == 0 && f.Pending.Buf == MTS_BUF_DIRECT && f.Pending.Seq == 5 &&
+              f.Filling == MTS_NO_BACK,
+          "a stale copy is dropped");
+    CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE && pa == 0x90000000ull, "the primary is shown");
+    i = MtsPickBack(&f);
+    CHECK(MtsFilled(&f, i, 0x4000, 4, 0) == 0, "older than the one shown is dropped");
+    i = MtsPickBack(&f);
+    CHECK(MtsFilled(&f, i, 0x6000, (mts_s32)0x80000000u + 6, 0) == 0, "far older (the sequence wraps)");
+    CHECK(MtsOlder(0x7FFFFFFF, (mts_s32)0x80000000u) && !MtsOlder((mts_s32)0x80000000u, 0x7FFFFFFF),
+          "sequence numbers wrap");
+
+    /* The same primary again needs no write, in the blank or not. */
+    MtsQueueDirect(&f, 0x90000000ull, 0x5000, 7, 0xABC, 0);
+    CHECK(MtsLatch(&f, 0, &pa) == MTS_LATCH_SAME && f.Shown.Seq == 7 && f.Same == 1, "the same buffer");
+
+    /* Its pages go: the caller must move OVL first. */
+    MtsQueueDirect(&f, 0x91000000ull, 0x6000, 8, 0xDEF, 0);
+    CHECK(MtsForget(&f, 0xDEF) == 0 && f.Pending.Buf == MTS_BUF_NONE, "a pending primary forgotten");
+    CHECK(MtsForget(&f, 0xABC) == 1, "the shown primary must be moved off");
+    CHECK(MtsForget(&f, 0) == 0, "no owner");
+    MtsToFb(&f);
+    CHECK(f.Shown.Buf == MTS_BUF_FB && f.Shown.Pa == FB && f.Pending.Buf == MTS_BUF_NONE && f.Shown.Owner == 0,
+          "back on the framebuffer");
+    CHECK(MtsForget(&f, 0xABC) == 0, "forgotten once on the framebuffer");
+    CHECK(MtsPickBack(&f) == 0, "every back buffer free again");
+    CHECK(MtsFilled(&f, 3, 0, 9, 0) == 0 && MtsFilled(&f, 1, 0, 9, 0) == 0, "a buffer not being written");
+    /* Back on the framebuffer with flip 7's picture: a copy of 6 that
+     * finishes now is older. */
+    MtsFillAbandon(&f, 0);
+    i = MtsPickBack(&f);
+    CHECK(MtsFilled(&f, i, 0x6000, 6, 0) == 0, "older than the framebuffer's picture");
+    i = MtsPickBack(&f);
+    CHECK(MtsFilled(&f, i, 0x9000, 9, 0) == 1, "newer than it");
+    /* The start: the framebuffer shows flip -5 (sequence numbers are the
+     * adapter's, any value). */
+    MtsFlipsInit(&f, FB, BackPa, 3, -5);
+    i = MtsPickBack(&f);
+    CHECK(MtsFilled(&f, i, 0x1000, -4, 0) == 1, "the first flip after the start");
+}
+
+/* Mode 2a's flips in a long random order: SetVidPnSourceAddress (copied or
+ * in place), the copy thread's pick and fill, the vsync's latch in or out
+ * of the blank, a primary's pages going, a fallback. */
+static void TestFlipRandom(void)
+{
+    MTS_FLIPS f;
+    mts_s32 seq = 0, wantCopy = 0, fillSeq = 0, shownSeq = 0;
+    mts_u32 filling = MTS_NO_BACK;
+    unsigned bad = 0, writes = 0, writesOut = 0, back = 0, older = 0, aliased = 0;
+
+    MtsFlipsInit(&f, FB, BackPa, 3, 0);
+    for (unsigned n = 0; n < 400000; n++) {
+        unsigned e = Rand() % 100;
+        mts_u64 pa = 0;
+
+        if (e < 25) {
+            /* A flip: one primary in three can be read in place. */
+            seq++;
+            if (Rand() % 3 == 0)
+                MtsQueueDirect(&f, 0x90000000ull + (seq % 3) * 0x1000000ull, 0x100 + (mts_u64)seq, seq,
+                               1 + (mts_u64)(seq % 3), 0);
+            else
+                wantCopy = seq;
+        } else if (e < 45) {
+            /* The copy thread starts on the newest flip to copy. */
+            if (filling == MTS_NO_BACK && wantCopy != 0) {
+                filling = MtsPickBack(&f);
+                fillSeq = wantCopy;
+                wantCopy = 0;
+                if (filling != MTS_NO_BACK &&
+                    (MtsIsBack(f.Shown.Buf, filling) || MtsIsBack(f.Pending.Buf, filling)))
+                    aliased++;
+            }
+        } else if (e < 65) {
+            /* ... and is done. */
+            if (filling != MTS_NO_BACK) {
+                int r = MtsFilled(&f, filling, 0x100 + (mts_u64)fillSeq, fillSeq, 0);
+                if (!r && !((f.Pending.Buf != MTS_BUF_NONE && MtsOlder(fillSeq, f.Pending.Seq)) ||
+                            MtsOlder(fillSeq, f.Shown.Seq)))
+                    bad++;
+                filling = MTS_NO_BACK;
+            }
+        } else if (e < 95) {
+            /* A vsync. */
+            int in = Rand() % 2;
+            mts_u32 before = f.Shown.Buf;
+            int r = MtsLatch(&f, in, &pa);
+            if (r == MTS_LATCH_WRITE) {
+                writes++;
+                if (!in)
+                    writesOut++;
+                if (pa != f.Shown.Pa || pa == 0)
+                    bad++;
+                if (f.Shown.Buf >= MTS_BUF_BACK && pa != BackPa[f.Shown.Buf - MTS_BUF_BACK])
+                    bad++;
+            }
+            if (r == MTS_LATCH_DEFER && f.Shown.Buf != before)
+                bad++;
+            if (f.Shown.Buf != MTS_BUF_FB) {
+                if (MtsOlder(f.Shown.Seq, shownSeq))
+                    older++;
+                shownSeq = f.Shown.Seq;
+            }
+        } else if (e < 99) {
+            /* A primary's pages go. */
+            if (MtsForget(&f, 1 + Rand() % 3))
+                MtsToFb(&f);
+        } else {
+            /* Back to the framebuffer (bugcheck, D3, a fallback undone). */
+            MtsToFb(&f);
+        }
+        /* After every event. */
+        if (f.Filling != filling)
+            bad++;
+        if (filling != MTS_NO_BACK && (MtsIsBack(f.Shown.Buf, filling) || MtsIsBack(f.Pending.Buf, filling)))
+            aliased++;
+        if (f.Pending.Buf == MTS_BUF_FB || (f.Shown.Buf == MTS_BUF_FB) != (f.Shown.Pa == FB))
+            back++;
+        if (f.Pending.Buf >= MTS_BUF_BACK && f.Pending.Pa != BackPa[f.Pending.Buf - MTS_BUF_BACK])
+            bad++;
+        if (f.Pending.Buf >= MTS_BUF_BACK && f.Pending.Pa == FB)
+            back++;
+    }
+    CHECK(aliased == 0, "a buffer written while OVL reads it or is to read it: %u times", aliased);
+    CHECK(back == 0, "the framebuffer as a back buffer: %u times", back);
+    CHECK(writesOut == 0, "%u of %u writes outside the blank", writesOut, writes);
+    CHECK(older == 0, "the screen went back to an older flip %u times", older);
+    CHECK(bad == 0, "%u inconsistencies", bad);
+    CHECK(writes > 10000 && f.Deferred > 10000 && f.Replaced > 1000, "the run covered little: %u writes", writes);
+}
+
+/* ---- the copy into a back buffer ---- */
+
+/* Where logical pixel (x, y) of the desktop lands on a panel of Sw x Sh
+ * turned by Deg: the Basic Display Driver sample's GetRowStart and
+ * GetPitches (tests/rotate-host has them transcribed). */
+static void RefPoint(unsigned Deg, unsigned Sw, unsigned Sh, unsigned X, unsigned Y, unsigned *C, unsigned *R)
+{
+    switch (Deg) {
+    case 0:   *C = X;           *R = Y;           break;
+    case 90:  *C = Y;           *R = Sh - 1 - X;  break;
+    case 180: *C = Sw - 1 - X;  *R = Sh - 1 - Y;  break;
+    default:  *C = Sw - 1 - Y;  *R = X;           break;
+    }
+}
+
+static void CopyOne(unsigned Deg, unsigned Sw, unsigned Sh, long DstPitch, unsigned W, unsigned H, long SrcPitch,
+                    int Expect)
+{
+    size_t db = (size_t)DstPitch * Sh, sb = (size_t)SrcPitch * H;
+    unsigned char *dst = malloc(db), *ref = malloc(db), *src = malloc(sb);
+    int r;
+
+    for (size_t i = 0; i < sb / 4; i++)
+        ((unsigned *)src)[i] = (unsigned)(i * 2654435761u) | 1u;
+    memset(dst, 0xA5, db);
+    memset(ref, 0xA5, db);
+    r = MtsFrameCopy(Deg, dst, DstPitch, Sw, Sh, src, SrcPitch, W, H);
+    CHECK(r == Expect, "deg %u %ux%u into %ux%u: returned %d", Deg, W, H, Sw, Sh, r);
+    if (r) {
+        unsigned cw = Deg == 0 ? (W < Sw ? W : Sw) : W, ch = Deg == 0 ? (H < Sh ? H : Sh) : H;
+        for (unsigned y = 0; y < ch; y++)
+            for (unsigned x = 0; x < cw; x++) {
+                unsigned c, rr;
+                RefPoint(Deg, Sw, Sh, x, y, &c, &rr);
+                memcpy(ref + (size_t)rr * DstPitch + (size_t)c * 4, src + (size_t)y * SrcPitch + (size_t)x * 4, 4);
+            }
+    }
+    CHECK(memcmp(dst, ref, db) == 0, "deg %u %ux%u into %ux%u: differs from the reference", Deg, W, H, Sw, Sh);
+    free(dst);
+    free(ref);
+    free(src);
+}
+
+static void TestCopy(void)
+{
+    static const unsigned degs[] = { 0, 90, 180, 270 };
+
+    for (unsigned d = 0; d < 4; d++) {
+        unsigned deg = degs[d];
+        unsigned w = deg % 180 ? 5 : 7, h = deg % 180 ? 7 : 5;
+        CopyOne(deg, 7, 5, 7 * 4 + 12, w, h, (long)w * 4, 1);
+        CopyOne(deg, 7, 5, 7 * 4, w, h, (long)w * 4 + 20, 1);
+        /* The panel's own: 2240 x 1400, the desktop turned or not. */
+        CopyOne(deg, 2240, 1400, 8960, deg % 180 ? 1400 : 2240, deg % 180 ? 2240 : 1400,
+                (long)(deg % 180 ? 1400 : 2240) * 4, 1);
+    }
+    /* At 0 the top left of a primary of another size, as the copy into the
+     * framebuffer does; turned, only the matching size. */
+    CopyOne(0, 7, 5, 28, 5, 3, 20, 1);
+    CopyOne(0, 7, 5, 28, 9, 6, 36, 1);
+    CopyOne(90, 7, 5, 28, 7, 5, 28, 0);
+    CopyOne(270, 7, 5, 28, 5, 6, 20, 0);
+    CopyOne(180, 7, 5, 28, 5, 7, 20, 0);
+    CopyOne(45, 7, 5, 28, 7, 5, 28, 0);
+    CopyOne(0, 7, 5, 28, 7, 5, 24, 0);
+    CopyOne(90, 7, 5, 28, 5, 7, 16, 0);
+}
+
+/* ---- in place ---- */
+
+static void TestDirect(void)
+{
+    enum { PAGES = 3070 };
+    static mts_u64 pfn[PAGES];
+    const mts_u64 lim = 0x100000000ull;
+    mts_u32 why;
+
+    for (unsigned i = 0; i < PAGES; i++)
+        pfn[i] = 0x80000 + i;
+#define WHY(...) MtsDirectWhy(__VA_ARGS__)
+    why = WHY(pfn, PAGES, 2240, 1400, 8960, 21, 2240, 1400, 8960, lim, 0);
+    CHECK(why == MTS_DIRECT_OK, "the panel's primary: %u", why);
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 0, 22, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_OK, "pitch from the width");
+    CHECK(WHY(pfn, 3063, 2240, 1400, 8960, 21, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_OK, "exactly its pages");
+    CHECK(WHY(pfn, 3062, 2240, 1400, 8960, 21, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_SHORT, "a page short");
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 8960, 21, 2240, 1400, 8960, lim, 1) == MTS_DIRECT_CACHED, "cached");
+    CHECK(WHY(pfn, PAGES, 1400, 2240, 5600, 21, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_SHAPE, "turned size");
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 9216, 21, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_SHAPE, "another pitch");
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 8960, 23, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_SHAPE, "R5G6B5");
+    pfn[1500] = 0x12345;
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 8960, 21, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_PAGES, "two runs");
+    pfn[1500] = 0x80000 + 1500;
+    pfn[3065] = 0x12345;
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 8960, 21, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_OK, "past its rows");
+    for (unsigned i = 0; i < PAGES; i++)
+        pfn[i] = 0xFFC00 + i;
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 8960, 21, 2240, 1400, 8960, lim, 0) == MTS_DIRECT_RANGE, "past 4 GB");
+    CHECK(WHY(pfn, PAGES, 2240, 1400, 8960, 21, 2240, 1400, 8960, 1ull << 36, 0) == MTS_DIRECT_OK, "a wider reach");
+#undef WHY
+}
+
+/* ---- colour ---- */
+
+static void Ramp(mtc_u16 *R, double Gain, double Gamma, double Offset, int Noise)
+{
+    for (int i = 0; i < 256; i++) {
+        double v = pow(i / 255.0, Gamma) * 65535.0 * Gain + Offset + (Noise ? Jitter(Noise) : 0);
+        R[i] = (mtc_u16)(v < 0 ? 0 : v > 65535 ? 65535 : v + 0.5);
+    }
+}
+
+static void TestRamps(void)
+{
+    mtc_u16 r[256], g[256], b[256];
+    mtc_u32 gain[3];
+    int k;
+
+    Ramp(r, 1, 1, 0, 0);
+    Ramp(g, 1, 1, 0, 0);
+    Ramp(b, 1, 1, 0, 0);
+    for (int i = 0; i < 256; i++)
+        CHECK(r[i] == MtcIdentity((mtc_u32)i), "identity entry %d is %u", i, r[i]);
+    CHECK(MtcRampKind(r, g, b, gain) == MTC_RAMP_IDENTITY && gain[0] == MTC_Q16_ONE, "the identity");
+    Ramp(r, 1, 1, 0, 100);
+    CHECK(MtcRampKind(r, g, b, gain) == MTC_RAMP_IDENTITY, "the identity, rounded");
+
+    /* Night light: red kept, green and blue scaled. */
+    {
+        static const double gs[][3] = { { 1, 0.83, 0.62 }, { 1, 0.7, 0.4 }, { 1, 0.55, 0.16 }, { 0.5, 0.5, 0.5 } };
+        for (unsigned n = 0; n < 4; n++) {
+            Ramp(r, gs[n][0], 1, 0, 0);
+            Ramp(g, gs[n][1], 1, 0, 0);
+            Ramp(b, gs[n][2], 1, 0, 40);
+            k = MtcRampKind(r, g, b, gain);
+            CHECK(k == MTC_RAMP_GAINS, "night light %u: kind %d", n, k);
+            for (int c = 0; c < 3; c++) {
+                double want = gs[n][c] * 65536.0;
+                CHECK(fabs(gain[c] - want) < 80, "night light %u channel %d: %u, want %.0f", n, c, gain[c], want);
+                CHECK(abs((int)MtcCoefFromGain(gain[c]) - (int)(gs[n][c] * 2048 + 0.5)) <= 1,
+                      "night light %u channel %d: coefficient %u", n, c, MtcCoefFromGain(gain[c]));
+            }
+        }
+    }
+    /* Shapes that are not a factor. */
+    Ramp(r, 1, 1, 0, 0);
+    Ramp(g, 1, 1, 0, 0);
+    Ramp(b, 1, 2.2, 0, 0);
+    CHECK(MtcRampKind(r, g, b, gain) == MTC_RAMP_OTHER, "a power curve");
+    Ramp(b, 1, 1 / 1.8, 0, 0);
+    CHECK(MtcRampKind(r, g, b, gain) == MTC_RAMP_OTHER, "a lifted curve");
+    Ramp(b, 0.9, 1, 3000, 0);
+    CHECK(MtcRampKind(r, g, b, gain) == MTC_RAMP_OTHER, "a black level");
+    Ramp(b, 1.1, 1, 0, 0);
+    CHECK(MtcRampKind(r, g, b, gain) == MTC_RAMP_OTHER, "brighter, clipped");
+    Ramp(b, 1.001, 1, 0, 0);
+    k = MtcRampKind(r, g, b, gain);
+    CHECK(k == MTC_RAMP_IDENTITY && gain[2] <= MTC_Q16_ONE, "a hair brighter is the identity: %d %u", k, gain[2]);
+    memset(b, 0, sizeof(b));
+    k = MtcRampKind(r, g, b, gain);
+    CHECK(k == MTC_RAMP_GAINS && gain[2] == 0, "a channel off: %d %u", k, gain[2]);
+}
+
+static void TestCcorr(void)
+{
+    mtc_u32 m[9] = { 2048, 0, 0, 0, 2048, 0, 0, 0, 2048 }, reg[5];
+    mtc_u32 half[3] = { MTC_Q16_ONE, MTC_Q16_ONE / 2, MTC_Q16_ONE / 4 };
+    MTC_CCORR base = { 0, 0x401, 0, 0, { 1, 2, 3, 4, 5 }, { 0x80000123u, 7, 9 } }, c;
+
+    MtcPackCoef(m, reg);
+    CHECK(reg[0] == 0x08000000u && reg[1] == 0 && reg[2] == 0x08000000u && reg[3] == 0 && reg[4] == 0x08000000u,
+          "identity: %08X %08X %08X %08X %08X", reg[0], reg[1], reg[2], reg[3], reg[4]);
+    for (int i = 0; i < 9; i++)
+        m[i] = MtcCoef13(i - 4);
+    MtcPackCoef(m, reg);
+    CHECK(reg[0] == (0x1FFCu << 16 | 0x1FFDu) && reg[1] == (0x1FFEu << 16 | 0x1FFFu) && reg[2] == (0u << 16 | 1u) &&
+              reg[3] == (2u << 16 | 3u) && reg[4] == 4u << 16,
+          "packing in order: %08X %08X %08X %08X %08X", reg[0], reg[1], reg[2], reg[3], reg[4]);
+    CHECK(MtcCoef13(-1) == 0x1FFF && MtcCoef13(-4096) == 0x1000 && MtcCoef13(4095) == 0xFFF, "two's complement");
+    CHECK(MtcCoef13(9000) == 0xFFF && MtcCoef13(-9000) == 0x1000, "clamped");
+    CHECK(MtcCoefFromGain(MTC_Q16_ONE) == 2048 && MtcCoefFromGain(MTC_Q16_ONE / 2) == 1024 &&
+              MtcCoefFromGain(0) == 0 && MtcCoefFromGain(2 * MTC_Q16_ONE) == 2048,
+          "factors");
+
+    c = MtcCcorrGains(&base, half, 2240, 1400);
+    CHECK(c.En == 1 && c.Cfg == 0x406 && c.Size == (2240u << 16 | 1400u) && c.Shadow == 4, "engine: EN %X CFG %X SIZE %X SHADOW %X",
+          c.En, c.Cfg, c.Size, c.Shadow);
+    CHECK(c.Coef[0] == 2048u << 16 && c.Coef[1] == 0 && c.Coef[2] == 1024u << 16 && c.Coef[3] == 0 &&
+              c.Coef[4] == 512u << 16,
+          "the diagonal: %08X %08X %08X %08X %08X", c.Coef[0], c.Coef[1], c.Coef[2], c.Coef[3], c.Coef[4]);
+    CHECK(c.Offset[0] == 0 && c.Offset[1] == 0 && c.Offset[2] == 0, "offsets off");
+    CHECK(base.Offset[0] == 0x80000123u, "the found state untouched");
+    base.Cfg = 0x3;
+    base.En = 1;
+    base.Shadow = 0x5;
+    c = MtcCcorrGains(&base, half, 2240, 1400);
+    CHECK(c.Cfg == 0x6 && c.En == 1 && c.Shadow == 5, "from relay, 10-bit: CFG %X", c.Cfg);
+}
+
+static void TestDither(void)
+{
+    MTC_DITHER base, d;
+
+    memset(&base, 0, sizeof(base));
+    base.Cfg = 1;
+    base.Reg[0] = 0xDEAD;
+    CHECK(!MtcDitherOn(&base), "relay is not dithering");
+    d = MtcDither8(&base, 2240, 1400);
+    CHECK(MtcDitherOn(&d) && d.En == 1 && d.Cfg == 2 && d.Shadow == 1 && d.Size == (2240u << 16 | 1400u),
+          "on: EN %X CFG %X", d.En, d.Cfg);
+    CHECK(d.Reg[6 - MTC_DITHER_FIRST] == 0x3004 && d.Reg[12 - MTC_DITHER_FIRST] == 0x11 &&
+              d.Reg[15 - MTC_DITHER_FIRST] == 0x20200001 && d.Reg[16 - MTC_DITHER_FIRST] == 0x20202020,
+          "LK's 10 to 8 bit set");
+    CHECK(d.Reg[0] == 0 && d.Reg[5 - MTC_DITHER_FIRST + 2] == 0, "the rest cleared");
+    base.En = 1;
+    base.Cfg = 2;
+    CHECK(MtcDitherOn(&base), "found dithering");
+    base.Cfg = 3;
+    CHECK(!MtcDitherOn(&base), "relay wins");
+    base.En = 0;
+    base.Cfg = 2;
+    CHECK(!MtcDitherOn(&base), "off");
+}
+
+static void TestPath(void)
+{
+    /* LK's scenario 0 (the colour blocks in the path) and 1 (RDMA0 straight
+     * into DSI0). */
+    CHECK(MtcColorPath(1, 1, 1), "scenario 0");
+    CHECK(!MtcColorPath(0, 0, 0), "scenario 1");
+    CHECK(!MtcColorPath(1, 1, 0), "DSI0 from RDMA0");
+    CHECK(!MtcColorPath(1, 2, 1), "DITHER0 elsewhere");
+    CHECK(MtcColorPath(1, 9, 1), "DITHER0 to DSI0 and more");
+    CHECK(MtcClocksOn(0xFFFE98FFu, 0x16700u), "clocks on");
+    CHECK(!MtcClocksOn(0x00000200u, 0x16700u), "CCORR0 gated");
+}
+
+int main(void)
+{
+    TestPhaseEdges();
+    TestPhase(60.028, 166667, "60.028 Hz");
+    TestPhase(60.0, 166667, "60 Hz");
+    TestPhase(58.0, 166667, "58 Hz on a 60 Hz mode");
+    TestPhase(62.5, 166667, "62.5 Hz on a 60 Hz mode");
+    TestAim();
+    TestFlipScenarios();
+    TestFlipRandom();
+    TestCopy();
+    TestDirect();
+    TestRamps();
+    TestCcorr();
+    TestDither();
+    TestPath();
+    printf("%d checks, %d failed -> %s\n", checks, fails, fails ? "FAIL" : "PASS");
+    return fails != 0;
+}
