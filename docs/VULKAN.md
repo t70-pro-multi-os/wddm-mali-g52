@@ -545,3 +545,25 @@ Not on the G57 yet: tessellation and geometry shaders. They come with the
 fork's `integration-4` line, which is not published yet; until it is, the
 PanVK pin stays on `integration-3`.
 
+### Shader compiles on a 16 MiB stack
+
+A program creates pipelines on whatever thread it likes, with the stack it
+gave that thread: 1 MiB in most executables, less in some, and job-system
+threads often less again. SPIR-V to NIR, the NIR passes and the Bifrost
+and Valhall compilers recurse and keep large frames; the Gallium driver
+overran dwm.exe's 512 KiB stacks, which
+`mesa-patches/0900-mesa-shader-compiles-on-a-16MB-stack-on-windows.patch`
+fixed by compiling on a thread with 16 MiB. `vulkan/0007` does the same
+for panvk:
+`vkCreateGraphicsPipelines`, `vkCreateComputePipelines` and
+`vkCreatePipelineBinariesKHR` run the runtime's own entry points on such a
+thread and wait for it, and so do the shaders panvk compiles while a
+command buffer is recorded (blend and frame shaders, the transform
+feedback geometry shader and the clip-distance fragment shader of the v9
+job manager). A thread with 8 MiB of stack left keeps the work, so a
+compile inside another makes no second thread. Linux builds are
+unchanged.
+
+`vkprobe` creates its compute pipeline on a thread with a 64 KiB stack, in
+CI and on the tablet; there it also checks what the shader wrote.
+

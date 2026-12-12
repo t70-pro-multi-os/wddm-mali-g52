@@ -1533,8 +1533,9 @@ jobs:
           path: out/
 
   vulkan:
-    # Vulkan: Mesa's panvk, behind PAN_I_WANT_A_BROKEN_VULKAN_DRIVER on the
-    # G52 (Bifrost v7) and the G57 (Valhall v9), on the same libdrm shim as
+    # Vulkan: Mesa's panvk, on the G52 (Bifrost v7) behind
+    # PAN_I_WANT_A_BROKEN_VULKAN_DRIVER and on the G57 (Valhall v9)
+    # without it (vulkan/0004), on the same libdrm shim as
     # the Direct3D UMD and the OpenGL ICD (docs/VULKAN.md). Built from
     # PANVK_MESA_COMMIT with mesa-patches-panvk/ (the Windows patches of
     # mesa-patches/ that panvk needs and panvk's own, for that tree), and
@@ -1707,6 +1708,9 @@ jobs:
             if ($o -notmatch $gpu) { throw "the device is not the $gpu" }
             if ($e -notmatch 'malikm-fake: submit') { throw "panvk submitted no job on the $gpu" }
             if ($o -notmatch 'window: \d+ frames') { throw "no frames were presented on the $gpu" }
+            # The compile ran on the driver's own big stack: the program's
+            # thread had 64 KiB (vulkan/0007).
+            if ($o -notmatch 'compute pipeline: made on a thread with a 64 KiB stack') { throw "no compute pipeline on the $gpu" }
           }
 
       - uses: actions/upload-artifact@v4
