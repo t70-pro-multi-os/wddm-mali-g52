@@ -33,6 +33,10 @@ typedef __int32 mw_s32;
 #define MW_ALLOC_CPU            0x8     /* with MW_ALLOC_CACHED: only the CPU reads and writes it
                                          * (dxgkrnl's shadow and staging surfaces), so nothing
                                          * has to be invalidated. Set by maliwddm alone. */
+#define MW_ALLOC_SCANOUT        0x10    /* not a primary, but may be flipped to (a shared flip
+                                         * model buffer DWM flips by direct flip): the display
+                                         * reads it in place as a primary, given a slot of its
+                                         * IOMMU window when mapped (docs/MT6789-DISPLAY.md) */
 
 typedef struct _MW_ALLOCATION_INFO {
     mw_u32 Version;                     /* MW_ABI_VERSION */

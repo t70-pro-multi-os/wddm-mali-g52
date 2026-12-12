@@ -577,11 +577,15 @@ A flip's allocation, then, is:
   ask first (below), so this is the KMD's last check, not the normal way
   back to composition.
 
-An application's primaries get IOMMU slots as they are mapped, as DWM's
-do. The window has ten slots of 12 MiB. Three hold the back buffers, which
-leaves seven for DWM's primaries (two or three) and an application's swap
-chain. A primary that finds no slot is copied, and gets one when a slot
-is free at its next mapping.
+An application's flip model buffers are not primaries: they are shared
+resources the application renders into and DWM opens. The UMD marks the
+ones DWM may flip to with `MW_ALLOC_SCANOUT` (`include/maliwddm_abi.h`),
+and the display gives them a slot of the IOMMU window when they are
+mapped, as it does for primaries (`MtsFlippable`; also when the lease
+arrives later). The window has ten slots of 12 MiB. Three hold the back
+buffers, which leaves seven for DWM's primaries (two or three) and an
+application's swap chain. An allocation that finds no slot is copied, and
+gets one when a slot is free at its next mapping.
 
 When the buffer OVL shows loses its pages (`MwScanUnmap`: an application
 leaves full screen, or its swap chain is resized), OVL goes to the
@@ -595,11 +599,14 @@ unseen.
 DWM calls the UMD's `pfnCheckDirectFlipSupport` (D3D11.1 DDI,
 `D3D11_1DDI_DEVICEFUNCS`) before it presents an application's swap chain
 by direct flip, after every mode change, and when it makes its own swap
-chain again. `hResource1` is the application's resource and `hResource2`
-DWM's. Set `*pSupported` TRUE only if all of these hold:
+chain again. dwm.exe has to be given the D3D11.1 DDI for this; on the
+D3D10.1 DDI it never asks, and never flips directly. `hResource1` is the
+application's resource and `hResource2` DWM's. Set `*pSupported` TRUE
+only if all of these hold:
 
-- both are primaries (`D3D10_DDI_BIND_PRESENT`, created with
-  `pPrimaryDesc`) on the same `VidPnSourceId`;
+- the application's resource is a shared one whose allocation has
+  `MW_ALLOC_SCANOUT` (or a primary), and DWM's is a primary on the same
+  `VidPnSourceId`;
 - the same width and height, and the framebuffer's (the mode's) size;
 - `DXGI_FORMAT_B8G8R8A8_UNORM` or `B8G8R8X8_UNORM`, or their `_SRGB`
   forms (the same bytes);
@@ -613,17 +620,59 @@ the flip is a change of the layer's address and can be latched at the next
 blank like any other.
 
 The KMD can only check what the allocation's private data says. The
-shim's primary path today writes `D3DDDIFMT_A8R8G8B8` into
+shim's primary and shared paths today write `D3DDDIFMT_A8R8G8B8` into
 `MW_ALLOCATION_INFO.Format` whatever the resource's format is. For direct
-flip it must write the format the resource really has (A8B8G8R8 is 32,
+flip they must write the format the resource really has (A8B8G8R8 is 32,
 A2B10G10R10 31, A16B16G16R16F 113). Otherwise an RGBA application buffer
-is shown with red and blue swapped instead of being refused. The pitch it
-writes must be the real one too.
+is shown with red and blue swapped instead of being refused. The pitch
+written must be the real one too (`align(width * 4, 64)` for a linear
+shared buffer, not `width * 4`). A buffer with `MW_ALLOC_SCANOUT` must not
+be `MW_ALLOC_CACHED`: the display does not read CPU caches, so it would be
+copied.
 
 `maliwddm` sees the same `MW_ALLOCATION_INFO` (width, height, pitch,
 format, `MW_ALLOC_PRIMARY`, `MW_ALLOC_CACHED`). A UMD check that follows
 the list above never meets a flip the KMD refuses. If the two ever
 disagree, the KMD's check wins and `SCAN_FLIP` 1 shows the allocation.
+
+### AFBC primaries (not done)
+
+OVL on the MT6789 decodes AFBC 1.2 (stock 6.12 `mtk_disp_ovl.c`,
+`compr_l_config_AFBC_V1_2`, `AFBC_V1_2_MTK_1` in `mtk_drm_6789.c`):
+
+- 32x8 superblocks with a 16-byte header each, the headers in row order
+  (`pitch / 32 / Bpp * 16` bytes a row of superblocks);
+- sparse: each superblock's body has a fixed slot of `32 * 8 * Bpp` bytes,
+  at the header size rounded up to 1024 bytes from the buffer's start;
+- `YUV_TRANS` (bit 20 of `L_PITCH_MSB`) always set;
+- the layer's pitch register takes `pitch * 8` (its bits above 16 in
+  `L_PITCH_MSB` 3:0), `L_ADDR` the first superblock's body and
+  `LX_HDR_ADDR` / `LX_HDR_PITCH` (0xF44, 0xF48 + 0x20 per layer) its
+  header; `SRC_SIZE` and `CLIP` in whole superblocks (half ones in height,
+  `2ND_SUBBUF`);
+- the decoder is turned on per layer in `OVL_DATAPATH_CON`, bit
+  `layer + 4` (`DATAPATH_EXT_CON`, bit `ext layer + 3`), with the
+  layer's `SYSRAM_CFG` and `SYSRAM_BUF0/1_ADDR` cleared.
+
+At 2240x1400 the headers take 196,000 bytes, so the body starts at
+196,608 and the buffer is 12,740,608 bytes. Panfrost rounds the body to
+128 bytes (196,096), so it has to be told the offset.
+
+The scan-out would need:
+
+- a flag for such allocations and a capability the UMD reads before it
+  makes an AFBC primary;
+- slots of 13 MiB instead of 12 (nine in the window), since such a buffer
+  does not fit in a 12 MiB slot;
+- the layer's AFBC registers written with the address in the same blank,
+  and set back for the next linear frame;
+- every path that reads a primary on the CPU refusing an AFBC one, or
+  decoding it: the copy into a back buffer, mode 0's copy, the turned
+  copy, and the picture copied into the framebuffer on the way back to it
+  (`ToFb`, `MwScanUnmap`, D3, the bugcheck screen). A CPU copy of AFBC
+  bytes is not a picture;
+- the channel order Panfrost writes for `B8G8R8A8` with YTR checked
+  against OVL's format on the tablet.
 
 ## Rotation
 
@@ -721,7 +770,7 @@ identity. That is exactly a diagonal 3x3 matrix, which CCORR0 applies:
 | `Gamma` | 1 | 0: no gamma ramp reported or used. |
 | `GammaDither` | 0 | 1: DITHER0 to 8 bits while a scaled ramp is on. |
 | `ScanIommu` | 1 | 0: never use the display IOMMU's lease; only contiguous primaries below 4 GB are read in place. |
-| `DirectFlip` | 1 | 0: `SupportDirectFlip` and `FlipIndependent` not reported; DWM composes every frame. |
+| `DirectFlip` | 1 | 0: `SupportDirectFlip` and `FlipIndependent` not reported; DWM composes every frame. `MW_ALLOC_SCANOUT` allocations still get slots. |
 
 ## The scan-out escape (`MW_ESCAPE_SCANOUT`)
 
