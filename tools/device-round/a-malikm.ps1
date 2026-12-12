@@ -75,7 +75,7 @@ Step 'SPM0 MFG power interface' {
   $i | Format-Table -AutoSize | Out-File -Encoding utf8 (Join-Path $script:Out 'spm0.txt')
   Save-Output 'spm0-device.txt' { foreach ($x in $i) { Get-DeviceReport $x.Device | Format-List } }
   if ($on.Count -ne 1 -and -not $script:abort) { $script:abort = "$($on.Count) enabled SPM0 MFG power interfaces, not 1 (MtkSpm not running?)" }
-  "$($i.Count) registered, $($on.Count) enabled: $(($on | ForEach-Object { $_.Device }) -join ', ')"
+  "$($i.Count) registered, $($on.Count) enabled$(if ($on.Count) { ': ' + (($on | ForEach-Object { $_.Device }) -join ', ') })"
 }
 Step 'package in the bundle' {
   if (-not (Test-Path $pkg)) { $script:abort = "no $pkg"; return "missing $pkg" }
@@ -127,7 +127,7 @@ Step 'malikm not loaded at the next boot (service Start 4)' {
   $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\malikm'
   if (-not (Test-Path $k)) { return 'no malikm service' }
   Set-ItemProperty $k -Name Start -Value 4 -Type DWord
-  "Start $((Get-ItemProperty $k -Name Start).Start)"
+  "Start $(Get-RegValue $k 'Start')"
 }
 Step 'record after start' { Save-Record 'start' }
 Step 'malikm registry values' { Save-Output 'malikm-registry.txt' { reg.exe query "HKLM\SYSTEM\CurrentControlSet\Services\malikm" /s }; 'saved' }
@@ -239,7 +239,7 @@ if ($KeepInstalled) {
   Skip 'stop GPU0 and remove malikm' '-KeepInstalled'
   Step 'malikm loaded at boot again (service Start 3)' {
     $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\malikm'
-    if (Test-Path $k) { Set-ItemProperty $k -Name Start -Value 3 -Type DWord; "Start $((Get-ItemProperty $k -Name Start).Start)" } else { 'no malikm service' }
+    if (Test-Path $k) { Set-ItemProperty $k -Name Start -Value 3 -Type DWord; "Start $(Get-RegValue $k 'Start')" } else { 'no malikm service' }
   }
 } else {
   Step 'disable GPU0 (the driver stops and powers the GPU off)' {

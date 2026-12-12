@@ -108,6 +108,15 @@ function Format-Exit($Code) {
   return "$Code"
 }
 
+# A registry value, or $null when the key or the value is not there ('' is
+# the key's default value). Get-ItemProperty fails on a missing value under
+# Set-StrictMode instead.
+function Get-RegValue([string]$Path, [string]$Name) {
+  $k = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+  if ($k) { return $k.GetValue($Name) }
+  return $null
+}
+
 function Prop($Object, [string]$Name) {
   if ($Object -eq $null) { return $null }
   $p = $Object.PSObject.Properties[$Name]
@@ -145,21 +154,21 @@ function Stop-UmdLog([switch]$Clean) {
 }
 
 # Runs a test program with a time limit: stdout and stderr to <tag>.out and
-# <tag>.err, the UMD's logs to <tag>-umd\. Env: variables for this run
-# alone ($null removes one). Returns the exit code, 'hang' or 'missing'.
+# <tag>.err, the UMD's logs to <tag>-umd\. Vars: environment variables for
+# this run alone ($null removes one). Returns the exit code, 'hang' or 'missing'.
 function Run-Tool {
-  param([string]$Tag, [string]$Exe, [string]$Arguments = '', [hashtable]$Env = @{},
+  param([string]$Tag, [string]$Exe, [string]$Arguments = '', [hashtable]$Vars = @{},
         [int]$Timeout = 180, [string]$WorkDir = '')
   if (-not (Test-Path $Exe)) { Write-Log "  ${Tag}: $Exe is not in the bundle"; return 'missing' }
   if (-not $WorkDir) { $WorkDir = $script:Out }
   Start-UmdLog
   $t0 = (Get-Date).AddSeconds(-1)
   $saved = @{}
-  foreach ($k in $Env.Keys) {
+  foreach ($k in $Vars.Keys) {
     $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
-    [Environment]::SetEnvironmentVariable($k, $Env[$k], 'Process')
+    [Environment]::SetEnvironmentVariable($k, $Vars[$k], 'Process')
   }
-  $envText = ($Env.Keys | Sort-Object | ForEach-Object { "$_=$($Env[$_])" }) -join ' '
+  $envText = ($Vars.Keys | Sort-Object | ForEach-Object { "$_=$($Vars[$_])" }) -join ' '
   Write-Log "  run ${Tag}: $envText $Exe $Arguments"
   $code = $null
   try {
@@ -255,7 +264,7 @@ function Get-GpuResources {
     }
     if ($out.Count) { continue }
     $key = "Registry::HKLM\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\LogConf"
-    $bc = (Get-ItemProperty -LiteralPath $key -Name BootConfig -ErrorAction SilentlyContinue).BootConfig
+    $bc = Get-RegValue $key 'BootConfig'
     if (-not $bc) { continue }
     # CM_RESOURCE_LIST, one full descriptor: Count, InterfaceType, BusNumber,
     # Version, Revision, Count, then the partial descriptors (20 bytes each
@@ -314,9 +323,9 @@ function Test-GpuResources {
 function Get-SpmInterfaces {
   $base = "Registry::HKLM\SYSTEM\CurrentControlSet\Control\DeviceClasses\$SpmInterface"
   foreach ($k in @(Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)) {
-    $inst = (Get-ItemProperty -LiteralPath $k.PSPath -Name DeviceInstance -ErrorAction SilentlyContinue).DeviceInstance
+    $inst = Get-RegValue $k.PSPath 'DeviceInstance'
     foreach ($s in @(Get-ChildItem -LiteralPath $k.PSPath -ErrorAction SilentlyContinue)) {
-      $linked = (Get-ItemProperty -LiteralPath "$($s.PSPath)\Control" -Name Linked -ErrorAction SilentlyContinue).Linked
+      $linked = Get-RegValue "$($s.PSPath)\Control" 'Linked'
       [pscustomobject]@{ Device = $inst; Linked = ($linked -eq 1) }
     }
   }
@@ -334,8 +343,8 @@ function Get-DriverInfo([IO.FileInfo]$f) {
   if (-not $text) { return }
   $pkg = $null
   $db = "Registry::HKLM\SYSTEM\DriverDatabase\DriverInfFiles\$($f.Name)"
-  $ids = Prop (Get-ItemProperty -LiteralPath $db -ErrorAction SilentlyContinue) '(default)'
-  $active = (Get-ItemProperty -LiteralPath $db -Name Active -ErrorAction SilentlyContinue).Active
+  $ids = Get-RegValue $db ''
+  $active = Get-RegValue $db 'Active'
   if ($active) { $pkg = $active } elseif ($ids) { $pkg = @($ids)[-1] }
   # A package is <original name>_<architecture>_<hash>.
   $orig = if ($pkg) { $pkg -replace '_(arm64|amd64|x86|arm|ia64)_[0-9a-f]+$', '' } else { '?' }
@@ -414,7 +423,7 @@ function Save-Record([string]$Tag) {
     $sfx = if ($i) { "-$i" } else { '' }
     $i++
     $key = "HKLM\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\Device Parameters"
-    $v = (Get-ItemProperty -LiteralPath "Registry::$key" -Name Mt6789Record -ErrorAction SilentlyContinue).Mt6789Record
+    $v = Get-RegValue "Registry::$key" 'Mt6789Record'
     if (Test-Path -LiteralPath "Registry::$key") {
       & reg.exe export $key (Join-Path $script:Out "record-$Tag$sfx.reg") /y 2>&1 | Out-Null
     }

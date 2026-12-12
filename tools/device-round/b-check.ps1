@@ -143,7 +143,7 @@ if ($script:m5ok -or $Force) {
   Step 'vkprobe (Vulkan, the ICD the adapter names)' {
     $icd = $null
     Get-ChildItem "Registry::$classKey" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object {
-      $v = (Get-ItemProperty $_.PSPath -Name VulkanDriverName -ErrorAction SilentlyContinue).VulkanDriverName
+      $v = Get-RegValue $_.PSPath 'VulkanDriverName'
       if ($v -and -not $icd) { $icd = @($v)[0] }
     }
     $arg = 'loader'
