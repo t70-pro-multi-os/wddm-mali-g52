@@ -295,8 +295,10 @@ jobs:
           $want = [ordered]@{ 'a-malikm' = 2; 'b-prepare' = 2; 'b-recover' = 2; 'b-check' = 1 }
           foreach ($n in $want.Keys) {
             Write-Host "===== $n"
-            $extra = if ($n -eq 'b-recover' -or $n -eq 'b-prepare') { @('-NoReboot') } else { @() }
-            powershell -NoProfile -ExecutionPolicy Bypass -File "$b\device-round\$n.ps1" @extra
+            $pa = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$b\device-round\$n.ps1")
+            if ($n -eq 'b-recover' -or $n -eq 'b-prepare') { $pa += '-NoReboot' }
+            Write-Host "powershell $($pa -join ' ')"
+            & powershell.exe @pa
             $code = $LASTEXITCODE
             $prefix = @{ 'a-malikm' = 'A'; 'b-prepare' = 'B1'; 'b-check' = 'B2'; 'b-recover' = 'R' }[$n]
             $dir = Get-ChildItem "$b\results" -Directory -Filter "$prefix-*" | Sort-Object Name | Select-Object -Last 1
