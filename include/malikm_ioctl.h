@@ -45,7 +45,10 @@ typedef signed __int64   mk_s64;
 #define IOCTL_MALIKM_VERSION    CTL_CODE(FILE_DEVICE_MALIKM, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /* The uAPI version reported to Mesa. 1.1 is the oldest it accepts and keeps
- * it off the later extensions (timestamps, JM contexts, BO sync and labels). */
+ * it off the later extensions (timestamps, JM contexts, BO sync and labels).
+ * The shim built into a client that asks for more (MALIKM_CLIENT_MINOR, the
+ * Vulkan driver's 6) reports that on the WDDM path, where it answers the
+ * later calls itself: win32-compat/malikm_drm.c. */
 #define MALIKM_DRM_MAJOR        1
 #define MALIKM_DRM_MINOR        1
 
@@ -63,6 +66,9 @@ typedef signed __int64   mk_s64;
 #define MALIKM_NR_PANFROST_GET_PARAM    0x44
 #define MALIKM_NR_PANFROST_GET_BO_OFFSET 0x45
 #define MALIKM_NR_PANFROST_MADVISE      0x48
+#define MALIKM_NR_PANFROST_SET_LABEL_BO 0x49
+#define MALIKM_NR_PANFROST_SYNC_BO      0x4C
+#define MALIKM_NR_PANFROST_QUERY_BO_INFO 0x4D
 /* Not DRM: a sync file has no Windows equivalent, so the shim keeps one as
  * the fence's sequence number and these move it in and out of a syncobj. */
 #define MALIKM_NR_SYNCOBJ_EXPORT_SEQ    0xF0

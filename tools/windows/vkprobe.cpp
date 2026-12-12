@@ -35,6 +35,9 @@
 //   - a compute pipeline, created on a thread with a 64 KiB stack (the
 //     driver compiles on a big stack of its own), that writes a buffer,
 //     checked;
+//   - if the driver has host-cached memory: the same shader writing 4 MiB
+//     there, read back after vkInvalidateMappedMemoryRanges and checked,
+//     and the CPU's read rate of those 4 MiB, cached and uncached;
 //   - with --window <s>: a window, a Win32 surface, a swap chain, and
 //     frames cleared to a cycling colour and presented for that long, with
 //     the rate. --maximized makes the window as large as the screen allows.
@@ -139,6 +142,8 @@ DFN(vkUpdateDescriptorSets);
 DFN(vkCmdBindPipeline);
 DFN(vkCmdBindDescriptorSets);
 DFN(vkCmdDispatch);
+DFN(vkFlushMappedMemoryRanges);
+DFN(vkInvalidateMappedMemoryRanges);
 
 static void
 load_instance_fns(VkInstance i)
@@ -221,6 +226,8 @@ load_device_fns(VkDevice d)
    L(vkCmdBindPipeline);
    L(vkCmdBindDescriptorSets);
    L(vkCmdDispatch);
+   L(vkFlushMappedMemoryRanges);
+   L(vkInvalidateMappedMemoryRanges);
 #undef L
    return missing;
 }
@@ -1114,9 +1121,9 @@ main(int argc, char **argv)
       CHECK(job.result);
       printf("compute pipeline: made on a thread with a 64 KiB stack\n");
 
-      VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+      VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
       VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-      dpi.maxSets = 1;
+      dpi.maxSets = 3;
       dpi.poolSizeCount = 1;
       dpi.pPoolSizes = &ps;
       VkDescriptorPool dp;
@@ -1156,6 +1163,102 @@ main(int argc, char **argv)
              bad, count, v[1], emulated && bad ? ", not judged: emulated" : "");
       if (bad && !emulated)
          gpu_bad = 1;
+
+      // Host-cached memory: what the GPU writes reaches a cached mapping
+      // only through vkInvalidateMappedMemoryRanges, and the CPU reads it
+      // at memory speed; uncached, it reads it a word at a time.
+      uint32_t ct = UINT32_MAX;
+      for (uint32_t i = 0; i < memprops.memoryTypeCount && ct == UINT32_MAX; i++) {
+         VkMemoryPropertyFlags f = memprops.memoryTypes[i].propertyFlags;
+         if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+             !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            ct = i;
+      }
+      if (ct == UINT32_MAX) {
+         printf("host-cached memory: none\n");
+      } else {
+         const uint32_t big = 1u << 20;   // words: 4 MiB
+         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+         bi.size = big * 4;
+         bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+         VkBuffer cbuf;
+         CHECK(pvkCreateBuffer(dev, &bi, NULL, &cbuf));
+         VkMemoryRequirements req;
+         pvkGetBufferMemoryRequirements(dev, cbuf, &req);
+         if (!(req.memoryTypeBits & (1u << ct))) {
+            printf("FAILED: a storage buffer cannot live in the host-cached memory type %u\n", ct);
+            exit(4);
+         }
+         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+         ai.allocationSize = req.size;
+         ai.memoryTypeIndex = ct;
+         VkDeviceMemory cmem;
+         CHECK(pvkAllocateMemory(dev, &ai, NULL, &cmem));
+         CHECK(pvkBindBufferMemory(dev, cbuf, cmem, 0));
+         void *cmap;
+         CHECK(pvkMapMemory(dev, cmem, 0, VK_WHOLE_SIZE, 0, &cmap));
+         memset(cmap, 0xff, (size_t)big * 4);
+         VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+         mr.memory = cmem;
+         mr.size = VK_WHOLE_SIZE;
+         CHECK(pvkFlushMappedMemoryRanges(dev, 1, &mr));
+         hbuf ub = host_buffer((VkDeviceSize)big * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+         memset(ub.map, 0, (size_t)big * 4);
+
+         VkDescriptorSet sets[2];
+         VkDescriptorSetLayout dsls[2] = {dsl, dsl};
+         dai.descriptorSetCount = 2;
+         dai.pSetLayouts = dsls;
+         CHECK(pvkAllocateDescriptorSets(dev, &dai, sets));
+         VkDescriptorBufferInfo dbis[2] = {{cbuf, 0, VK_WHOLE_SIZE}, {ub.buf, 0, VK_WHOLE_SIZE}};
+         VkWriteDescriptorSet wds[2] = {wd, wd};
+         wds[0].dstSet = sets[0];
+         wds[0].pBufferInfo = &dbis[0];
+         wds[1].dstSet = sets[1];
+         wds[1].pBufferInfo = &dbis[1];
+         pvkUpdateDescriptorSets(dev, 2, wds, 0, NULL);
+
+         cb = begin_cmd();
+         pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, job.pipeline);
+         for (int k = 0; k < 2; k++) {
+            pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, job.layout, 0, 1,
+                                     &sets[k], 0, NULL);
+            pvkCmdDispatch(cb, big / 64, 1, 1);
+         }
+         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &cmb, 0, NULL, 0, NULL);
+         submit_wait(cb, fence);
+         CHECK(pvkResetFences(dev, 1, &fence));
+         CHECK(pvkInvalidateMappedMemoryRanges(dev, 1, &mr));
+
+         LARGE_INTEGER hz, t0, t1, t2;
+         QueryPerformanceFrequency(&hz);
+         const uint32_t *cv = (const uint32_t *)cmap, *uv = (const uint32_t *)ub.map;
+         uint64_t csum = 0, usum = 0;
+         QueryPerformanceCounter(&t0);
+         for (uint32_t i = 0; i < big; i++)
+            csum += cv[i];
+         QueryPerformanceCounter(&t1);
+         for (uint32_t i = 0; i < big; i++)
+            usum += uv[i];
+         QueryPerformanceCounter(&t2);
+         uint32_t cbad = 0;
+         for (uint32_t i = 0; i < big; i++)
+            if (cv[i] != i * 3u + 1u)
+               cbad++;
+         const double mb = big * 4 / 1048576.0;
+         const double cs = (double)(t1.QuadPart - t0.QuadPart) / hz.QuadPart;
+         const double us = (double)(t2.QuadPart - t1.QuadPart) / hz.QuadPart;
+         printf("host-cached readback: %s (%u of %u words wrong; word 1 = %u, want 4)%s\n",
+                cbad ? "WRONG" : "ok", cbad, big, cv[1],
+                emulated && cbad ? ", not judged: emulated" : "");
+         printf("CPU read of %.0f MiB the GPU wrote: cached %.0f MiB/s, uncached %.0f MiB/s"
+                " (sums %s)\n",
+                mb, cs > 0 ? mb / cs : 0.0, us > 0 ? mb / us : 0.0,
+                csum == usum ? "agree" : "differ");
+         if (cbad && !emulated)
+            gpu_bad = 1;
+      }
    }
 
    int win = 0;

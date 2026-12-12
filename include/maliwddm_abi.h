@@ -65,6 +65,7 @@ typedef struct _MW_COMMAND {
 #define MW_ESCAPE_WDDM          8
 #define MW_ESCAPE_VDEC_EXPORT   9
 #define MW_ESCAPE_VDEC_CALL     10      /* the decoder's calls through maliwddm: video/vdec_kmd.h */
+#define MW_ESCAPE_SYNC_BO       11      /* cache maintenance on cached allocations, below */
 
 /* The WDDM version the KMD reported at this start (DXGK_DRIVERCAPS), and
  * what that asks of the UMD. A KMD that does not know the code refuses it:
@@ -99,6 +100,35 @@ typedef struct _MW_ESCAPE_ALLOC_INFO_DATA {
     mw_u64 GpuVa;                       /* out */
     mw_u64 Size;                        /* out */
 } MW_ESCAPE_ALLOC_INFO_DATA;
+
+/* The CPU's caches over ranges of allocations the UMD made with
+ * MW_ALLOC_CACHED and maps cached (Panfrost's PANFROST_BO_WB_MMAP; the
+ * shim's answer to DRM_IOCTL_PANFROST_SYNC_BO). The GPU is not coherent
+ * with them: before it reads what the CPU wrote, the lines are written
+ * back (CLEAN); before the CPU reads what the GPU wrote, they are written
+ * back and dropped (CLEAN_INVAL). An op on an allocation that is not
+ * cached does nothing, as does one on an allocation that is not mapped
+ * (MAP_APERTURE_SEGMENT cleans and invalidates a cached allocation as it
+ * maps it). Offset and Size are bytes within the allocation; the KMD
+ * widens them to whole cache lines. Count 0 does nothing and succeeds: the
+ * UMD's question whether the KMD has this escape (a KMD without it
+ * refuses the code). */
+#define MW_SYNC_BO_CLEAN        0
+#define MW_SYNC_BO_CLEAN_INVAL  1
+#define MW_SYNC_BO_MAX          64
+
+typedef struct _MW_SYNC_BO_OP {
+    mw_u32 hAllocation;                 /* D3DKMT allocation handle */
+    mw_u32 Type;                        /* MW_SYNC_BO_* */
+    mw_u64 Offset;
+    mw_u64 Size;
+} MW_SYNC_BO_OP;
+
+typedef struct _MW_ESCAPE_SYNC_BO_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_SYNC_BO */
+    mw_u32 Count;                       /* ops that follow, at most MW_SYNC_BO_MAX */
+    MW_SYNC_BO_OP Ops[MW_SYNC_BO_MAX];  /* only Count of them are sent */
+} MW_ESCAPE_SYNC_BO_DATA;
 
 /* Zero-copy decode (docs/VIDEO-DECODE.md, V3b): the allocation's pages for
  * the VDPU383, which writes the picture into them through its own IOMMU.

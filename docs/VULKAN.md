@@ -233,27 +233,79 @@ so they wait for the device round's numbers.
 ## 5. Memory types
 
 maliwddm has one aperture segment (1 GB, `MW_SEGMENT_SIZE`), every
-allocation `CpuVisible`, `Cached` not set, `CacheCoherent` FALSE
-(`memory.c`). VidMm therefore maps a `Lock` write-combined, and the shim
-keeps that lock for the BO's life (`IOCTL_MALIKM_MAP`). The Mali on the
-RK3576 is not IO-coherent.
+allocation `CpuVisible`, `CacheCoherent` FALSE (`memory.c`). VidMm maps a
+`Lock` write-combined unless the allocation is `MW_ALLOC_CACHED`, which
+sets `Cached`; the shim keeps that lock for the BO's life
+(`IOCTL_MALIKM_MAP`). Neither the RK3576's Mali nor the MT6789's is
+IO-coherent.
 
 panvk derives its memory types from the kmod properties
 (`get_device_heaps`): `is_io_coherent` and `PAN_KMOD_BO_FLAG_WB_MMAP` need
-panfrost uAPI 1.6, and the shim says 1.1. So panvk exposes exactly:
+panfrost uAPI 1.6. The shim answers the driver version for its client:
+1.1 for the Direct3D UMD and the OpenGL ICD, and 1.6 for panvk's kmod,
+which
+`mesa-patches-panvk/vulkan/0008-pan-kmod-driver-interface-1.6-on-windows.patch`
+builds it for (`MALIKM_CLIENT_MINOR=6`). On the WDDM path 1.6 needs a KMD that keeps
+cached mappings coherent; the shim asks maliwddm for `MW_ESCAPE_SYNC_BO`
+with no ops when the version is asked, and reports 1.5 if the KMD refuses
+it. With 1.6 panvk exposes:
 
 | Type | Flags | Backing |
 |---|---|---|
 | 0 | DEVICE_LOCAL | an allocation never mapped (imported buffers are meant to land here) |
 | 1 | DEVICE_LOCAL, HOST_VISIBLE, HOST_COHERENT | an allocation, write-combined CPU mapping |
+| 2 | DEVICE_LOCAL, HOST_VISIBLE, HOST_CACHED | an `MW_ALLOC_CACHED` allocation, cached CPU mapping |
 
-One heap, `DEVICE_LOCAL`. On Linux it is sized by `os_get_gpu_heap_size`
-from system memory (12280 MiB on the CI runner); the Windows patch caps it
-at 1 GB, the size of maliwddm's one aperture segment, which DWM shares.
-The memory types are honest for this KMD: no HOST_CACHED type, so CPU reads of
-GPU results (the WSI's readback included) are uncached reads. A cached type
-would need cached CPU mappings plus cache maintenance the KMD does not
-offer.
+With 1.5 (or `PANVK_DEBUG=no_wb_mmap`) type 2 is not there. The order is
+panvk's: the first HOST_VISIBLE type needs no cache maintenance, so a
+program that takes the first one it finds gets what it got before. One
+heap, `DEVICE_LOCAL`. On Linux it is sized by `os_get_gpu_heap_size` from
+system memory (12280 MiB on the CI runner); the Windows patch caps it at
+1 GB, the size of maliwddm's one aperture segment, which DWM shares.
+
+How type 2 stays coherent:
+
+- `vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges` queue
+  their ranges in the kmod, which sends them as `DRM_IOCTL_PANFROST_SYNC_BO`
+  before the next submission, and at once for an invalidate. Mesa cleans
+  caches from user mode on Linux, but `util_has_cache_ops()` is false in a
+  clang-cl or MSVC build, so on Windows every range goes to the kernel
+  driver.
+- The shim checks every op (handle, type, range) before it sends any, as
+  the Linux driver does, leaves out the ops on BOs that are not cached
+  (nothing to do on a write-combined mapping) and sends the rest to
+  maliwddm as `MW_ESCAPE_SYNC_BO` (`maliwddm_abi.h`), 64 ops to an escape.
+- maliwddm cleans (`dc cvac`) or cleans and invalidates (`dc civac`) each
+  range on the allocation's system mapping, under `MmuLock` so the pages
+  stay the allocation's meanwhile: the same mapping and the same
+  instructions `MAP_APERTURE_SEGMENT` uses for a cached allocation when
+  VidMm pages it in. The CPU's lines are by physical address, so cleaning
+  through that mapping covers the program's view of the same pages.
+- Exported memory and the tiler heap are never cached: panvk does not ask
+  for `WB_MMAP` on memory that can be exported, and the shim refuses it on
+  a shared allocation or a heap.
+
+What it buys: a GPU result read on the CPU (a readback, a query copy, a
+compute result) is read from cached memory, not a word at a time through
+a write-combined mapping. `vkprobe` writes 4 MiB with a compute shader into
+host-cached memory, reads it back after `vkInvalidateMappedMemoryRanges`,
+checks it, and prints the CPU's read rate there and on the same data in
+uncached memory. The device round judges both; CI, on the emulated kernel
+driver, checks that the memory type exists and that its syncs reach the
+kernel driver. The WSI's own CPU path keeps HOST_COHERENT memory: Mesa's
+WSI asks for it.
+
+The shim also takes the other calls of the later uAPI: `SET_LABEL_BO`
+keeps the first 31 characters of the label in the shim's BO table, and
+the report of a failed job names the BO and label its fault address fell
+in; `QUERY_BO_INFO` gives a BO's creation flags, and "imported" for a D3D
+shared resource opened as a BO.
+
+Timestamps stay off. The kmod (1.3 and later) would take the GPU's
+timestamps as working and advertise them; `vulkan/0008` makes it ask for
+`DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY` instead and turn them on
+only with a frequency. maliwddm gives none yet, so `timestampValidBits`
+is 0, as before.
 
 Two limits panvk does not know about:
 
@@ -386,8 +438,8 @@ USER32, GDI32 and an api-ms-win-core set, and exports the three
 - With `MALIKM_FAKE=1`: one device, "Mali-G52 r1 MC3", apiVersion 1.0.354,
   driver "panvk, Mesa 26.2.0", conformance 0.0.0.0; 130 device extensions;
   `geometryShader` 0, `tessellationShader` 0, BC/ETC2/ASTC 0 (the emulated
-  GPU reports none; the board's answer may differ); two memory types as
-  in section 5; one queue family (graphics, compute, transfer), no
+  GPU reports none; the board's answer may differ); the first two memory
+  types of section 5; one queue family (graphics, compute, transfer), no
   timestamps.
 - Every fence and event answer right: a new fence is not ready and a wait
   of 0 or 20 ms times out, a signalled one is ready and not after a reset,
@@ -504,9 +556,12 @@ The fixes of
 `mesa-patches/0902-pan-compiler-fix-missing-discard-after-atest-on-v9-first-gen.patch`
 to 0908 are in the tree already; of those, panvk uses the two compiler
 ones, 0902 and 0903, and the rest are Gallium's. Its panfrost UAPI header
-is 26.2's, and with the shim's driver version (1.1) its kmod makes none of
-the newer calls (BO labels from 1.4, cached mappings and BO syncs from
-1.6); a JM context it cannot create falls back to the default one.
+is 26.2's. The shim reports 1.6 to this tree's kmod (section 5), so it
+labels its BOs (1.4), maps host-cached memory cached and syncs it (1.6),
+and asks `QUERY_BO_INFO` of what it imports. Whatever the version, it asks
+which JM context priorities it may use; the shim does not know that
+parameter, so it takes medium only. The GPU's timestamps, which the kmod
+takes from 1.3 on, wait for the kernel driver (section 5 and below).
 
 CI: the job "libpan SPIR-V for panvk's tree" makes that tree's libpan
 kernels (v6 to v14) and libpoly (the geometry and tessellation kernels,
@@ -566,4 +621,35 @@ unchanged.
 
 `vkprobe` creates its compute pipeline on a thread with a 64 KiB stack, in
 CI and on the tablet; there it also checks what the shader wrote.
+
+### What the kernel driver gives panvk, and what it still needs
+
+Given, on this branch: `MW_ESCAPE_SYNC_BO` (escape code 11,
+`maliwddm_abi.h`), the kernel side of panvk's host-cached memory
+(section 5). It is one function in `memory.c` (`MwEscapeSyncBo`), its
+prototype in `maliwddm.h` and one case in `MwEscape` (`adapter.c`), and it
+uses only what the paging path has: `MwAllocFromHandle`, the allocation's
+MDL and `MwDcClean`/`MwDcCleanInvalidate`. A maliwddm without it refuses
+the code, and panvk then gets 1.5 and no cached type.
+
+Still needed, for the GPU's timestamps (`vkCmdWriteTimestamp`, timestamp
+queries, `VK_KHR_calibrated_timestamps`, `VK_KHR_shader_clock`):
+
+- a running counter while a job that reads it is on the GPU: panvk sets
+  `PANFROST_JD_REQ_CYCLE_COUNT` on such a job chain, and Linux's panfrost
+  sends `GPU_COMMAND` `CYCLE_COUNT_START` before it and `CYCLE_COUNT_STOP`
+  after the last such job (counted). The shim would pass the flag in the
+  chain's `MW_COMMAND`; maliwddm would do the counting;
+- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY` in `MW_ESCAPE_GPU_INFO`:
+  the GPU's `TIMESTAMP` runs on the system counter, so the value is
+  `CNTFRQ_EL0`;
+- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP`, read when asked (counter started,
+  `TIMESTAMP_LO`/`HI` read, counter stopped): the GPU side of a calibrated
+  timestamp. It is a read at the time of the call, so it needs its own
+  escape rather than the one-time `MW_ESCAPE_GPU_INFO` table.
+
+With the frequency given, `vulkan/0008` turns timestamps on by itself.
+
+Wanted, not needed: an escape that hands maliwddm a BO's label, so that
+its own fault report names the BO as the shim's does.
 

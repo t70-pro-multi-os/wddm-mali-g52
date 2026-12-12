@@ -37,6 +37,14 @@
 #include "xf86drm.h"
 #include "sys/mman.h"
 
+/* The uAPI minor the client this copy of the shim is built into asks for:
+ * the Vulkan driver's kmod builds it with 6 (labels from 1.4, cached
+ * mappings, BO syncs and BO queries from 1.6), the D3D UMD and the OpenGL
+ * ICD with the default, 1.1. The KMDF driver answers for itself. */
+#ifndef MALIKM_CLIENT_MINOR
+#define MALIKM_CLIENT_MINOR MALIKM_DRM_MINOR
+#endif
+
 /* The maliwddm backend, below. */
 static int wddm_on(void);
 static int wddm_init(void);
@@ -383,6 +391,22 @@ drmIoctl(int fd, unsigned long request, void *arg)
    case MALIKM_NR_SYNCOBJ_SIGNAL:
       extra = (size_t)((const struct drm_syncobj_array *)arg)->count_handles * 4;
       break;
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      uint32_t n = ((const struct drm_panfrost_sync_bo *)arg)->op_count;
+      if (n > 65536) {
+         errno = EINVAL;
+         return -1;
+      }
+      extra = (size_t)n * sizeof(struct drm_panfrost_bo_sync_op);
+      break;
+   }
+   case MALIKM_NR_PANFROST_SET_LABEL_BO: {
+      /* At most 4096 bytes with its NUL, as the kernel driver takes. */
+      const struct drm_panfrost_set_label_bo *l = arg;
+      if (l->label)
+         extra = strnlen((const char *)(uintptr_t)l->label, 4095) + 1;
+      break;
+   }
    }
 
    size_t len = sizeof(MALIKM_DRM_HEADER) + size + extra;
@@ -431,6 +455,22 @@ drmIoctl(int fd, unsigned long request, void *arg)
       memcpy(body + size, (void *)(uintptr_t)s->handles, extra);
       break;
    }
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      const struct drm_panfrost_sync_bo *s = arg;
+      ((struct drm_panfrost_sync_bo *)body)->ops = size;
+      if (extra)
+         memcpy(body + size, (void *)(uintptr_t)s->ops, extra);
+      break;
+   }
+   case MALIKM_NR_PANFROST_SET_LABEL_BO: {
+      /* 0 stays "no label"; the copy ends in the buffer's zeroed byte. */
+      const struct drm_panfrost_set_label_bo *s = arg;
+      if (s->label) {
+         ((struct drm_panfrost_set_label_bo *)body)->label = size;
+         memcpy(body + size, (void *)(uintptr_t)s->label, extra - 1);
+      }
+      break;
+   }
    }
 
    int ret = call(fd, IOCTL_MALIKM_DRM, buf, (DWORD)len);
@@ -440,6 +480,8 @@ drmIoctl(int fd, unsigned long request, void *arg)
       switch (nr) {
       case MALIKM_NR_PANFROST_SUBMIT:
       case MALIKM_NR_PANFROST_WAIT_BO:
+      case MALIKM_NR_PANFROST_SYNC_BO:
+      case MALIKM_NR_PANFROST_SET_LABEL_BO:
          break;   /* nothing comes back */
       case MALIKM_NR_SYNCOBJ_WAIT:
          ((struct drm_syncobj_wait *)arg)->first_signaled =
@@ -906,9 +948,31 @@ struct wbo {
    /* Opened on this D3DKMT device from a D3D shared resource
     * (malikm_import_shared): the resource, closed at GEM_CLOSE. */
    D3DKMT_HANDLE kmt_resource;
+   /* The PANFROST_BO_* flags it was created with (QUERY_BO_INFO). With
+    * PANFROST_BO_WB_MMAP it is an MW_ALLOC_CACHED allocation, mapped
+    * cached and kept coherent by SYNC_BO. */
+   uint32_t create_flags;
+   /* SET_LABEL_BO's label, cut to fit: the report of a failed job names
+    * the BO its fault address fell in. */
+   char label[32];
 };
 static struct wbo *wbo;
 static uint32_t wbo_cap;
+
+/* The BO whose GPU range holds va, or NULL. Under wddm_lock. */
+static const struct wbo *
+wbo_at(uint64_t va)
+{
+   for (uint32_t i = 0; i < wbo_cap; i++)
+      if (wbo[i].h && va >= wbo[i].va && va - wbo[i].va < wbo[i].size)
+         return &wbo[i];
+   return NULL;
+}
+
+/* Whether this KMD has MW_ESCAPE_SYNC_BO, as it answered the last
+ * VERSION (once per kmod device): 1.6's cached mappings need it. -1 not
+ * asked yet. */
+static int wsync_ok = -1;
 
 /*
  * The last submissions of each device, for the log when the runtime removes
@@ -2126,9 +2190,14 @@ wddm_idle(const char *why)
       MW_ESCAPE_STATS_DATA st = {0};
       st.Code = MW_ESCAPE_STATS;
       if (w_escape(&st, sizeof(st)) >= 0 && st.JobsFailed != failed_seen) {
-         fprintf(stderr, "malikm-wddm: %u job(s) failed by now: js 0x%x fault 0x%x @0x%llx\n",
+         const struct wbo *in = wbo_at(st.LastFaultAddress);
+         fprintf(stderr, "malikm-wddm: %u job(s) failed by now: js 0x%x fault 0x%x @0x%llx",
                  st.JobsFailed, st.LastJsStatus, st.LastFaultStatus,
                  (unsigned long long)st.LastFaultAddress);
+         if (in)
+            fprintf(stderr, ", in bo %u at +0x%llx \"%s\"", (unsigned)(in - wbo) + 1,
+                    (unsigned long long)(st.LastFaultAddress - in->va), in->label);
+         fprintf(stderr, "\n");
          failed_seen = st.JobsFailed;
       }
    }
@@ -3193,13 +3262,70 @@ wbo_slot(void)
 }
 
 static int
+wsync_supported(void)
+{
+   MW_ESCAPE_SYNC_BO_DATA d;
+   d.Code = MW_ESCAPE_SYNC_BO;
+   d.Count = 0;
+   wsync_ok = w_escape(&d, (UINT)offsetof(MW_ESCAPE_SYNC_BO_DATA, Ops)) >= 0;
+   return wsync_ok;
+}
+
+/* SYNC_BO: every op checked first, as the kernel driver does; then those
+ * on cached BOs go to the KMD, MW_SYNC_BO_MAX to an escape. The others
+ * have nothing to do: an uncached mapping holds no lines. */
+static int
+w_sync_bo(const struct drm_panfrost_bo_sync_op *ops, uint32_t n)
+{
+   const UINT head = (UINT)offsetof(MW_ESCAPE_SYNC_BO_DATA, Ops);
+   MW_ESCAPE_SYNC_BO_DATA d;
+
+   for (uint32_t i = 0; i < n; i++) {
+      const struct wbo *bo = wddm_bo(ops[i].handle);
+      if (!bo)
+         return -MK_ENOENT;
+      if (ops[i].type > PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE ||
+          (uint64_t)ops[i].offset + ops[i].size > bo->size)
+         return -MK_EINVAL;
+   }
+   d.Code = MW_ESCAPE_SYNC_BO;
+   d.Count = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      const struct wbo *bo = wddm_bo(ops[i].handle);
+      if (!(bo->create_flags & PANFROST_BO_WB_MMAP) || !ops[i].size)
+         continue;
+      MW_SYNC_BO_OP *o = &d.Ops[d.Count++];
+      o->hAllocation = bo->h;
+      o->Type = ops[i].type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH ? MW_SYNC_BO_CLEAN
+                                                               : MW_SYNC_BO_CLEAN_INVAL;
+      o->Offset = ops[i].offset;
+      o->Size = ops[i].size;
+      if (d.Count == MW_SYNC_BO_MAX) {
+         if (w_escape(&d, head + d.Count * (UINT)sizeof(d.Ops[0])) < 0)
+            return -MK_EIO;
+         d.Count = 0;
+      }
+   }
+   if (d.Count && w_escape(&d, head + d.Count * (UINT)sizeof(d.Ops[0])) < 0)
+      return -MK_EIO;
+   return 0;
+}
+
+static int
 wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
 {
    switch (nr) {
    case MALIKM_NR_PANFROST_GET_PARAM: {
       struct drm_panfrost_get_param *a = (void *)b;
-      if (a->param >= MW_GPU_PARAMS || !(wgpu.Valid & (1ull << a->param)))
+      if (a->param >= MW_GPU_PARAMS || !(wgpu.Valid & (1ull << a->param))) {
+         /* 1.6 asks this; without the KMD's answer: not coherent, the
+          * CPU's caches are cleaned and invalidated by hand (SYNC_BO). */
+         if (a->param == DRM_PANFROST_PARAM_SELECTED_COHERENCY) {
+            a->value = DRM_PANFROST_GPU_COHERENCY_NONE;
+            return 0;
+         }
          return -MK_EINVAL;
+      }
       a->value = wgpu.Value[a->param];
       return 0;
    }
@@ -3228,6 +3354,13 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       priv.pi.Version = MW_ABI_VERSION;
       priv.pi.Flags = (a->flags & PANFROST_BO_NOEXEC) ? MW_ALLOC_NOEXEC : 0;
       priv.pi.Size = sz;
+      if (a->flags & PANFROST_BO_WB_MMAP) {
+         /* Mapped cached (1.6): a plain BO only, never the tiler heap, and
+          * only with a KMD that keeps it coherent (MW_ESCAPE_SYNC_BO). */
+         if (shared || (a->flags & PANFROST_BO_HEAP) || wsync_ok != 1)
+            return -MK_EINVAL;
+         priv.pi.Flags |= MW_ALLOC_CACHED;
+      }
       ai.pPrivateDriverData = &priv;
       ai.PrivateDriverDataSize = sizeof(priv.pi);
       where.Code = MW_ESCAPE_ALLOC_INFO;
@@ -3356,6 +3489,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          return -MK_ENOMEM;
       }
       wbo[h - 1] = (struct wbo){ai.hAllocation, where.Size, where.GpuVa, NULL};
+      wbo[h - 1].create_flags = a->flags;
       if (shared == SHARED_PRESENT) {
          /* A BO of this device's own; only the handle goes back. */
          wbo[h - 1].present = 1;
@@ -3379,10 +3513,11 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       /* Where every BO lives, so a GPU fault address can be traced back to
        * the buffer it fell in (the 0x4002c3 faults at a fixed VA). */
       if (trace_on())
-         fprintf(stderr, "malikm-wddm: bo %u va 0x%llx-0x%llx flags 0x%x%s\n", h,
+         fprintf(stderr, "malikm-wddm: bo %u va 0x%llx-0x%llx flags 0x%x%s%s\n", h,
                  (unsigned long long)where.GpuVa,
                  (unsigned long long)(where.GpuVa + where.Size),
-                 (unsigned)a->flags, (a->flags & PANFROST_BO_HEAP) ? " HEAP" : "");
+                 (unsigned)a->flags, (a->flags & PANFROST_BO_HEAP) ? " HEAP" : "",
+                 (a->flags & PANFROST_BO_WB_MMAP) ? " cached" : "");
       return 0;
    }
    case MALIKM_NR_PANFROST_MMAP_BO: {
@@ -3403,6 +3538,30 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
    case MALIKM_NR_PANFROST_MADVISE:
       ((struct drm_panfrost_madvise *)b)->retained = 1;
       return 0;
+   case MALIKM_NR_PANFROST_SET_LABEL_BO: {
+      struct drm_panfrost_set_label_bo *a = (void *)b;
+      struct wbo *bo = wddm_bo(a->handle);
+      if (!bo)
+         return -MK_ENOENT;
+      if (a->pad)
+         return -MK_EINVAL;
+      snprintf(bo->label, sizeof(bo->label), "%s", a->label ? (const char *)b + a->label : "");
+      return 0;
+   }
+   case MALIKM_NR_PANFROST_QUERY_BO_INFO: {
+      struct drm_panfrost_query_bo_info *a = (void *)b;
+      const struct wbo *bo = wddm_bo(a->handle);
+      if (!bo)
+         return -MK_ENOENT;
+      a->create_flags = bo->create_flags;
+      a->extra_flags = bo->kmt_resource || bo->opened ? DRM_PANFROST_BO_IS_IMPORTED : 0;
+      a->pad = 0;
+      return 0;
+   }
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      const struct drm_panfrost_sync_bo *a = (const void *)b;
+      return w_sync_bo((const struct drm_panfrost_bo_sync_op *)(b + a->ops), a->op_count);
+   }
    case MALIKM_NR_PANFROST_WAIT_BO: {
       struct drm_panfrost_wait_bo *a = (void *)b;
       struct wbo *bo = wddm_bo(a->handle);
@@ -3599,6 +3758,12 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
       memset(v, 0, sizeof(*v));
       v->Major = MALIKM_DRM_MAJOR;
       v->Minor = MALIKM_DRM_MINOR;
+      /* A client built for more gets it on the D3DKMT path, where the shim
+       * answers the later calls itself; 1.6's cached mappings only with a
+       * KMD that keeps them coherent, else 1.5. Not under a D3D runtime
+       * device, whose allocations are the runtime's. */
+      if (!ddi.on && MALIKM_CLIENT_MINOR > MALIKM_DRM_MINOR)
+         v->Minor = MALIKM_CLIENT_MINOR >= 6 && !wsync_supported() ? 5 : MALIKM_CLIENT_MINOR;
       strcpy(v->Name, "panfrost");
       break;
    }
@@ -3653,7 +3818,7 @@ struct fake_bo {
 };
 static struct fake_bo *fbo;
 static uint32_t fbo_cap, fsync_next = 1;
-static uint64_t fva = 0x2000000, fseq, fsubmits;
+static uint64_t fva = 0x2000000, fseq, fsubmits, fcached, fsync_ops;
 static SRWLOCK fake_lock = SRWLOCK_INIT;
 static int fake = -1;
 
@@ -3752,6 +3917,8 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
    case MALIKM_NR_PANFROST_CREATE_BO: {
       struct drm_panfrost_create_bo *a = (void *)b;
       uint64_t sz = ((uint64_t)a->size + 4095) & ~4095ull;
+      if ((a->flags & PANFROST_BO_WB_MMAP) && (a->flags & PANFROST_BO_HEAP))
+         return -MK_EINVAL;
       if (a->flags & PANFROST_BO_HEAP)
          sz = (sz + 0x1fffff) & ~0x1fffffull;
       void *cpu = VirtualAlloc(NULL, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -3777,6 +3944,9 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
       if (!(a->flags & PANFROST_BO_NOEXEC) && (fva >> 24) != ((fva + sz - 1) >> 24))
          fva = (fva + 0xffffff) & ~0xffffffull;
       fbo[h - 1] = (struct fake_bo){cpu, sz, fva, a->flags};
+      if ((a->flags & PANFROST_BO_WB_MMAP) && !fcached++)
+         fprintf(stderr, "malikm-fake: first cached BO (PANFROST_BO_WB_MMAP), %llu bytes\n",
+                 (unsigned long long)sz);
       fva += sz;
       a->handle = h;
       a->offset = fbo[h - 1].va;
@@ -3802,6 +3972,36 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
       return 0;
    case MALIKM_NR_PANFROST_WAIT_BO:
       return fake_bo(((struct drm_panfrost_wait_bo *)b)->handle) ? 0 : -MK_ENOENT;
+   case MALIKM_NR_PANFROST_SET_LABEL_BO:
+      return fake_bo(((struct drm_panfrost_set_label_bo *)b)->handle) ? 0 : -MK_ENOENT;
+   case MALIKM_NR_PANFROST_QUERY_BO_INFO: {
+      struct drm_panfrost_query_bo_info *a = (void *)b;
+      struct fake_bo *bo = fake_bo(a->handle);
+      if (!bo)
+         return -MK_ENOENT;
+      a->create_flags = bo->flags;
+      a->extra_flags = 0;
+      a->pad = 0;
+      return 0;
+   }
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      /* The emulated GPU sees what the CPU wrote: nothing to write back.
+       * The ops are checked as on the WDDM path. */
+      const struct drm_panfrost_sync_bo *a = (const void *)b;
+      const struct drm_panfrost_bo_sync_op *ops = (const void *)(b + a->ops);
+      for (uint32_t i = 0; i < a->op_count; i++) {
+         struct fake_bo *bo = fake_bo(ops[i].handle);
+         if (!bo)
+            return -MK_ENOENT;
+         if (ops[i].type > PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE ||
+             (uint64_t)ops[i].offset + ops[i].size > bo->size)
+            return -MK_EINVAL;
+      }
+      if (a->op_count && !fsync_ops)
+         fprintf(stderr, "malikm-fake: first BO sync, %u op(s)\n", a->op_count);
+      fsync_ops += a->op_count;
+      return 0;
+   }
    case MALIKM_NR_PANFROST_SUBMIT: {
       struct drm_panfrost_submit *a = (void *)b;
       const uint32_t *bos = (const uint32_t *)(b + a->bo_handles);
@@ -3858,10 +4058,11 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
               code == IOCTL_MALIKM_DRM ? h->Nr : 0, code == IOCTL_MALIKM_DRM ? h->Size : 0);
    switch (code) {
    case IOCTL_MALIKM_VERSION: {
+      /* The emulated kernel driver answers every later call itself. */
       MALIKM_VERSION *v = buf;
       memset(v, 0, sizeof(*v));
       v->Major = MALIKM_DRM_MAJOR;
-      v->Minor = MALIKM_DRM_MINOR;
+      v->Minor = MALIKM_CLIENT_MINOR;
       strcpy(v->Name, "panfrost");
       break;
    }
