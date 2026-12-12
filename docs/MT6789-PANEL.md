@@ -35,7 +35,7 @@ and the stock firmware's device tree:
 | PWM clock | kernel `drivers/clk/mediatek/clk-mt6789.c`: `disp_pwm_sel` |
 | thermal cap | kernel `drivers/thermal/mediatek/backlight_cooling.c`: percent = 100 - state, then `setMaxBrightness` |
 | DSI ULPS | kernel `drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c`: `mtk_dsi_stop_vdo_mode`, `mtk_dsi_enter_ulps`, `mtk_dsi_exit_ulps` |
-| what the firmware does | Mu-Silicium `Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkPanelCore.c` and `MtkDsiCore.c` (LK's own panel and DSI operations, which this follows for the DSI side) |
+| LK's panel and DSI operations | Mu-Silicium `Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkPanelCore.c` and `MtkDsiCore.c` (ports of LK's own operations, which this follows for the DSI side; nothing in UEFI calls them today, see Conflicts) |
 
 The panel's pins (all on `\_SB.GPO0`, active high):
 
@@ -295,14 +295,24 @@ until then GPU0 must not list it. With that, a device like I2C6 with
 
 ### Conflicts
 
-- No device in the DSDT uses pins 3, 15, 36, 37, 43, 49, 153 or 155. The
-  GPIO users are LID0's hall sensor (0), the charger interrupt (12), the
-  touch interrupt (9), USB0's charger pins (48, 86), the SD card detect
-  (7) and HXT0's reset (152, read through an OperationRegion).
+- No device in the DSDT has pins 3, 15, 36, 37, 43, 49, 153 or 155 as a
+  resource. The GPIO users are LID0's hall sensor (0), the charger
+  interrupt (12), the touch interrupt (9), USB0's charger pins (48, 86),
+  the SD card detect (7) and HXT0's reset (152, read through an
+  OperationRegion).
+- Some AML reads the GPIO block's registers directly, and none of it
+  writes a panel pin. USB0's UGIO reads the DIR and DOUT registers of
+  bank 1 and MODE 0x360, which cover pins 36, 37, 43 and 49. HXT0's HTGP
+  reads MODE 0x430, which covers 153 and 155.
 - Pin 15 is also the enable pin of the stock DT's `rt5133@18` on I2C5,
   which is disabled in the stock firmware. Nothing in Windows drives it.
-- UEFI's panel code (MtkPanelCore) drives pin 15 and the touch reset 152
-  when it lights the panel; that is over before Windows starts.
+- LK lights the panel, not UEFI. GpioPlatformDxe installs the panel-board
+  protocol, but only tests call it, and it returns EFI_ABORTED after
+  ExitBootServices. The one UEFI writer of a panel pin is charger mode
+  (DeviceBootManagerLib, ChargerMode.c), which drives pin 15 in a loop
+  that ends only in a cold reset or a shutdown, so Windows never starts
+  after it. Pin 152 is only leased and read in UEFI, by the touch probe
+  and HimaxTouchDxe, and both stop at ExitBootServices.
 - I2C5 has no other user (rt5133 disabled). The bridge's firmware updater
   (registers 0x2D, 0x22, 0x2C, 0x30, 0x40, 0x80, 0x2F) is never written.
 - DSI0 is shared with the display code, which may use `DSI_INTSTA` and
