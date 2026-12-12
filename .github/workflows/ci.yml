@@ -282,6 +282,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'guard.ps1 does not give the decoder''s verdict (PowerShell 7)' }
           powershell -NoProfile -ExecutionPolicy Bypass -File tests\mt6789-host\guard-check.ps1 ring\guard-cases
           if ($LASTEXITCODE) { throw 'guard.ps1 does not give the decoder''s verdict (Windows PowerShell 5.1)' }
+      - name: The probation's values as the device-round scripts set, read and delete them
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tests\mt6789-host\probation-check.ps1
+          if ($LASTEXITCODE) { throw 'the probation helpers in guard.ps1 failed (PowerShell 7)' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\mt6789-host\probation-check.ps1
+          if ($LASTEXITCODE) { throw 'the probation helpers in guard.ps1 failed (Windows PowerShell 5.1)' }
 
   device-round:
     # tools/device-round on a runner with no GPU0: each script parses in
@@ -346,6 +353,10 @@ jobs:
             foreach ($r in $reasons[$n]) { if (-not $stop.Contains($r)) { throw "${n}: the summary does not give '$r'" } }
             # No GPU0 here: the start guard line says the record was not read.
             if (-not ($sum -contains 'start guard: not read (this round read no Mt6789Record)')) { throw "${n}: no start guard line in the summary" }
+            # No probation on a runner: b-check does not ask about the screen.
+            if ($n -eq 'b-check' -and -not @($steps | Where-Object { $_.Name -eq 'the screen and the probation' -and "$($_.Result)" -eq 'no probation set' }).Count) {
+              throw 'b-check: the screen step did not find the probation unset'
+            }
           }
           if (Test-Path C:\mali\keep) { throw 'b-prepare or b-recover changed C:\mali\keep on a runner with nothing to keep' }
           # b-check's expected exit 1 is still in LASTEXITCODE.

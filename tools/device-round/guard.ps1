@@ -10,6 +10,10 @@
 # is a step that never came back, and the next start refuses. A refusal of
 # the probation (verdict 5) is passed over: nothing had hung.
 #
+# Also here: the probation's values (Mt6789Probation, Mt6789ProbationBoots
+# under a driver's service Parameters key), set, read and deleted, and the
+# guard's values for a round's summary.
+#
 # SPDX-License-Identifier: GPL-2.0
 
 $script:RecMagic = 1196570452        # "T7RG", 0x47523754
@@ -100,6 +104,91 @@ function Get-GuardLines([byte[]]$Data) {
 # What the drivers' guards left: Mt6789Guard (0, or the status a refused
 # start failed with) under GPU0's Device Parameters (malikm) and its
 # maliwddm subkey, and an override still set on a service.
+# ---- the probation (drivers/common/mt6789.h) ----
+# Through .NET's registry classes, so that a value set is flushed to the
+# disk at once (RegFlushKey): the driver's start that may hang the tablet
+# comes right after. The root and path are variables for the host checks.
+$script:RegRoot = [Microsoft.Win32.Registry]::LocalMachine
+$script:ServicesPath = 'SYSTEM\CurrentControlSet\Services'
+
+# The driver's service Parameters key, or $null when the service or the
+# key is not there. Write: opened for writing; Create: made when missing
+# (the service key never is).
+function Open-ParamsKey([string]$Driver, [switch]$Create, [switch]$Write) {
+  $w = [bool]($Create -or $Write)
+  $svc = $script:RegRoot.OpenSubKey("$($script:ServicesPath)\$Driver", $w)
+  if (-not $svc) { return $null }
+  try {
+    if ($Create) { return $svc.CreateSubKey('Parameters') }
+    return $svc.OpenSubKey('Parameters', $w)
+  } finally { $svc.Close() }
+}
+
+# A REG_DWORD as an unsigned number, or $null.
+function Get-DwordValue($Key, [string]$Name) {
+  if (-not $Key) { return $null }
+  $v = $Key.GetValue($Name)
+  if ($null -eq $v -or $Key.GetValueKind($Name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { return $null }
+  return ([long]$v -band 4294967295)
+}
+
+# Mt6789Probation = Limit, the count deleted, flushed: the driver's next
+# start is start 1 of Limit. "FAIL: ..." when the service is not there or
+# the values did not read back.
+function Set-Probation([string]$Driver, [int]$Limit) {
+  $k = Open-ParamsKey $Driver -Create
+  if (-not $k) { return "FAIL: no $Driver service" }
+  try {
+    $k.DeleteValue('Mt6789ProbationBoots', $false)
+    $k.SetValue('Mt6789Probation', $Limit, [Microsoft.Win32.RegistryValueKind]::DWord)
+    $k.Flush()
+    $l = Get-DwordValue $k 'Mt6789Probation'
+    $b = Get-DwordValue $k 'Mt6789ProbationBoots'
+  } finally { $k.Close() }
+  if ($l -ne $Limit -or $null -ne $b) { return "FAIL: $Driver Mt6789Probation reads back $l, Mt6789ProbationBoots $b" }
+  return "$Driver on probation: Mt6789Probation $Limit, flushed"
+}
+
+# Both values deleted and flushed.
+function Clear-Probation([string]$Driver) {
+  $k = Open-ParamsKey $Driver -Write
+  if (-not $k) { return "$Driver none set" }
+  try {
+    $had = @('Mt6789Probation', 'Mt6789ProbationBoots' | Where-Object { $null -ne $k.GetValue($_) })
+    foreach ($n in $had) { $k.DeleteValue($n, $false) }
+    $k.Flush()
+    $left = @('Mt6789Probation', 'Mt6789ProbationBoots' | Where-Object { $null -ne $k.GetValue($_) })
+  } finally { $k.Close() }
+  if ($left.Count) { return "FAIL: $Driver $($left -join ', ') still there" }
+  if ($had.Count) { return "$Driver probation deleted" }
+  return "$Driver none set"
+}
+
+# The probation as it stands, '' when it is not set: the count so far and
+# what the next start will be.
+function Get-Probation([string]$Driver) {
+  $k = Open-ParamsKey $Driver
+  if (-not $k) { return '' }
+  try {
+    $l = Get-DwordValue $k 'Mt6789Probation'
+    $b = Get-DwordValue $k 'Mt6789ProbationBoots'
+    $other = $null -ne $k.GetValue('Mt6789Probation')
+  } finally { $k.Close() }
+  if ($null -eq $l) {
+    if ($other) { return 'Mt6789Probation is not a REG_DWORD (no probation)' }
+    if ($null -ne $b) { return "Mt6789ProbationBoots $b left without Mt6789Probation (no probation)" }
+    return ''
+  }
+  if ($l -eq 0) { return 'Mt6789Probation 0 (no probation)' }
+  if ($null -eq $b) { $b = 0 }
+  $next = if ($b -ge 4294967295) { $b } else { $b + 1 }
+  $fate = if ($next -ge $l) { "the next start, $next of $l, is refused" } else { "the next start is $next of $l" }
+  return "probation $b of $l starts counted; $fate"
+}
+
+# The guard's values for the summary: Mt6789Guard of each driver (0 went
+# on, else the status it refused with), an override still set, and the
+# probation.
 function Get-GuardState([string]$InstanceId) {
   $dp = "Registry::HKLM\SYSTEM\CurrentControlSet\Enum\$InstanceId\Device Parameters"
   $parts = @()
@@ -113,10 +202,13 @@ function Get-GuardState([string]$InstanceId) {
     else { $parts += ('{0} Mt6789Guard 0x{1:X8} (refused)' -f $drv, $v) }
   }
   foreach ($drv in 'malikm', 'maliwddm') {
-    $k = Get-Item -LiteralPath "Registry::HKLM\SYSTEM\CurrentControlSet\Services\$drv\Parameters" -ErrorAction SilentlyContinue
-    if (-not $k) { continue }
-    $v = $k.GetValue('Mt6789GuardOverride')
-    if ($null -ne $v) { $parts += "$drv Mt6789GuardOverride $v still set" }
+    $k = Open-ParamsKey $drv
+    if ($k) {
+      try { $v = $k.GetValue('Mt6789GuardOverride') } finally { $k.Close() }
+      if ($null -ne $v) { $parts += "$drv Mt6789GuardOverride $v still set" }
+    }
+    $p = Get-Probation $drv
+    if ($p) { $parts += "$drv $p" }
   }
   return ($parts -join '; ')
 }

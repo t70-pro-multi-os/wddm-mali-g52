@@ -1,7 +1,7 @@
 # b-check.ps1 - round B, after the reboot b-prepare.ps1 started: what
 # maliwddm and dxgkrnl made of GPU0, then the WDDM checks.
 #
-#   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\b-check.ps1 [-Force]
+#   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\b-check.ps1 [-Force] [-NoPrompt]
 #
 # Steps, each logged to results\B2-<time>\round.log before it runs:
 #   state      the boot (and an unexpected shutdown before it), GPU0 and
@@ -16,13 +16,18 @@
 #              fl11test and indirecttest as Chromium's GPU process, gltri
 #              (OpenGL), vkprobe (Vulkan): all on the Mali adapter ("hw").
 #              Skipped when m5test failed (-Force runs them).
+#   the screen when GPU0 runs with maliwddm and a probation is set, it
+#              asks whether the screen can be seen; Y deletes the
+#              probation's values of both drivers (maliwddm drives the
+#              panel). Otherwise they stay: after a refused start, GPU0 is
+#              not running and b-recover.ps1 is next. -NoPrompt: not asked.
 #   collect    the record again, events, setupapi, dumps, into one zip
 #
 # Exit: 0 every counted step passed; 1 one failed.
 #
 # SPDX-License-Identifier: GPL-2.0
 
-param([switch]$Force)
+param([switch]$Force, [switch]$NoPrompt)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 Open-Round 'B2' | Out-Null
@@ -166,6 +171,25 @@ if ($script:m5ok -or $Force) {
 
 # ---- collect ----
 Step 'GPU0 at the end' { Save-Output 'gpu0-end.txt' { Get-DeviceReport "$GpuId\*" | Format-List }; Get-GpuLine }
+
+# ---- the screen, and the probation ----
+# "If the screen can be seen, Y" in Korean, from its code points so that
+# the file stays ASCII for Windows PowerShell 5.1.
+$seen = -join [char[]](0xD654, 0xBA74, 0xC774, 0x20, 0xBCF4, 0xC774, 0xBA74, 0x20, 0x59)
+Step 'the screen and the probation' {
+  $state = @('malikm', 'maliwddm' | ForEach-Object { $p = Get-Probation $_; if ($p) { "${_} $p" } })
+  if (-not $state.Count) { return 'no probation set' }
+  $on = @(Get-DeviceReport "$GpuId\*" | Where-Object { $_.Present -and $_.Status -eq 'OK' -and (Prop $_ 'Service') -eq 'maliwddm' })
+  if (-not $on.Count) { return "kept, not asked: GPU0 is not running with maliwddm (b-recover.ps1 is next); $($state -join '; ')" }
+  if ($NoPrompt -or [Console]::IsInputRedirected) { return "kept, not asked (-NoPrompt); $($state -join '; ')" }
+  Write-Log '  asking whether the screen can be seen'
+  $a = "$(Read-Host $seen)"
+  Write-Log "  answer: '$a'"
+  if ($a -notmatch '^\s*[Yy]') { return "kept (answer '$a'); $($state -join '; ')" }
+  $r = @('malikm', 'maliwddm' | ForEach-Object { Clear-Probation $_ })
+  if (@($r | Where-Object { $_ -match '^FAIL' }).Count) { $script:bad++ }
+  "screen seen: $($r -join '; ')"
+}
 Step 'driver packages' { $d = @(Save-Drivers 'drivers.txt'); "$($d.Count) package(s)" }
 Step 'events since the boot, setupapi, dumps' { Save-Logs 'B2' (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.AddMinutes(-1); 'saved' }
 # dwm.exe keeps its log open until the next boot; new processes stop logging.

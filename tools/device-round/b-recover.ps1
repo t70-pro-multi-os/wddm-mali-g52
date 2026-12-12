@@ -1,17 +1,19 @@
 # b-recover.ps1 - back to MtkDisplay: maliwddm out of the store, then the
-# MtkDisplay package b-prepare.ps1 kept put back, then a reboot. For use
-# over SSH when the screen stays dark after round B (or any time round B
-# should be undone).
+# MtkDisplay package b-prepare.ps1 kept put back, then a reboot. For when
+# the screen stayed dark after round B and the probation brought Windows
+# up on the basic display driver (after b-check.ps1 has collected), or any
+# time round B should be undone.
 #
 #   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\b-recover.ps1 [-Package <folder>] [-NoReboot]
 #
 # -Package: the folder with MtkDisplay's INF, if not C:\mali\keep\mtkdisplay.
 #
 # Steps, each logged to results\R-<time>\round.log before it runs:
-#   the record and GPU0's state as they are; GPU0 disabled; maliwddm out of
-#   the store (MtkDisplay is not added while maliwddm is still there); the
-#   kept MtkDisplay added and installed on DISP; the state after; a reboot
-#   in 20 seconds (-NoReboot leaves it to the caller).
+#   the record and GPU0's state as they are; GPU0 disabled; the
+#   probation's values of both drivers deleted; maliwddm out of the store
+#   (MtkDisplay is not added while maliwddm is still there); the kept
+#   MtkDisplay added and installed on DISP; the state after; a reboot in 20
+#   seconds (-NoReboot leaves it to the caller).
 #
 # GPU0 is left disabled and without a driver.
 #
@@ -58,6 +60,7 @@ Step 'disable GPU0' {
   Get-GpuLine
 }
 Step 'record after stop' { Save-Record 'stop' }
+Step 'probation values deleted' { (@('malikm', 'maliwddm' | ForEach-Object { Clear-Probation $_ })) -join '; ' }
 Step 'remove maliwddm from the store' { Remove-OurDriver '^maliwddm\.inf$' }
 $r = $script:LastResult
 if ($r -match '^still') {
