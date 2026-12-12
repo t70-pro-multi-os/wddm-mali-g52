@@ -1,0 +1,21 @@
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 20ee6db8dbd..62ca5a67544 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -18,6 +18,16 @@ endif
+ 
+ libpankmod_lib_files = files(libpankmod_lib_code)
+ 
++# Windows: libdrm and mmap come from wddm-mali-g52's shim, which talks to its
++# Mali kernel driver. Linked here so every Panfrost user of libdrm finds it.
++# Mesa builds its libdrm sync provider, which each kmod device carries, only
++# with a real libdrm: built here with HAVE_LIBDRM, against the shim.
++if host_machine.system() == 'windows'
++  libpankmod_lib_files += files('../../../../include/win32-compat/malikm_drm.c',
++                                '../../../util/u_sync_provider.c')
++  libpankmod_lib_args += '-DHAVE_LIBDRM'
++endif
++
+ libpankmod_lib = static_library(
+   'pankmod_lib',
+   [libpankmod_lib_files],

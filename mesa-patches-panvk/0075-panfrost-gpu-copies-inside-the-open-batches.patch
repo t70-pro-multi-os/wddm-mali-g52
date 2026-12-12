@@ -1,0 +1,14 @@
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+index 62a06d3be51..4a33bf1f004 100644
+--- a/src/util/mali_count.h
++++ b/src/util/mali_count.h
+@@ -43,6 +43,9 @@ enum mali_count_kind {
+ /* maliwddm's MW_UMD_FLAG_*. */
+ #define MALI_COUNT_FLAG_COPY_GPU   0x1u
+ #define MALI_COUNT_FLAG_READBACK_1 0x2u
++#define MALI_COUNT_FLAG_MERGE_SUBMIT 0x4u
++#define MALI_COUNT_FLAG_COPY_BATCH 0x8u  /* UmdCopyBatch: GPU copies inside the open batches */
++#define MALI_COUNT_FLAG_VALID      0x80000000u
+ 
+ struct mali_count {
+    uint64_t calls, bytes, ticks;

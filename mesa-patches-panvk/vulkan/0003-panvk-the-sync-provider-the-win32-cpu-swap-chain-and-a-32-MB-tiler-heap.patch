@@ -1,18 +1,8 @@
 diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
-index 5e54c68..803cc6b 100644
+index 6dfcb71721a..31f4de93d7f 100644
 --- a/src/panfrost/vulkan/panvk_vX_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_device.c
-@@ -10,6 +10,9 @@
-  * SPDX-License-Identifier: MIT
-  */
- 
-+#ifdef _WIN32
-+struct util_sync_provider *panvk_win32_sync_provider(int drm_fd);
-+#endif
- #include "drm-uapi/panthor_drm.h"
- 
- #include "vk_cmd_enqueue_entrypoints.h"
-@@ -491,8 +494,16 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+@@ -592,8 +592,16 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
  #endif
  
  #if PAN_ARCH <= 9
@@ -28,41 +18,37 @@ index 5e54c68..803cc6b 100644
 -      device, 128 * 1024 * 1024,
 +      device, tiler_heap_size,
        PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
-       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &device->tiler_heap);
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Tiler Heap", &device->tiler_heap);
     if (result != VK_SUCCESS)
-@@ -535,6 +546,13 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
- 
-    device->drm_fd = device->kmod.dev->fd;
-    vk_device_set_drm_fd(&device->vk, device->kmod.dev->fd);
-+#ifdef _WIN32
-+   /* This file is built without HAVE_LIBDRM, so the inline above found no
-+    * libdrm and left the device without a sync provider. The shim is
-+    * libdrm here (see panvk_win32_sync.c). */
-+   if (!device->vk.sync)
-+      device->vk.sync = panvk_win32_sync_provider(device->kmod.dev->fd);
-+#endif
- 
- 
-    result = panvk_precomp_init(device);
 diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
-index dd8b768..8b0a7c8 100644
+index f15d120965a..144d8be9780 100644
 --- a/src/panfrost/vulkan/panvk_vX_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
-@@ -117,6 +117,9 @@ panvk_per_arch(get_physical_device_extensions)(
+@@ -160,6 +160,9 @@ panvk_per_arch(get_physical_device_extensions)(
        .KHR_shader_untyped_pointers = PAN_ARCH >= 9,
-       .KHR_spirv_1_4 = PAN_ARCH >= 10,
+       .KHR_spirv_1_4 = true,
        .KHR_storage_buffer_storage_class = true,
 +#ifdef VK_USE_PLATFORM_WIN32_KHR
 +      .KHR_swapchain = true,
 +#endif
  #ifdef PANVK_USE_WSI_PLATFORM
+       .KHR_incremental_present = true,
        .KHR_present_id = true,
-       .KHR_present_id2 = true,
 diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
-index 1b4acc0..43ea034 100644
+index b790b0e1026..7f14ff5aa3c 100644
 --- a/src/panfrost/vulkan/panvk_wsi.c
 +++ b/src/panfrost/vulkan/panvk_wsi.c
-@@ -28,6 +28,9 @@ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -17,7 +17,9 @@
+ #include <unistd.h>
+ 
+ #include <xf86drm.h>
++#ifdef VK_USE_PLATFORM_DISPLAY_KHR
+ #include <xf86drmMode.h>
++#endif
+ 
+ #include "panvk_wsi.h"
+ #include "panvk_device.h"
+@@ -40,6 +42,9 @@ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
  static bool
  panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
  {
@@ -72,10 +58,10 @@ index 1b4acc0..43ea034 100644
     drmDevicePtr device;
     if (drmGetDevice2(fd, 0, &device) != 0)
        return false;
-@@ -47,11 +50,22 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
-       to_panvk_instance(physical_device->vk.instance);
-    VkResult result;
- 
+@@ -235,12 +240,23 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+     * master at once and takes it again while a display swapchain exists, so
+     * that other clients can become master in between.
+     */
 +   /* Windows: no D3D12 queue, so the Win32 WSI takes its CPU swap chain:
 +    * each image is copied by the GPU into a host-visible buffer, which is
 +    * blitted to the window with GDI. sw_device makes the present wait for
@@ -89,10 +75,11 @@ index 1b4acc0..43ea034 100644
 +#endif
     result = wsi_device_init(&physical_device->wsi_device,
                              panvk_physical_device_to_handle(physical_device),
-                             panvk_wsi_proc_addr, &instance->vk.alloc, -1,
+                             panvk_wsi_proc_addr, &instance->vk.alloc,
+                             physical_device->wsi_display.fd,
                              &instance->drirc.options,
 -                            &(struct wsi_device_options){.sw_device = false});
 +                            &(struct wsi_device_options){.sw_device = sw_device});
-    if (result != VK_SUCCESS)
-       return result;
- 
+    if (result != VK_SUCCESS) {
+       if (physical_device->wsi_display.fd >= 0)
+          close(physical_device->wsi_display.fd);

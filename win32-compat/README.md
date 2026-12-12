@@ -12,7 +12,7 @@ next to these headers. `mesa-patches/0015-panfrost-kmod-windows-malikm-shim.patc
 library.
 
 The same file is the kernel backend of the Vulkan driver (panvk,
-`mesa-patches/vulkan/`, docs/VULKAN.md). For it the shim also answers
+`mesa-patches-panvk/`, docs/VULKAN.md). For it the shim also answers
 `drmGetCap`, `drmGetDevice2` and the syncobj ioctls panvk makes directly,
 and, when panvk asks for it with `malikm_syncobj_state(1)`, keeps a state per
 syncobj (unsignalled, signalled, or pending on a submission) instead of

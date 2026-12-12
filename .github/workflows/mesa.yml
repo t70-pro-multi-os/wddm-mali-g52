@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/mesa.yml'
       - 'mesa-patches/**'
+      - 'mesa-patches-panvk/**'
       - 'tests/**'
       - 'ci/**'
       - 'win32-compat/**'
@@ -31,6 +32,13 @@ env:
   # gitlab.freedesktop.org was returning 502/504 when this was written; the
   # GitHub mirror carries the same tags.
   MESA_URL: https://github.com/chaotic-cx/mesa-mirror.git
+  # The Vulkan ICD alone is built from another tree: the t70-pro-multi-os
+  # Mesa fork's 27.0-devel line, whose panvk drives the job-manager Valhall
+  # (v9, the MT6789's Mali-G57) that 26.2's does not, with
+  # mesa-patches-panvk/ on it. The Direct3D and OpenGL drivers stay on
+  # MESA_TAG: upstream removed the d3d10umd frontend after 26.2.
+  PANVK_MESA_URL: https://github.com/t70-pro-multi-os/mesa.git
+  PANVK_MESA_COMMIT: 62de8639934198b2133e2bf1206674f907cdfb84
 
 jobs:
   softpipe:
@@ -181,6 +189,64 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: libpan-generated
+          path: libpan/
+
+  libpan-spirv-panvk:
+    # The same for the Vulkan job's tree (PANVK_MESA_COMMIT with
+    # mesa-patches-panvk/), whose libpan kernels and architectures differ
+    # from 26.2's. The Bifrost packing check runs on it too: its patch 0003
+    # had to be redone for that tree.
+    name: libpan SPIR-V for panvk's tree (Linux, LLVM)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
+            libllvmspirvlib-18-dev spirv-tools glslang-tools libdrm-dev \
+            python3-mako python3-yaml python3-packaging bison flex pkg-config \
+            libexpat1-dev zlib1g-dev ninja-build
+          python3 -m pip install --break-system-packages meson
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - name: Mesa source
+        run: |
+          git init -q mesa
+          git -C mesa fetch -q --depth 1 "$PANVK_MESA_URL" "$PANVK_MESA_COMMIT"
+          git -C mesa checkout -q FETCH_HEAD
+          for p in repo/mesa-patches-panvk/*.patch repo/mesa-patches-panvk/vulkan/*.patch; do
+            echo "applying $p"; git -C mesa apply --whitespace=nowarn "$PWD/$p"
+          done
+      - name: Bifrost packing equals GCC's layout
+        run: |
+          gcc -O1 -w -DHAVE_FUNC_ATTRIBUTE_PACKED -Imesa/src -Imesa/include \
+            -Imesa/src/panfrost/compiler/bifrost repo/tests/bifrost-pack/check.c -o bpcheck
+          ./bpcheck
+      - name: Configure
+        run: |
+          meson setup build mesa -Dbuildtype=release \
+            -Dgallium-drivers= -Dvulkan-drivers=panfrost -Dplatforms= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
+            -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
+            || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
+      - name: Build libpan
+        run: |
+          # Every architecture the tree compiles libpan for.
+          vers=$(sed -n "s/^foreach ver : \[\(.*\)\]$/\1/p" mesa/src/panfrost/libpan/meson.build | tr -d "'" | tr ',' ' ')
+          [ -n "$vers" ] || { echo "no architecture list in libpan/meson.build"; exit 1; }
+          targets=""
+          for v in $vers; do
+            targets="$targets src/panfrost/libpan/libpan_v$v.spv src/panfrost/libpan/libpan_v$v.cpp src/panfrost/libpan/libpan_v$v.h"
+          done
+          echo "targets:$targets"
+          ninja -C build $targets
+          mkdir -p libpan && cp build/src/panfrost/libpan/libpan_v*.spv build/src/panfrost/libpan/libpan_v*.cpp build/src/panfrost/libpan/libpan_v*.h libpan/
+          ls -la libpan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libpan-generated-panvk
           path: libpan/
 
   panfrost:
@@ -1460,21 +1526,22 @@ jobs:
           path: out/
 
   vulkan:
-    # Vulkan: Mesa's panvk for the G52 (Bifrost v7, Vulkan 1.0, behind
-    # PAN_I_WANT_A_BROKEN_VULKAN_DRIVER), on the same libdrm shim as the
-    # Direct3D UMD and the OpenGL ICD (docs/VULKAN.md). The configuration is
-    # the OpenGL ICD's ARM64 one plus -Dvulkan-drivers=panfrost, and the
-    # patches in mesa-patches/vulkan/ go on after the shared series; only
-    # this job applies them. vkprobe loads the ICD itself (the runner has no
-    # Vulkan loader) and runs it on the shim's emulated kernel driver.
+    # Vulkan: Mesa's panvk, behind PAN_I_WANT_A_BROKEN_VULKAN_DRIVER on the
+    # G52 (Bifrost v7) and the G57 (Valhall v9), on the same libdrm shim as
+    # the Direct3D UMD and the OpenGL ICD (docs/VULKAN.md). Built from
+    # PANVK_MESA_COMMIT with mesa-patches-panvk/ (the Windows patches of
+    # mesa-patches/ that panvk needs and panvk's own, for that tree), and
+    # without Gallium. vkprobe loads the ICD itself (the
+    # runner has no Vulkan loader) and runs it on the shim's emulated kernel
+    # driver, as each GPU.
     name: Vulkan ICD, panvk (ARM64)
-    needs: libpan-spirv
+    needs: libpan-spirv-panvk
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: libpan-generated
+          name: libpan-generated-panvk
           path: libpan
       - uses: actions/setup-python@v5
         with:
@@ -1497,13 +1564,15 @@ jobs:
       - name: Mesa source
         shell: pwsh
         run: |
-          git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
-          Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          git init -q mesa
+          git -C mesa fetch -q --depth 1 $env:PANVK_MESA_URL $env:PANVK_MESA_COMMIT
+          if ($LASTEXITCODE) { throw "cannot fetch $env:PANVK_MESA_COMMIT from $env:PANVK_MESA_URL" }
+          git -C mesa checkout -q FETCH_HEAD
           Copy-Item -Recurse win32-compat mesa\include\win32-compat
           Copy-Item include\malikm_ioctl.h mesa\include\win32-compat\
           Copy-Item include\maliwddm_abi.h mesa\include\win32-compat\
-          $all = @(Get-ChildItem mesa-patches -Filter *.patch | Sort-Object Name) +
-                 @(Get-ChildItem mesa-patches\vulkan -Filter *.patch | Sort-Object Name)
+          $all = @(Get-ChildItem mesa-patches-panvk -Filter *.patch | Sort-Object Name) +
+                 @(Get-ChildItem mesa-patches-panvk\vulkan -Filter *.patch | Sort-Object Name)
           foreach ($p in $all) {
             Write-Host "applying $($p.Directory.Name)/$($p.Name)"
             git -C mesa apply --whitespace=nowarn $p.FullName
@@ -1519,12 +1588,11 @@ jobs:
           meson setup build mesa --backend=ninja --native-file native.ini `
             -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static `
             -Dplatforms=windows `
-            '-Dgallium-drivers=softpipe,panfrost' `
-            -Dgallium-d3d10umd=false `
+            '-Dgallium-drivers=' `
             -Dmesa-clc=system `
             '-Dvulkan-drivers=panfrost' `
             -Dllvm=disabled `
-            -Dopengl=true -Dgles1=disabled -Dgles2=disabled `
+            -Dopengl=false -Dgles1=disabled -Dgles2=disabled `
             -Degl=disabled -Dglx=disabled -Dgbm=disabled `
             '-Dvideo-codecs=' -Dmicrosoft-clc=disabled -Dspirv-to-dxil=false `
             -Dzstd=disabled -Dshader-cache=disabled -Dbuild-tests=false `
@@ -1604,19 +1672,27 @@ jobs:
           # syncobj states, submissions, the CPU swap chain into a window.
           # Nothing executes the jobs, so buffer and image contents are not
           # judged (--emulated); the fence and event answers are.
+          # As the G52 (Bifrost v7), then as the MT6789's G57 (Valhall v9,
+          # MALIKM_FAKE_GPU=g57): panvk's job-manager v9 backend, which is
+          # what this tree adds.
           $env:MALIKM_FAKE = '1'
           $env:PANVK_DEBUG = 'startup'
           $k = Run-Vk 'fake' '--emulated --window 3'
-          Remove-Item Env:MALIKM_FAKE, Env:PANVK_DEBUG
-          $kout = (Get-Content fake.out -ErrorAction SilentlyContinue) -join "`n"
-          $kerr = (Get-Content fake.err -ErrorAction SilentlyContinue) -join "`n"
+          $env:MALIKM_FAKE_GPU = 'g57'
+          $k57 = Run-Vk 'fake-g57' '--emulated --window 3'
+          Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:PANVK_DEBUG
 
           if ($n -ne 2) { throw "vkprobe with no Mali: exit $n, expected 2 (no device)" }
-          if ($k -eq 'hang') { throw 'vkprobe on the emulated driver hung' }
-          if ($k -ne 0) { throw "vkprobe on the emulated driver failed ($k)" }
-          if ($kout -notmatch 'Mali-G52') { throw 'the device is not the Mali-G52' }
-          if ($kerr -notmatch 'malikm-fake: submit') { throw 'panvk submitted no job' }
-          if ($kout -notmatch 'window: \d+ frames') { throw 'no frames were presented' }
+          foreach ($r in @(@('fake', $k, 'Mali-G52'), @('fake-g57', $k57, 'Mali-G57'))) {
+            $tag, $code, $gpu = $r
+            $o = (Get-Content "$tag.out" -ErrorAction SilentlyContinue) -join "`n"
+            $e = (Get-Content "$tag.err" -ErrorAction SilentlyContinue) -join "`n"
+            if ($code -eq 'hang') { throw "vkprobe on the emulated $gpu hung" }
+            if ($code -ne 0) { throw "vkprobe on the emulated $gpu failed ($code)" }
+            if ($o -notmatch $gpu) { throw "the device is not the $gpu" }
+            if ($e -notmatch 'malikm-fake: submit') { throw "panvk submitted no job on the $gpu" }
+            if ($o -notmatch 'window: \d+ frames') { throw "no frames were presented on the $gpu" }
+          }
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1624,7 +1700,7 @@ jobs:
           name: vulkan-test-logs-arm64
           path: |
             nodev.*
-            fake.*
+            fake*.*
             *-hang.txt
             *-crash.txt
             build.log

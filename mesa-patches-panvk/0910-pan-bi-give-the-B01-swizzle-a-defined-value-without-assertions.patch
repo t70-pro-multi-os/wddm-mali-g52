@@ -1,0 +1,30 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] pan/bi: give the B01 swizzle a defined value without assertions
+
+bi_swiz_b01() asserted the result of bi_try_compose_swizzles() and then
+used the swizzle it writes. With assertions off, GCC sees a path where the
+swizzle is never written and warns that it may be used uninitialized.
+
+Start from the source swizzle, so the variable always holds a valid value,
+and keep the assertion for debug builds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit e4309e33457b6e737096516ae47049b0ccf912f7)
+---
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 891e8919041..7268a45a701 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2301,8 +2301,9 @@ bi_alu_src_index(bi_builder *b, nir_alu_src src, unsigned comps)
+ static bi_index
+ bi_swiz_b01(bi_index idx)
+ {
+-   enum bi_swizzle swizzle;
+-   bool valid = bi_try_compose_swizzles(&swizzle, BI_SWIZZLE_B01, idx.swizzle);
++   enum bi_swizzle swizzle = idx.swizzle;
++   ASSERTED bool valid =
++      bi_try_compose_swizzles(&swizzle, BI_SWIZZLE_B01, idx.swizzle);
+    assert(valid);
+ 
+    idx.swizzle = swizzle;
