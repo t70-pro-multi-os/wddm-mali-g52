@@ -767,14 +767,6 @@ static void GpuRailInit(MW_ADAPTER *A)
     MwLog(A, L"GpuRailUv", A->RailUv);
 }
 
-static NTSTATUS GpuClkWrite(MW_ADAPTER *A, ULONG Parent, ULONG Div)
-{
-    UNREFERENCED_PARAMETER(A);
-    UNREFERENCED_PARAMETER(Parent);
-    UNREFERENCED_PARAMETER(Div);
-    return STATUS_NOT_SUPPORTED;
-}
-
 static BOOLEAN GpuClkSafe(MW_ADAPTER *A)
 {
     MwMt6789Stop(A);
@@ -909,6 +901,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 #endif
     PublishIdentity(a);
     GpuRailInit(a);
+#ifdef MALI_SOC_RK3576
     {
         /* A stored GpuClk wins; with none and GpuClkHigh on (by default
          * where the firmware set the rail to 775 mV), 702 MHz, under the
@@ -924,6 +917,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
             (void)GpuClkWrite(a, clk >> 8, clk & 0xFF);
         }
     }
+#endif
 
     /* Render-only: no sources and no children, and the firmware framebuffer
      * stays with Basic Display, which keeps the desktop up. */
@@ -970,6 +964,7 @@ static void StopGpu(MW_ADAPTER *A)
         A->TsadcVa = NULL;
     }
     A->GpuClkWanted = 0;
+#ifdef MALI_SOC_RK3576
     /* A clock above 600 MHz is allowed by this start's checks only: the
      * next start (another package, the setting removed) may not allow it.
      * The GPU is stopped: nothing runs, the write is made now. */
@@ -977,6 +972,9 @@ static void StopGpu(MW_ADAPTER *A)
         A->ClkPending = MW_CLK_PENDING | MwClkVal(0, 2);
         ClkApply(A);
     }
+#else
+    (void)GpuClkSafe(A);
+#endif
     if (A->CruClkVa != NULL) {
         MmUnmapIoSpace(A->CruClkVa, PAGE_SIZE);
         A->CruClkVa = NULL;
