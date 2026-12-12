@@ -1,0 +1,67 @@
+;
+; mtkvcu.inf - the kernel side of /dev/vcu for the MediaTek MT6789's video
+; codec (docs/MT6789-VIDEO.md). Binds ACPI\HANA67C8, VCU0 in the T70 Pro
+; DSDT, which depends on SPM0. Only SYSTEM may open the device, one handle
+; at a time: the codec service that runs the stock codec daemon.
+;
+; SPDX-License-Identifier: GPL-2.0
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = ; set by stampinf during build
+CatalogFile = mtkvcu.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+mtkvcu.sys = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%VCU.DeviceDesc% = VCU_Inst,ACPI\HANA67C8
+
+[VCU_Inst.NT]
+CopyFiles = VCU_CopyFiles
+
+[VCU_CopyFiles]
+mtkvcu.sys
+
+[VCU_Inst.NT.HW]
+AddReg = VCU_Security
+
+[VCU_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)"
+HKR,,Exclusive,0x10001,1
+
+[VCU_Inst.NT.Services]
+AddService = mtkvcu,0x00000002,VCU_Service
+
+[VCU_Service]
+DisplayName   = %VCU.SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\mtkvcu.sys
+
+[VCU_Inst.NT.Wdf]
+KmdfService = mtkvcu, VCU_wdfsect
+
+[VCU_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName   = "wddm-mali-g52"
+DiskName       = "MT6789 video codec driver"
+VCU.DeviceDesc = "MediaTek MT6789 video codec"
+VCU.SvcDesc    = "MediaTek MT6789 video codec (VCU)"

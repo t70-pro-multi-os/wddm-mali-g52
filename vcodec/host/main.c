@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * vcuhost: runs MediaTek's stock codec daemon (v3avpud-64b) and its
+ * libraries, taken from the official firmware by tools/stock-vcodec, on a
+ * host that is not Android.
+ *
+ *   vcuhost --root DIR [options]
+ *
+ *   --root DIR        where tools/stock-vcodec put vendor/bin and vendor/lib64
+ *   --fake            serve /dev/vcu from this process (no hardware)
+ *   --query-cap       with --fake: after the daemon's hello, ask it for the
+ *                     decoder's formats and frame sizes as the kernel does
+ *   --load-only       load, relocate and run constructors, then stop
+ *   --strict          an import nobody provides is an error at load
+ *   --tpidr-test      check that TPIDR_EL0 keeps each thread's value
+ *   --prop KEY=VALUE  answer property_get(KEY) with VALUE
+ *   --log FILE        log to FILE instead of standard error
+ *   --log-level N     2 verbose .. 7 fatal (default 4)
+ *   --timeout-ms N    how long to wait for the daemon (default 10000)
+ *
+ * Exit status 0 when everything asked for happened.
+ */
+#include "rt.h"
+#include "vcu_fake.h"
+
+int elf_unresolved_count(void);
+
+static void crash_report(uint64_t pc, uint64_t lr, uint64_t sp, uint64_t addr,
+			 const char *what, const uint64_t *x)
+{
+	char a[160], b[160], line[512];
+	int i;
+
+	rt_snprintf(line, sizeof(line), "%s at %s, address 0x%llx, sp 0x%llx", what,
+		    elf_describe((uintptr_t)pc, a, sizeof(a)), (unsigned long long)addr,
+		    (unsigned long long)sp);
+	rt_log_write(7, "crash", line);
+	rt_snprintf(line, sizeof(line), "called from %s", elf_describe((uintptr_t)lr, b, sizeof(b)));
+	rt_log_write(7, "crash", line);
+	if (x) {
+		for (i = 0; i < 30; i += 3) {
+			rt_snprintf(line, sizeof(line), "x%-2d %016llx  x%-2d %016llx  x%-2d %016llx", i,
+				    (unsigned long long)x[i], i + 1, (unsigned long long)x[i + 1], i + 2,
+				    (unsigned long long)x[i + 2]);
+			rt_log_write(7, "crash", line);
+		}
+	}
+}
+
+/* The daemon's process entry: bionic's _start reads argc, argv, envp and
+ * auxv from sp, so the thread enters it with sp at a block laid out that
+ * way, on its own stack. */
+__attribute__((naked, noreturn)) static void enter_entry(uintptr_t entry, void *sp)
+{
+	__asm__ volatile("mov sp, x1\n"
+			 "mov x29, #0\n"
+			 "mov x30, #0\n"
+			 "br x0\n");
+}
+
+static uintptr_t daemon_entry;
+static char arg0[] = "/vendor/bin/v3avpud-64b";
+static char arg1[] = "-f";
+
+static void *daemon_thread(void *p)
+{
+	uint64_t block[16] __attribute__((aligned(16)));
+
+	(void)p;
+	memset(block, 0, sizeof(block));
+	block[0] = 2;					/* argc */
+	block[1] = (uint64_t)(uintptr_t)arg0;
+	block[2] = (uint64_t)(uintptr_t)arg1;
+	block[3] = 0;					/* argv end */
+	block[4] = 0;					/* envp end */
+	block[5] = 0;					/* AT_NULL */
+	block[6] = 0;
+	enter_entry(daemon_entry, block);
+}
+
+/* What the kernel's decoder driver asks the daemon at probe. */
+struct cap_query {
+	uint32_t id;
+	volatile uint32_t done;
+	int status;
+	unsigned char data[MTK_MAX_DEC_CODECS_SUPPORT * sizeof(struct mtk_codec_framesizes)];
+	size_t len;
+};
+
+static struct cap_query *cur_query;
+
+static int vdec_handler(void *data, unsigned len, void *priv)
+{
+	struct vdec_msg_head *h = data;
+
+	(void)len, (void)priv;
+	if (h->msg_id == VCU_IPIMSG_DEC_QUERY_CAP_DONE && cur_query) {
+		struct vdec_vcu_ipi_query_cap_ack *a = data;
+		size_t n = a->id == GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS
+				   ? MTK_MAX_DEC_CODECS_SUPPORT * sizeof(struct mtk_video_fmt)
+			   : a->id == GET_PARAM_VDEC_CAP_FRAME_SIZES
+				   ? MTK_MAX_DEC_CODECS_SUPPORT * sizeof(struct mtk_codec_framesizes)
+				   : 0;
+		void *src = vcu_fake_dm_addr(a->vcu_data_addr, n);
+
+		cur_query->status = h->status;
+		if (src && n && h->status == 0) {
+			memcpy(cur_query->data, src, n);
+			cur_query->len = n;
+		} else if (!src) {
+			rt_logf("query-cap: the answer's address 0x%llx is not in the shared memory",
+				(unsigned long long)a->vcu_data_addr);
+		}
+		__atomic_store_n(&cur_query->done, 1, __ATOMIC_RELEASE);
+		return 0;
+	}
+	rt_logf("vdec: message 0x%x from the daemon (status %d)", h->msg_id, h->status);
+	return 0;
+}
+
+static void fourcc(uint32_t f, char out[5])
+{
+	for (int i = 0; i < 4; i++) {
+		char c = (char)(f >> (8 * i));
+
+		out[i] = c >= 32 && c < 127 ? c : '?';
+	}
+	out[4] = 0;
+}
+
+static int query(uint32_t id, struct cap_query *q, int64_t timeout_ms)
+{
+	struct vdec_ap_ipi_query_cap msg;
+	int r;
+
+	memset(&msg, 0, sizeof(msg));
+	memset(q, 0, sizeof(*q));
+	msg.h.msg_id = AP_IPIMSG_DEC_QUERY_CAP;
+	msg.h.ctx_id = 1;
+	msg.h.ap_inst_addr = 1;
+	msg.id = id;
+	q->id = id;
+	cur_query = q;
+	r = vcu_fake_send(IPI_VDEC_COMMON, &msg, sizeof(msg), timeout_ms);
+	cur_query = 0;
+	if (r)
+		return r;
+	return q->done ? q->status : -E_IO;
+}
+
+static int run_query_cap(int64_t timeout_ms)
+{
+	static struct cap_query q;
+	struct vcu_run_msg run;
+	char fc[5], line[256];
+	int r, i, n;
+
+	r = vcu_fake_wait_run(timeout_ms, &run);
+	if (r) {
+		rt_logf("RESULT the daemon did not say hello (IPI_VCU_INIT) in %lld ms", (long long)timeout_ms);
+		return 1;
+	}
+	rt_logf("RESULT hello: firmware \"%s\", decoder capability 0x%x, encoder capability 0x%x",
+		run.fw_ver, run.dec_capability, run.enc_capability);
+	vcu_fake_register(IPI_VDEC_COMMON, vdec_handler, 0);
+	vcu_fake_register(IPI_VDEC_RESOURCE, vdec_handler, 0);
+
+	r = query(GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS, &q, timeout_ms);
+	if (r) {
+		rt_logf("RESULT QUERY_CAP formats failed: %d", r);
+		return 1;
+	}
+	for (i = n = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
+		const struct mtk_video_fmt *f = (const struct mtk_video_fmt *)q.data + i;
+
+		if (!f->fourcc)
+			continue;
+		fourcc(f->fourcc, fc);
+		rt_snprintf(line, sizeof(line), "RESULT format %s type %u planes %u", fc, f->type,
+			    f->num_planes);
+		rt_log_write(4, "vcuhost", line);
+		n++;
+	}
+	if (!n) {
+		rt_logf("RESULT QUERY_CAP formats: none");
+		return 1;
+	}
+	r = query(GET_PARAM_VDEC_CAP_FRAME_SIZES, &q, timeout_ms);
+	if (r) {
+		rt_logf("RESULT QUERY_CAP frame sizes failed: %d", r);
+		return 1;
+	}
+	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
+		const struct mtk_codec_framesizes *s = (const struct mtk_codec_framesizes *)q.data + i;
+
+		if (!s->fourcc)
+			continue;
+		fourcc(s->fourcc, fc);
+		rt_snprintf(line, sizeof(line),
+			    "RESULT size %s profile %u level %u: %ux%u to %ux%u, step %u/%u", fc,
+			    s->profile, s->level, s->stepwise.min_width, s->stepwise.min_height,
+			    s->stepwise.max_width, s->stepwise.max_height, s->stepwise.step_width,
+			    s->stepwise.step_height);
+		rt_log_write(4, "vcuhost", line);
+	}
+	return 0;
+}
+
+/* TPIDR_EL0 across switches: each thread keeps its own value through
+ * yields, sleeps, waits and system calls. */
+static volatile uint32_t tp_bad, tp_go;
+
+static void *tp_thread(void *p)
+{
+	uintptr_t mine = (uintptr_t)plat_get_tp();
+	int i;
+
+	(void)p;
+	while (!__atomic_load_n(&tp_go, __ATOMIC_ACQUIRE))
+		plat_wait32(&tp_go, 0, -1);
+	for (i = 0; i < 20000; i++) {
+		if (i % 7 == 0)
+			plat_yield();
+		if (i % 1000 == 0)
+			plat_sleep_ns(100000);
+		if (i % 13 == 0)
+			plat_clock_ns(PLAT_CLOCK_MONOTONIC);
+		if ((uintptr_t)plat_get_tp() != mine) {
+			__atomic_add_fetch(&tp_bad, 1, __ATOMIC_RELAXED);
+			break;
+		}
+	}
+	return 0;
+}
+
+static int tpidr_test(void)
+{
+	struct vthread *t[16];
+	int i, n = plat_cpu_count() * 2;
+	uintptr_t main_tp = (uintptr_t)plat_get_tp();
+
+	if (n > 16)
+		n = 16;
+	for (i = 0; i < n; i++)
+		if (rt_thread_create(&t[i], 0, 0, tp_thread, 0, "tptest"))
+			return 1;
+	__atomic_store_n(&tp_go, 1, __ATOMIC_RELEASE);
+	plat_wake32(&tp_go, 1);
+	for (i = 0; i < n; i++)
+		rt_thread_join(t[i], 0);
+	if ((uintptr_t)plat_get_tp() != main_tp)
+		tp_bad++;
+	rt_logf("RESULT tpidr: %d threads, %u lost their TPIDR_EL0 value", n, tp_bad);
+	return tp_bad ? 1 : 0;
+}
+
+static int parse_int(const char *s)
+{
+	int v = 0;
+
+	while (*s >= '0' && *s <= '9')
+		v = v * 10 + (*s++ - '0');
+	return v;
+}
+
+int host_main(int argc, char **argv, char **envp)
+{
+	const char *root = 0, *log = 0;
+	int fake = 0, query_cap = 0, load_only = 0, tp_test = 0, i;
+	int64_t timeout_ms = 10000;
+	struct elfobj *exe;
+	struct vthread *d;
+
+	(void)envp;
+	rt_thread_init_main();
+	plat_set_crash_handler(crash_report);
+	for (i = 1; i < argc; i++) {
+		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : 0;
+
+		if (!strcmp(a, "--root") && v) root = v, i++;
+		else if (!strcmp(a, "--log") && v) log = v, i++;
+		else if (!strcmp(a, "--log-level") && v) rt_log_level = parse_int(v), i++;
+		else if (!strcmp(a, "--timeout-ms") && v) timeout_ms = parse_int(v), i++;
+		else if (!strcmp(a, "--prop") && v) {
+			char *eq = strchr(v, '=');
+
+			if (eq) {
+				*eq = 0;
+				prop_set(v, eq + 1);
+			}
+			i++;
+		} else if (!strcmp(a, "--fake")) fake = 1;
+		else if (!strcmp(a, "--query-cap")) query_cap = 1;
+		else if (!strcmp(a, "--load-only")) load_only = 1;
+		else if (!strcmp(a, "--strict")) elf_strict = 1;
+		else if (!strcmp(a, "--tpidr-test")) tp_test = 1;
+		else {
+			rt_logf("unknown argument %s", a);
+			return 2;
+		}
+	}
+	if (log) {
+		rt_log_file = plat_open(log, PLAT_O_WRONLY | PLAT_O_CREAT | PLAT_O_TRUNC);
+		if (rt_log_file < 0) {
+			rt_log_file = -1;
+			rt_logf("cannot write %s", log);
+			return 2;
+		}
+	}
+	if (tp_test)
+		return tpidr_test();
+	if (!root) {
+		rt_logf("--root is needed");
+		return 2;
+	}
+	vfs_set_root(root);
+	vfs_add_gen_file("/proc/self/maps", elf_maps_text);
+	/* The stock device tree's root model (drv_getchipname reads it). */
+	vfs_add_file("/proc/device-tree/model", "MT6789", 7);
+	if (fake) {
+		vcu_fake_init();
+		vcu_fake_add_devices();
+	} else {
+		rt_logf("only --fake is available in this build");
+		return 2;
+	}
+
+	exe = elf_load("/vendor/bin/v3avpud-64b", 1);
+	if (!exe) {
+		rt_logf("RESULT load failed: %s", elf_error());
+		return 1;
+	}
+	rt_logf("RESULT loaded and relocated, %d imports not provided", elf_unresolved_count());
+	if (elf_strict && elf_unresolved_count())
+		return 1;
+	elf_run_init(exe);
+	rt_logf("RESULT constructors ran");
+	if (load_only)
+		return 0;
+
+	daemon_entry = elf_entry(exe);
+	if (rt_thread_create(&d, 8 * 1024 * 1024, 1, daemon_thread, 0, "v3avpud-64b")) {
+		rt_logf("cannot start the daemon's thread");
+		return 1;
+	}
+	if (query_cap) {
+		int r = run_query_cap(timeout_ms);
+
+		rt_logf("ioctls: set %llu get %llu alloc %llu free %llu gce %llu",
+			(unsigned long long)vcu_fake_count(0), (unsigned long long)vcu_fake_count(10),
+			(unsigned long long)vcu_fake_count(1), (unsigned long long)vcu_fake_count(2),
+			(unsigned long long)vcu_fake_count(8));
+		plat_exit(r);
+	}
+	for (;;)
+		plat_sleep_ns(1000000000);
+}

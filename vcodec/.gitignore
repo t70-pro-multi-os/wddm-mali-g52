@@ -1,0 +1,5 @@
+host/vcuhost
+host/vcuhost.exe
+host/win-obj/
+tests/fakevpud/root/
+tests/fakevpud/stub/

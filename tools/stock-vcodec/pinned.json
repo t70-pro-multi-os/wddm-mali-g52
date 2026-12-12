@@ -1,0 +1,101 @@
+{
+  "source": {
+    "name": "T70 Pro official firmware V1.08 (ROW)",
+    "package": "T70Pro(G3D1)_Android 16_V1.08_20260803_ROW_SZ.rar",
+    "member": "Firmware/super.img",
+    "partition": "vendor_a",
+    "super_sha256": "e341b4519a015fcb3d7d18d3e1fd60c3f24418563b5af3775c7e76919012b7e4"
+  },
+  "files": [
+    {
+      "path": "bin/mt6789/v3avpud-64b.mt6789",
+      "as": "vendor/bin/v3avpud-64b",
+      "sha256": "8b05e1dcf800ea0f3a09406a7a62d655cf9cf4498e890087f62ed1ad07fa55b7",
+      "what": "codec daemon"
+    },
+    {
+      "path": "lib64/mt6789/libvpudv3a_vcodec.so",
+      "as": "vendor/lib64/libvpudv3a_vcodec.so",
+      "sha256": "6c69bb0c2401259c75e103a6bb9bc1d171a5fbb9cfb47b13958e5d84c872b1f9",
+      "what": "IPI and instance layer"
+    },
+    {
+      "path": "lib64/mt6789/libvcodecdrv_v3a.so",
+      "as": "vendor/lib64/libvcodecdrv_v3a.so",
+      "sha256": "23f4a61dee3371ada3fb6a55a399f4881909faa189f4f922229ac61e99728636",
+      "what": "hardware codec layer"
+    },
+    {
+      "path": "lib64/mt6789/libvcodec_utility_v3a.so",
+      "as": "vendor/lib64/libvcodec_utility_v3a.so",
+      "sha256": "68f8e49834213ba5d6c24ba10f5e335165cb63abdf71a92234e0c0090e914c12",
+      "what": "GCE and memory helpers"
+    },
+    {
+      "path": "lib64/libvcodec_oal.so",
+      "as": "vendor/lib64/libvcodec_oal.so",
+      "sha256": "604443fe56d878e974818e447b845e0c9871b9288029365f5fb178b3e4fc959e",
+      "what": "OS abstraction"
+    },
+    {
+      "path": "lib64/libh264dec_customize.so",
+      "as": "vendor/lib64/libh264dec_customize.so",
+      "sha256": "fc38d63a2621827d48c55a5ac8b0b43dccba181f8da9dda66c041f1a8326b334",
+      "what": "H.264 decoder settings"
+    },
+    {
+      "path": "lib64/libthha.so",
+      "as": "vendor/lib64/libthha.so",
+      "sha256": "4275ccae4752b24259b428878d988ff982377584f7d9a3275626ca5625d3d660",
+      "what": "thermal hint"
+    },
+    {
+      "path": "lib64/libh264dec_sa.ca7.so",
+      "as": "vendor/lib64/libh264dec_sa.ca7.so",
+      "sha256": "5251f2e507ce535d8fc1f0c80d801910bf89020001f10ef59c9b6b32e1b02107",
+      "what": "H.264 software decoder"
+    },
+    {
+      "path": "lib64/libh264dec_se.ca7.so",
+      "as": "vendor/lib64/libh264dec_se.ca7.so",
+      "sha256": "2a68b20d228a8747baae61264d49e29983953ac03306408a5a006eb24232b90c",
+      "what": "H.264 software decoder"
+    },
+    {
+      "path": "lib64/libh264dec_sd.ca7.so",
+      "as": "vendor/lib64/libh264dec_sd.ca7.so",
+      "sha256": "d9a924f4884fff40d04cdb6b7e9bd161da2b0863c438383959520588f3c61e89",
+      "what": "H.264 software decoder"
+    },
+    {
+      "path": "lib64/libHEVCdec_sa.ca7.android.so",
+      "as": "vendor/lib64/libHEVCdec_sa.ca7.android.so",
+      "sha256": "cf6f69811aee56f7e8dc2d6fbd09fecd25e9fc1241f9b6b8a65cf991857b6ec3",
+      "what": "HEVC software decoder"
+    },
+    {
+      "path": "lib64/libvp8dec_sa.ca7.so",
+      "as": "vendor/lib64/libvp8dec_sa.ca7.so",
+      "sha256": "bd15073bccd6b10ab29093303da11a7de1054b73b69e73637b44ca6dc653d8bf",
+      "what": "VP8 software decoder"
+    },
+    {
+      "path": "lib64/libvp9dec_sa.ca7.so",
+      "as": "vendor/lib64/libvp9dec_sa.ca7.so",
+      "sha256": "cdebf2ef2c4dd77e44fd1dccf7683c32a857522d5e5c8c02b252ad8aa467c3bb",
+      "what": "VP9 software decoder"
+    },
+    {
+      "path": "lib64/libhevce_sb.ca7.android.so",
+      "as": "vendor/lib64/libhevce_sb.ca7.android.so",
+      "sha256": "51ec2206f3a8dfe08f7170d90a991e403482973433e461cee45e933b452e1ffb",
+      "what": "HEVC encoder helper"
+    },
+    {
+      "path": "lib64/libmp4enc_sa.ca7.so",
+      "as": "vendor/lib64/libmp4enc_sa.ca7.so",
+      "sha256": "cdad30268cc87226673bd9a7fddfff4a93d4015f2f839d0aad68b632ce53aada",
+      "what": "MPEG-4 encoder helper"
+    }
+  ]
+}

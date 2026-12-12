@@ -1,0 +1,40 @@
+; The kernel32 functions plat_win.c calls. llvm-dlltool makes the import
+; library from this, so the build needs no Windows SDK.
+LIBRARY kernel32.dll
+EXPORTS
+AddVectoredExceptionHandler
+CloseHandle
+CreateFileW
+CreateThread
+CreateWaitableTimerExW
+ExitProcess
+ExitThread
+FlushInstructionCache
+GetActiveProcessorCount
+GetCommandLineW
+GetCurrentProcess
+GetCurrentThread
+GetCurrentThreadId
+GetFileSizeEx
+GetLastError
+GetStdHandle
+GetSystemTimePreciseAsFileTime
+LocalFree
+MultiByteToWideChar
+QueryPerformanceCounter
+QueryPerformanceFrequency
+ReadFile
+SetFilePointerEx
+SetThreadDescription
+SetWaitableTimer
+Sleep
+SwitchToThread
+TlsAlloc
+TlsGetValue
+TlsSetValue
+VirtualAlloc
+VirtualFree
+VirtualProtect
+WaitForSingleObject
+WideCharToMultiByte
+WriteFile
