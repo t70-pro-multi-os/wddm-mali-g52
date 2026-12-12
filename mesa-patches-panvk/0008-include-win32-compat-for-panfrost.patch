@@ -1,0 +1,19 @@
+diff --git a/include/meson.build b/include/meson.build
+index 9a8d6834f59..90aed07949d 100644
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -3,6 +3,14 @@
+ 
+ inc_include = [include_directories('.')]
+ 
++# Panfrost on Windows: the POSIX and libdrm headers it includes unconditionally
++# (win32-compat in wddm-mali-g52, copied here by its CI). Compilation only:
++# meson's has_header() checks do not see target include directories.
++if host_machine.system() == 'windows' and (get_option('gallium-drivers').contains('panfrost') or
++                                             get_option('vulkan-drivers').contains('panfrost'))
++  inc_include += [include_directories('win32-compat')]
++endif
++
+ # Most things assume that Android headers are in the default include
+ # path when compiling for Android so add the stub headers to
+ # inc_include when using the stub.

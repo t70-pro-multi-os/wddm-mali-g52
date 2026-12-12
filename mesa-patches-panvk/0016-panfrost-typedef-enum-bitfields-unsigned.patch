@@ -1,0 +1,13 @@
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index af5b939bbc0..0db2ed503b9 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -239,7 +239,7 @@ enum pan_varying_section {
+ 
+ struct pan_varying_slot {
+    /* GLSL/SPIR-V location of the varying slot */
+-   gl_varying_slot location : 7;
++   unsigned location : 7; /* gl_varying_slot; unsigned for the MSVC ABI */
+ 
+    /* Format of the varying slot in memory
+     * (really nir_alu_type, but the compiler screams at you if you don't lie) */

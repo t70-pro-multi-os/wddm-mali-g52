@@ -1,5 +1,5 @@
 diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
-index 102dc93..233182f 100644
+index 0b0569186db..ad48c5801fa 100644
 --- a/src/panfrost/vulkan/panvk_instance.c
 +++ b/src/panfrost/vulkan/panvk_instance.c
 @@ -11,6 +11,7 @@
@@ -10,9 +10,9 @@ index 102dc93..233182f 100644
  #include "panvk_drirc.h"
  #include "util/mesa-blake3.h"
  #include "util/os_misc.h"
-@@ -105,6 +106,13 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
-    .KHR_surface_maintenance1 = true,
+@@ -110,6 +111,13 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
     .EXT_surface_maintenance1 = true,
+    .EXT_swapchain_colorspace = true,
  #endif
 +#ifdef VK_USE_PLATFORM_WIN32_KHR
 +   /* The Win32 WSI's CPU swap chain (panvk_wsi.c). Not the present-wait and
@@ -24,7 +24,7 @@ index 102dc93..233182f 100644
  #ifdef VK_USE_PLATFORM_DISPLAY_KHR
     .KHR_display = true,
     .EXT_acquire_drm_display = true,
-@@ -158,6 +166,36 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -159,6 +167,36 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
     return VK_SUCCESS;
  }
  
@@ -61,7 +61,7 @@ index 102dc93..233182f 100644
  static void
  panvk_destroy_physical_device(struct vk_physical_device *device)
  {
-@@ -217,6 +255,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -218,6 +256,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     panvk_debug_init();
     pan_trace_init();
  
@@ -69,7 +69,7 @@ index 102dc93..233182f 100644
     const struct build_id_note *note =
        build_id_find_nhdr_for_addr(panvk_CreateInstance);
     if (!note) {
-@@ -229,6 +268,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -230,6 +269,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
        return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
                            "build-id too short.  It needs to be a SHA");
     }
@@ -77,7 +77,7 @@ index 102dc93..233182f 100644
  
     pAllocator = pAllocator ?: vk_default_allocator();
     instance = vk_zalloc(pAllocator, sizeof(*instance), 8,
-@@ -257,8 +297,12 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -258,8 +298,12 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
        .priv = &instance->vk.alloc,
     };
  
@@ -90,7 +90,7 @@ index 102dc93..233182f 100644
     instance->vk.physical_devices.destroy = panvk_destroy_physical_device;
  
     if (PANVK_DEBUG(STARTUP))
-@@ -267,7 +311,17 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -268,7 +312,17 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     VG(VALGRIND_CREATE_MEMPOOL(instance, 0, false));
  
     STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
@@ -109,7 +109,7 @@ index 102dc93..233182f 100644
     *pInstance = panvk_instance_to_handle(instance);
  
 diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
-index e7e64e2..585ed8e 100644
+index 9a3c6a1341a..687736dc969 100644
 --- a/src/panfrost/vulkan/panvk_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_physical_device.c
 @@ -12,6 +12,11 @@
@@ -124,28 +124,28 @@ index e7e64e2..585ed8e 100644
  
  #include "util/disk_cache.h"
  #include "util/os_misc.h"
-@@ -78,7 +83,20 @@ create_kmod_dev(struct panvk_physical_device *device,
-    drmVersionPtr version;
-    int fd;
+@@ -86,7 +91,20 @@ create_kmod_dev(struct panvk_physical_device *device,
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
  
+    const char *path = drm_device->nodes[DRM_NODE_RENDER];
 +#ifdef _WIN32
 +   /* The libdrm shim's fd: maliwddm through D3DKMT (or malikm). In CI,
 +    * MALIKM_FAKE makes the shim emulate the kernel driver in-process, on
 +    * any fd. The Vulkan driver wants syncobjs with a state of their own;
 +    * see malikm_syncobj_state in the shim. */
-+   fd = malikm_open();
++   int fd = malikm_open();
 +   if (fd < 0 && os_get_option("MALIKM_FAKE") &&
 +       strcmp(os_get_option("MALIKM_FAKE"), "0") != 0)
 +      fd = _open("NUL", _O_RDWR);
 +   if (fd >= 0)
 +      malikm_syncobj_state(1);
 +#else
-    fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
 +#endif
     if (fd < 0) {
        return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                           "failed to open device %s", path);
-@@ -124,6 +142,12 @@ get_drm_device_ids(struct panvk_physical_device *device,
+                           "failed to open device '%s'", path);
+@@ -119,6 +137,12 @@ get_drm_device_ids(struct panvk_physical_device *device,
                     const struct panvk_instance *instance,
                     drmDevicePtr drm_device)
  {
@@ -158,7 +158,7 @@ index e7e64e2..585ed8e 100644
     struct stat st;
  
     if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
-@@ -288,9 +312,15 @@ get_device_heaps(struct panvk_physical_device *device,
+@@ -230,9 +254,15 @@ get_device_heaps(struct panvk_physical_device *device,
     int host_coherent_not_cached_idx = -1;
     int host_cached_not_coherent_idx = -1;
  
@@ -175,7 +175,7 @@ index e7e64e2..585ed8e 100644
  
     device->memory.heap_count = 1;
     device->memory.heaps[0] = (VkMemoryHeap){
-@@ -548,6 +578,15 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+@@ -514,6 +544,15 @@ panvk_physical_device_init(struct panvk_physical_device *device,
  
     device->vk.supported_sync_types = device->sync_types;
  

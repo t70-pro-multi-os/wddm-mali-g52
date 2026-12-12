@@ -1,0 +1,68 @@
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 835a00120bd..8ab68ba1f06 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -275,11 +275,15 @@ pan_as_u32(const void *p, size_t size)
+ }
+ #define PAN_AS_U32(x) pan_as_u32(&(x), sizeof(x))
+ 
++/* unsigned rather than bool or enum bitfields: MSVC-ABI compilers give each
++ * bool bitfield run its own storage unit, and the structs must stay 32
++ * bits; and an enum bitfield is signed there, so a 2-bit field holding 2 or
++ * 3 would read back negative. */
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_tex_flags {
+-   bool skip : 1;
+-   bool explicit_lod : 1;
++   unsigned skip : 1;
++   unsigned explicit_lod : 1;
+    unsigned _pad : 14;
+    unsigned sampler_idx : 8;
+    unsigned texture_idx : 8;
+@@ -306,23 +310,23 @@ enum pan_bi_sample_loc {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_va_tex_flags {
+-   bool wide_indices : 1;
+-   bool array_enable : 1;
+-   bool texel_offset : 1;
+-   bool compare_enable : 1;
++   unsigned wide_indices : 1;
++   unsigned array_enable : 1;
++   unsigned texel_offset : 1;
++   unsigned compare_enable : 1;
+    unsigned lod_mode : 3;
+-   bool derivative_enable : 1;
+-   bool force_delta_enable : 1;
+-   bool lod_bias_disable : 1;
+-   bool lod_clamp_disable : 1;
++   unsigned derivative_enable : 1;
++   unsigned force_delta_enable : 1;
++   unsigned lod_bias_disable : 1;
++   unsigned lod_clamp_disable : 1;
+    /* For 1D, 2D and 3D textures, this makes the hardware read an extra q
+     * coordinate and divide the other coordinates by it. For cube maps, it
+     * instead makes the hardware build the cube map descriptor internally
+     * from the raw direction vector.
+     */
+-   bool projection_enable : 1;
+-   enum pan_bi_sample_loc var_sample_loc : 2;
+-   bool var_buf_src_f16 : 1;
++   unsigned projection_enable : 1;
++   unsigned var_sample_loc : 2; /* enum pan_bi_sample_loc */
++   unsigned var_buf_src_f16 : 1;
+    unsigned _pad : 17;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+@@ -337,8 +341,8 @@ enum pan_bi_varying_name {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_var_special_flags {
+-   enum pan_bi_varying_name name : 2;
+-   enum pan_bi_sample_loc sample_loc : 2;
++   unsigned name : 2; /* enum pan_bi_varying_name */
++   unsigned sample_loc : 2; /* enum pan_bi_sample_loc */
+    unsigned _pad : 28;
+ };
+ PRAGMA_DIAGNOSTIC_POP

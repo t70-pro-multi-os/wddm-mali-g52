@@ -247,8 +247,9 @@ or to D3D12 games.
 
 ## 8. What was built on `vulkan-panvk`
 
-- `mesa-patches/vulkan/` (applied only by the Vulkan job in `mesa.yml`, after the shared
-  series; see section 10 for why not in `mesa-patches/`):
+- the Vulkan patches, applied only by the Vulkan job in `mesa.yml` after the
+  shared series (see section 10 for why not in `mesa-patches/`); since
+  section 11 they are `mesa-patches-panvk/vulkan/`:
   - building panvk for Windows: the exports from `vulkan_api.def`,
     `vk_drm_syncobj.c` and the libdrm sync provider compiled into it, the
     POSIX calls the compiler found;
@@ -371,3 +372,50 @@ The loader finds the ICD through `VulkanDriverName` with no
 `VK_DRIVER_FILES`. Programs still need `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`
 (`setx /M`, then sign out and in). The frame rate is the WSI's CPU path
 (section 4), not the GPU.
+
+## 11. panvk for the Mali-G57: the 27.0 tree
+
+26.2's panvk has no job-manager Valhall backend, so it turns down the
+MT6789's Mali-G57 (v9). The Vulkan job therefore builds panvk from the
+t70-pro-multi-os Mesa fork, at the commit `PANVK_MESA_COMMIT` in `mesa.yml`
+(on its `feat/integration-3`): upstream's 27.0-devel line plus that fork's
+panvk v9 job-manager work for the same GPU on Linux. The Direct3D UMD and
+the OpenGL ICD stay on `MESA_TAG` (26.2.8): upstream removed the d3d10umd
+frontend after 26.2, and on the 27.0 tree 35 of the patches in
+`mesa-patches/` do not apply (MSVC portability, the shim hook, the GPU copy
+paths and most of the d3d10umd series).
+
+`mesa-patches-panvk/` holds what panvk needs of `mesa-patches/`, and the
+Vulkan patches of section 8, under the same names, for that tree:
+
+- as they were: 0006, 0010, 0011, 0016, 0025, 0055, 0096, 0909 and 0910;
+  the `src/util` parts of 0038, 0050, 0062 and 0075 (the shim's log and
+  counters); the `thrd_create` part of 0900;
+- redone: 0003 (the tree packs texture operations with
+  `bifrost_texture_operation_pack()` already, and `PAN_AS_U32` moved to
+  `pan_nir.h`), 0004 (the texture flag structs changed; their enum
+  bitfields are unsigned now too), 0007 (`PATH_MAX`, `mkdir()` and
+  `S_ISDIR` are in `bifrost_nir.c`, and `poly/geometry.h` shares helpers
+  taking `uint` with the host), 0008 and 0015 (meson), and `vulkan/0001` to
+  `0003`: in this tree each kmod
+  device carries a sync provider, so libpankmod builds Mesa's libdrm sync
+  provider over the shim and panvk needs none of its own, and the display
+  WSI's `xf86drmMode.h` is included only with `VK_USE_PLATFORM_DISPLAY_KHR`;
+- left out: 0005 (the tree sends clang-cl to the GCC atomics already),
+  0002 (d3d10umd only), and the Gallium, d3d10umd and wgl patches.
+
+The fixes of
+`mesa-patches/0902-pan-compiler-fix-missing-discard-after-atest-on-v9-first-gen.patch`
+to 0908 are in the tree already; of those, panvk uses the two compiler
+ones, 0902 and 0903, and the rest are Gallium's. Its panfrost UAPI header
+is 26.2's, and with the shim's driver version (1.1) its kmod makes none of
+the newer calls (BO labels from 1.4, cached mappings and BO syncs from
+1.6); a JM context it cannot create falls back to the default one.
+
+CI: the job "libpan SPIR-V for panvk's tree" makes that tree's libpan
+kernels (v6 to v14) and libpoly (the geometry and tessellation kernels,
+built for no architecture), and runs the Bifrost packing check on it; the
+Valhall encoding jobs check both trees; the Vulkan job runs `vkprobe` on
+the emulated kernel driver as the G52 and, with `MALIKM_FAKE_GPU=g57`, as
+the G57.
+

@@ -1,22 +1,22 @@
 diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
-index 9885d52..8db47cb 100644
+index a3b90fed52f..4f03fb626c5 100644
 --- a/src/panfrost/vulkan/meson.build
 +++ b/src/panfrost/vulkan/meson.build
-@@ -202,6 +202,26 @@ if with_platform_android
+@@ -228,6 +228,26 @@ if with_platform_android
    libpanvk_files += files('panvk_android.c')
  endif
  
 +# Windows (wddm-mali-g52): libdrm is the shim in libpankmod, which drives the
-+# Mali through maliwddm. Mesa builds the DRM syncobj support of the Vulkan
-+# runtime only with a real libdrm, so the two files are built here, with
-+# HAVE_LIBDRM, against the shim's xf86drm.h. panvk_win32.c has the log the
-+# shim writes to. The exports come from vulkan_api.def, as for lavapipe.
++# Mali through maliwddm, and the sync provider the devices use comes from
++# libpankmod too. Mesa builds the DRM syncobj type of the Vulkan runtime only
++# with a real libdrm, so it is built here, with HAVE_LIBDRM, against the
++# shim's xf86drm.h. panvk_win32.c has the log the shim writes to. The
++# exports come from vulkan_api.def, as for lavapipe.
 +panvk_link_whole = []
 +if host_machine.system() == 'windows'
 +  libpanvk_win32_sync = static_library(
 +    'panvk_win32_sync',
-+    files('../../vulkan/runtime/vk_drm_syncobj.c', '../../util/u_sync_provider.c',
-+          'panvk_win32_sync.c'),
++    files('../../vulkan/runtime/vk_drm_syncobj.c'),
 +    include_directories : [inc_include, inc_src],
 +    dependencies : [idep_vulkan_util_headers, idep_vulkan_runtime_headers, idep_mesautil],
 +    c_args : [no_override_init_args, '-DHAVE_LIBDRM'],
@@ -29,7 +29,7 @@ index 9885d52..8db47cb 100644
  libvulkan_panfrost = shared_library(
    'vulkan_panfrost',
    [libpanvk_files, panvk_entrypoints, panvk_tracepoints, panvk_drirc],
-@@ -210,7 +230,8 @@ libvulkan_panfrost = shared_library(
+@@ -236,7 +256,8 @@ libvulkan_panfrost = shared_library(
      inc_src,
      inc_panfrost,
    ],
@@ -40,7 +40,7 @@ index 9885d52..8db47cb 100644
      libpanfrost_shared,
      libpanfrost_decode,
 diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
-index 73f3475..04f291c 100644
+index edea7ef34e8..8a45d8ea345 100644
 --- a/src/panfrost/vulkan/panvk_vX_shader.c
 +++ b/src/panfrost/vulkan/panvk_vX_shader.c
 @@ -9,6 +9,9 @@
@@ -55,7 +55,7 @@ index 73f3475..04f291c 100644
  #include "panvk_cmd_buffer.h"
 diff --git a/src/panfrost/vulkan/panvk_win32.c b/src/panfrost/vulkan/panvk_win32.c
 new file mode 100644
-index 0000000..737d140
+index 00000000000..737d14080a1
 --- /dev/null
 +++ b/src/panfrost/vulkan/panvk_win32.c
 @@ -0,0 +1,85 @@
@@ -144,36 +144,11 @@ index 0000000..737d140
 +{
 +   (void)ticks; (void)op; (void)fmt;
 +}
-diff --git a/src/panfrost/vulkan/panvk_win32_sync.c b/src/panfrost/vulkan/panvk_win32_sync.c
-new file mode 100644
-index 0000000..2664692
---- /dev/null
-+++ b/src/panfrost/vulkan/panvk_win32_sync.c
-@@ -0,0 +1,19 @@
-+/*
-+ * Copyright 2026 wddm-mali-g52
-+ * SPDX-License-Identifier: MIT
-+ *
-+ * Built with HAVE_LIBDRM, with the DRM syncobj code of the Vulkan runtime
-+ * (src/panfrost/vulkan/meson.build): the libdrm sync provider, over the
-+ * libdrm shim, for panvk files built without HAVE_LIBDRM, where
-+ * util_sync_provider_drm() is an inline that returns NULL.
-+ */
-+
-+#include "util/u_sync_provider.h"
-+
-+struct util_sync_provider *panvk_win32_sync_provider(int drm_fd);
-+
-+struct util_sync_provider *
-+panvk_win32_sync_provider(int drm_fd)
-+{
-+   return util_sync_provider_drm(drm_fd);
-+}
 diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
-index bda7fc7..8fbd0a0 100644
+index 474cd4149e8..593ef71f8d8 100644
 --- a/src/vulkan/runtime/vk_image.c
 +++ b/src/vulkan/runtime/vk_image.c
-@@ -105,7 +105,7 @@ vk_image_init(struct vk_device *device,
+@@ -111,7 +111,7 @@ vk_image_init(struct vk_device *device,
        vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
     image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
  
@@ -183,10 +158,10 @@ index bda7fc7..8fbd0a0 100644
  #endif
  
 diff --git a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
-index f560519..bcd5554 100644
+index 4518281076f..e21836ad33b 100644
 --- a/src/vulkan/runtime/vk_image.h
 +++ b/src/vulkan/runtime/vk_image.h
-@@ -77,7 +77,9 @@ struct vk_image {
+@@ -80,7 +80,9 @@ struct vk_image {
     /* wsi_image_create_info::scanout */
     bool wsi_legacy_scanout;
  

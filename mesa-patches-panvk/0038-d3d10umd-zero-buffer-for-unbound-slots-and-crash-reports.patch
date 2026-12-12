@@ -1,0 +1,102 @@
+diff --git a/src/util/log.c b/src/util/log.c
+index 489345efc96..33c876c39f0 100644
+--- a/src/util/log.c
++++ b/src/util/log.c
+@@ -413,6 +413,11 @@ logger_windbg(enum mesa_log_level level,
+          level, tag, format, va);
+ 
+    OutputDebugStringA(msg);
++   {
++      /* wddm-mali-g52: also to the file log; see mali_wassert.c. */
++      extern void mali_log_line(const char *msg);
++      mali_log_line(msg);
++   }
+ 
+    if (msg != local_msg)
+       free(msg);
+diff --git a/src/util/mali_wassert.c b/src/util/mali_wassert.c
+index b9a62fdd3aa..9636794f653 100644
+--- a/src/util/mali_wassert.c
++++ b/src/util/mali_wassert.c
+@@ -17,28 +17,15 @@
+ 
+ #include <windows.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+-static void __cdecl
+-mali_wassert_impl(const wchar_t *message, const wchar_t *file, unsigned line)
++/* Append to C:\\mali\\log\\<exe>-<pid>-assert.txt, if that directory exists. */
++static void
++mali_log_append(const char *buf, int len)
+ {
+-   static volatile LONG count = 0;
+    static HANDLE log = NULL;
+-   char buf[1024];
+-   int len;
+    DWORD done;
+ 
+-   if (InterlockedIncrement(&count) > 2000)
+-      return;
+-   len = snprintf(buf, sizeof buf, "%10lu %5lu ASSERT %ls:%u: %ls\n",
+-                  (unsigned long)GetTickCount(), (unsigned long)GetCurrentThreadId(),
+-                  file, line, message);
+-   if (len <= 0)
+-      return;
+-   if (len >= (int)sizeof buf)
+-      len = (int)sizeof buf - 1;
+-   OutputDebugStringA(buf);
+-   fputs(buf, stderr);
+-
+    if (log == NULL) {
+       HANDLE h = INVALID_HANDLE_VALUE;
+       if (GetFileAttributesA("C:\\mali\\log") != INVALID_FILE_ATTRIBUTES) {
+@@ -63,6 +50,48 @@ mali_wassert_impl(const wchar_t *message, const wchar_t *file, unsigned line)
+       WriteFile(log, buf, (DWORD)len, &done, NULL);
+ }
+ 
++static void __cdecl
++mali_wassert_impl(const wchar_t *message, const wchar_t *file, unsigned line)
++{
++   static volatile LONG count = 0;
++   char buf[1024];
++   int len;
++
++   if (InterlockedIncrement(&count) > 2000)
++      return;
++   len = snprintf(buf, sizeof buf, "%10lu %5lu ASSERT %ls:%u: %ls\n",
++                  (unsigned long)GetTickCount(), (unsigned long)GetCurrentThreadId(),
++                  file, line, message);
++   if (len <= 0)
++      return;
++   if (len >= (int)sizeof buf)
++      len = (int)sizeof buf - 1;
++   OutputDebugStringA(buf);
++   fputs(buf, stderr);
++   mali_log_append(buf, len);
++}
++
++/* Mesa's own messages (mesa_loge and friends) go to stderr and the debugger,
++ * which nobody reads inside a shell process. Called from util/log.c. */
++void
++mali_log_line(const char *msg)
++{
++   static volatile LONG count = 0;
++   char buf[1024];
++   int len;
++
++   if (InterlockedIncrement(&count) > 2000)
++      return;
++   len = snprintf(buf, sizeof buf, "%10lu %5lu MESA %s%s",
++                  (unsigned long)GetTickCount(), (unsigned long)GetCurrentThreadId(), msg,
++                  (msg[0] && msg[strlen(msg) - 1] == '\n') ? "" : "\n");
++   if (len <= 0)
++      return;
++   if (len >= (int)sizeof buf)
++      len = (int)sizeof buf - 1;
++   mali_log_append(buf, len);
++}
++
+ /* What "__declspec(dllimport) mali_wassert" resolves to. */
+ void (__cdecl *__imp_mali_wassert)(const wchar_t *, const wchar_t *, unsigned) = mali_wassert_impl;
+ 

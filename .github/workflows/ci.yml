@@ -373,14 +373,17 @@ jobs:
           # The forwarder's artifact: it is built last, from the ARM64 and
           # x64 builds of the run, so a run that has it has those too.
           # The OpenGL forwarder is built after everything else in the run.
-          ART: maligl-arm64x
+          # The Vulkan ICD is a job of its own, on another Mesa tree, so the
+          # run must have its artifact as well.
+          ART: maligl-arm64x mesa-vulkan-panvk-arm64
         run: |
-          # What the DLL is built from (mesa.yml copies include/,
-          # win32-compat/ and video/ into Mesa, applies mesa-patches/, puts ci/ on PATH).
+          # What the DLLs are built from (mesa.yml copies include/,
+          # win32-compat/ and video/ into Mesa, applies mesa-patches/ or, for
+          # the Vulkan ICD, mesa-patches-panvk/, puts ci/ on PATH).
           # mesa.yml also runs on tests/**, which do not go into the DLL.
           # Markdown files are docs, not inputs, so a docs edit does not
           # force a rebuild.
-          inputs=(.github/workflows/mesa.yml mesa-patches win32-compat include ci video ':(exclude)*.md')
+          inputs=(.github/workflows/mesa.yml mesa-patches mesa-patches-panvk win32-compat include ci video ':(exclude)*.md')
           deadline=$(( $(date +%s) + 50 * 60 ))
           while :; do
             : > runs.tsv
@@ -393,11 +396,15 @@ jobs:
               git cat-file -e "$sha^{commit}" 2>/dev/null || continue
               git diff --quiet "$sha" HEAD -- "${inputs[@]}" || continue
               if [ "$status" != completed ]; then pending="$pending $id"; continue; fi
-              # The artifact, not the run's conclusion: it is uploaded only
-              # when the Panfrost job passed, whatever other jobs did.
-              n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?name=$ART" \
-                    --jq '[.artifacts[] | select(.expired | not)] | length' < /dev/null)
-              if [ "$n" -gt 0 ]; then found="$id $sha $branch"; break; fi
+              # The artifacts, not the run's conclusion: each is uploaded
+              # only when its job passed, whatever other jobs did.
+              all=1
+              for a in $ART; do
+                n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?name=$a" \
+                      --jq '[.artifacts[] | select(.expired | not)] | length' < /dev/null)
+                [ "$n" -gt 0 ] || { all=; break; }
+              done
+              if [ -n "$all" ]; then found="$id $sha $branch"; break; fi
             done < runs.tsv
             if [ -n "$found" ]; then
               set -- $found
@@ -407,7 +414,7 @@ jobs:
               exit 0
             fi
             if [ -z "$pending" ]; then
-              echo "::error::no Mesa run with $ART for this commit's UMD inputs; run mesa.yml on this branch (workflow_dispatch)"
+              echo "::error::no Mesa run with all of $ART for this commit's UMD inputs; run mesa.yml on this branch (workflow_dispatch)"
               exit 1
             fi
             if [ "$(date +%s)" -gt "$deadline" ]; then
