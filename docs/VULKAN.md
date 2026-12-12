@@ -247,9 +247,9 @@ or to D3D12 games.
 
 ## 8. What was built on `vulkan-panvk`
 
-- `mesa-patches/vulkan/` (applied only by the Vulkan job in `mesa.yml`, after the shared
-  series; see section 10 for why not in `mesa-patches/`; now
-  `mesa-patches-panvk/vulkan/`, section 11):
+- the Vulkan patches, applied only by the Vulkan job in `mesa.yml` after the
+  shared series (see section 10 for why not in `mesa-patches/`); since
+  section 11 they are `mesa-patches-panvk/vulkan/`:
   - building panvk for Windows: the exports from `vulkan_api.def`,
     `vk_drm_syncobj.c` and the libdrm sync provider compiled into it, the
     POSIX calls the compiler found;
@@ -385,8 +385,8 @@ frontend after 26.2, and on the 27.0 tree 35 of the patches in
 `mesa-patches/` do not apply (MSVC portability, the shim hook, the GPU copy
 paths and most of the d3d10umd series).
 
-`mesa-patches-panvk/` holds what panvk needs of `mesa-patches/` and
-`mesa-patches/vulkan/`, under the same names, for that tree:
+`mesa-patches-panvk/` holds what panvk needs of `mesa-patches/`, and the
+Vulkan patches of section 8, under the same names, for that tree:
 
 - as they were: 0006, 0010, 0011, 0016, 0025, 0055, 0096, 0909 and 0910;
   the `src/util` parts of 0038, 0050, 0062 and 0075 (the shim's log and
@@ -402,8 +402,10 @@ paths and most of the d3d10umd series).
 - left out: 0005 (the tree sends clang-cl to the GCC atomics already),
   0002 (d3d10umd only), and the Gallium, d3d10umd and wgl patches.
 
-The G57 compiler fixes of `mesa-patches/0902` to `0908` are in the tree
-already. Its panfrost UAPI header is 26.2's, and with the shim's driver
+The fixes of
+`mesa-patches/0902-pan-compiler-fix-missing-discard-after-atest-on-v9-first-gen.patch`
+to 0908 are in the tree already; of those, panvk uses the two compiler
+ones, 0902 and 0903, and the rest are Gallium's. Its panfrost UAPI header is 26.2's, and with the shim's driver
 version (1.1) its kmod makes none of the newer calls (BO labels from 1.4,
 cached mappings and BO syncs from 1.6); a JM context it cannot create falls
 back to the default one.
