@@ -11,14 +11,20 @@
  *   u32 bytes     and the access unit: the rebuilt sets when they
  *                 changed, then the picture's slices
  *
- * all little-endian. One decoder instance, opened for H.264 (--codec: for
- * another, which the decoder must refuse), one bitstream buffer and a
- * frame buffer per surface, sized from the decoder's answer to the first
- * access unit with no frame buffer (VDEC_RES_CHANGE). After each picture
- * the display list must hold that picture's frame (the rebuilt sets ask
- * for no reordering), and the frames the decoder still holds (not yet on
- * the free list) must be exactly the next picture's references; a surface
- * is never decoded into while the decoder holds it. A flush at the end
+ * all little-endian. One decoder instance, opened for H.264 or, with
+ * --codec, another (one the decoder must refuse, or HEVC), one bitstream
+ * buffer and a frame buffer per surface and spare used, sized from the
+ * decoder's answer to the first access unit with no frame buffer
+ * (VDEC_RES_CHANGE). After each picture the display list must hold that
+ * picture's frame (the rebuilt sets ask for no reordering), and the
+ * frames the decoder still holds (not yet on the free list) must be
+ * exactly the next picture's references; for HEVC, whose pictures drop
+ * frames when they start, they must include the next picture's
+ * references and be among this one's and itself. A frame buffer is never decoded into while the decoder holds it:
+ * an H.264 picture whose surface the decoder holds is an error, an HEVC
+ * one goes into a spare frame buffer and is copied into its surface once
+ * the decoder gives the surface back, which must be during that decode
+ * (video/mtk/mtk_vdec_frames.h, as the backend does). A flush at the end
  * gives every frame back.
  *
  * With the made-up daemon (vcodec/tests/fakevpud) each frame also names
@@ -30,8 +36,7 @@
 #include "vcu_fake.h"
 #include "vdec_core.h"
 #include "../tests/fakevpud/fakedec.h"
-
-#define SURFACES 32
+#include "../../video/mtk/mtk_vdec_frames.h"
 
 struct pic {
 	uint32_t surface, refs, len;
@@ -142,7 +147,7 @@ static struct pic *read_plan(const char *path, uint32_t *count, uint32_t *max_le
 		p[i].len = le32(d + off + 8);
 		p[i].au = d + off + 12;
 		off += 12 + p[i].len;
-		if (p[i].surface >= SURFACES || !p[i].len) {
+		if (p[i].surface >= MTK_VDEC_SURFACES || !p[i].len) {
 			rt_logf("RESULT decode: picture %u of %s names surface %u, %u bytes", i, path,
 				p[i].surface, p[i].len);
 			return 0;
@@ -161,9 +166,11 @@ struct run {
 	uint8_t *bs;
 	struct vdec_bs b;
 	struct vdec_pic_info info;
-	uint8_t *fb_va[SURFACES];
-	struct vdec_frame fb[SURFACES];
-	uint32_t held, shown, freed, fakes;
+	uint8_t *fb_va[MTK_VDEC_FRAMES];
+	struct vdec_frame fb[MTK_VDEC_FRAMES];
+	MtkVdecFrames frames;
+	uint32_t cur;			/* the frame buffer of the picture being decoded */
+	uint32_t shown, freed, fakes, spares, copies;
 	uint32_t errors;
 	int64_t timeout_ms;
 };
@@ -174,16 +181,19 @@ static void fail(struct run *r, const char *what, uint32_t i, uint32_t a, uint32
 		rt_logf("RESULT decode failed at picture %u: %s (0x%x, 0x%x)", i, what, a, b);
 }
 
-/* The made-up decoder's account of what went into frame s. */
-static void check_frame(struct run *r, uint32_t i, uint32_t s)
+/* The made-up decoder's account of what went into frame buffer s;
+ * counted unless it is a copy. */
+static void check_frame(struct run *r, uint32_t i, uint32_t s, int copy)
 {
 	struct fakedec_frame f, c;
 
+	if (s >= MTK_VDEC_FRAMES || !r->fb_va[s])
+		return;		/* not a frame buffer the AP gave: failed by the caller */
 	memcpy(&f, r->fb_va[s], sizeof(f));
 	memcpy(&c, r->fb_va[s] + r->info.fb_sz[0], sizeof(c));
 	if (f.magic != FAKEDEC_MAGIC)
 		return;
-	r->fakes++;
+	r->fakes += !copy;
 	if (memcmp(&f, &c, sizeof(f)))
 		fail(r, "the second plane is not where the frame buffer's is", i, c.magic, c.decode_index);
 	if (f.decode_index != i)
@@ -201,22 +211,37 @@ static void collect(struct run *r, uint32_t i, int flush)
 
 	while (vdec_inst_take(&r->in, 1, &e)) {
 		s = (uint32_t)e.vdec_fb_va - 1;
-		if (flush || s >= SURFACES || s != r->pic[i].surface)
-			fail(r, "a frame on the display list that is not the picture\x27s", i, s, r->pic[i].surface);
+		if (flush || s != r->cur)
+			fail(r, "a frame on the display list that is not the picture\x27s", i, s, r->cur);
 		else
 			r->shown++;
-		if (!flush && s < SURFACES)
-			check_frame(r, i, s);
+		if (!flush)
+			check_frame(r, i, s, 0);
 	}
 	while (vdec_inst_take(&r->in, 0, &e)) {
 		s = (uint32_t)e.vdec_fb_va - 1;
-		if (s >= SURFACES || !(r->held & 1u << s)) {
-			fail(r, "a frame on the free list the decoder did not hold", i, s, r->held);
+		if (mtk_vdec_frames_back(&r->frames, s)) {
+			fail(r, "a frame on the free list the decoder did not hold", i, s, (uint32_t)r->frames.held);
 			continue;
 		}
-		r->held &= ~(1u << s);
 		r->freed++;
 	}
+}
+
+/* The spares' pictures whose surfaces the decoder gave back: copied, as
+ * the backend copies them before the application reads the surface. */
+static void copy_spares(struct run *r, uint32_t i)
+{
+	uint32_t spare, surface;
+
+	while (mtk_vdec_frames_copy(&r->frames, &spare, &surface)) {
+		memcpy(r->fb_va[surface], r->fb_va[spare], (size_t)r->info.fb_sz[0] + r->info.fb_sz[1]);
+		check_frame(r, i, surface, 1);
+		r->copies++;
+	}
+	if (r->frames.pending)
+		fail(r, "a surface a spare is copied into is still held by the decoder", i,
+		     (uint32_t)(r->frames.pending >> MTK_VDEC_SURFACES), (uint32_t)r->frames.held);
 }
 
 static int frame_for(struct run *r, uint32_t s)
@@ -283,6 +308,7 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 		return 1;
 	}
 	vdec_core_init(&D, vcu_fake_core(), &ops, 0);
+	mtk_vdec_frames_init(&r->frames);
 	e = vdec_inst_open(&D, &r->in, codec, 2, timeout_ms);
 	if (e) {
 		rt_logf("RESULT decode failed: AP_IPIMSG_DEC_INIT gave %d (daemon status %d)", e, r->in.failure);
@@ -299,27 +325,41 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 
 	for (i = 0; i < r->pics && !r->errors; i++) {
 		uint32_t s = r->pic[i].surface;
+		int f = mtk_vdec_frames_target(&r->frames, s);
+		uint64_t held, next, mine;
 
-		if (frame_for(r, s))
+		/* A surface the decoder holds: for H.264, or a picture's own
+		 * reference, the plan is wrong; for HEVC a spare takes it. */
+		if (f != (int)s && (codec == VDEC_H264 || ((r->pic[i].refs >> s) & 1)))
+			fail(r, "the surface is still held by the decoder", i, s, (uint32_t)r->frames.held);
+		else if (f < 0)
+			fail(r, "no spare frame buffer for a surface the decoder holds", i, s, (uint32_t)r->frames.held);
+		if (r->errors)
+			break;
+		if (frame_for(r, (uint32_t)f))
 			return 1;
-		if (r->held & 1u << s)
-			fail(r, "the surface is still held by the decoder", i, s, r->held);
+		r->cur = (uint32_t)f;
+		r->spares += f != (int)s;
 		load(r, i);
-		e = vdec_inst_decode(&r->in, &r->b, &r->fb[s], &changed, timeout_ms);
+		e = vdec_inst_decode(&r->in, &r->b, &r->fb[f], &changed, timeout_ms);
 		if (e || (changed & (VDEC_HW_NOT_SUPPORT | VDEC_NEED_SEQ_HEADER | VDEC_RES_CHANGE))) {
 			fail(r, "AP_IPIMSG_DEC_START failed", i, (uint32_t)e, changed);
 			break;
 		}
-		r->held |= 1u << s;
+		mtk_vdec_frames_sent(&r->frames, s, (uint32_t)f);
 		shown = r->shown;
 		collect(r, i, 0);
+		copy_spares(r, i);
 		/* No reordering: the picture is out when its decode is done. */
 		if (r->shown != shown + 1)
 			fail(r, "the picture was not on the display list after its decode", i, r->shown - shown, s);
 		if (i + 1 < r->pics) {
-			if (r->held != r->pic[i + 1].refs)
+			held = r->frames.held;
+			next = mtk_vdec_frames_of(&r->frames, r->pic[i + 1].refs);
+			mine = mtk_vdec_frames_of(&r->frames, r->pic[i].refs) | 1ull << f;
+			if (codec == VDEC_H264 ? held != next : (next & ~held) || (held & ~mine))
 				fail(r, "the decoder holds other frames than the next picture\x27s references", i,
-				     r->held, r->pic[i + 1].refs);
+				     (uint32_t)held, r->pic[i + 1].refs);
 			else
 				matched++;
 		}
@@ -329,8 +369,9 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 		if (e)
 			fail(r, "AP_IPIMSG_DEC_RESET failed", i, (uint32_t)e, 0);
 		collect(r, i, 1);
-		if (r->held)
-			fail(r, "frames not given back after the flush", i, r->held, 0);
+		if (r->frames.held)
+			fail(r, "frames not given back after the flush", i, (uint32_t)r->frames.held,
+			     (uint32_t)(r->frames.held >> 32));
 	}
 	e = vdec_inst_close(&r->in, timeout_ms);
 	if (e && !r->errors)
@@ -344,5 +385,7 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 		r->pics, r->shown, r->fakes, matched, r->freed);
 	rt_logf("RESULT decode requests: %u core locks, %u interrupt waits, %u frame callbacks", locks, D.irq_waits,
 		r->in.puts);
+	rt_logf("RESULT decode spares: %u pictures into a spare frame buffer, %u copied into their surfaces",
+		r->spares, r->copies);
 	return 0;
 }

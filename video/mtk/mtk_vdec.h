@@ -8,10 +8,11 @@
  * when they changed, h264_ps.h and hevc_ps.h, then the slices: H.264's as
  * the application gave them, HEVC's with their headers written again),
  * the DXVA surface it goes into (CurrPic) and the surfaces of its
- * references. The decoder keeps its references as frames: a surface is
- * the decoder's from its decode until the frame comes back on the VSI's
- * free list, and the backend never decodes into a surface the decoder
- * still has (mtk_vdec_busy).
+ * references. The decoder keeps its references as frames: a frame buffer
+ * is the decoder's from its decode until it comes back on the VSI's free
+ * list, and the backend never decodes into one the decoder still has; an
+ * HEVC picture whose surface the decoder still has goes into a spare
+ * frame buffer and is copied (mtk_vdec_frames.h).
  *
  * Plain C, no C library calls but memcpy, no Mesa headers: the UMD and the
  * host tests (tests/mtkvdec-host) build it.
@@ -24,12 +25,11 @@
 
 #include "h264_ps.h"
 #include "hevc_ps.h"
+#include "mtk_vdec_frames.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define MTK_VDEC_SURFACES       32      /* DXVA surface indexes 0 to 31 */
 
 #define MTK_VDEC_E_SLICE        (-10)   /* the first NAL unit is not a slice, or its PPS id is unreadable */
 #define MTK_VDEC_E_SPACE        (-11)   /* the access unit does not fit the buffer */
@@ -38,7 +38,7 @@ extern "C" {
 typedef struct MtkVdec {
     MtkH264Ps ps;               /* an H.264 decoder's */
     MtkHevcPs hevc;             /* an HEVC decoder's */
-    uint32_t held;              /* bit s: the decoder has surface s's frame */
+    MtkVdecFrames frames;       /* which frame buffers the decoder has, and whose pictures */
     unsigned sets_sent;         /* pictures sent with a set before their slices */
 } MtkVdec;
 
@@ -74,17 +74,6 @@ int mtk_vdec_hevc_au(MtkVdec *v, const V383_DXVA_PicParams_HEVC *pp, const V383_
 
 /* The surfaces of an HEVC picture's references: RefPicList. */
 uint32_t mtk_vdec_hevc_refs(const V383_DXVA_PicParams_HEVC *pp);
-
-/* Whether the decoder still has surface s, so the picture may not go
- * there (the application reuses a surface the decoder holds). */
-int mtk_vdec_busy(const MtkVdec *v, uint32_t s);
-
-/* The decode into surface s was sent; the decoder has its frame. */
-void mtk_vdec_sent(MtkVdec *v, uint32_t s);
-
-/* Surface s's frame came back on the free list. Returns 0, or -1 when the
- * decoder did not have it (an entry the backend cannot trust). */
-int mtk_vdec_back(MtkVdec *v, uint32_t s);
 
 #ifdef __cplusplus
 }

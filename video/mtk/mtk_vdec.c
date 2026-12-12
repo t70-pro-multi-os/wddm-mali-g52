@@ -12,6 +12,7 @@ void mtk_vdec_init(MtkVdec *v)
     memset(v, 0, sizeof(*v));
     mtk_h264_ps_init(&v->ps);
     mtk_hevc_ps_init(&v->hevc);
+    mtk_vdec_frames_init(&v->frames);
 }
 
 uint32_t mtk_vdec_h264_refs(const V383_DXVA_PicParams_H264 *pp)
@@ -169,24 +170,5 @@ int mtk_vdec_hevc_au(MtkVdec *v, const V383_DXVA_PicParams_HEVC *pp, const V383_
     au->refs = mtk_vdec_hevc_refs(pp);
     au->len = n;
     au->sets = k;
-    return 0;
-}
-
-int mtk_vdec_busy(const MtkVdec *v, uint32_t s)
-{
-    return s >= MTK_VDEC_SURFACES || ((v->held >> s) & 1);
-}
-
-void mtk_vdec_sent(MtkVdec *v, uint32_t s)
-{
-    if (s < MTK_VDEC_SURFACES)
-        v->held |= 1u << s;
-}
-
-int mtk_vdec_back(MtkVdec *v, uint32_t s)
-{
-    if (s >= MTK_VDEC_SURFACES || !((v->held >> s) & 1))
-        return -1;
-    v->held &= ~(1u << s);
     return 0;
 }

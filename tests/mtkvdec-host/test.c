@@ -350,22 +350,44 @@ static int sizes(void)
     return bad != 0;
 }
 
-/* Which surfaces the decoder has, as the backend follows them. */
+/* Which frame buffers the decoder has, as the backend follows them. */
 static int tracking(void)
 {
     V383_DXVA_PicParams_H264 pp;
     MtkVdec v;
+    MtkVdecFrames *t = &v.frames;
+    uint32_t sp = 0, su = 0;
     int bad = 0;
     unsigned i;
 
     mtk_vdec_init(&v);
-    bad |= mtk_vdec_busy(&v, 3) || !mtk_vdec_busy(&v, MTK_VDEC_SURFACES);
-    mtk_vdec_sent(&v, 3);
-    mtk_vdec_sent(&v, 31);
-    mtk_vdec_sent(&v, MTK_VDEC_SURFACES);
-    bad |= !mtk_vdec_busy(&v, 3) || !mtk_vdec_busy(&v, 31) || v.held != (1u << 3 | 1u << 31);
-    bad |= mtk_vdec_back(&v, 3) != 0 || mtk_vdec_back(&v, 3) != -1 || mtk_vdec_back(&v, 4) != -1 ||
-           mtk_vdec_back(&v, MTK_VDEC_SURFACES) != -1 || v.held != 1u << 31;
+    /* A surface the decoder does not have is its own frame buffer. */
+    bad |= mtk_vdec_frames_target(t, 3) != 3 || mtk_vdec_frames_target(t, MTK_VDEC_SURFACES) != -1;
+    mtk_vdec_frames_sent(t, 3, 3);
+    mtk_vdec_frames_sent(t, 31, 31);
+    mtk_vdec_frames_sent(t, MTK_VDEC_SURFACES, 3);
+    bad |= t->held != (1ull << 3 | 1ull << 31) || mtk_vdec_frames_copy(t, &sp, &su);
+    /* Surface 3 again while the decoder has it: the first spare, copied
+     * into surface 3 once frame buffer 3 is back, and the decoder's frame
+     * of surface 3 the spare's. */
+    bad |= mtk_vdec_frames_target(t, 3) != MTK_VDEC_SURFACES;
+    mtk_vdec_frames_sent(t, 3, MTK_VDEC_SURFACES);
+    bad |= mtk_vdec_frames_of(t, 1u << 3 | 1u << 31) != (1ull << MTK_VDEC_SURFACES | 1ull << 31);
+    bad |= mtk_vdec_frames_copy(t, &sp, &su) || mtk_vdec_frames_target(t, 3) != MTK_VDEC_SURFACES + 1;
+    bad |= mtk_vdec_frames_back(t, 3) != 0 || mtk_vdec_frames_back(t, 3) != -1 ||
+           mtk_vdec_frames_back(t, 4) != -1 || mtk_vdec_frames_back(t, MTK_VDEC_FRAMES) != -1;
+    bad |= !mtk_vdec_frames_copy(t, &sp, &su) || sp != MTK_VDEC_SURFACES || su != 3 ||
+           mtk_vdec_frames_copy(t, &sp, &su);
+    /* A spare given back with its copy still due is not taken again. */
+    bad |= mtk_vdec_frames_target(t, 31) != MTK_VDEC_SURFACES + 1;
+    mtk_vdec_frames_sent(t, 31, MTK_VDEC_SURFACES + 1);
+    bad |= mtk_vdec_frames_back(t, MTK_VDEC_SURFACES + 1) != 0 ||
+           mtk_vdec_frames_target(t, 31) != MTK_VDEC_SURFACES + 2;
+    /* Every spare in use: refused. */
+    for (i = MTK_VDEC_SURFACES + 2; i < MTK_VDEC_FRAMES; i++)
+        mtk_vdec_frames_sent(t, i - MTK_VDEC_SURFACES, i);
+    mtk_vdec_frames_sent(t, 5, 5);
+    bad |= mtk_vdec_frames_target(t, 5) != -1;
 
     /* References: unused entries, frames the stream skipped and surfaces
      * past the last are not the decoder's. */

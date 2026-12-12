@@ -127,6 +127,17 @@ int  hevc_run(HevcParser *p, const uint8_t *data, size_t len, unsigned max_pictu
               HevcDecodeFn dec, void *ctx);
 void hevc_free(HevcParser *p);
 
+/* A decoder fed one access unit at a time: the NAL units of data, which
+ * end with a whole picture, keeping the DPB for the next call. Returns 0,
+ * or -1 with p->err set. hevc_flush outputs every frame the DPB holds for
+ * output, in POC order, and drops those that are not references (after
+ * each picture: a decoder that outputs at once). A picture's reference
+ * picture set drops the frames it does not name when the picture starts
+ * (8.3.2), so after a picture the DPB still has the frames the next one
+ * drops. */
+int  hevc_feed(HevcParser *p, const uint8_t *data, size_t len, HevcDecodeFn dec, void *ctx);
+void hevc_flush(HevcParser *p);
+
 /* An Annex B stream whose first NAL unit header looks like HEVC's. */
 int  hevc_probe(const uint8_t *data, size_t len);
 

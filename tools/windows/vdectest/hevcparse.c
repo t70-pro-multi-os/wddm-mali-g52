@@ -1087,14 +1087,12 @@ static int handle_nal(HevcParser *p, const uint8_t *nal, size_t len)
     }
 }
 
-int hevc_run(HevcParser *p, const uint8_t *data, size_t len, unsigned max_pictures, HevcDecodeFn dec, void *ctx)
+/* The NAL units of data: -1 on an error, 1 when max_pictures were decoded. */
+static int scan(HevcParser *p, const uint8_t *data, size_t len)
 {
     size_t i = 0, start = 0;
     int have = 0, rc;
 
-    p->dec_fn = dec;
-    p->dec_ctx = ctx;
-    p->max_pictures = max_pictures;
     while (i + 3 <= len) {
         if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
             if (have) {
@@ -1102,10 +1100,8 @@ int hevc_run(HevcParser *p, const uint8_t *data, size_t len, unsigned max_pictur
                 while (end > start && data[end - 1] == 0)
                     end--;
                 rc = handle_nal(p, data + start, end - start);
-                if (rc < 0)
-                    return -1;
-                if (rc > 0)
-                    goto out;
+                if (rc)
+                    return rc;
             }
             start = i + 3;
             have = 1;
@@ -1114,15 +1110,35 @@ int hevc_run(HevcParser *p, const uint8_t *data, size_t len, unsigned max_pictur
         }
         i++;
     }
-    if (have && start < len) {
-        rc = handle_nal(p, data + start, len - start);
-        if (rc < 0)
-            return -1;
-    }
-out:
-    if (finish_picture(p))
+    if (have && start < len)
+        return handle_nal(p, data + start, len - start) < 0 ? -1 : 0;
+    return 0;
+}
+
+int hevc_run(HevcParser *p, const uint8_t *data, size_t len, unsigned max_pictures, HevcDecodeFn dec, void *ctx)
+{
+    p->dec_fn = dec;
+    p->dec_ctx = ctx;
+    p->max_pictures = max_pictures;
+    if (scan(p, data, len) < 0 || finish_picture(p))
         return -1;
+    hevc_flush(p);
+    return 0;
+}
+
+int hevc_feed(HevcParser *p, const uint8_t *data, size_t len, HevcDecodeFn dec, void *ctx)
+{
+    p->err[0] = 0;
+    p->dec_fn = dec;
+    p->dec_ctx = ctx;
+    p->max_pictures = 0;
+    if (scan(p, data, len) < 0 || finish_picture(p))
+        return -1;
+    return 0;
+}
+
+void hevc_flush(HevcParser *p)
+{
     while (bump(p))
         ;
-    return 0;
 }

@@ -15,8 +15,8 @@ STREAMS = $(H264) $(HEVC)
 M = ../../video/mtk
 SRC = test.c hevc.c $(M)/h264_ps.c $(M)/hevc_ps.c $(M)/mtk_vdec.c $(P)/h264parse.c $(P)/hevcparse.c
 
-mtkvdec-host: $(SRC) common.h $(M)/h264_ps.h $(M)/hevc_ps.h $(M)/mtk_vdec.h $(M)/mtk_vdec_kmd.h \
-	      ../../video/vdec_kmd.h $(P)/h264parse.h $(P)/hevcparse.h
+mtkvdec-host: $(SRC) common.h $(M)/h264_ps.h $(M)/hevc_ps.h $(M)/mtk_vdec.h $(M)/mtk_vdec_frames.h \
+	      $(M)/mtk_vdec_kmd.h ../../video/vdec_kmd.h $(P)/h264parse.h $(P)/hevcparse.h
 	$(CC) $(CFLAGS) -o $@ $(SRC)
 
 run: mtkvdec-host
@@ -35,11 +35,14 @@ ffmpeg-check: mtkvdec-host
 
 # What the backend sends the decoder for each stream (--plan), for
 # vcuhost --decode on the made-up daemon (vcodec/tests/fakevpud/check.py
-# --plans). PLANS: the directory.
+# --plans): NAME.plan for H.264, NAME.hevc.plan for HEVC. PLANS: the
+# directory.
 PLANS ?= plans
 plans: mtkvdec-host
 	@set -e; mkdir -p $(PLANS); for s in $(H264); do \
-	  ./mtkvdec-host $$s --plan $(PLANS)/$$(basename $$s .264).plan >/dev/null; done
+	  ./mtkvdec-host $$s --plan $(PLANS)/$$(basename $$s .264).plan >/dev/null; done; \
+	for s in $(HEVC); do \
+	  ./mtkvdec-host $$s --plan $(PLANS)/$$(basename $$s .hevc).hevc.plan >/dev/null; done
 
 clean:
 	rm -f mtkvdec-host rebuilt.264 rebuilt.hevc a.md5 b.md5 plans/*.plan
