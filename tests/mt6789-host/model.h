@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * A model of the MT6789 around its GPU, at the register level the power
+ * sequence works at: SPM power domains, MFG1's bus protection, the
+ * TOPCKGEN muxes and gate, MFGPLL, MFG_TOP and the two PMIC rails, with
+ * the PMIC executor's address and mask policy. It refuses (and counts)
+ * whatever real hardware would not survive or the stock driver never does,
+ * fails any one access on request, and can be made to stick at any of the
+ * points the sequence waits on.
+ */
+#pragma once
+#define MT6789_NO_HOST
+#include "mt6789.h"
+
+enum {
+    STUCK_NONE,
+    STUCK_POWER_ON,             /* a domain's status never comes on (Arg: domain) */
+    STUCK_POWER_OFF,            /* ... never goes off */
+    STUCK_SRAM_ACK,             /* SRAM_PDN_ACK stays set when SRAM_PDN clears */
+    STUCK_SRAM_UNACK,           /* SRAM_PDN_ACK stays clear when SRAM_PDN sets */
+    STUCK_PROT_SET,             /* bus protection does not take */
+    STUCK_PROT_CLEAR,           /* bus protection does not let go */
+    STUCK_REF,                  /* mfg_ref's gate does not open */
+    STUCK_PLL,                  /* MFGPLL does not enable */
+    STUCK_MUX,                  /* mfg_pll_sel does not move */
+    STUCK_BG3D,                 /* the BG3D gate does not open */
+    STUCK_TOP_CFG,              /* MFG_TOP 0x24 does not take */
+    STUCK_DCM,                  /* MFG_TOP 0x130 reads 0 */
+    STUCK_IDLE,                 /* the bus-idle acknowledge never comes */
+    STUCK_RAIL_ON,              /* a rail's status never comes on (Arg: rail) */
+    STUCK_RAIL_OFF,             /* ... never goes off */
+    STUCK_DA,                   /* a rail's readback is one step off */
+    STUCK_MAINPLL,              /* MAINPLL not running, mfg_ref on a MAINPLL parent */
+    STUCK_COUNT
+};
+
+typedef struct {
+    /* SPM */
+    ULONG Con[4];
+    int Powered[4];
+    int Ack[4];
+    /* INFRACFG_AO */
+    ULONG ProtA, ProtB, ProtC;
+    /* TOPCKGEN, APMIXEDSYS */
+    ULONG Clk, Main0, Main3, Pll0, Pll1, Pll3;
+    /* MFG_TOP */
+    ULONG Top[0x1000 / 4];
+    /* PMIC */
+    USHORT En[2], Sel[2];
+    int On[2];
+    /* faults */
+    unsigned Calls, FailAt;
+    NTSTATUS FailStatus;
+    int Stuck, StuckArg;
+    /* what happened */
+    unsigned Violations;
+    char FirstViolation[160];
+    unsigned long long Us;
+    unsigned Steps;
+    ULONG Step[1024];
+    NTSTATUS StepStatus[1024];
+    int Mfg1WentOff;
+} SOC;
+
+extern SOC Soc;
+
+/* Fresh state: COLD all off as after reset with the firmware leaving
+ * nothing; BOOT as the firmware has been seen to leave clocks and rails
+ * (mfg_ref ungated, MFGPLL running, both rails on at a table voltage);
+ * ON everything on as a start leaves it; PARTIAL MFG0 on and MFG1 half
+ * way, rails on. */
+enum { SOC_COLD, SOC_BOOT, SOC_ON, SOC_PARTIAL, SOC_STATES };
+void SocReset(int State);
+void SocIo(MT_IO *Io);
+int SocAllOff(void);
+int SocAllOn(void);
+/* A bitmask of what is on: domains 0-3, ref 4, mux 5, PLL 6, rails 7-8. */
+ULONG SocOnSet(void);
