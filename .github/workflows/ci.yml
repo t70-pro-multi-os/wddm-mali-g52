@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        driver: [m1probe, malikm, malidod, maliwddm]
+        driver: [m1probe, malikm, malidod, maliwddm, mtkvcu]
     env:
       DRV: ${{ matrix.driver }}
     steps:

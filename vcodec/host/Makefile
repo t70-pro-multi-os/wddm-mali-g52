@@ -15,18 +15,19 @@ endif
 DLLTOOL ?= llvm-dlltool
 LLD_LINK ?= lld-link
 
-SRC = elf.c main.c rt_fmt.c rt_io.c rt_mem.c rt_misc.c rt_thread.c shims.c vcu_fake.c
-HDR = plat.h rt.h vcu_fake.h ../include/vcu_uapi.h
+CORE = ../../drivers/mtkvcu
+SRC = elf.c main.c rt_fmt.c rt_io.c rt_mem.c rt_misc.c rt_thread.c shims.c vcu_fake.c $(CORE)/vcu_core.c
+HDR = plat.h rt.h vcu_fake.h ../include/vcu_uapi.h $(CORE)/vcu_core.h
 
 COMMON = -O2 -g -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
 	 -ffreestanding -fno-builtin -fno-stack-protector -fno-math-errno \
-	 -fno-omit-frame-pointer -I../include
+	 -fno-omit-frame-pointer -I../include -I$(CORE)
 
 LINUX_CFLAGS = $(COMMON) --target=aarch64-linux-gnu -fno-pie -mno-outline-atomics
 LINUX_LDFLAGS = --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld
 
 WIN_CFLAGS = $(COMMON) --target=aarch64-pc-windows-msvc -D_WIN32_WINNT=0x0A00
-WIN_OBJ = $(patsubst %.c,win-obj/%.obj,$(SRC) plat_win.c)
+WIN_OBJ = $(patsubst %.c,win-obj/%.obj,$(notdir $(SRC)) plat_win.c)
 WIN_LIBS = win-obj/kernel32.lib win-obj/synch.lib win-obj/shell32.lib
 
 all: vcuhost
@@ -35,6 +36,10 @@ vcuhost: $(SRC) plat_linux.c $(HDR)
 	$(CC) $(LINUX_CFLAGS) $(LINUX_LDFLAGS) -o $@ $(SRC) plat_linux.c
 
 win-obj/%.obj: %.c $(HDR)
+	@mkdir -p win-obj
+	$(CC) $(WIN_CFLAGS) -c $< -o $@
+
+win-obj/%.obj: $(CORE)/%.c $(HDR)
 	@mkdir -p win-obj
 	$(CC) $(WIN_CFLAGS) -c $< -o $@
 

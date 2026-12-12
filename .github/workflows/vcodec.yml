@@ -8,6 +8,7 @@ on:
   push:
     paths:
       - 'vcodec/**'
+      - 'drivers/mtkvcu/vcu_core.*'
       - 'tools/stock-vcodec/**'
       - '.github/workflows/vcodec.yml'
   workflow_dispatch:

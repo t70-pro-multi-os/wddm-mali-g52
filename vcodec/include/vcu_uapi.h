@@ -121,7 +121,13 @@ enum ipi_id {
 };
 enum vcu_codec_ipi_type { VCU_VDEC = 0, VCU_VENC, VCU_RESOURCE, VCU_CODEC_MAX };
 
-static inline unsigned int ipi_id_to_inst_id(int id)
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#define VCU_INLINE static __inline
+#else
+#define VCU_INLINE static inline
+#endif
+
+VCU_INLINE unsigned int ipi_id_to_inst_id(int id)
 {
 	if (id == IPI_VDEC_RESOURCE)
 		return VCU_RESOURCE;

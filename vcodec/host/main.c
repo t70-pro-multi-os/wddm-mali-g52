@@ -96,12 +96,12 @@ static int vdec_handler(void *data, unsigned len, void *priv)
 	(void)len, (void)priv;
 	if (h->msg_id == VCU_IPIMSG_DEC_QUERY_CAP_DONE && cur_query) {
 		struct vdec_vcu_ipi_query_cap_ack *a = data;
-		void *src = vcu_fake_dm_addr(a->vcu_data_addr);
 		size_t n = a->id == GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS
 				   ? MTK_MAX_DEC_CODECS_SUPPORT * sizeof(struct mtk_video_fmt)
 			   : a->id == GET_PARAM_VDEC_CAP_FRAME_SIZES
 				   ? MTK_MAX_DEC_CODECS_SUPPORT * sizeof(struct mtk_codec_framesizes)
 				   : 0;
+		void *src = vcu_fake_dm_addr(a->vcu_data_addr, n);
 
 		cur_query->status = h->status;
 		if (src && n && h->status == 0) {

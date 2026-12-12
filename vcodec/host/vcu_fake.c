@@ -5,17 +5,13 @@
  * machine). It keeps mtk_vcu.c's rules for what the daemon sees: the IPI
  * queues and acknowledgements, the shared DMEM mapped through the
  * SHMEM_ALLOC and SHMEM_COMMIT offsets, buffers by IOVA, register windows
- * by physical address. Memory stands in for the registers and GCE
- * command lists are recorded, not run; the hardware path is the Windows
- * driver's (drivers/mtkvcu).
+ * by physical address. The IPI part is the Windows driver's own code
+ * (drivers/mtkvcu/vcu_core.c). Memory stands in for the registers and GCE
+ * command lists are recorded, not run.
  */
 #include "rt.h"
 #include "vcu_fake.h"
-
-struct ipi_handler {
-	vcu_ipi_handler fn;
-	void *priv;
-};
+#include "vcu_core.h"
 
 struct buf {
 	uint64_t iova;
@@ -32,17 +28,9 @@ struct regwin {
 
 static struct {
 	rt_lock lock;
+	struct vcu_core core;
 	char *dmem;
-	size_t dmem_len;
-	uintptr_t commit_vma;
-	struct share_obj user_obj[VCU_CODEC_MAX];
-	volatile uint32_t ipi_got[VCU_CODEC_MAX];
-	volatile uint32_t ipi_done[VCU_CODEC_MAX];
-	volatile uint32_t ack[IPI_MAX];
-	struct ipi_handler handlers[IPI_MAX];
 	rt_lock send_lock[VCU_CODEC_MAX];
-	struct vcu_run_msg run;
-	volatile uint32_t run_seen;
 	uint32_t map_type;
 	uint64_t next_iova;
 	struct buf *bufs;
@@ -67,98 +55,81 @@ static const struct {
 	{ 0x10228000, 0x4000 },		/* GCE */
 };
 
-static int init_handler(void *data, unsigned len, void *priv)
+static int64_t core_now_ms(void *ctx)
 {
-	struct vcu_run_msg *r = data;
+	(void)ctx;
+	return plat_clock_ns(PLAT_CLOCK_MONOTONIC) / 1000000;
+}
 
-	(void)len, (void)priv;
-	if (V.run_seen && !r->signaled) {
-		rt_logf("vcu: the daemon says it is going away");
-		return 0;
-	}
-	V.run = *r;
-	V.run.fw_ver[VCU_FW_VER_LEN - 1] = 0;
-	__atomic_store_n(&V.run_seen, 1, __ATOMIC_RELEASE);
-	plat_wake32(&V.run_seen, 1);
+static int core_wait(void *ctx, unsigned slot, volatile uint32_t *word, uint32_t val, int64_t timeout_ms)
+{
+	(void)ctx, (void)slot;
+	plat_wait32(word, val, timeout_ms < 0 ? -1 : timeout_ms * 1000000);
 	return 0;
 }
 
+static volatile uint32_t *slot_word(unsigned slot)
+{
+	struct vcu_core *c = &V.core;
+
+	if (slot < VCU_SLOT_DONE(0))
+		return &c->ipi_got[slot];
+	if (slot < VCU_SLOT_ACK(0))
+		return &c->ipi_done[slot - VCU_SLOT_DONE(0)];
+	if (slot < VCU_SLOT_RUN)
+		return &c->ack[slot - VCU_SLOT_ACK(0)];
+	return &c->run_seen;
+}
+
+static void core_wake(void *ctx, unsigned slot)
+{
+	(void)ctx;
+	plat_wake32(slot_word(slot), 0x7fffffff);
+}
+
+static void core_lock(void *ctx, unsigned inst)
+{
+	(void)ctx;
+	rt_lock_take(&V.send_lock[inst]);
+}
+
+static void core_unlock(void *ctx, unsigned inst)
+{
+	(void)ctx;
+	rt_lock_give(&V.send_lock[inst]);
+}
+
+static const struct vcu_core_ops core_ops = {
+	core_now_ms, core_wait, core_wake, core_lock, core_unlock,
+};
+
 void vcu_fake_init(void)
 {
+	vcu_core_init(&V.core, &core_ops, 0);
 	V.dmem = plat_map(VCU_SHMEM_SIZE, PLAT_R | PLAT_W);
-	V.dmem_len = VCU_SHMEM_SIZE;
 	V.next_iova = 0x10000000;
-	V.handlers[IPI_VCU_INIT].fn = init_handler;
 }
 
 void vcu_fake_register(int id, vcu_ipi_handler fn, void *priv)
 {
-	V.handlers[id].fn = fn;
-	V.handlers[id].priv = priv;
+	vcu_core_register(&V.core, id, fn, priv);
 }
 
 int vcu_fake_wait_run(int64_t timeout_ms, struct vcu_run_msg *out)
 {
-	int64_t end = plat_clock_ns(PLAT_CLOCK_MONOTONIC) + timeout_ms * 1000000;
-
-	while (!__atomic_load_n(&V.run_seen, __ATOMIC_ACQUIRE)) {
-		int64_t left = end - plat_clock_ns(PLAT_CLOCK_MONOTONIC);
-
-		if (left <= 0)
-			return -E_TIMEDOUT;
-		plat_wait32(&V.run_seen, 0, left);
-	}
-	*out = V.run;
-	return 0;
+	return vcu_core_wait_run(&V.core, timeout_ms, out) ? -E_TIMEDOUT : 0;
 }
 
-void *vcu_fake_dm_addr(uint64_t daemon_addr)
+void *vcu_fake_dm_addr(uint64_t daemon_addr, uint64_t len)
 {
-	uint64_t off = daemon_addr - V.commit_vma;
-
-	if (!daemon_addr || !V.commit_vma || off >= V.dmem_len)
-		return 0;
-	return V.dmem + off;
+	return vcu_core_dm_addr(&V.core, daemon_addr, len);
 }
 
-/* vcu_ipi_send: queue the message for the daemon's receive thread, wait
- * for the handler's acknowledgement, then for the thread to come back. */
 int vcu_fake_send(int id, const void *msg, unsigned len, int64_t timeout_ms)
 {
-	unsigned i = ipi_id_to_inst_id(id);
-	int64_t end = plat_clock_ns(PLAT_CLOCK_MONOTONIC) + timeout_ms * 1000000;
+	int r = vcu_core_send(&V.core, id, msg, len, timeout_ms);
 
-	if (id <= IPI_VCU_INIT || id >= IPI_MAX || len > SHARE_BUF_SIZE)
-		return -E_INVAL;
-	if (!V.run_seen)
-		return -E_PERM;
-	rt_lock_take(&V.send_lock[i]);
-	V.ack[id] = 0;
-	memcpy(V.user_obj[i].share_buf, msg, len);
-	V.user_obj[i].len = len;
-	V.user_obj[i].id = id;
-	__atomic_store_n(&V.ipi_done[i], 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&V.ipi_got[i], 1, __ATOMIC_RELEASE);
-	plat_wake32(&V.ipi_got[i], 1);
-	while (!__atomic_load_n(&V.ack[id], __ATOMIC_ACQUIRE)) {
-		int64_t left = end - plat_clock_ns(PLAT_CLOCK_MONOTONIC);
-
-		if (left <= 0) {
-			rt_lock_give(&V.send_lock[i]);
-			return -E_TIMEDOUT;
-		}
-		plat_wait32(&V.ack[id], 0, left);
-	}
-	V.ack[id] = 0;
-	while (!__atomic_load_n(&V.ipi_done[i], __ATOMIC_ACQUIRE)) {
-		int64_t left = end - plat_clock_ns(PLAT_CLOCK_MONOTONIC);
-
-		if (left <= 0)
-			break;
-		plat_wait32(&V.ipi_done[i], 0, left);
-	}
-	rt_lock_give(&V.send_lock[i]);
-	return 0;
+	return r == VCU_E_TIMEDOUT ? -E_TIMEDOUT : r == VCU_E_PERM ? -E_PERM : r ? -E_INVAL : 0;
 }
 
 uint64_t vcu_fake_count(unsigned nr)
@@ -182,35 +153,14 @@ static void dev_close(void *priv)
 
 static int64_t ipi_get(struct share_obj *obj)
 {
-	unsigned i = ipi_id_to_inst_id(obj->id);
-
-	if (obj->id < 0 || obj->id >= IPI_MAX)
-		return -E_INVAL;
-	__atomic_store_n(&V.ipi_done[i], 1, __ATOMIC_RELEASE);
-	plat_wake32(&V.ipi_done[i], 1);
-	while (!__atomic_load_n(&V.ipi_got[i], __ATOMIC_ACQUIRE))
-		plat_wait32(&V.ipi_got[i], 0, -1);
-	*obj = V.user_obj[i];
-	__atomic_store_n(&V.ipi_got[i], 0, __ATOMIC_RELEASE);
-	return 0;
+	return vcu_core_get(&V.core, obj) ? -E_INVAL : 0;
 }
 
 static int64_t ipi_set(struct share_obj *obj)
 {
-	int id = obj->id, non_ack;
-
-	if (id < IPI_VCU_INIT || id >= IPI_MAX)
-		return -E_INVAL;
-	if (!V.handlers[id].fn) {
-		rt_logf("vcu: no handler for ipi %d", id);
-		return 0;
-	}
-	non_ack = V.handlers[id].fn(obj->share_buf, obj->len, V.handlers[id].priv);
-	if (id > IPI_VCU_INIT && non_ack == 0) {
-		__atomic_store_n(&V.ack[id], 1, __ATOMIC_RELEASE);
-		plat_wake32(&V.ack[id], 1);
-	}
-	return 0;
+	if (obj->id >= IPI_VCU_INIT && obj->id < IPI_MAX && !V.core.handlers[obj->id].fn)
+		rt_logf("vcu: no handler for ipi %d", obj->id);
+	return vcu_core_set(&V.core, obj) ? -E_INVAL : 0;
 }
 
 static int64_t alloc_buf(struct mem_obj *m)
@@ -340,13 +290,13 @@ static void *dev_mmap(void *priv, void *addr, size_t len, int prot, uint64_t off
 			 */
 			if (off != MAP_SHMEM_COMMIT_BASE)
 				return (void *)(intptr_t)-E_INVAL;
-			V.dmem = addr;
-			V.dmem_len = len;
-			V.commit_vma = (uintptr_t)addr;
+			vcu_core_set_shmem(&V.core, addr, len, (uint64_t)(uintptr_t)addr);
 			rt_logf("vcu: shared memory is the daemon's data at %p, 0x%zx bytes", addr, len);
 			return addr;
 		}
-		V.commit_vma = (uintptr_t)V.dmem + (off - MAP_SHMEM_COMMIT_BASE);
+		if (off == MAP_SHMEM_COMMIT_BASE)
+			vcu_core_set_shmem(&V.core, V.dmem, VCU_SHMEM_SIZE,
+					   (uint64_t)(uintptr_t)V.dmem);
 		return V.dmem + (off - MAP_SHMEM_COMMIT_BASE);
 	}
 	if (off >= MAP_SHMEM_MM_BASE && off < MAP_SHMEM_PA_BASE) {

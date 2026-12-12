@@ -10,7 +10,7 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys, the kernel side of /dev/vcu on Windows | designed below, not written |
+| mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no register access until SPM0 has the codec lease |
 | DXVA decode (H.264 first) | designed below, not written |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | ASL below; not in the firmware yet |
@@ -215,16 +215,17 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 
 | Step | Name | V[0] | V[1] | V[2] | V[3] |
 |---|---|---|---|---|---|
-| 0xE0 | VCU_START | resources found | memory ranges | interrupts | |
-| 0xE1 | VCU_SPM_LEASE | interface version | | | |
+| 0xE0 | VCU_START | _CRS ranges found, a bit each in section 6's order | memory ranges | interrupts | ranges at no known address |
+| 0xE1 | VCU_SPM_LEASE | interface version (`STATUS_NOT_FOUND` until MtkSpm has the codec lease) | | | |
 | 0xE2 | VCU_POWER | domain (1 VDEC, 2 VENC) | 1 on, 0 off | PWR_CON after | bus protection status after |
 | 0xE3 | VCU_LARB | larb | ports enabled | MMU_EN of port 0 before | after |
 | 0xE4 | VCU_IOMMU | IOMMU control before | page table base before, low | high | taken (1) or refused (0) |
-| 0xE5 | VCU_SERVICE | service process id | 1 attached, 0 gone | | |
-| 0xE6 | VCU_HELLO | firmware version, first 4 bytes | decoder capability | encoder capability | |
+| 0xE5 | VCU_SERVICE | service process id | 1 attached, 0 gone | messages sent | timeouts |
+| 0xE6 | VCU_HELLO | firmware version, first 4 bytes | decoder capability | encoder capability | hellos since start |
 | 0xE7 | VCU_IPI_TIMEOUT | IPI id | message id | instance | ms waited |
 | 0xE8 | VCU_IRQ | VDEC or VENC | status register | | |
-| 0xEF | VCU_STOP | requests served | timeouts | | |
+| 0xE9 | VCU_MAP | mmap offset, low | length | | |
+| 0xEF | VCU_STOP | messages sent | timeouts | hellos | |
 
 ## 6. ACPI needs
 
