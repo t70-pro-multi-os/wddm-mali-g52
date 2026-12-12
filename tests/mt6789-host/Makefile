@@ -15,10 +15,13 @@ run: mt6789-host
 
 # The record as the drivers write it (ring.bin), the same ring after starts
 # the start guard refused (guard.bin), and tools/mt6789-record.py reading
-# them back.
+# them back. guard-cases.* are every earlier state of those rings with the
+# decoder's start-guard verdict on each, for guard-check.ps1 (CI runs it on
+# Windows against tools/device-round/guard.ps1).
 record: mt6789-host
 	./mt6789-host --record ring.bin guard.bin
 	python3 record-test.py ring.bin guard.bin
+	python3 guard-cases.py guard-cases ring.bin guard.bin
 
 clean:
-	rm -f mt6789-host ring.bin guard.bin
+	rm -f mt6789-host ring.bin guard.bin guard-cases.bin guard-cases.json

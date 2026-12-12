@@ -1,7 +1,7 @@
 # b-prepare.ps1 - round B, before the reboot: maliwddm takes GPU0 and the
 # display from MtkDisplay. Run it only after round A passed.
 #
-#   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\b-prepare.ps1 [-NoReboot] [-Force]
+#   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\b-prepare.ps1 [-NoReboot] [-Force] [-Probation N]
 #
 # Steps, each logged to results\B1-<time>\round.log before it runs:
 #   checks     round A's last result passed (-Force skips this), no
@@ -14,11 +14,16 @@
 #              stops here if the copy is not complete
 #   MtkDisplay out of the store (the panel stays on the firmware's
 #              framebuffer through Windows' basic display driver)
-#   maliwddm   installed from <bundle>\maliwddm, GPU0 enabled; its first
-#              start is recorded and saved
+#   maliwddm   installed from <bundle>\maliwddm on the disabled GPU0, put
+#              on probation (Mt6789Probation = N, 3 unless -Probation says
+#              otherwise; 0 for none), GPU0 enabled; its first start is
+#              recorded and saved
 #   reboot     in 20 seconds (-NoReboot leaves it to the caller). After it,
-#              run b-check.ps1; if the screen stays dark, b-recover.ps1
-#              over SSH puts MtkDisplay back.
+#              run b-check.ps1. If the screen stays dark, hold the power
+#              button to restart: every start of maliwddm counts, and the
+#              one that would be the Nth is refused, so Windows comes up on
+#              the basic display driver; then b-check.ps1, and b-recover.ps1
+#              to put MtkDisplay back.
 #
 # The UMD log folder C:\mali\log is left on, so the UMD's log of every
 # process from the next boot (dwm.exe, LogonUI.exe) is there for b-check.
@@ -28,7 +33,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0
 
-param([switch]$NoReboot, [switch]$Force)
+param([switch]$NoReboot, [switch]$Force, [ValidateRange(0, 100)][int]$Probation = 3)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 Open-Round 'B1' | Out-Null
@@ -174,13 +179,19 @@ if ($script:abort) {
 
 # ---- maliwddm in ----
 Step 'UMD log on for the next boot (C:\mali\log)' { Start-UmdLog; 'on' }
-Step 'install maliwddm' {
+Step 'install maliwddm (on probation, then GPU0 enabled)' {
+  # GPU0 is still disabled from above, so the install does not start it:
+  # the probation is set in the service key the install makes, before the
+  # first start. Without it GPU0 stays disabled.
   $c = Add-Driver $pkg
+  if (-not @(Get-OurDrivers | Where-Object { $_.Original -eq 'maliwddm.inf' }).Count) { $script:bad++; return "FAIL: maliwddm is not in the store (pnputil exit $c)" }
+  $p = if ($Probation) { Set-Probation 'maliwddm' $Probation } else { 'no probation (-Probation 0)' }
+  Write-Log "  $p"
+  if ($p -match '^FAIL') { $script:bad++; return "pnputil exit $c; $p; GPU0 left disabled" }
   foreach ($d in @(Get-GpuInstances | Where-Object { $_.Present })) {
     & pnputil.exe /enable-device $d.InstanceId 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
   }
-  if (-not @(Get-OurDrivers | Where-Object { $_.Original -eq 'maliwddm.inf' }).Count) { $script:bad++; return "FAIL: maliwddm is not in the store (pnputil exit $c)" }
-  "pnputil exit $c"
+  "pnputil exit $c; $p"
 }
 Step 'GPU0 with maliwddm, before the reboot' {
   $l = Wait-Gpu 30
@@ -197,7 +208,7 @@ Step 'maliwddm state for b-recover' {
 Step 'driver packages at the end' { $d = @(Save-Drivers 'drivers-end.txt'); "$($d.Count) package(s)" }
 Step 'events, setupapi' { Save-Logs 'B1'; 'saved' }
 
-Close-Round $(if ($script:bad) { "$($script:bad) step(s) failed" } else { 'maliwddm installed; reboot, then b-check.ps1' })
+Close-Round $(if ($script:bad) { "$($script:bad) step(s) failed" } else { 'maliwddm installed; reboot, then b-check.ps1 (a dark screen: hold power to restart, see README.md)' })
 if (-not $NoReboot -and -not $script:bad) {
   Write-Log 'rebooting in 20 s (shutdown /r); after it run b-check.ps1'
   & shutdown.exe /r /t 20 /c 'maliwddm round B: reboot' | Out-Null

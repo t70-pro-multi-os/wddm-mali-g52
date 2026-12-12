@@ -4,7 +4,11 @@
  * few times into a small window. Exercises d3d10umd's Present path, which
  * for Panfrost is the GDI copy in mesa-patches/0014.
  *
- *   present.exe <path to libgallium_d3d10.dll>   exit 0 = every call succeeded
+ *   present.exe <path to libgallium_d3d10.dll> [ms]   exit 0 = every call succeeded
+ *
+ * ms: how long each colour stays (default 0: as fast as it goes). With it
+ * the window is kept on top, so that a person at the screen sees its inside
+ * turn red, then green, then blue, at the top left corner.
  */
 #include <windows.h>
 #include <d3d11.h>
@@ -34,6 +38,7 @@ int main(int argc, char **argv)
      * Mali, a hardware device: the runtime loads maliwddm's UMD). */
     const char *dll = argc > 1 ? argv[1] : "libgallium_d3d10.dll";
     bool hw = _stricmp(dll, "hw") == 0;
+    DWORD hold = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
     HMODULE sw = NULL;
     IDXGIAdapter1 *pick = NULL;
     if (hw) {
@@ -65,8 +70,8 @@ int main(int argc, char **argv)
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "mali-present";
     RegisterClassA(&wc);
-    HWND hwnd = CreateWindowA("mali-present", "mali-present", WS_OVERLAPPEDWINDOW,
-                              0, 0, 160, 160, NULL, NULL, wc.hInstance, NULL);
+    HWND hwnd = CreateWindowExA(hold ? WS_EX_TOPMOST : 0, "mali-present", "mali-present", WS_OVERLAPPEDWINDOW,
+                                0, 0, 160, 160, NULL, NULL, wc.hInstance, NULL);
     if (!hwnd) {
         printf("FAIL CreateWindow: %lu\n", GetLastError());
         return 1;
@@ -104,11 +109,17 @@ int main(int argc, char **argv)
         ctx->OMSetRenderTargets(1, &rtv, NULL);
         ctx->ClearRenderTargetView(rtv, colours[i]);
         CHECK(swap->Present(0, 0), "Present");
-        MSG m;
-        while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE))
-            DispatchMessageA(&m);
+        ULONGLONG until = GetTickCount64() + hold;
+        for (;;) {
+            MSG m;
+            while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE))
+                DispatchMessageA(&m);
+            if (GetTickCount64() >= until)
+                break;
+            Sleep(10);
+        }
     }
-    printf("presented 3 frames\n");
+    printf("presented 3 frames, each held %lu ms\n", (unsigned long)hold);
 
     rtv->Release();
     back->Release();

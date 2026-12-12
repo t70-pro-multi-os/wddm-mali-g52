@@ -2,21 +2,26 @@
 # through Panfrost (the software-DLL path: libgallium_d3d10.dll loaded by
 # each test, GALLIUM_DRIVER=panfrost, which talks to malikm).
 #
-#   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\a-malikm.ps1 [-KeepInstalled] [-Force]
+#   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\a-malikm.ps1 [-KeepInstalled] [-Force] [-Probation N]
 #
 # Steps, each logged to results\A-<time>\round.log before it runs:
 #   checks     our driver packages in the store (none of mtkmali*.inf or
 #              maliwddm.inf may be there), GPU0 and its ranges, SPM0
-#   install    malikm from <bundle>\malikm, GPU0 started with it
+#   install    GPU0 disabled, malikm from <bundle>\malikm installed, put on
+#              probation (Mt6789Probation = N, 3 unless -Probation says
+#              otherwise; 0 for none), GPU0 enabled: its first start is
+#              start 1 of N, and the start that would be N is refused
 #   m3-test    m3test (malikm alone: GPU_ID, reset, MMU, one job), then the
 #              triangle on softpipe, on Panfrost, on Panfrost with
-#              PAN_MESA_DEBUG=sync, and present
+#              PAN_MESA_DEBUG=sync, and present (a small window at the top
+#              left corner turns red, green, blue, a second each)
 #   m4-trace   the triangle's image, and pandecode's dump of every job chain
 #   copytest, gsso, fl11test, indirecttest, emucheck (ARM64, x64, x86):
 #              Panfrost with PAN_MESA_DEBUG=sync
 #   stop       GPU0 disabled (the driver's stop and power-off run and are
 #              recorded), malikm taken out of the store
-#   collect    the record, device state, events, setupapi, into one zip
+#   collect    the probation's values deleted (the round came back); the
+#              record, device state, events, setupapi, into one zip
 #
 # The Mesa tests are skipped when GPU0 did not start or m3test failed
 # (-Force runs them anyway). -KeepInstalled leaves malikm installed and
@@ -27,7 +32,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0
 
-param([switch]$KeepInstalled, [switch]$Force)
+param([switch]$KeepInstalled, [switch]$Force, [ValidateRange(0, 100)][int]$Probation = 3)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 Open-Round 'A' | Out-Null
@@ -103,13 +108,21 @@ Step 'VC++ runtime for the ARM64 test programs' {
   "vc_redist exit $($p.ExitCode)"
 }
 Step 'remove an older malikm' { Remove-OurDriver '^malikm\.inf$' }
-Step 'install malikm' {
+Step 'install malikm (GPU0 disabled, put on probation, enabled)' {
+  # Disabled first, so that the install does not start it: the probation
+  # is set in the service key the install makes, before the first start.
+  foreach ($d in @(Get-GpuInstances | Where-Object { $_.Present })) {
+    & pnputil.exe /disable-device $d.InstanceId 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
+  }
+  Write-Log "  $(Get-GpuLine)"
   $c = Add-Driver $pkg
-  # A GPU0 an earlier round left disabled starts only when enabled.
+  $p = if ($Probation) { Set-Probation 'malikm' $Probation } else { 'no probation (-Probation 0)' }
+  Write-Log "  $p"
+  if ($p -match '^FAIL') { $script:bad++; return "pnputil exit $c; $p; GPU0 left disabled" }
   foreach ($d in @(Get-GpuInstances | Where-Object { $_.Present })) {
     & pnputil.exe /enable-device $d.InstanceId 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
   }
-  "pnputil exit $c"
+  "pnputil exit $c; $p"
 }
 Step 'GPU0 started with malikm' {
   $l = Wait-Gpu 30
@@ -175,9 +188,11 @@ if ($script:gpuOk -or $Force) {
       Result 'tri-trace' (Run-Tool 'tri-trace' (Join-Path $mesa 'triangle.exe') "`"$dll`"" @{ GALLIUM_DRIVER = 'panfrost'; MALIKM_TRACE = '1' } -Timeout 120)
     }
   }
-  Step 'm3-test: present, Panfrost' {
-    # No desktop in an SSH session: the window is not seen, the present path still runs.
-    Result 'present' (Run-Tool 'present' (Join-Path $mesa 'present.exe') "`"$dll`"" $pan -Timeout 60) -Info
+  Step 'm3-test: present, Panfrost (top left corner: red, green, blue)' {
+    # The GDI present path into a small window, each colour held a second,
+    # for the person at the screen; the exit counts only for information.
+    Write-Log '  watch the top left corner: a small window, red, then green, then blue'
+    Result 'present' (Run-Tool 'present' (Join-Path $mesa 'present.exe') "`"$dll`" 1000" $pan -Timeout 60) -Info
   }
   Step 'record after m3-test' { Save-Record 'm3' }
 
@@ -254,6 +269,8 @@ if ($KeepInstalled) {
   Step 'remove malikm from the store' { Remove-OurDriver '^malikm\.inf$' }
   Step 'record after removal' { Save-Record 'removed' }
 }
+# The round came back to here: the starts it made are over.
+Step 'malikm probation values deleted' { Clear-Probation 'malikm' }
 Step 'device state' {
   Save-Output 'gpu0-end.txt' { Get-DeviceReport "$GpuId\*" | Format-List }
   Save-Output 'spm0-end.txt' { Get-SpmInterfaces | Format-Table -AutoSize }

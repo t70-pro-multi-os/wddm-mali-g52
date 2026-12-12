@@ -50,7 +50,9 @@ NTSTATUS MwMt6789Open(MW_ADAPTER *A)
     MtRecPut(&m->Rec, MT_STEP_START, STATUS_SUCCESS, MW_BUILD, 0, 0, 0);
 
     /* The start guard (mt6789.h): a power sequence that hung the SoC at an
-     * earlier start is not run again unless asked. Refused, the start fails
+     * earlier start is not run again unless asked, and while the probation
+     * is set this start is counted first and refused at its limit (a dark
+     * panel hangs nothing the record could show). Refused, the start fails
      * here: before DxgkCbAcquirePostDisplayOwnership, with no display or
      * GPU register touched, so the GOP framebuffer stays as the firmware
      * set it for the basic display driver, which is what WDDM 1.2's PnP
@@ -309,6 +311,28 @@ ULONG MwMt6789MaxHz(MW_ADAPTER *A)
 {
     UNREFERENCED_PARAMETER(A);
     return MtOpp[MT_OPP_FIXED].Khz * 1000u;
+}
+
+/* The GPU's timestamp against the generic timer (command.c's probe):
+ * whether DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY = CNTFRQ_EL0 holds
+ * on this SoC, judged by MtGpuTimeCheck, and where the timestamp stands
+ * against CNTVCT_EL0 and the performance counter. */
+void MwMt6789GpuTime(MW_ADAPTER *A)
+{
+    MW_GPU_TIME t;
+    LONG lag;
+
+    MwGpuTimeProbe(A, &t);
+    if (!t.Done) {
+        MwMt6789Rec(A, MT_STEP_GPU_TIME, STATUS_DEVICE_NOT_READY, (ULONG)t.CntFrq, 0, 0, 0);
+        return;
+    }
+    lag = t.GapLag > (LONG64)0x7FFFFFFF ? 0x7FFFFFFF
+        : t.GapLag < -(LONG64)0x80000000 ? (LONG)(-0x7FFFFFFF - 1) : (LONG)t.GapLag;
+    MwMt6789Rec(A, MT_STEP_GPU_TIME, MtGpuTimeCheck(t.Running, t.GpuWindow, t.CntWindow, t.GapLag, t.CntGap),
+                (ULONG)t.CntFrq, (ULONG)t.GpuWindow, (ULONG)t.CntWindow, (ULONG)lag);
+    MwMt6789Rec(A, MT_STEP_GPU_TIME_BASE, STATUS_SUCCESS, (ULONG)t.Offset, (ULONG)((ULONG64)t.Offset >> 32),
+                (ULONG)t.QpcFrq, (ULONG)t.CntGap);
 }
 
 #endif /* MALI_SOC_MT6789 */

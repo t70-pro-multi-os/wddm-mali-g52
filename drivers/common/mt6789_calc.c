@@ -217,6 +217,24 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
     return seq;
 }
 
+NTSTATUS MtGpuTimeCheck(BOOLEAN Running, ULONG64 GpuWindow, ULONG64 CntWindow, LONG64 GapLag, ULONG64 CntGap)
+{
+    ULONG64 skew = GpuWindow > CntWindow ? GpuWindow - CntWindow : CntWindow - GpuWindow;
+    ULONG64 lag = GapLag < 0 ? (ULONG64)-GapLag : (ULONG64)GapLag;
+
+    if (!Running)
+        return STATUS_IO_TIMEOUT;
+    if (CntWindow == 0)
+        return STATUS_INVALID_PARAMETER;
+    if (GpuWindow == 0)
+        return STATUS_DEVICE_NOT_READY;
+    if (skew > CntWindow / 100)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (lag > CntGap / 100 + 16)
+        return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
+
 BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status)
 {
     ULONG s = Step & ~MT_STEP_BEGIN;
@@ -231,6 +249,7 @@ BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status)
     case MT_STEP_START_DONE:
     case MT_STEP_STOP:
     case MT_STEP_GUARD:
+    case MT_STEP_PROBATION:
     case 0x57u:                 /* MK_STEP_GPU_READY: the GPU's start came back */
     case 0x58u:                 /* MK_STEP_GPU_OFF: its cores went down */
         return TRUE;
@@ -265,8 +284,9 @@ void MtGuardScan(const UCHAR *Buf, MT_GUARD *G)
             continue;
         if (step == MT_STEP_GUARD) {
             /* One that let its start go on says nothing: what came after
-             * it does. One that refused carries the step that hung. */
-            if (NT_SUCCESS((NTSTATUS)x->Status))
+             * it does. Nor does one the probation refused: nothing had
+             * hung. One that refused for a hang carries the step. */
+            if (NT_SUCCESS((NTSTATUS)x->Status) || x->V[3] == MT_GUARD_PROBATION)
                 continue;
             G->Hung = TRUE;
             G->Step = x->V[0];
@@ -284,7 +304,26 @@ void MtGuardScan(const UCHAR *Buf, MT_GUARD *G)
     }
 }
 
-NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4])
+void MtProbationCount(const MT_GUARD_IO *Io, MT_PROBATION *P)
+{
+    ULONG limit = 0, boots = 0;
+
+    RtlZeroMemory(P, sizeof(*P));
+    if (Io == NULL || Io->ProbRead == NULL || Io->ProbWrite == NULL || !Io->ProbRead(Io->Ctx, &limit, &boots) ||
+        limit == 0)
+        return;
+    P->Set = TRUE;
+    P->Limit = limit;
+    P->Boots = boots == 0xFFFFFFFFu ? boots : boots + 1;
+    P->Written = Io->ProbWrite(Io->Ctx, P->Boots);
+}
+
+BOOLEAN MtProbationRefuses(const MT_PROBATION *P)
+{
+    return P->Set && (!NT_SUCCESS(P->Written) || P->Boots >= P->Limit);
+}
+
+NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, BOOLEAN Probation, ULONG V[4])
 {
     ULONG value = 0;
     BOOLEAN set = Io != NULL && Io->Read(Io->Ctx, &value) && value == 1;
@@ -293,10 +332,18 @@ NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4])
     V[1] = G->Seq;
     V[2] = G->Who;
     if (!G->Hung) {
+        /* The override is left for a start the probation lets go on. */
+        if (Probation) {
+            V[3] = MT_GUARD_PROBATION;
+            return MT_GUARD_STATUS;
+        }
         V[3] = set && NT_SUCCESS(Io->Clear(Io->Ctx)) ? MT_GUARD_STALE : MT_GUARD_GO;
         return STATUS_SUCCESS;
     }
-    if (!set) {
+    /* A hang's refusal, also when the probation refuses too: the GUARD
+     * entry carries the step either way, and an override is kept for a
+     * start that can use it. */
+    if (!set || Probation) {
         V[3] = MT_GUARD_REFUSED;
         return MT_GUARD_STATUS;
     }
@@ -308,4 +355,23 @@ NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4])
     }
     V[3] = MT_GUARD_OVERRIDE;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS MtGuardRun(const MT_GUARD *G, const MT_GUARD_IO *Io,
+                    void (*Rec)(void *Ctx, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D),
+                    void *RecCtx)
+{
+    MT_PROBATION p;
+    ULONG v[4];
+    NTSTATUS st;
+
+    /* The count is on disk before the verdict, and so before anything of
+     * the GPU's power or the display: a start that hangs or leaves the
+     * panel dark has been counted. */
+    MtProbationCount(Io, &p);
+    if (p.Set)
+        Rec(RecCtx, MT_STEP_PROBATION, p.Written, p.Boots, p.Limit, 0, 0);
+    st = MtGuardDecide(G, Io, MtProbationRefuses(&p), v);
+    Rec(RecCtx, MT_STEP_GUARD, st, v[0], v[1], v[2], v[3]);
+    return st;
 }

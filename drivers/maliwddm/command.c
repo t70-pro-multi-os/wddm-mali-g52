@@ -216,7 +216,7 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
     __try {
         for (ULONG i = 0; i < count; i++) {
             MW_COMMAND c = ((const MW_COMMAND *)Arg->pCommand)[i];
-            if (c.Type != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
+            if ((c.Type & ~(mw_u32)MW_CMD_CYCLE_COUNT) != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
                 return STATUS_INVALID_PARAMETER;
             priv->Commands[i] = c;
         }
@@ -709,6 +709,17 @@ static void FinishPreempt(MW_ADAPTER *A)
     A->NeedDpc = TRUE;
 }
 
+/* The running chain is off the GPU, whichever way it ended: its use of the
+ * cycle counter ends with it. At the interrupt's level, as Kick. */
+static void ChainOff(MW_ADAPTER *A)
+{
+    A->Running = FALSE;
+    if (A->RunningCycles) {
+        A->RunningCycles = FALSE;
+        MkCyclePut(&A->Gpu);
+    }
+}
+
 /* Start the next job chain, completing every submission that has none left
  * and answering a preemption request when nothing is running. Called with
  * the queue owned (interrupt level). */
@@ -778,6 +789,12 @@ static void Kick(MW_ADAPTER *A)
             Sample(A, A->JobStartTick - A->LastJobEndTick, &A->GapCount, &A->GapTicks, &A->GapMaxTicks,
                    A->GapHist);
         A->LastJobEndTick = 0;
+        /* A chain that writes timestamps or reads the shader clock: the
+         * counter runs from before it starts until after it ends
+         * (ChainOff), as panfrost_job_hw_submit does it. */
+        A->RunningCycles = (c->Type & MW_CMD_CYCLE_COUNT) != 0;
+        if (A->RunningCycles)
+            MkCycleGet(&A->Gpu);
         (void)MkJobTakeStatus(&A->Gpu, c->Slot);
         InterlockedExchange(&A->Gpu.MmuIrqStatus, 0);
         MkJobStart(&A->Gpu, c->Slot, jc, A->RunningFlag);
@@ -838,7 +855,7 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
         /* The GPU went down under a chain (MwCommandGpuStop): ended and
          * failed, its registers not touched. */
         JobEnded(A, MW_PERF_JOB_FAILED, CheckTimeout);
-        A->Running = FALSE;
+        ChainOff(A);
         A->StopAsked = FALSE;
         A->JobsFailed++;
         A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
@@ -862,7 +879,7 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
                 } else {
                     MW_SUBMISSION *s = &A->Queue[A->QHead];
                     JobEnded(A, MW_PERF_JOB_STOPPED | JS_STATUS_STOPPED, CheckTimeout);
-                    A->Running = FALSE;
+                    ChainOff(A);
                     A->StopAsked = FALSE;
                     MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->JobStartTick);
                     A->StopsTaken++;
@@ -888,7 +905,7 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
     /* The first chain's outcome, once per start (the MT6789's record). */
     MkGpuNoteJob(gpu, slot, bits);
     JobEnded(A, failed ? MW_PERF_JOB_FAILED | (A->LastJsStatus & 0xFF) : JS_STATUS_DONE, CheckTimeout);
-    A->Running = FALSE;
+    ChainOff(A);
     A->StopAsked = FALSE;
     MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->JobStartTick);
     if (!failed) {
@@ -1796,7 +1813,7 @@ static BOOLEAN SyncReset(PVOID Context)
     TdrSnap(a);
     if (a->Running && a->Gpu.Ready)
         MkJobHardStop(&a->Gpu, a->RunningSlot);
-    a->Running = FALSE;
+    ChainOff(a);
     /* A TDR above 600 MHz: 594 MHz now, counted for the fault policy. */
     MwGpuClkResetFault(a);
     a->QHead = a->QCount = 0;
@@ -2041,4 +2058,114 @@ NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
     D->PollMs = A->PollMs;
     ExFreePoolWithTag(tmp, MW_TAG);
     return STATUS_SUCCESS;
+}
+
+/* ---- the GPU's timestamp ----
+ * GPU_TIMESTAMP moves only while the cycle counter runs, and the chains
+ * take and drop the counter at the interrupt's level (Kick, ChainOff), so a
+ * read does too: it takes the counter for itself, as panfrost's
+ * panfrost_ioctl_query_timestamp and kbase's kbase_backend_get_gpu_time do,
+ * waits for GPU_STATUS to say it runs (kbase waits up to 100 ms; here, at
+ * the interrupt's level, 100 us), and reads. */
+
+#define MW_TS_GET               0x1
+#define MW_TS_READ              0x2
+#define MW_TS_PUT               0x4
+#define MW_TS_ACTIVE_US         100
+
+typedef struct {
+    MW_ADAPTER *A;
+    ULONG Op;                   /* MW_TS_* */
+    BOOLEAN Running;            /* GPU_STATUS said so (MW_TS_GET) */
+    ULONG64 Ts, Cnt, QpcBefore, QpcAfter;
+} MW_TS_OP;
+
+static BOOLEAN SyncTs(PVOID Context)
+{
+    MW_TS_OP *t = (MW_TS_OP *)Context;
+    MW_ADAPTER *a = t->A;
+    BOOLEAN up = (BOOLEAN)(a->Gpu.Regs != NULL && a->GpuUp && a->Gpu.Ready);
+
+    if ((t->Op & MW_TS_GET) && !up)
+        return FALSE;
+    if (t->Op & MW_TS_GET) {
+        MkCycleGet(&a->Gpu);
+        t->Running = MkCycleActive(&a->Gpu, MW_TS_ACTIVE_US);
+    }
+    if ((t->Op & MW_TS_READ) && up) {
+        t->QpcBefore = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
+        t->Cnt = MwCntVct();
+        t->Ts = MkTimestamp(&a->Gpu);
+        t->QpcAfter = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
+    }
+    if (t->Op & MW_TS_PUT)
+        MkCyclePut(&a->Gpu);
+    return up;
+}
+
+/* Inside the interrupt's lock. Directly only for the start's probe, if
+ * dxgkrnl will not run it there: nothing has been submitted yet, so no
+ * chain holds the counter and the ISR does not touch it. */
+static BOOLEAN SyncTsRun(MW_TS_OP *T, BOOLEAN AtStart)
+{
+    BOOLEAN ret = FALSE;
+
+    if (NT_SUCCESS(T->A->Dxgk.DxgkCbSynchronizeExecution(T->A->Dxgk.DeviceHandle, SyncTs, T, 0, &ret)))
+        return ret;
+    return AtStart ? SyncTs(T) : FALSE;
+}
+
+NTSTATUS MwEscapeGpuTimestamp(MW_ADAPTER *A, MW_ESCAPE_GPU_TIMESTAMP_DATA *D)
+{
+    MW_TS_OP t = {0};
+    LARGE_INTEGER hz;
+
+    t.A = A;
+    t.Op = MW_TS_GET | MW_TS_READ | MW_TS_PUT;
+    if (!SyncTsRun(&t, FALSE))
+        return STATUS_DEVICE_NOT_READY;
+    (void)KeQueryPerformanceCounter(&hz);
+    D->Flags = t.Running ? MW_GPU_TS_RUNNING : 0;
+    D->Timestamp = t.Ts;
+    D->CpuBefore = t.QpcBefore;
+    D->CpuAfter = t.QpcAfter;
+    D->CpuFrequency = (mw_u64)hz.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+/* A window of 2 ms with the counter running, then a gap of 2 ms with it
+ * stopped: does TIMESTAMP move at the generic timer's rate, and is it the
+ * system count itself (it has kept up across the gap) or a count of its
+ * own that stands still while stopped? panvk compares timestamps of
+ * different chains, between which the counter may stop. */
+#define MW_TS_PROBE_US          2000
+
+void MwGpuTimeProbe(MW_ADAPTER *A, MW_GPU_TIME *T)
+{
+    MW_TS_OP a = {0}, b = {0}, c = {0};
+    LARGE_INTEGER hz;
+
+    RtlZeroMemory(T, sizeof(*T));
+    T->CntFrq = MwCntFrq();
+    (void)KeQueryPerformanceCounter(&hz);
+    T->QpcFrq = (ULONG64)hz.QuadPart;
+    a.A = b.A = c.A = A;
+    a.Op = MW_TS_GET | MW_TS_READ;
+    if (!SyncTsRun(&a, TRUE))
+        return;
+    KeStallExecutionProcessor(MW_TS_PROBE_US);
+    b.Op = MW_TS_READ | MW_TS_PUT;
+    if (!SyncTsRun(&b, TRUE))
+        return;
+    KeStallExecutionProcessor(MW_TS_PROBE_US);
+    c.Op = MW_TS_GET | MW_TS_READ | MW_TS_PUT;
+    if (!SyncTsRun(&c, TRUE))
+        return;
+    T->Done = TRUE;
+    T->Running = (BOOLEAN)(a.Running && c.Running);
+    T->GpuWindow = b.Ts - a.Ts;
+    T->CntWindow = b.Cnt - a.Cnt;
+    T->CntGap = c.Cnt - b.Cnt;
+    T->GapLag = (LONG64)(c.Ts - b.Ts) - (LONG64)T->CntGap;
+    T->Offset = (LONG64)(c.Ts - c.Cnt);
 }

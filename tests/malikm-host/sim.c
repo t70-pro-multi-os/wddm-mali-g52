@@ -21,6 +21,8 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static ULONG job_raw, mmu_raw, gpu_raw;
 static int as_locked;
 ULONG sim_tile_budget;
+int sim_cycle_on;
+ULONG64 sim_ts, sim_ts_step = 1;
 
 /* A slot's chain while it is on the "GPU". A chain runs synchronously when
  * it is started, except a fragment job given more tiles than sim_tile_budget:
@@ -42,6 +44,9 @@ void sim_reset(void)
     job_raw = mmu_raw = gpu_raw = 0;
     memset(slot_state, 0, sizeof(slot_state));
     sim_tile_budget = 0;
+    sim_cycle_on = 0;
+    sim_ts = 0;
+    sim_ts_step = 1;
 #ifndef SIM_GPU_ID
 #define SIM_GPU_ID 0x74021000u  /* Mali-G52 r1p0 (RK3576); the G57 build sets 0x90930010 */
 #endif
@@ -275,6 +280,13 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *p)
     case MMU_INT_RAWSTAT: v = mmu_raw; break;
     case MMU_INT_STAT:    v = mmu_raw & R(MMU_INT_MASK); break;
     case AS0 + AS_STATUS: v = 0; break;
+    case GPU_STATUS:      v = sim_cycle_on ? GPU_STATUS_CYCLE_COUNT_ACTIVE : 0; break;
+    case GPU_TIMESTAMP_LO:
+    case GPU_TIMESTAMP_HI:
+        if (sim_cycle_on)
+            sim_ts += sim_ts_step;
+        v = off == GPU_TIMESTAMP_LO ? (ULONG)sim_ts : (ULONG)(sim_ts >> 32);
+        break;
     case JOB_INT_JS_STATE:
         v = 0;
         for (unsigned i = 0; i < 3; i++)
@@ -301,7 +313,14 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
             job_raw = mmu_raw = 0;
             memset(slot_state, 0, sizeof(slot_state));
             R(L2_READY_LO) = R(SHADER_READY_LO) = R(TILER_READY_LO) = 0;
+            sim_cycle_on = 0;
             sim.resets++;
+        } else if (v == GPU_CMD_CYCLE_COUNT_START) {
+            sim_cycle_on = 1;
+            sim.cycle_starts++;
+        } else if (v == GPU_CMD_CYCLE_COUNT_STOP) {
+            sim_cycle_on = 0;
+            sim.cycle_stops++;
         }
         break;
     case GPU_INT_CLEAR: gpu_raw &= ~v; break;

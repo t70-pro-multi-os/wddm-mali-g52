@@ -27,6 +27,12 @@ lint:
 	@grep -q 'Mw2xRotationSupport(&upd.ContentTransformation.RotationSupport)' $(SRC)/hpd.c || { echo "FAIL: hpd.c paths without Offset0 at 2.x"; exit 1; }
 	@! grep -n 'DxgkCbGetHandleData(' $(SRC)/*.c | grep -v 'MwAllocFromHandle\|return (MW_ALLOCATION \*)A->Dxgk.DxgkCbGetHandleData' || { echo "FAIL: DxgkCbGetHandleData called outside MwAllocFromHandle"; exit 1; }
 	@grep -q 'Mw2BudgetMode(MwWddm2Budget, MwWddm2LocalBudget)' $(SRC)/version.c || { echo "FAIL: the budget group is not Mw2BudgetMode's"; exit 1; }
+	@# The cycle counter: a chain takes it in Kick and every end of a chain
+	@# goes through ChainOff, which drops it.
+	@sed -n '/^static void ChainOff(/,/^}/p' $(SRC)/command.c | awk '/MkCyclePut/{n++} END{exit n != 1}' || { echo "FAIL: ChainOff does not drop the cycle counter"; exit 1; }
+	@awk '/Running = FALSE;/{n++} END{exit n != 1}' $(SRC)/command.c || { echo "FAIL: a chain ends without ChainOff"; exit 1; }
+	@sed -n '/^static void Kick(/,/^}/p' $(SRC)/command.c | awk '/MW_CMD_CYCLE_COUNT/{f++} /MkCycleGet/{g++} END{exit !(f && g)}' || { echo "FAIL: Kick does not take the cycle counter"; exit 1; }
+	@grep -q 'MW_CMD_CYCLE_COUNT) != MW_CMD_JOB' $(SRC)/command.c || { echo "FAIL: Render refuses MW_CMD_CYCLE_COUNT"; exit 1; }
 	@grep -q 'd->Flags.LocalBudgetGroup = p->SegLocalBudget;' $(SRC)/memory.c || { echo "FAIL: QUERYSEGMENT4 local budget group not from MwPlan"; exit 1; }
 	@! sed -n '/^NTSTATUS MwQuerySegment(/,/^}/p' $(SRC)/memory.c | grep -n 'BudgetGroup\|ApplicationTarget' || { echo "FAIL: the 1.3 segment (QUERYSEGMENT3) gained a budget flag"; exit 1; }
 	@grep -q 'in.Default = MW2_WDDM_DEFAULT;' $(SRC)/version.c || { echo "FAIL: version.c does not use the default version"; exit 1; }

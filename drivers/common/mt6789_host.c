@@ -149,17 +149,24 @@ void MtRecClose(MT_REC *R)
 
 /* ---- the start guard ---- */
 
-static BOOLEAN GuardRead(void *Ctx, ULONG *Value)
+/* A REG_DWORD of the key; FALSE when it is not there or not a DWORD. */
+static BOOLEAN DwordRead(HANDLE Key, PCWSTR Name, ULONG *Value)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(MT_GUARD_VALUE);
+    UNICODE_STRING name;
     struct { KEY_VALUE_PARTIAL_INFORMATION Info; ULONG Pad; } v;
     ULONG len;
 
-    if (!NT_SUCCESS(ZwQueryValueKey((HANDLE)Ctx, &name, KeyValuePartialInformation, &v, sizeof(v), &len)) ||
+    RtlInitUnicodeString(&name, Name);
+    if (!NT_SUCCESS(ZwQueryValueKey(Key, &name, KeyValuePartialInformation, &v, sizeof(v), &len)) ||
         v.Info.Type != REG_DWORD || v.Info.DataLength != sizeof(ULONG))
         return FALSE;
     *Value = *(ULONG UNALIGNED *)v.Info.Data;
     return TRUE;
+}
+
+static BOOLEAN GuardRead(void *Ctx, ULONG *Value)
+{
+    return DwordRead((HANDLE)Ctx, MT_GUARD_VALUE, Value);
 }
 
 static NTSTATUS GuardClear(void *Ctx)
@@ -172,16 +179,33 @@ static NTSTATUS GuardClear(void *Ctx)
     return st;
 }
 
+static BOOLEAN ProbRead(void *Ctx, ULONG *Limit, ULONG *Boots)
+{
+    if (!DwordRead((HANDLE)Ctx, MT_PROBATION_VALUE, Limit))
+        return FALSE;
+    if (!DwordRead((HANDLE)Ctx, MT_PROBATION_BOOTS, Boots))
+        *Boots = 0;
+    return TRUE;
+}
+
+static NTSTATUS ProbWrite(void *Ctx, ULONG Boots)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(MT_PROBATION_BOOTS);
+    NTSTATUS st = ZwSetValueKey((HANDLE)Ctx, &name, 0, REG_DWORD, &Boots, sizeof(Boots));
+
+    if (NT_SUCCESS(st))
+        st = ZwFlushKey((HANDLE)Ctx);
+    return st;
+}
+
 NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params)
 {
     MT_GUARD_IO io;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
-    ULONG v[4];
     NTSTATUS st;
 
-    /* Without memory for the record nothing was read: nothing to go by. */
-    if (R == NULL || R->Buf == NULL)
+    if (R == NULL)
         return STATUS_SUCCESS;
     if (Params != NULL && Params->Length != 0) {
         InitializeObjectAttributes(&oa, Params, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
@@ -191,10 +215,21 @@ NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params)
     io.Ctx = key;
     io.Read = GuardRead;
     io.Clear = GuardClear;
-    st = MtGuardDecide(&R->Guard, key != NULL ? &io : NULL, v);
+    io.ProbRead = ProbRead;
+    io.ProbWrite = ProbWrite;
+    if (R->Buf != NULL) {
+        st = MtGuardRun(&R->Guard, key != NULL ? &io : NULL, MtRecHook, R);
+    } else {
+        /* Without memory for the record nothing was read: the guard has
+         * nothing to go by, and the override is left alone. The
+         * probation counts all the same. */
+        MT_PROBATION p;
+
+        MtProbationCount(key != NULL ? &io : NULL, &p);
+        st = MtProbationRefuses(&p) ? MT_GUARD_STATUS : STATUS_SUCCESS;
+    }
     if (key != NULL)
         ZwClose(key);
-    MtRecPut(R, MT_STEP_GUARD, st, v[0], v[1], v[2], v[3]);
     return st;
 }
 

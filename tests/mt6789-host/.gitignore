@@ -2,4 +2,6 @@ mt6789-host
 *.dSYM/
 ring.bin
 guard.bin
+guard-cases.bin
+guard-cases.json
 record-forms/

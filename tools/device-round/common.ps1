@@ -33,6 +33,12 @@ $script:Steps = New-Object System.Collections.ArrayList
 $script:StepNo = 0
 $script:LastResult = ''
 $script:Started = Get-Date
+# The start guard's verdict on the newest record read (Save-Record), for
+# the summary.
+$script:GuardLines = @()
+$script:GuardState = ''
+
+. (Join-Path $PSScriptRoot 'guard.ps1')
 
 function Test-Admin {
   $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -425,6 +431,8 @@ function Add-Driver([string]$Inf) {
 # tools/mt6789-record.py.
 function Save-Record([string]$Tag) {
   $got = @()
+  $guard = @()
+  $states = @()
   $i = 0
   foreach ($d in @(Get-GpuInstances)) {
     $sfx = if ($i) { "-$i" } else { '' }
@@ -434,16 +442,26 @@ function Save-Record([string]$Tag) {
     if (Test-Path -LiteralPath "Registry::$key") {
       & reg.exe export $key (Join-Path $script:Out "record-$Tag$sfx.reg") /y 2>&1 | Out-Null
     }
+    $who = if ($i -gt 1) { "$($d.InstanceId): " } else { '' }
     if ($v) {
       [IO.File]::WriteAllBytes((Join-Path $script:Out "record-$Tag$sfx.bin"), [byte[]]$v)
+      $g = @(Get-GuardLines ([byte[]]$v))
       $next = [BitConverter]::ToUInt32([byte[]]$v, 12)
       $sess = [BitConverter]::ToUInt32([byte[]]$v, 16)
-      $got += "$($d.InstanceId): $($v.Length) bytes, $next entries, $sess starts"
+      $got += "$($d.InstanceId): $($v.Length) bytes, $next entries, $sess starts; $($g[0])"
     } else {
+      $g = @(Get-GuardLines $null)
       $got += "$($d.InstanceId): no Mt6789Record"
     }
+    $guard += $g | ForEach-Object { "$who$_" }
+    $state = Get-GuardState $d.InstanceId
+    if ($state) { $states += "$who$state" }
   }
   if (-not $got.Count) { return 'no GPU0 instance' }
+  foreach ($l in $guard) { Write-Log "  $l" }
+  if ($states.Count) { Write-Log "  guard values: $($states -join '; ')" }
+  $script:GuardLines = $guard
+  $script:GuardState = $states -join '; '
   return ($got -join '; ')
 }
 
@@ -481,6 +499,22 @@ function Save-Logs([string]$Prefix, [datetime]$Since = [datetime]::MinValue) {
 function Close-Round([string]$Note = '') {
   $lines = @("$(Split-Path $script:Out -Leaf): $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
   if ($Note) { $lines += $Note }
+  # What the next start of malikm or maliwddm will do, from the newest
+  # record this round read (tools/mt6789-record.py prints the same lines).
+  if ($script:GuardLines.Count) { $lines += $script:GuardLines }
+  else { $lines += 'start guard: not read (this round read no Mt6789Record)' }
+  # The values as the round leaves them (b-check may have deleted the
+  # probation after its last record).
+  $inst = @(Get-GpuInstances)
+  if ($inst.Count) {
+    $gv = @()
+    for ($i = 0; $i -lt $inst.Count; $i++) {
+      $st = Get-GuardState $inst[$i].InstanceId
+      if ($st) { $gv += $(if ($i) { "$($inst[$i].InstanceId): $st" } else { $st }) }
+    }
+    $script:GuardState = $gv -join '; '
+  }
+  if ($script:GuardState) { $lines += "guard values: $($script:GuardState)" }
   $lines += ''
   $lines += $script:Steps | ForEach-Object { '{0} {1,-58} {2,5} s  {3}' -f $_.Step, $_.Name, $_.Seconds, $_.Result }
   $lines | Out-File -Encoding utf8 (Join-Path $script:Out 'summary.txt')
