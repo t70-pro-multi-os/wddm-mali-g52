@@ -12,6 +12,7 @@ what is done.
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
+| The eFuse words for the stock decoder (section 6) | firmware and ASL change specified for the WoA session; service side not written |
 | DXVA decode (H.264 first) | designed below, not written |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | ASL below; not in the firmware yet |
@@ -77,9 +78,10 @@ From `vcodec/host` running the stock daemon (section 4): firmware version
 and VC-1; output layouts MM21, MT21 (and their 10-bit and compressed
 forms), NV12 and YV12; limits H.264 1920x1088, HEVC 4096x2176, VP9
 1920x1088, VP8 2048x1088, MPEG-2 and MPEG-4 1920x1088, H.263 1408x1152.
-The decoder reads `/proc/device-tree/chosen/atag,devinfo` (eFuse words
-the bootloader copies there) and limits itself to 720p when it is
-missing; on the tablet the service has to give it the same words.
+The decoder and encoder read `/proc/device-tree/chosen/atag,devinfo`
+(eFuse words the bootloader copies there) for their limits; on the
+tablet the service gives them the same words (section 6, "The eFuse
+words").
 
 ## 2. Design (option B: the stock libraries on Windows)
 
@@ -384,6 +386,88 @@ The display's lease needs nothing else from ACPI: the MMSYS clocks of
 the IOMMU and SMI (`CG_CON0`, in GPU0's MMSYS range) are left ungated by
 the firmware and only read by maliwddm.
 
+### The eFuse words (`atag,devinfo`)
+
+**What the stock files read.** The bootloader copies eFuse words into
+the device tree as `/chosen` `atag,devinfo`: a little-endian word count,
+220 (0xDC), then 220 words, 884 bytes. Most words are eFuse shadow
+registers of the block at 0x11C10000 (word 0 is 0x11C10020, word 3 is
+0x11C10040); a few are LK's own (word 7 mixes 0x11C10050 with a cached
+byte, word 10 is 0x56AB0004, word 29 is 0x11C107A0 or 0x11C107CC, word 30
+the cached byte, word 49 is 0xEEEEEEEE, words 212 to 219 are 0).
+
+- The decoder and the encoder (`libvcodecdrv_v3a.so`) read the first 404
+  bytes and use word 3 (byte 16, eFuse 0x11C10040). Decoder: bits 7 and 6
+  pick the size limit (00 and 01: 2560x1440; 10: 1920x1088; 11:
+  2048x1088, with `vendor.mtk.vcodec.720p` at its default), bit 8 turns
+  HEVC off, bit 10 VP9, bit 12 10-bit decoding. When the file cannot be
+  read the decoder takes 1920x1088 and keeps HEVC, VP9 and 10-bit.
+  Encoder: bits 8 and 13; its limit is 2560x1440 either way.
+- `libvcodec_oal.so` reads word 20 (byte 0x54, the chip code register at
+  0x08000000), from `/sys/bus/platform/drivers/dev_info/dev_info` first.
+
+**How Windows gets them: the firmware passes LK's own bytes.**
+Mu-Silicium already keeps LK's boot device tree: `BootStatusDxe`
+publishes a validated copy as the `gFdtTableGuid` configuration table
+(and in the handoff page at 0x43F7F048, 0x43F7F050, 0x43F7F058), and
+`MtkUsbPhyPlatform.c` (`ReadBootIntrCal`) already reads `atag,devinfo`
+word 108 from it rather than the eFuse registers. The words come from
+the same place on Windows as on Android, special words included, and
+nothing on Windows reads the eFuse block.
+
+The change for the WoA session (firmware and ACPI):
+
+1. A small DXE driver, after `BootStatusDxe`, reads `/chosen`
+   `atag,devinfo` from that copy with the checks of `ReadBootIntrCal`
+   (the copy is the one published, the property exists, its length is
+   exactly 884 and its count is 220).
+2. If they pass, it installs one SSDT through `EFI_ACPI_TABLE_PROTOCOL`,
+   as `DriverDiskDxe` installs its own: the template below, built with
+   iasl at firmware build time, with the 884 bytes copied over the
+   buffer's contents (found by the template's fill pattern, length
+   checked) and the checksum fixed. If any check fails it installs
+   nothing.
+3. The DSDT's VCU0 needs no change for it.
+
+```
+DefinitionBlock ("", "SSDT", 2, "HANA", "T70DVINF", 1)
+{
+    External (\_SB.VCU0, DeviceObj)
+
+    Scope (\_SB.VCU0)
+    {
+        // LK's /chosen atag,devinfo, byte for byte: count (220), then the
+        // words, little-endian. Buffer Data Extension properties.
+        Name (_DSD, Package ()
+        {
+            ToUUID ("edb12dd0-363d-4085-a3d2-49522ca160c4"),
+            Package ()
+            {
+                Package () { "atag,devinfo", Buffer (884) { /* filled at boot */ } }
+            }
+        })
+    }
+}
+```
+
+The Buffer Data Extension UUID is the `_DSD` guide's for properties
+whose values are buffers (Linux reads it as a byte array property).
+`_DSD` rather than a named method keeps to Mu-Silicium's ACPI
+normalisation, which moves leftover values to `_DSD`.
+
+On the Windows side (not written yet): mtkvcu evaluates VCU0's `_DSD`
+(`IOCTL_ACPI_EVAL_METHOD`), takes `atag,devinfo` when its length is 884
+and its count 220, and gives it to the codec service, and vcuhost serves
+it as `/proc/device-tree/chosen/atag,devinfo` (`libvcodec_oal.so` falls
+back to it, as the `dev_info` file does not exist). Without it the file
+does not exist, which the stock files handle as above.
+
+Reading the eFuse block from mtkvcu instead would work (the eFuse
+shadow registers are read-only, and NTC0 already lists parts of the
+block for MtkThermal), but it gives other values than Android's for
+LK's special words and moves the source of the values away from the
+bootloader, so it is not done.
+
 ## 7. What MtkSpm needs to add
 
 A second lease on SPM0, next to MFG, for the codec. It follows
@@ -462,16 +546,13 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
 - The IOMMU: that the firmware leaves no table in use (`VCU_IOMMU`
   events 0 and 1), that taking it does not disturb scanout, and that the
   display's ports translate through the lease.
-- The eFuse words the decoder reads, and whether NV12 output is written
-  by the decoder or needs the MM21 pass.
+- That the firmware's `_DSD` carries the eFuse words, and whether NV12
+  output is written by the decoder or needs the MM21 pass.
 - Every profile's output against software decode, and the encoder's
   output in a player.
 
 ## 10. Open questions
 
-- The eFuse words: the decoder reads `atag,devinfo`; the values come
-  from the tablet's own device tree (no device access is planned for
-  this). Until then it limits itself to 720p.
 - The GUIDs of the SPM0 codec lease, and whether SPM0 can own the Vcore
   floor (DVFSRC) on Windows; this is the WoA session's call.
 - When MtkSpm reports DISP's power (`ParentGet`, `ParentPut`), so the
