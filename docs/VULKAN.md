@@ -394,8 +394,10 @@ Vulkan patches of section 8, under the same names, for that tree:
 - redone: 0003 (the tree packs texture operations with
   `bifrost_texture_operation_pack()` already, and `PAN_AS_U32` moved to
   `pan_nir.h`), 0004 (the texture flag structs changed; their enum
-  bitfields are unsigned now too), 0007 (`PATH_MAX` is in `bifrost_nir.c`),
-  0008 and 0015 (meson), and `vulkan/0001` to `0003`: in this tree each kmod
+  bitfields are unsigned now too), 0007 (`PATH_MAX`, `mkdir()` and
+  `S_ISDIR` are in `bifrost_nir.c`, and `poly/geometry.h` shares helpers
+  taking `uint` with the host), 0008 and 0015 (meson), and `vulkan/0001` to
+  `0003`: in this tree each kmod
   device carries a sync provider, so libpankmod builds Mesa's libdrm sync
   provider over the shim and panvk needs none of its own, and the display
   WSI's `xf86drmMode.h` is included only with `VK_USE_PLATFORM_DISPLAY_KHR`;
@@ -405,13 +407,15 @@ Vulkan patches of section 8, under the same names, for that tree:
 The fixes of
 `mesa-patches/0902-pan-compiler-fix-missing-discard-after-atest-on-v9-first-gen.patch`
 to 0908 are in the tree already; of those, panvk uses the two compiler
-ones, 0902 and 0903, and the rest are Gallium's. Its panfrost UAPI header is 26.2's, and with the shim's driver
-version (1.1) its kmod makes none of the newer calls (BO labels from 1.4,
-cached mappings and BO syncs from 1.6); a JM context it cannot create falls
-back to the default one.
+ones, 0902 and 0903, and the rest are Gallium's. Its panfrost UAPI header
+is 26.2's, and with the shim's driver version (1.1) its kmod makes none of
+the newer calls (BO labels from 1.4, cached mappings and BO syncs from
+1.6); a JM context it cannot create falls back to the default one.
 
 CI: the job "libpan SPIR-V for panvk's tree" makes that tree's libpan
-kernels (v6 to v14) and runs the Bifrost packing check on it; the Vulkan
-job runs `vkprobe` on the emulated kernel driver as the G52 and, with
-`MALIKM_FAKE_GPU=g57`, as the G57.
+kernels (v6 to v14) and libpoly (the geometry and tessellation kernels,
+built for no architecture), and runs the Bifrost packing check on it; the
+Valhall encoding jobs check both trees; the Vulkan job runs `vkprobe` on
+the emulated kernel driver as the G52 and, with `MALIKM_FAKE_GPU=g57`, as
+the G57.
 
