@@ -226,8 +226,10 @@ jobs:
           ./bpcheck
       - name: Configure
         run: |
+          # panfrost-rust: the Rust compiler for Mali generations after the
+          # G57's and the G52's (Kraid), which would need rustc and bindgen.
           meson setup build mesa -Dbuildtype=release \
-            -Dgallium-drivers= -Dvulkan-drivers=panfrost -Dplatforms= \
+            -Dgallium-drivers= -Dvulkan-drivers=panfrost -Dpanfrost-rust=false -Dplatforms= \
             -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
             -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
             || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
@@ -1590,7 +1592,7 @@ jobs:
             -Dplatforms=windows `
             '-Dgallium-drivers=' `
             -Dmesa-clc=system `
-            '-Dvulkan-drivers=panfrost' `
+            '-Dvulkan-drivers=panfrost' -Dpanfrost-rust=false `
             -Dllvm=disabled `
             -Dopengl=false -Dgles1=disabled -Dgles2=disabled `
             -Degl=disabled -Dglx=disabled -Dgbm=disabled `
@@ -1810,10 +1812,16 @@ jobs:
     # on v10 every CS instruction) packed, unpacked and printed
     # (tests/valhall-pack/gen.py), a command stream built with cs_builder.h
     # (tests/valhall-pack/cs.c), and the libpan kernels compiled for v10 and
-    # v9 by panfrost_compile, and for v7 (the G52's).
-    name: Valhall encodings, GCC reference (Linux)
-    needs: libpan-spirv
+    # v9 by panfrost_compile, and for v7 (the G52's). For both Mesa trees:
+    # MESA_TAG, which the Direct3D and OpenGL drivers are built from, and
+    # PANVK_MESA_COMMIT, which panvk is built from.
+    name: Valhall encodings, GCC reference (Linux, ${{ matrix.tree }})
+    needs: [libpan-spirv, libpan-spirv-panvk]
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [mesa-26.2, panvk]
     steps:
       - name: Packages
         run: |
@@ -1829,16 +1837,28 @@ jobs:
           path: repo
       - uses: actions/download-artifact@v4
         with:
-          name: libpan-generated
+          name: ${{ matrix.tree == 'panvk' && 'libpan-generated-panvk' || 'libpan-generated' }}
           path: libpan
       - name: Mesa source
         run: |
-          git clone --depth 1 --branch "$MESA_TAG" "$MESA_URL" mesa
-          for p in repo/mesa-patches/*.patch; do echo "applying $p"; git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
+          if [ "${{ matrix.tree }}" = panvk ]; then
+            git init -q mesa
+            git -C mesa fetch -q --depth 1 "$PANVK_MESA_URL" "$PANVK_MESA_COMMIT"
+            git -C mesa checkout -q FETCH_HEAD
+            patches="repo/mesa-patches-panvk/*.patch repo/mesa-patches-panvk/vulkan/*.patch"
+          else
+            git clone --depth 1 --branch "$MESA_TAG" "$MESA_URL" mesa
+            patches="repo/mesa-patches/*.patch"
+          fi
+          for p in $patches; do echo "applying $p"; git -C mesa apply --whitespace=nowarn "$PWD/$p"; done
       - name: Configure
         run: |
-          meson setup build mesa -Dbuildtype=release \
-            -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
+          if [ "${{ matrix.tree }}" = panvk ]; then
+            drivers="-Dgallium-drivers= -Dvulkan-drivers=panfrost -Dpanfrost-rust=false -Dopengl=false"
+          else
+            drivers="-Dgallium-drivers=panfrost -Dvulkan-drivers="
+          fi
+          meson setup build mesa -Dbuildtype=release $drivers -Dplatforms= \
             -Dglx=disabled -Degl=disabled -Dgbm=disabled \
             -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= -Dbuild-tests=false \
             || { tail -60 build/meson-logs/meson-log.txt; exit 1; }
@@ -1867,7 +1887,7 @@ jobs:
           ls -la abi
       - uses: actions/upload-artifact@v4
         with:
-          name: valhall-abi-gcc
+          name: valhall-abi-gcc-${{ matrix.tree }}
           path: abi/
 
   valhall-abi-msvc:
@@ -1876,18 +1896,22 @@ jobs:
     # must be byte for byte GCC's. Bitfield layout, enum signedness and a
     # 32-bit long are where MSVC's ABI differs; mesa-patches 0003, 0011 and
     # 0016 had to take Bifrost's instruction encoders off them.
-    name: Valhall encodings, clang-cl equals GCC (ARM64)
-    needs: [libpan-spirv, valhall-abi-gcc]
+    name: Valhall encodings, clang-cl equals GCC (ARM64, ${{ matrix.tree }})
+    needs: [libpan-spirv, libpan-spirv-panvk, valhall-abi-gcc]
     runs-on: windows-11-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [mesa-26.2, panvk]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: libpan-generated
+          name: ${{ matrix.tree == 'panvk' && 'libpan-generated-panvk' || 'libpan-generated' }}
           path: libpan
       - uses: actions/download-artifact@v4
         with:
-          name: valhall-abi-gcc
+          name: valhall-abi-gcc-${{ matrix.tree }}
           path: gcc
       - uses: actions/setup-python@v5
         with:
@@ -1910,29 +1934,42 @@ jobs:
       - name: Mesa source
         shell: pwsh
         run: |
-          git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
-          Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          if ('${{ matrix.tree }}' -eq 'panvk') {
+            git init -q mesa
+            git -C mesa fetch -q --depth 1 $env:PANVK_MESA_URL $env:PANVK_MESA_COMMIT
+            if ($LASTEXITCODE) { throw "cannot fetch $env:PANVK_MESA_COMMIT from $env:PANVK_MESA_URL" }
+            git -C mesa checkout -q FETCH_HEAD
+            $all = @(Get-ChildItem mesa-patches-panvk -Filter *.patch | Sort-Object Name) +
+                   @(Get-ChildItem mesa-patches-panvk\vulkan -Filter *.patch | Sort-Object Name)
+          } else {
+            git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
+            Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+            $all = @(Get-ChildItem mesa-patches -Filter *.patch | Sort-Object Name)
+          }
           Copy-Item -Recurse win32-compat mesa\include\win32-compat
           Copy-Item include\malikm_ioctl.h mesa\include\win32-compat\
           Copy-Item include\maliwddm_abi.h mesa\include\win32-compat\
-          Get-ChildItem mesa-patches -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
-            git -C mesa apply --whitespace=nowarn $_.FullName
-            if ($LASTEXITCODE) { throw "patch failed: $($_.Name)" }
+          foreach ($p in $all) {
+            git -C mesa apply --whitespace=nowarn $p.FullName
+            if ($LASTEXITCODE) { throw "patch failed: $($p.Name)" }
           }
       - name: Configure
         shell: pwsh
         run: |
-          # As the panfrost job builds the UMD.
+          # As the panfrost job builds the UMD, or the vulkan job panvk.
           $llvm = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\ARM64\bin'
           $env:CC = Join-Path $llvm 'clang-cl.exe'
           $env:CXX = $env:CC
+          if ('${{ matrix.tree }}' -eq 'panvk') {
+            $drivers = @('-Dgallium-drivers=', '-Dvulkan-drivers=panfrost', '-Dpanfrost-rust=false')
+          } else {
+            $drivers = @('-Dgallium-drivers=softpipe,panfrost', '-Dgallium-d3d10umd=true', '-Dvulkan-drivers=')
+          }
           meson setup build mesa --backend=ninja `
             -Dbuildtype=debugoptimized -Db_vscrt=mt `
             -Dplatforms=windows `
-            '-Dgallium-drivers=softpipe,panfrost' `
-            -Dgallium-d3d10umd=true `
+            @drivers `
             -Dmesa-clc=system `
-            '-Dvulkan-drivers=' `
             -Dllvm=disabled `
             -Dopengl=false -Dgles1=disabled -Dgles2=disabled `
             -Degl=disabled -Dglx=disabled -Dgbm=disabled `
@@ -2024,6 +2061,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: valhall-abi-clang-cl
+          name: valhall-abi-clang-cl-${{ matrix.tree }}
           path: abi/
 
