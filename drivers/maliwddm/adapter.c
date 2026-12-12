@@ -751,9 +751,10 @@ static NTSTATUS GpuClk(MW_ADAPTER *A, MW_ESCAPE_GPUCLK_DATA *D, ULONG Size)
 #else /* MALI_SOC_MT6789 */
 /* The GPU's clock on the MT6789 is MFGPLL behind TOPCKGEN's mfg_pll_sel,
  * set by the power sequence (mt6789.c) to the stock table's lowest point,
- * 390 MHz with VGPU 675 mV and VSRAM_GPU 750 mV, and not changed after.
- * The RK3576 GpuClk setting and escape do nothing here, and there is no
- * TSADC to read. */
+ * 390 MHz with VGPU 675 mV and VSRAM_GPU 750 mV, and moved only by DVFS
+ * when the Mt6789Dvfs setting turns it on (mt6789_host.c). The RK3576
+ * GpuClk setting and escape do nothing here, and there is no TSADC to
+ * read: the thermal cap comes from Windows' cooling interface. */
 static void GpuRailInit(MW_ADAPTER *A)
 {
     KeInitializeSpinLock(&A->ClkLock);
@@ -800,7 +801,7 @@ void MwTdrLogQueue(MW_ADAPTER *A)
         IoQueueWorkItemEx(A->ClkLogItem, TdrLogWork, DelayedWorkQueue, A);
 }
 
-/* A job fault: the clock is already the lowest point. */
+/* A job fault: the stock driver does not lower the clock for one. */
 void MwGpuClkFallback(MW_ADAPTER *A)
 {
     UNREFERENCED_PARAMETER(A);
@@ -1438,7 +1439,7 @@ int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC)
     return 0;
 }
 
-/* The fixed point while the GPU is on (mt6789.c). */
+/* The operating point while the GPU is on (mt6789.c). */
 ULONG MwGpuClkHzNow(MW_ADAPTER *A)
 {
     return MwMt6789GpuHz(A, NULL);
@@ -1464,9 +1465,10 @@ static NTSTATUS MwQueryPerfData(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *I
     switch ((ULONG)Info->Type) {
     case MW_QAI_NODEPERFDATA: {
         /* Both nodes run on the one GPU clock (the copy node is the
-         * driver's own paging node, wddm2x.c). The supply is the rail the
-         * firmware measured at boot (GpuRail) or GpuRailUv; this driver
-         * never changes it. */
+         * driver's own paging node, wddm2x.c). The supply: on the RK3576
+         * the rail the firmware measured at boot (GpuRail) or GpuRailUv,
+         * which this driver never changes; on the MT6789 VGPU of the
+         * operating point. */
         DXGK_NODE_PERFDATA d;
 #ifdef MALI_SOC_RK3576
         ULONG oc = A->ThermOn ? GpuAllowedHz(A) : MW_GPU_MAX_HZ;
@@ -1482,7 +1484,11 @@ static NTSTATUS MwQueryPerfData(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *I
 #else
         d.MaxFrequency = d.MaxFrequencyOC = MwMt6789MaxHz(A);
 #endif
+#ifdef MALI_SOC_RK3576
         d.Voltage = A->RailUv / 1000u;
+#else
+        d.Voltage = MwMt6789RailUv(A) / 1000u;
+#endif
         return PerfOut(Info, &d, sizeof(d), MW_PD_NODE_SIZE);
     }
     case MW_QAI_ADAPTERPERFDATA: {

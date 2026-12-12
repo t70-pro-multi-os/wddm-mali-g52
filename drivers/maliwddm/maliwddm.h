@@ -38,6 +38,8 @@ typedef struct _MW_MT6789 {
     BOOLEAN Opened;             /* Rec is open: MwMt6789Close has work */
     BOOLEAN Attached;           /* Host holds SPM0's MFG lease */
     BOOLEAN Refused;            /* the start guard failed this start (mt6789.h) */
+    BOOLEAN CapSet;             /* MwMt6789GpuCap was called: CapPercent */
+    ULONG CapPercent;
     PHYSICAL_ADDRESS GpuPa, MfgTopPa;
     ULONG PostFormat;           /* the framebuffer's format as dxgkrnl handed it over */
     DEVICE_POWER_STATE Dstate;
@@ -1008,6 +1010,13 @@ NTSTATUS MwMt6789MapGpu(MW_ADAPTER *A);
 NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A); /* PASSIVE: the lease and the power sequence */
 void MwMt6789GpuOff(MW_ADAPTER *A);    /* PASSIVE, the GPU not ready */
 void MwMt6789Power(MW_ADAPTER *A, DEVICE_POWER_STATE State);
+/* DVFS (mt6789.c, docs/MT6789-POWER.md) */
+void MwMt6789Load(MW_ADAPTER *A, BOOLEAN Run, ULONG64 Tick);    /* the job path, interrupt's lock */
+void MwMt6789Work(MW_ADAPTER *A);       /* DISPATCH or below, after work was queued */
+NTSTATUS MwMt6789SetOpp(MW_ADAPTER *A, ULONG Level);    /* set_opp, PASSIVE */
+ULONG MwMt6789CurrentOpp(MW_ADAPTER *A);                /* current_opp, any IRQL */
+NTSTATUS MwMt6789GpuCap(MW_ADAPTER *A, ULONG Percent);  /* cap, PASSIVE: passive cooling, 100 none */
+ULONG MwMt6789RailUv(MW_ADAPTER *A);    /* VGPU now, 0 off */
 void MwMt6789Close(MW_ADAPTER *A);     /* the stop's end and RemoveDevice; safe to repeat */
 void MwMt6789Rec(MW_ADAPTER *A, ULONG Step, NTSTATUS Status, ULONG V0, ULONG V1, ULONG V2, ULONG V3);
 void MwMt6789Display(MW_ADAPTER *A, NTSTATUS PostStatus);

@@ -7,8 +7,10 @@
  * MtkSpm), which owns SPM, INFRACFG_AO, TOPCKGEN, APMIXEDSYS and the PMIC
  * and lends their GPU part through its MFG power interface: the lease is
  * taken at the first power-on and kept until the adapter stops. The GPU
- * runs at the stock table's lowest point (390 MHz, VGPU 675 mV, VSRAM_GPU
- * 750 mV) and nothing changes it.
+ * starts at the stock table's lowest point (390 MHz, VGPU 675 mV,
+ * VSRAM_GPU 750 mV) and stays there unless the Mt6789Dvfs setting turns
+ * DVFS on: then the governor moves it through the stock table by the
+ * GPU's busy time, under the thermal cap (docs/MT6789-POWER.md).
  *
  * The GPU is optional to the adapter: a power-on that fails leaves it off
  * and the adapter displays without it, as upstream does without a GPU.
@@ -115,6 +117,12 @@ NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
     if (!m->Attached) {
         st = MtHostAttach(&m->Host, &m->Rec, m->MfgTopPa);
         m->Attached = NT_SUCCESS(st);
+        if (m->Attached) {
+            MtHostDvfsStart(&m->Host, MwSetting(A, MT_DVFS_VALUE, MT_DVFS_OFF),
+                            MwSetting(A, MT_DVFS_TOP_VALUE, MT_OPP_COUNT));
+            if (m->CapSet)
+                (void)MtHostSetCap(&m->Host, m->CapPercent);
+        }
     }
     if (NT_SUCCESS(st))
         st = MtHostPowerOn(&m->Host);
@@ -122,7 +130,6 @@ NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
     if (!NT_SUCCESS(st))
         return st;
     A->Gpu.Powered = TRUE;
-    A->RailUv = MtOpp[MT_OPP_FIXED].VgpuUv;
     return STATUS_SUCCESS;
 }
 
@@ -293,22 +300,79 @@ void MwMt6789DisplayBack(MW_ADAPTER *A, PDXGK_DISPLAY_INFORMATION Info)
 
 /* ---- the clock, for Task Manager and the perf escape ---- */
 
-/* The fixed point while the GPU is on, else 0. Raw: MFGPLL_CON1 as the
- * power sequence wrote it. Any IRQL; no register is read. */
+/* The operating point while the GPU is on, else 0. Raw: MFGPLL_CON1 as the
+ * power sequence or the last change left it. Any IRQL; no register is
+ * read. */
 ULONG MwMt6789GpuHz(MW_ADAPTER *A, PULONG Raw)
 {
-    const MT_OPP *o = &MtOpp[MT_OPP_FIXED];
-    BOOLEAN on = A->Mt.Attached && A->Mt.Host.Power.On;
+    const MT_POWER *p = &A->Mt.Host.Power;
+    const MT_OPP *o = &MtOpp[p->Opp < MT_OPP_COUNT ? p->Opp : MT_OPP_FIXED];
+    BOOLEAN on = A->Mt.Attached && p->On;
 
     if (Raw != NULL)
         *Raw = on ? MtPllCon1(o->Khz, o->Posdiv) : 0;
-    return on ? A->Mt.Host.Power.Hz : 0;
+    return on ? p->Hz : 0;
 }
 
+/* DVFS's fastest row while it runs, else the fixed point. */
 ULONG MwMt6789MaxHz(MW_ADAPTER *A)
 {
-    UNREFERENCED_PARAMETER(A);
-    return MtOpp[MT_OPP_FIXED].Khz * 1000u;
+    const MT_HOST *h = &A->Mt.Host;
+    ULONG row = A->Mt.Attached && h->DvfsStarted && h->Dvfs.Mode == MT_DVFS_ON ? h->Dvfs.Top : MT_OPP_FIXED;
+
+    return MtOpp[row < MT_OPP_COUNT ? row : MT_OPP_FIXED].Khz * 1000u;
+}
+
+/* VGPU while the GPU is on, else 0. Any IRQL. */
+ULONG MwMt6789RailUv(MW_ADAPTER *A)
+{
+    const MT_POWER *p = &A->Mt.Host.Power;
+
+    return A->Mt.Attached && p->On ? MtOpp[p->Opp < MT_OPP_COUNT ? p->Opp : MT_OPP_FIXED].VgpuUv : 0;
+}
+
+/* ---- DVFS (docs/MT6789-POWER.md) ---- */
+
+/* The job path, inside the interrupt's lock: a chain started (Run) or
+ * ended, at Tick (MwTick). The governor's busy time. */
+void MwMt6789Load(MW_ADAPTER *A, BOOLEAN Run, ULONG64 Tick)
+{
+    if (Run)
+        MtLoadRun(&A->Mt.Host.Load, Tick);
+    else
+        MtLoadIdle(&A->Mt.Host.Load, Tick);
+}
+
+/* After work was queued for the GPU, DISPATCH_LEVEL or below: the
+ * governor's timer again if it stopped at idle. */
+void MwMt6789Work(MW_ADAPTER *A)
+{
+    if (A->Mt.Attached)
+        MtHostDvfsWake(&A->Mt.Host);
+}
+
+/* set_opp, PASSIVE_LEVEL: row Level of the stock table (MtHostSetOpp). */
+NTSTATUS MwMt6789SetOpp(MW_ADAPTER *A, ULONG Level)
+{
+    return A->Mt.Attached ? MtHostSetOpp(&A->Mt.Host, Level) : STATUS_DEVICE_NOT_READY;
+}
+
+/* current_opp, any IRQL: the row the GPU runs at, or starts at. */
+ULONG MwMt6789CurrentOpp(MW_ADAPTER *A)
+{
+    return A->Mt.Attached ? MtHostCurrentOpp(&A->Mt.Host) : MT_OPP_FIXED;
+}
+
+/* cap, PASSIVE_LEVEL: Windows' passive cooling percentage for the GPU
+ * (100 none), as the panel's brightness cap takes it. Kept for the first
+ * power-on if the lease is not there yet. */
+NTSTATUS MwMt6789GpuCap(MW_ADAPTER *A, ULONG Percent)
+{
+    MW_MT6789 *m = &A->Mt;
+
+    m->CapPercent = Percent > 100 ? 100u : Percent;
+    m->CapSet = TRUE;
+    return m->Attached ? MtHostSetCap(&m->Host, m->CapPercent) : STATUS_SUCCESS;
 }
 
 #endif /* MALI_SOC_MT6789 */

@@ -104,6 +104,9 @@ static void JobEnded(MW_ADAPTER *A, ULONG Flags, BOOLEAN ByPoll)
     ULONG64 now = MwTick(), d = now - A->JobStartTick;
     const MW_SUBMISSION *s = &A->Queue[A->QHead];
 
+#ifdef MALI_SOC_MT6789
+    MwMt6789Load(A, FALSE, now);
+#endif
     A->LastChainEndTick = now;
     ULONG slot = A->RunningSlot & 1;
     MW_PERF_JOB *r = &A->Ring[A->RingNext % MW_PERF_RING];
@@ -715,6 +718,9 @@ static void Kick(MW_ADAPTER *A)
         A->Running = TRUE;
         A->JobStart = KeQueryInterruptTime();
         A->JobStartTick = MwTick();
+#ifdef MALI_SOC_MT6789
+        MwMt6789Load(A, TRUE, A->JobStartTick);
+#endif
         /* A bubble: this chain could have started when the last one ended. */
         if (A->LastJobEndTick != 0 && s->SubmitTick != 0 && s->SubmitTick <= A->LastJobEndTick)
             Sample(A, A->JobStartTick - A->LastJobEndTick, &A->GapCount, &A->GapTicks, &A->GapMaxTicks,
@@ -1463,6 +1469,10 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
     if (NT_SUCCESS(sync.Status) && sub.Count != 0 && !a->Stopping &&
         InterlockedExchange(&a->PollArmed, 1) == 0)
         MwArmPoll(a);
+#ifdef MALI_SOC_MT6789
+    if (NT_SUCCESS(sync.Status) && sub.Count != 0)
+        MwMt6789Work(a);
+#endif
     a->Submits++;
     return sync.Status;
 }
@@ -1647,6 +1657,9 @@ static BOOLEAN SyncReset(PVOID Context)
     TdrSnap(a);
     if (a->Running && a->Gpu.Ready)
         MkJobHardStop(&a->Gpu, a->RunningSlot);
+#ifdef MALI_SOC_MT6789
+    MwMt6789Load(a, FALSE, MwTick());
+#endif
     a->Running = FALSE;
     /* A TDR above 600 MHz: 594 MHz now, counted for the fault policy. */
     MwGpuClkResetFault(a);
