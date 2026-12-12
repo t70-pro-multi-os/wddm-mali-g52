@@ -56,6 +56,7 @@ int sem_init(sem_t *s, int shared, unsigned value);
 int sem_wait(sem_t *s);
 int sem_post(sem_t *s);
 int __android_log_print(int prio, const char *tag, const char *fmt, ...);
+int property_get(const char *key, char *value, const char *def);
 int __libc_init(void *raw, void (*onexit)(void), int (*main)(int, char **, char **), const void *structors);
 
 #define O_RDWR 2

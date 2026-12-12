@@ -32,12 +32,13 @@ stub/liblog.so: stubs.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -DSTUB_LIBLOG -shared -Wl,-soname,liblog.so -o $@ $<
 
 # The decoder (fakedec.c) runs the repository's H.264, HEVC and VP9
-# parsers, built against bionic through libc/.
+# parsers, built against bionic through libc/; the encoder (fakeenc.c)
+# writes its streams itself.
 PARSER = ../../../tools/windows/vdectest/h264parse.c ../../../tools/windows/vdectest/hevcparse.c \
 	 ../../../tools/windows/vdectest/vp9parse.c
-LIBSRC = libfakecodec.c fakedec.c $(PARSER)
+LIBSRC = libfakecodec.c fakedec.c fakeenc.c $(PARSER)
 
-$(LIB): $(LIBSRC) fakedec.h bionic.h libc/*.h ../../include/vcu_uapi.h \
+$(LIB): $(LIBSRC) fakedec.h fakeenc.h bionic.h libc/*.h ../../include/vcu_uapi.h \
 	../../../tools/windows/vdectest/h264parse.h ../../../tools/windows/vdectest/hevcparse.h \
 	../../../tools/windows/vdectest/vp9parse.h stub/libc.so stub/liblog.so
 	@mkdir -p $(dir $@)

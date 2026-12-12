@@ -2,9 +2,10 @@
 /*
  * The /dev/vcu contract between MediaTek's codec daemon (v3avpud) and the
  * kernel side, as the MT6789's kernel defines it (mtk_vcu_controls.h,
- * mtk_vcu.c, vcodec_ipi_msg.h, vdec_ipi_msg.h; GPL-2.0). The codec host
- * (vcodec/host) serves it to the stock daemon; the Windows driver
- * (drivers/mtkvcu) is the kernel side. Only what those use is here.
+ * mtk_vcu.c, vcodec_ipi_msg.h, vdec_ipi_msg.h, venc_ipi_msg.h,
+ * mtk-v4l2-controls.h; GPL-2.0). The codec host (vcodec/host) serves it
+ * to the stock daemon; the Windows driver (drivers/mtkvcu) is the kernel
+ * side. Only what those use is here.
  */
 #ifndef VCU_UAPI_H
 #define VCU_UAPI_H
@@ -513,5 +514,420 @@ VCU_UAPI_CHECK(vsi_flags, VCU_OFF(vdec_vsi, input_driven) == 4096 &&
 				  VCU_OFF(vdec_vsi, hdr10_info) == 4788 &&
 				  VCU_OFF(vdec_vsi, ctx_id) == 4832 &&
 				  VCU_OFF(vdec_vsi, res_info) == 4896);
+
+
+/*
+ * An encoder instance (venc_ipi_msg.h, vcodec_ipi_msg.h,
+ * mtk-v4l2-controls.h, venc_vcu_if.c, venc_common_if.c). The AP opens it
+ * with AP_IPIMSG_ENC_INIT on IPI_VENC_COMMON, whose answer names the
+ * daemon's instance and its VSI. The AP writes the configuration into the
+ * VSI and sends AP_IPIMSG_ENC_SET_PARAM (VENC_SET_PARAM_ENC); the daemon
+ * answers with the input sizes it needs and whether it encodes each frame
+ * before it answers (sync_mode). Each AP_IPIMSG_ENC_ENCODE names the
+ * input frame's planes and the bitstream buffer in the VSI and the
+ * message; for a synchronous encoder the answer carries the bitstream's
+ * size and whether it is a key frame, otherwise the daemon puts the
+ * finished pairs on the VSI's free list and says so with
+ * VCU_IPIMSG_ENC_PUT_BUFFER. While it encodes, the daemon asks the AP to
+ * check the codec, to power a core (status: the core), to wait for its
+ * interrupt and for another bitstream buffer.
+ */
+enum venc_codec_type { VENC_H264 = 13, VENC_H265, VENC_HEIF, VENC_VP8, VENC_MPEG4, VENC_HYBRID_H264, VENC_H263 };
+enum mtk_venc_hw_id { MTK_VENC_CORE_0 = 0, MTK_VENC_CORE_1 = 1, MTK_VENC_CORE_2 = 2, MTK_VENC_HW_NUM = 3 };
+#define VCU_IPIMSG_VENC_SEND_ASYNC_BASE 0x5000
+
+enum venc_ipi_msg_id {
+	AP_IPIMSG_ENC_INIT = AP_IPIMSG_VENC_SEND_BASE,
+	AP_IPIMSG_ENC_SET_PARAM,
+	AP_IPIMSG_ENC_ENCODE,
+	AP_IPIMSG_ENC_DEINIT,
+	AP_IPIMSG_ENC_QUERY_CAP = AP_IPIMSG_VENC_SEND_BASE + IPIMSG_NO_INST_OFFSET,
+	AP_IPIMSG_ENC_BACKUP,
+	AP_IPIMSG_ENC_PWR_CTRL,
+	AP_IPIMSG_ENC_RESUME,
+	AP_IPIMSG_ENC_SET_CONFIG,
+	VCU_IPIMSG_ENC_INIT_DONE = VCU_IPIMSG_VENC_ACK_BASE,
+	VCU_IPIMSG_ENC_SET_PARAM_DONE,
+	VCU_IPIMSG_ENC_ENCODE_DONE,
+	VCU_IPIMSG_ENC_DEINIT_DONE,
+	VCU_IPIMSG_ENC_TRACE,
+	VCU_IPIMSG_ENC_QUERY_CAP_DONE = VCU_IPIMSG_VENC_ACK_BASE + IPIMSG_NO_INST_OFFSET,
+	VCU_IPIMSG_ENC_BACKUP_DONE,
+	VCU_IPIMSG_ENC_PWR_CTRL_DONE,
+	VCU_IPIMSG_ENC_RESUME_DONE,
+	VCU_IPIMSG_ENC_SET_CONFIG_DONE,
+	VCU_IPIMSG_ENC_POWER_ON = VCU_IPIMSG_VENC_SEND_BASE,
+	VCU_IPIMSG_ENC_POWER_OFF,
+	VCU_IPIMSG_ENC_PUT_BUFFER,
+	VCU_IPIMSG_ENC_MEM_ALLOC,
+	VCU_IPIMSG_ENC_MEM_FREE,
+	VCU_IPIMSG_ENC_WAIT_ISR,
+	VCU_IPIMSG_ENC_CHECK_CODEC_ID,
+	VCU_IPIMSG_ENC_GET_BS_BUFFER,
+	VCU_IPIMSG_ENC_SMI_BUS_DUMP,
+	VCU_ASYNCIPIMSG_ENC_PUT_FRAME_BUFFER = VCU_IPIMSG_VENC_SEND_ASYNC_BASE,
+};
+
+enum venc_get_param_type {
+	GET_PARAM_VENC_CAP_SUPPORTED_FORMATS,
+	GET_PARAM_VENC_CAP_FRAME_SIZES,
+	GET_PARAM_VENC_CAP_COMMON,
+};
+
+enum venc_set_param_type {
+	VENC_SET_PARAM_ENC,
+	VENC_SET_PARAM_FORCE_INTRA,
+	VENC_SET_PARAM_ADJUST_BITRATE,
+	VENC_SET_PARAM_ADJUST_FRAMERATE,
+	VENC_SET_PARAM_GOP_SIZE,
+	VENC_SET_PARAM_INTRA_PERIOD,
+	VENC_SET_PARAM_SKIP_FRAME,
+	VENC_SET_PARAM_PREPEND_HEADER,
+	VENC_SET_PARAM_TS_MODE,
+	VENC_SET_PARAM_SCENARIO,
+	VENC_SET_PARAM_NONREFP,
+	VENC_SET_PARAM_DETECTED_FRAMERATE,
+	VENC_SET_PARAM_RFS_ON,
+	VENC_SET_PARAM_PREPEND_SPSPPS_TO_IDR,
+	VENC_SET_PARAM_OPERATION_RATE,
+	VENC_SET_PARAM_BITRATE_MODE,
+	VENC_SET_PARAM_ROI_ON,
+	VENC_SET_PARAM_HEIF_GRID_SIZE,
+	VENC_SET_PARAM_COLOR_DESC,
+	VENC_SET_PARAM_SEC_MODE,
+	VENC_SET_PARAM_TSVC,
+	VENC_SET_PARAM_NONREFPFREQ,
+	VENC_SET_PARAM_ADJUST_MAX_QP,
+	VENC_SET_PARAM_ADJUST_MIN_QP,
+	VENC_SET_PARAM_ADJUST_I_P_QP_DELTA,
+	VENC_SET_PARAM_ADJUST_FRAME_LEVEL_QP,
+	VENC_SET_PARAM_ENABLE_HIGHQUALITY,
+	VENC_SET_PARAM_ENABLE_DUMMY_NAL,
+};
+
+/* venc_bs_mode: what one AP_IPIMSG_ENC_ENCODE writes. */
+enum venc_bs_mode {
+	VENC_BS_MODE_SPS = 0,
+	VENC_BS_MODE_PPS,
+	VENC_BS_MODE_SEQ_HDR,
+	VENC_BS_MODE_FRAME,
+	VENC_BS_MODE_FRAME_FINAL,
+	VENC_BS_MODE_THREAD_EXIT,
+};
+
+enum venc_ipi_msg_status { VENC_IPI_MSG_STATUS_OK, VENC_IPI_MSG_STATUS_FAIL };
+
+enum venc_ipi_msg_enc_state {
+	VEN_IPI_MSG_ENC_STATE_FRAME,
+	VEN_IPI_MSG_ENC_STATE_PART,
+	VEN_IPI_MSG_ENC_STATE_SKIP,
+	VEN_IPI_MSG_ENC_STATE_ERROR,
+};
+
+/* config.bitratemode, as V4L2_CID_MPEG_VIDEO_BITRATE_MODE */
+enum venc_bitrate_mode { VENC_RC_VBR = 0, VENC_RC_CBR = 1, VENC_RC_CQ = 2 };
+/* config.input_fourcc (enum venc_yuv_fmt) */
+#define VENC_YUV_FORMAT_I420 3u
+#define VENC_YUV_FORMAT_NV12 6u
+
+/* The 64-bit kernel layout of the encoder messages' heads: the AP's sends
+ * name the daemon's instance, everything else the AP's (ap_inst_addr, the
+ * instance id) and a status. */
+struct venc_ap_head {
+	uint32_t msg_id;
+	uint32_t ctx_id;
+	uint64_t vcu_inst_addr;
+};
+
+struct venc_msg_head {
+	uint32_t msg_id;
+	uint32_t ctx_id;
+	uint64_t ap_inst_addr;
+	int32_t status;
+	uint32_t reserved;
+};
+
+/* AP_IPIMSG_ENC_INIT: ap_inst_addr and ctx_id the AP's instance id. */
+struct venc_ap_ipi_msg_init {
+	struct venc_msg_head h;
+};
+
+struct venc_ap_ipi_query_cap {
+	struct venc_msg_head h;
+	uint64_t ap_data_addr;
+	uint32_t id;
+};
+
+struct venc_vcu_ipi_query_cap_ack {
+	struct venc_msg_head h;
+	uint64_t ap_data_addr;
+	uint64_t vcu_data_addr;
+	uint32_t id;
+};
+
+/* AP_IPIMSG_ENC_SET_PARAM: data_item values in data. */
+struct venc_ap_ipi_msg_set_param {
+	struct venc_ap_head h;
+	uint32_t param_id;
+	uint32_t data_item;
+	uint32_t data[8];
+	uint32_t reserved;
+};
+
+/* AP_IPIMSG_ENC_ENCODE: each plane's bytes and offset, the bitstream
+ * buffer's size; the addresses are in the VSI. */
+struct venc_ap_ipi_msg_enc {
+	struct venc_ap_head h;
+	uint32_t input_size[3];
+	uint32_t bs_size;
+	uint32_t data_offset[3];
+	uint8_t fb_num_planes;
+	uint8_t bs_mode;
+	uint32_t sec_mem_handle;
+	uint16_t reserved1;
+	uint32_t reserved2;
+};
+
+struct venc_ap_ipi_msg_deinit {
+	struct venc_ap_head h;
+	uint32_t reserved;
+};
+
+/* The daemon's messages: a request or an answer with nothing more, or
+ * VCU_IPIMSG_ENC_CHECK_CODEC_ID with the codec it found. */
+struct venc_vcu_ipi_msg_common {
+	struct venc_msg_head h;
+	int32_t codec_id;
+};
+
+struct venc_vcu_ipi_msg_init {
+	struct venc_msg_head h;
+	uint64_t vcu_inst_addr;	/* the daemon's instance, and where its VSI is */
+};
+
+struct venc_vcu_ipi_msg_set_param {
+	struct venc_msg_head h;
+	uint32_t param_id;
+	uint32_t data_item;
+	uint32_t data[6];
+};
+
+struct venc_vcu_ipi_msg_enc {
+	struct venc_msg_head h;
+	uint32_t state;		/* enum venc_ipi_msg_enc_state */
+	uint32_t is_key_frm;
+	uint32_t bs_size;
+};
+
+/* VCU_IPIMSG_ENC_WAIT_ISR: status the core; the answer's irq_status and
+ * whether the wait timed out. */
+struct venc_vcu_ipi_msg_waitisr {
+	struct venc_msg_head h;
+	uint32_t irq_status;
+	uint32_t timeout;
+};
+
+/* VCU_IPIMSG_ENC_GET_BS_BUFFER: the answer names the next bitstream
+ * buffer (its IO address and size). */
+struct venc_vcu_ipi_msg_get_bs {
+	struct venc_msg_head h;
+	uint64_t bs_addr;
+	uint32_t bs_size;
+	int16_t bs_fd;
+};
+
+struct v4l2_mtk_color_desc {
+	uint32_t color_primaries;
+	uint32_t transform_character;
+	uint32_t matrix_coeffs;
+	uint32_t display_primaries_x[3];
+	uint32_t display_primaries_y[3];
+	uint32_t white_point_x;
+	uint32_t white_point_y;
+	uint32_t max_display_mastering_luminance;
+	uint32_t min_display_mastering_luminance;
+	uint32_t max_content_light_level;
+	uint32_t max_pic_light_level;
+	uint32_t hdr_type;
+	uint32_t full_range;
+	uint32_t reserved;
+};
+
+/* The encoder's configuration (struct venc_vcu_config, 556 bytes): what
+ * the AP writes before VENC_SET_PARAM_ENC, by name; the rest stays 0. */
+struct venc_vcu_config {
+	uint32_t input_fourcc;
+	uint32_t bitrate;	/* bits per second */
+	uint32_t pic_w;
+	uint32_t pic_h;
+	uint32_t buf_w;
+	uint32_t buf_h;
+	uint32_t gop_size;
+	uint32_t intra_period;
+	uint32_t framerate;
+	uint32_t profile;
+	uint32_t level;
+	uint32_t wfd;
+	uint32_t lowlatencywfd;
+	uint32_t operationrate;
+	uint32_t scenario;
+	uint32_t prependheader;
+	uint32_t bitratemode;	/* enum venc_bitrate_mode */
+	uint32_t roi_rc_qp;
+	uint32_t roion;
+	uint32_t heif_grid_size;
+	uint32_t resolutionChange;
+	uint32_t max_w;
+	uint32_t max_h;
+	uint32_t num_b_frame;
+	uint32_t slbc_ready;
+	uint32_t slbc_cpu_used_performance;
+	uint32_t i_qp;
+	uint32_t p_qp;
+	uint32_t b_qp;
+	uint32_t svp_mode;
+	uint32_t svp_is_hal_secure_handle;
+	uint32_t tsvc;
+	uint32_t max_qp;
+	uint32_t min_qp;
+	uint32_t max_qp_1;
+	uint32_t min_qp_1;
+	uint32_t max_qp_2;
+	uint32_t min_qp_2;
+	uint32_t i_p_qp_delta;
+	uint32_t qp_control_mode;
+	uint32_t frame_level_qp;
+	int32_t highquality;
+	uint32_t dummynal;
+	uint32_t slbc_addr;
+	uint32_t wpp_mode;
+	uint32_t low_latency_mode;
+	uint32_t slice_count;
+	uint32_t hier_ref_layer;
+	uint32_t hier_ref_type;
+	uint32_t temporal_layer_pcount;
+	uint32_t temporal_layer_bcount;
+	uint32_t max_ltr_num;
+	uint32_t slice_header_spacing;
+	uint32_t sysram_enable;
+	uint32_t ctx_id;
+	int32_t priority;
+	uint32_t codec_fmt;
+	int32_t target_freq;
+	uint32_t target_bw_factor;
+	uint8_t cpu_hint;
+	uint32_t mlvec_mode;
+	struct v4l2_mtk_color_desc color_desc;
+	uint32_t multi_ref[8];		/* struct v4l2_venc_multi_ref */
+	uint32_t vui_info[4];		/* struct mtk_venc_vui_info */
+	int32_t qpvbr[6];		/* qpvbr_upper_enable ... qpvbr_qp_min_brratio */
+	int32_t cb_qp_offset;
+	int32_t cr_qp_offset;
+	int32_t mbrc_tk_spd;
+	int32_t ifrm_q_ltr;
+	int32_t pfrm_q_ltr;
+	int32_t bfrm_q_ltr;
+	int32_t visual_quality[6];	/* struct v4l2_venc_visual_quality */
+	int32_t init_qp[4];		/* struct v4l2_venc_init_qp */
+	int32_t frame_qp_range[3];	/* struct v4l2_venc_frame_qp_range */
+	uint32_t nal_length[2];		/* struct v4l2_venc_nal_length */
+	uint8_t use_clean_gop;
+	uint32_t adab_info[5];		/* struct v4l2_venc_adab_info */
+	int32_t i_frm_sz_ctrl[2];	/* struct v4l2_venc_i_frame_size_control */
+	uint32_t compatibility_option;
+	uint32_t timing_info;
+	uint32_t multiplex_record_enable;
+	uint32_t multiplex_record_param[10];
+};
+
+#define VENC_MAX_FB_NUM 64	/* VIDEO_MAX_FRAME */
+#define VENC_MAX_PLANES 8	/* VIDEO_MAX_PLANES */
+
+/* The frames the encoder is done with, and their bitstreams: buffers by
+ * index + 1, as the AP named them. */
+struct ring_input_list {
+	uint64_t venc_bs_va_list[VENC_MAX_FB_NUM];
+	uint64_t venc_fb_va_list[VENC_MAX_FB_NUM];
+	uint32_t bs_size[VENC_MAX_FB_NUM];
+	uint32_t is_key_frm[VENC_MAX_FB_NUM];
+	int32_t read_idx;
+	int32_t write_idx;
+	int32_t count;
+	int32_t reserved;
+	int32_t is_last_slice[VENC_MAX_FB_NUM];
+	uint32_t flags[VENC_MAX_FB_NUM];
+};
+
+/* The encode in progress: the bitstream and frame buffers by index + 1
+ * and IO address, each plane's address. */
+struct venc_info {
+	uint64_t bs_dma;
+	uint64_t bs_fd;
+	uint64_t fb_dma[VENC_MAX_PLANES];
+	uint64_t fb_fd[VENC_MAX_PLANES];
+	uint64_t venc_bs_va;
+	uint64_t venc_fb_va;
+	uint32_t fb_num_planes;
+	uint32_t index;
+	uint64_t timestamp;
+	uint64_t input_addr[3];
+	uint64_t bs_addr;
+	uint32_t qpmap;
+	uint32_t reserved;
+};
+
+/* The VSI as the MT6789's kernel lays it out (3016 bytes). */
+struct venc_vsi {
+	struct venc_vcu_config config;
+	uint32_t sizeimage[VENC_MAX_PLANES];	/* the daemon's answer to the configuration */
+	struct ring_input_list list_free;
+	struct venc_info venc;
+	uint32_t sync_mode;
+	uint8_t query_encode_param;
+	uint32_t meta_size;
+	uint64_t meta_addr;
+	uint32_t meta_offset;
+	uint8_t put_async_handling;
+	uint8_t is_aosp_qpmap;
+	uint32_t qpmap_size;
+	uint64_t qpmap_addr;
+	uint32_t adab_size;
+	uint64_t adab_addr;
+	uint32_t qprects_size;
+	uint64_t qprects_addr;
+	uint32_t qprects_meta_size;
+	uint64_t dynamicparams_addr;
+	uint32_t dynamicparams_size;
+	uint32_t dynamicparams_offset;
+	uint64_t general_buf_dma;
+	int32_t general_buf_fd;
+	uint32_t general_buf_size;
+	uint32_t hw_proc_cnt[MTK_VENC_HW_NUM];
+	uint32_t hw_proc_time[MTK_VENC_HW_NUM];
+};
+
+VCU_UAPI_CHECK(enc_msg_sizes, sizeof(struct venc_ap_ipi_msg_init) == 24 &&
+				      sizeof(struct venc_ap_ipi_msg_set_param) == 64 && sizeof(struct venc_ap_ipi_msg_enc) == 64 &&
+				      sizeof(struct venc_ap_ipi_msg_deinit) == 24 &&
+				      sizeof(struct venc_vcu_ipi_msg_common) == 32 && sizeof(struct venc_vcu_ipi_msg_init) == 32 &&
+				      sizeof(struct venc_vcu_ipi_msg_set_param) == 56 && sizeof(struct venc_vcu_ipi_msg_enc) == 40 &&
+				      sizeof(struct venc_vcu_ipi_msg_waitisr) == 32 && sizeof(struct venc_vcu_ipi_msg_get_bs) == 40 &&
+				      sizeof(struct venc_vcu_ipi_query_cap_ack) == 48);
+VCU_UAPI_CHECK(enc_msg_fields, VCU_OFF(venc_ap_ipi_msg_set_param, param_id) == 16 &&
+				       VCU_OFF(venc_ap_ipi_msg_enc, fb_num_planes) == 44 &&
+				       VCU_OFF(venc_ap_ipi_msg_enc, sec_mem_handle) == 48 &&
+				       VCU_OFF(venc_vcu_ipi_msg_enc, bs_size) == 32 &&
+				       VCU_OFF(venc_vcu_ipi_msg_get_bs, bs_fd) == 36);
+VCU_UAPI_CHECK(enc_vsi_parts, sizeof(struct venc_vcu_config) == 556 && sizeof(struct ring_input_list) == 2064 &&
+				      sizeof(struct venc_info) == 216 && sizeof(struct v4l2_mtk_color_desc) == 72);
+VCU_UAPI_CHECK(enc_vsi_size, sizeof(struct venc_vsi) == 3016);
+VCU_UAPI_CHECK(enc_config, VCU_OFF(venc_vcu_config, ctx_id) == 216 && VCU_OFF(venc_vcu_config, mlvec_mode) == 240 &&
+				   VCU_OFF(venc_vcu_config, color_desc) == 244 &&
+				   VCU_OFF(venc_vcu_config, use_clean_gop) == 472 &&
+				   VCU_OFF(venc_vcu_config, multiplex_record_param) == 516);
+VCU_UAPI_CHECK(enc_vsi, VCU_OFF(venc_vsi, sizeimage) == 556 && VCU_OFF(venc_vsi, list_free) == 592 &&
+				VCU_OFF(venc_vsi, venc) == 2656 && VCU_OFF(venc_vsi, sync_mode) == 2872 &&
+				VCU_OFF(venc_vsi, general_buf_dma) == 2976 &&
+				VCU_OFF(venc_vsi, hw_proc_time) == 3004);
 
 #endif

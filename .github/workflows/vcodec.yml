@@ -4,8 +4,9 @@ name: vcodec
 # and vcuhost, the ELF loader that runs the stock codec daemon. CI has no
 # stock files; a made-up daemon (vcodec/tests/fakevpud) built with clang's
 # Android target stands in for it, on AArch64 Linux and Windows ARM64.
-# Also mtkvcu's multimedia IOMMU part against its model and its record
-# against the decoder (tests/mtkvcu-host),
+# The encoder's AP side drives a made-up H.264 encoder there too, and
+# FFmpeg decodes what it wrote. Also mtkvcu's multimedia IOMMU part against
+# its model and its record against the decoder (tests/mtkvcu-host),
 # and the H.264 parameter sets, the HEVC parameter sets and slice headers
 # and the VP9 frame check of the MT6789 backend for the stock decoder
 # (tests/mtkvdec-host), which also write what vcuhost --decode sends the
@@ -16,6 +17,7 @@ on:
       - 'vcodec/**'
       - 'drivers/mtkvcu/vcu_core.*'
       - 'drivers/mtkvcu/vdec_core.*'
+      - 'drivers/mtkvcu/venc_core.*'
       - 'drivers/mtkvcu/mmu_core.*'
       - 'drivers/mtkvcu/mtkvcu.c'
       - 'drivers/mtkvcu/vcu_devinfo.h'
@@ -92,7 +94,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld llvm
+          sudo apt-get install -y --no-install-recommends clang lld llvm ffmpeg
       - name: Build
         run: |
           make -C vcodec/host vcuhost vcuhost.exe
@@ -101,7 +103,7 @@ jobs:
       - name: Made-up daemon
         run: >-
           python3 vcodec/tests/fakevpud/check.py --host vcodec/host/vcuhost
-          --root vcodec/tests/fakevpud/root --plans vcodec/tests/fakevpud/plans
+          --root vcodec/tests/fakevpud/root --plans vcodec/tests/fakevpud/plans --ffmpeg
       - uses: actions/upload-artifact@v4
         with:
           name: vcuhost-windows

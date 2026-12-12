@@ -12,8 +12,10 @@
  *   2. say hello on IPI_VCU_INIT with a firmware version and capabilities;
  *   3. serve the decoder's QUERY_CAP from a thread, answering with the
  *      address of a table in that data, and the decoder instances'
- *      messages (AP_IPIMSG_DEC_*) with the library's made-up H.264
- *      decoder (fakedec.c).
+ *      messages (AP_IPIMSG_DEC_*) with the library's made-up decoder
+ *      (fakedec.c);
+ *   4. serve the encoder instances' messages (AP_IPIMSG_ENC_*) from
+ *      another with the library's made-up encoder (fakeenc.c).
  *
  * The library's self-test result goes in the hello: the encoder
  * capability is its failure count, and the firmware version names the
@@ -26,6 +28,7 @@ extern struct mtk_video_fmt fake_formats[];
 extern struct mtk_codec_framesizes fake_sizes[];
 int fakecodec_selftest(char *why, size_t n);
 int fakedec_message(int fd, const struct share_obj *msg, struct share_obj *out);
+int fakeenc_message(int fd, const struct share_obj *msg, struct share_obj *out);
 
 #define LOG(...) __android_log_print(4, "fakevpud", __VA_ARGS__)
 
@@ -123,12 +126,33 @@ static void *vdec_service(void *arg)
 	}
 }
 
+/* The encoder instances' messages (AP_IPIMSG_ENC_*), with the library's
+ * made-up encoder (fakeenc.c). */
+static void *venc_service(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		struct share_obj in, out;
+
+		memset(&in, 0, sizeof(in));
+		in.id = IPI_VENC_COMMON;
+		if (ioctl(vcu_fd, VCU_GET_OBJECT, &in) < 0) {
+			LOG("VCU_GET_OBJECT failed");
+			return 0;
+		}
+		if (fakeenc_message(vcu_fd, &in, &out))
+			ioctl(vcu_fd, VCU_SET_OBJECT, &out);
+		else
+			LOG("message 0x%x not handled", *(const uint32_t *)in.share_buf);
+	}
+}
+
 int main(int argc, char **argv, char **envp)
 {
 	struct vcu_run_msg run;
 	struct share_obj obj;
 	char why[96];
-	pthread_t t;
+	pthread_t t, te;
 	int fails;
 
 	(void)envp;
@@ -158,7 +182,7 @@ int main(int argc, char **argv, char **envp)
 		snprintf(run.fw_ver, sizeof(run.fw_ver), "fake-%d.%d.%d", 1, 2, 3);
 	run.dec_capability = 0x5a;
 	run.enc_capability = (uint32_t)fails;
-	if (pthread_create(&t, 0, vdec_service, 0))
+	if (pthread_create(&t, 0, vdec_service, 0) || pthread_create(&te, 0, venc_service, 0))
 		return 1;
 	memset(&obj, 0, sizeof(obj));
 	obj.id = IPI_VCU_INIT;
@@ -166,6 +190,7 @@ int main(int argc, char **argv, char **envp)
 	memcpy(obj.share_buf, &run, sizeof(run));
 	ioctl(vcu_fd, VCU_SET_OBJECT, &obj);
 	pthread_join(t, 0);
+	pthread_join(te, 0);
 	return 0;
 }
 
