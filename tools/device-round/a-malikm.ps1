@@ -50,23 +50,24 @@ Step 'driver packages in the store' {
   $old = @($d | Where-Object { $_.Original -match '^mtkmali.*\.inf$' })
   $wddm = @($d | Where-Object { $_.Original -eq 'maliwddm.inf' })
   if ($old.Count) {
-    $script:abort = "the old GPU packages are still in the store: $(($old | ForEach-Object { "$($_.Oem) $($_.Original)" }) -join ', ')"
-  } elseif ($wddm.Count) {
-    $script:abort = "maliwddm is installed ($(($wddm | ForEach-Object { $_.Oem }) -join ', ')): run b-recover.ps1 first"
+    Add-Abort "the old GPU packages are still in the store: $(($old | ForEach-Object { "$($_.Oem) $($_.Original)" }) -join ', ')"
+  }
+  if ($wddm.Count) {
+    Add-Abort "maliwddm is installed ($(($wddm | ForEach-Object { $_.Oem }) -join ', ')): run b-recover.ps1 first"
   }
   if ($script:abort) { "STOP: $script:abort" } else { "$($d.Count) package(s), none in the way" }
 }
 Step 'GPU0 present' {
   Save-Output 'gpu0-before.txt' { Get-DeviceReport "$GpuId\*" | Format-List }
   Save-Output 'disp-before.txt' { Get-DeviceReport "$DispId\*" | Format-List }
-  if (-not @(Get-GpuInstances | Where-Object { $_.Present }).Count -and -not $script:abort) {
-    $script:abort = "no $GpuId device: this firmware has no GPU0"
+  if (-not @(Get-GpuInstances | Where-Object { $_.Present }).Count) {
+    Add-Abort "no $GpuId device: this firmware has no GPU0"
   }
   Get-GpuLine
 }
 Step 'GPU0 resources' {
   $m = Test-GpuResources
-  if ($m -and -not $script:abort) { $script:abort = "GPU0 lacks $m (firmware without the MT6789 GPU0 _CRS)" }
+  if ($m) { Add-Abort "GPU0 lacks $m (firmware without the MT6789 GPU0 _CRS)" }
   if ($m) { "missing $m" } else { 'Mali and MFG_TOP present, or not readable before a driver starts' }
 }
 Step 'SPM0 MFG power interface' {
@@ -74,11 +75,11 @@ Step 'SPM0 MFG power interface' {
   $on = @($i | Where-Object { $_.Linked })
   $i | Format-Table -AutoSize | Out-File -Encoding utf8 (Join-Path $script:Out 'spm0.txt')
   Save-Output 'spm0-device.txt' { foreach ($x in $i) { Get-DeviceReport $x.Device | Format-List } }
-  if ($on.Count -ne 1 -and -not $script:abort) { $script:abort = "$($on.Count) enabled SPM0 MFG power interfaces, not 1 (MtkSpm not running?)" }
+  if ($on.Count -ne 1) { Add-Abort "$($on.Count) enabled SPM0 MFG power interfaces, not 1 (MtkSpm not running?)" }
   "$($i.Count) registered, $($on.Count) enabled$(if ($on.Count) { ': ' + (($on | ForEach-Object { $_.Device }) -join ', ') })"
 }
 Step 'package in the bundle' {
-  if (-not (Test-Path $pkg)) { $script:abort = "no $pkg"; return "missing $pkg" }
+  if (-not (Test-Path $pkg)) { Add-Abort "no $pkg"; return "missing $pkg" }
   $t = Get-Content $pkg -Raw
   $dv = [regex]::Match($t, '(?im)^\s*DriverVer\s*=\s*([^;\r\n]+)').Groups[1].Value.Trim()
   Get-ChildItem (Split-Path $pkg) | Format-Table Name, Length -AutoSize | Out-File -Encoding utf8 (Join-Path $script:Out 'package.txt')
