@@ -530,6 +530,17 @@ function Close-Round([string]$Note = '') {
   # record this round read (tools/mt6789-record.py prints the same lines).
   if ($script:GuardLines.Count) { $lines += $script:GuardLines }
   else { $lines += 'start guard: not read (this round read no Mt6789Record)' }
+  # The values as the round leaves them (b-check may have deleted the
+  # probation after its last record).
+  $inst = @(Get-GpuInstances)
+  if ($inst.Count) {
+    $gv = @()
+    for ($i = 0; $i -lt $inst.Count; $i++) {
+      $st = Get-GuardState $inst[$i].InstanceId
+      if ($st) { $gv += $(if ($i) { "$($inst[$i].InstanceId): $st" } else { $st }) }
+    }
+    $script:GuardState = $gv -join '; '
+  }
   if ($script:GuardState) { $lines += "guard values: $($script:GuardState)" }
   $lines += ''
   $lines += $script:Steps | ForEach-Object { '{0} {1,-58} {2,5} s  {3}' -f $_.Step, $_.Name, $_.Seconds, $_.Result }

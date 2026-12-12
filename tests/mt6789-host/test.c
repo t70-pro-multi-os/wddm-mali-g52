@@ -531,9 +531,10 @@ static void TestPowerStuck(void)
 }
 
 /* ---- the start guard ----
- * MtGuardScan and MtGuardDecide as a driver's start runs them (MtRecOpen,
+ * MtGuardScan and MtGuardRun as a driver's start runs them (MtRecOpen,
  * then MtGuardStart), on rings the power sequences write through the
- * model, with the override kept the way the registry keeps it. */
+ * model, with the override and the probation kept the way the registry
+ * keeps them. */
 
 static unsigned char GRing[MT_REC_BYTES];
 
@@ -563,7 +564,47 @@ static NTSTATUS OvrClear(void *Ctx)
     return STATUS_SUCCESS;
 }
 
-static const MT_GUARD_IO OvrIo = { NULL, OvrRead, OvrClear };
+/* Mt6789Probation and Mt6789ProbationBoots: there or not, their values,
+ * whether writing works, and where the ring the start writes to was when
+ * the count went to the disk. */
+static struct {
+    BOOLEAN Set, HaveBoots, WriteFails;
+    ULONG Limit, Boots;
+    int Writes;
+    ULONG NextAtWrite;
+} Prob;
+static const unsigned char *ProbRing;
+
+static BOOLEAN ProbRead(void *Ctx, ULONG *Limit, ULONG *Boots)
+{
+    (void)Ctx;
+    if (!Prob.Set)
+        return FALSE;
+    *Limit = Prob.Limit;
+    *Boots = Prob.HaveBoots ? Prob.Boots : 0;
+    return TRUE;
+}
+
+static NTSTATUS ProbWrite(void *Ctx, ULONG Boots)
+{
+    (void)Ctx;
+    Prob.Writes++;
+    Prob.NextAtWrite = ProbRing ? (ULONG)((const MT_REC_HEADER *)ProbRing)->Next : 0;
+    if (Prob.WriteFails)
+        return STATUS_ACCESS_DENIED;
+    Prob.Boots = Boots;
+    Prob.HaveBoots = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static void ProbSet(ULONG Limit)
+{
+    memset(&Prob, 0, sizeof(Prob));
+    Prob.Set = TRUE;
+    Prob.Limit = Limit;
+}
+
+static const MT_GUARD_IO OvrIo = { NULL, OvrRead, OvrClear, ProbRead, ProbWrite };
 
 static void OvrSet(ULONG Value)
 {
@@ -575,17 +616,39 @@ static void OvrSet(ULONG Value)
 static MT_GUARD GLast;
 static ULONG GV[4];
 
-/* A start: the ring as read back, scanned, START, the verdict and its
- * GUARD entry. */
+static ULONG GNext(void)
+{
+    return (ULONG)((MT_REC_HEADER *)GRing)->Next;
+}
+
+static MT_REC_ENTRY *GEntry(ULONG Seq)
+{
+    return (MT_REC_ENTRY *)(GRing + sizeof(MT_REC_HEADER)) + (Seq - 1) % MT_REC_CAPACITY;
+}
+
+static void GRec(void *Ctx, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
+{
+    MtRecAppend(GRing, (UCHAR)(uintptr_t)Ctx, Step, St, 0, A, B, C, D);
+}
+
+/* A start: the ring as read back, scanned, START, then MtGuardRun (the
+ * probation's count and entry, the verdict and its GUARD entry). GV gets
+ * the GUARD entry's values from the ring. */
 static NTSTATUS GStart(UCHAR Writer)
 {
+    const MT_REC_ENTRY *g;
     NTSTATUS st;
 
     MtRecAdopt(GRing, MT_REC_BYTES);
     MtGuardScan(GRing, &GLast);
     MtRecAppend(GRing, Writer, MT_STEP_START, STATUS_SUCCESS, 0, 0, 0, 0, 0);
-    st = MtGuardDecide(&GLast, &OvrIo, GV);
-    MtRecAppend(GRing, Writer, MT_STEP_GUARD, st, 0, GV[0], GV[1], GV[2], GV[3]);
+    ProbRing = GRing;
+    st = MtGuardRun(&GLast, &OvrIo, GRec, (void *)(uintptr_t)Writer);
+    ProbRing = NULL;
+    g = GEntry(GNext());
+    CHECK(g->Step == MT_STEP_GUARD && (NTSTATUS)g->Status == st && g->Writer == Writer,
+          "guard: the start's last entry is its GUARD (step 0x%x)", g->Step);
+    memcpy(GV, g->V, sizeof(GV));
     return st;
 }
 
@@ -613,16 +676,6 @@ static void GGpuUp(UCHAR Writer)
     GPut(Writer, 0x50u, STATUS_SUCCESS);
     GPut(Writer, 0x51u, STATUS_SUCCESS);
     GPut(Writer, 0x57u, STATUS_SUCCESS);
-}
-
-static ULONG GNext(void)
-{
-    return (ULONG)((MT_REC_HEADER *)GRing)->Next;
-}
-
-static MT_REC_ENTRY *GEntry(ULONG Seq)
-{
-    return (MT_REC_ENTRY *)(GRing + sizeof(MT_REC_HEADER)) + (Seq - 1) % MT_REC_CAPACITY;
 }
 
 /* As the disk holds the ring when the SoC hung right after entry Seq: the
@@ -831,6 +884,157 @@ static void TestGuard(void)
     }
 }
 
+/* ---- the probation ----
+ * Mt6789Probation = N: each start counts itself, on disk before its own
+ * entries (and so before anything of the power or the display), and the
+ * start whose count reaches N fails without anything having hung. */
+
+/* A start the guard let go on, up and with no stop: the panel stayed dark
+ * and the tablet was restarted by its power button. */
+static void PUp(UCHAR Writer)
+{
+    Fresh(SOC_BOOT);
+    CHECK(GPower(Writer, TRUE) == STATUS_SUCCESS, "probation: power-on");
+    GGpuUp(Writer);
+    GPut(Writer, MT_STEP_START_DONE, STATUS_SUCCESS);
+}
+
+/* The start's PROBATION entry, right before its GUARD entry, and the
+ * count on the disk before both. */
+static int PCounted(ULONG Boots, ULONG Limit, NTSTATUS Written)
+{
+    const MT_REC_ENTRY *e = GEntry(GNext() - 1);
+
+    return e->Step == MT_STEP_PROBATION && (NTSTATUS)e->Status == Written && e->V[0] == Boots && e->V[1] == Limit &&
+           GEntry(GNext() - 2)->Step == MT_STEP_START && Prob.NextAtWrite == GNext() - 2;
+}
+
+static void TestProbation(void)
+{
+    MT_PROBATION p;
+    NTSTATUS st;
+    ULONG hung = 0;
+
+    CHECK(MtRecHard(MT_STEP_PROBATION, STATUS_SUCCESS) && !MtStepInSequence(MT_STEP_PROBATION),
+          "probation: its entry is flushed and is none of the sequences'");
+
+    /* Not there, no key, or 0: nothing is written and nothing refuses. */
+    memset(&Prob, 0, sizeof(Prob));
+    memset(&Ovr, 0, sizeof(Ovr));
+    MtProbationCount(&OvrIo, &p);
+    CHECK(!p.Set && !MtProbationRefuses(&p) && Prob.Writes == 0, "probation: not set");
+    MtProbationCount(NULL, &p);
+    CHECK(!p.Set && !MtProbationRefuses(&p), "probation: no key");
+    ProbSet(0);
+    MtProbationCount(&OvrIo, &p);
+    CHECK(!p.Set && !MtProbationRefuses(&p) && Prob.Writes == 0, "probation: a limit of 0 is none");
+    /* At its top the count stays there. */
+    ProbSet(3);
+    Prob.HaveBoots = TRUE;
+    Prob.Boots = 0xFFFFFFFFu;
+    MtProbationCount(&OvrIo, &p);
+    CHECK(p.Set && p.Boots == 0xFFFFFFFFu && MtProbationRefuses(&p) && Prob.Boots == 0xFFFFFFFFu,
+          "probation: the count does not wrap");
+    /* A limit of 1: the first start is refused. */
+    ProbSet(1);
+    MtProbationCount(&OvrIo, &p);
+    CHECK(p.Set && p.Boots == 1 && MtProbationRefuses(&p) && Prob.Writes == 1, "probation: a limit of 1");
+
+    /* A start with none set writes no PROBATION entry. */
+    memset(&Prob, 0, sizeof(Prob));
+    MtRecAdopt(GRing, 0);
+    st = GStart('W');
+    CHECK(st == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && GEntry(GNext() - 1)->Step == MT_STEP_START &&
+              Prob.Writes == 0,
+          "probation: not set, no entry 0x%x", st);
+    PUp('W');
+
+    /* Set to 3 before the first start: starts 1 and 2 go on, each counted
+     * before its entries; start 3 fails with the probation's verdict; so
+     * does a fourth while the values stay. */
+    ProbSet(3);
+    for (ULONG n = 1; n <= 4; n++) {
+        st = GStart('W');
+        CHECK(Prob.Writes == (int)n && Prob.Boots == n && PCounted(n, 3, STATUS_SUCCESS),
+              "probation: start %u counted, written before its entries (at %u, next %u)", n, Prob.NextAtWrite,
+              GNext());
+        if (n < 3) {
+            CHECK(st == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && !GLast.Hung, "probation: start %u goes on 0x%x", n,
+                  st);
+            PUp('W');
+        } else {
+            CHECK(st == MT_GUARD_STATUS && GV[3] == MT_GUARD_PROBATION && !GLast.Hung && GV[0] == 0x57u &&
+                      GEntry(GNext())->Status == (ULONG)MT_GUARD_STATUS,
+                  "probation: start %u refused 0x%x verdict %u", n, st, GV[3]);
+            GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+        }
+    }
+    /* The refusals are not carried: the scan finds the last start that came
+     * up; and with both values deleted the next start goes on, uncounted. */
+    MtGuardScan(GRing, &GLast);
+    CHECK(!GLast.Hung && GLast.Step == 0x57u, "probation: a refusal of the probation is passed over (step 0x%x)",
+          GLast.Step);
+    memset(&Prob, 0, sizeof(Prob));
+    st = GStart('W');
+    CHECK(st == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && Prob.Writes == 0 &&
+              GEntry(GNext() - 1)->Step == MT_STEP_START,
+          "probation: deleted, the next start goes on 0x%x", st);
+    /* malikm's values are its own: the same for the other writer. */
+    ProbSet(3);
+    Prob.HaveBoots = TRUE;
+    Prob.Boots = 2;
+    st = GStart('K');
+    CHECK(st == MT_GUARD_STATUS && GV[3] == MT_GUARD_PROBATION && PCounted(3, 3, STATUS_SUCCESS),
+          "probation: malikm's third start 0x%x", st);
+    GPut('K', MT_STEP_STOP, STATUS_SUCCESS);
+
+    /* A count that cannot be written refuses: the next start could not
+     * know of this one. */
+    ProbSet(3);
+    Prob.WriteFails = TRUE;
+    st = GStart('W');
+    CHECK(st == MT_GUARD_STATUS && GV[3] == MT_GUARD_PROBATION && PCounted(1, 3, STATUS_ACCESS_DENIED) &&
+              !Prob.HaveBoots,
+          "probation: unwritten count 0x%x", st);
+    GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+
+    /* An override at a start the probation refuses, nothing hung: kept,
+     * neither used nor deleted; the next start without the probation
+     * deletes it as stale. */
+    ProbSet(1);
+    OvrSet(1);
+    st = GStart('W');
+    CHECK(st == MT_GUARD_STATUS && GV[3] == MT_GUARD_PROBATION && Ovr.Set && Ovr.Clears == 0,
+          "probation: override kept 0x%x verdict %u", st, GV[3]);
+    GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+    memset(&Prob, 0, sizeof(Prob));
+    st = GStart('W');
+    CHECK(st == STATUS_SUCCESS && GV[3] == MT_GUARD_STALE && !Ovr.Set, "probation: then stale 0x%x verdict %u", st,
+          GV[3]);
+
+    /* A hang and the probation both: the hang's refusal, carried as always,
+     * and the override kept for the start after the values are deleted. */
+    memcpy(GRing, GTemplate, sizeof(GRing));
+    for (ULONG seq = 1; seq <= GNext() && !hung; seq++)
+        if (GEntry(seq)->Step == (MT_STEP_MFG_ON(2) | MT_STEP_BEGIN))
+            hung = seq;
+    GCut(hung);
+    ProbSet(3);
+    Prob.HaveBoots = TRUE;
+    Prob.Boots = 2;
+    OvrSet(1);
+    st = GStart('W');
+    CHECK(st == MT_GUARD_STATUS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_REFUSED) && Ovr.Set &&
+              Ovr.Clears == 0 && PCounted(3, 3, STATUS_SUCCESS),
+          "probation: hung and at the limit 0x%x verdict %u", st, GV[3]);
+    GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+    memset(&Prob, 0, sizeof(Prob));
+    st = GStart('W');
+    CHECK(st == STATUS_SUCCESS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_OVERRIDE) && !Ovr.Set,
+          "probation: deleted, the override's try 0x%x verdict %u", st, GV[3]);
+    memset(&Ovr, 0, sizeof(Ovr));
+}
+
 /* ---- a record as the drivers leave it, for tools/mt6789-record.py ----
  * mt6789-host --record FILE also writes a ring the way the drivers do:
  * MtRecAdopt and MtRecAppend, the power sequences of mt6789_power.c run on
@@ -841,7 +1045,9 @@ static void TestGuard(void)
  * first job and its stop; malikm stopping at its first read of GPU_ID, as
  * a hang leaves it. A second file (mt6789-host --record RING GUARD) goes
  * on from there: maliwddm and malikm refused by the start guard, then
- * maliwddm on the override, up again. */
+ * maliwddm on the override, up again; then maliwddm on a probation of 3,
+ * up twice with no stop (a dark panel, restarted by hand), and refused by
+ * the probation at the third start. */
 
 static unsigned char Out[MT_REC_BYTES];
 
@@ -877,13 +1083,21 @@ static void Boot(UCHAR Writer, ULONG T0)
     MtGuardScan(Out, &OutGuard);
 }
 
-/* MtGuardStart, right after START; Ovr is the override. */
+static void PutHook(void *Ctx, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
+{
+    (void)Ctx;
+    Put(Step, St, A, B, C, D);
+}
+
+/* MtGuardStart, right after START; Ovr is the override, Prob the
+ * probation. */
 static NTSTATUS Guard(void)
 {
-    ULONG v[4];
-    NTSTATUS st = MtGuardDecide(&OutGuard, &OvrIo, v);
+    NTSTATUS st;
 
-    Put(MT_STEP_GUARD, st, v[0], v[1], v[2], v[3]);
+    ProbRing = Out;
+    st = MtGuardRun(&OutGuard, &OvrIo, PutHook, NULL);
+    ProbRing = NULL;
     return st;
 }
 
@@ -1078,6 +1292,32 @@ static void TestGuardFile(const char *Path)
         MtGuardScan(Out, &g);
         CHECK(!g.Hung && g.Step == MK_STEP_GPU_READY && g.Seq == (ULONG)h->Next - 1, "guard file: goes on after");
     }
+
+    /* Boots 8 and 9, maliwddm on a probation of 3: counted, up, and never
+     * stopped. Boot 10: the third start, refused by the probation. */
+    memset(&Ovr, 0, sizeof(Ovr));
+    ProbSet(3);
+    for (int boot = 8; boot <= 10; boot++) {
+        Boot('W', 7200 + 10 * (ULONG)boot);
+        Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
+        if (boot < 10) {
+            CHECK(Guard() == STATUS_SUCCESS && Prob.Boots == (ULONG)boot - 7, "guard file: boot %d on probation", boot);
+            WddmResources();
+            CHECK(Leased(TRUE) == STATUS_SUCCESS, "guard file: boot %d on", boot);
+            GpuUp();
+            Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
+        } else {
+            CHECK(Guard() == MT_GUARD_STATUS && Prob.Boots == 3, "guard file: boot 10 refused by the probation");
+            Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
+        }
+    }
+    SocRing = NULL;
+    memset(&Prob, 0, sizeof(Prob));
+    {
+        MT_GUARD g;
+        MtGuardScan(Out, &g);
+        CHECK(!g.Hung && g.Step == MK_STEP_GPU_READY, "guard file: goes on after the probation's refusal");
+    }
     f = fopen(Path, "wb");
     CHECK(f != NULL && fwrite(Out, 1, sizeof(Out), f) == sizeof(Out) && fclose(f) == 0, "guard file: writing %s",
           Path);
@@ -1104,6 +1344,7 @@ int main(int argc, char **argv)
     TestPowerFailures();
     TestPowerStuck();
     TestGuard();
+    TestProbation();
     TestOppTables();
     TestDevinfo();
     TestGovernor();

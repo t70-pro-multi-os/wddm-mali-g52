@@ -123,6 +123,7 @@ void MkLogHook(void *Owner, PCWSTR Name, ULONG Value);   /* MK_GPU.Log */
 /* bo.c */
 void MkBoRelease(PDEVICE_CONTEXT Dev, MK_BO *Bo);   /* caller holds Lock */
 void MkReapZombies(PDEVICE_CONTEXT Dev);             /* caller holds Lock */
+void MkReapZombiesTo(PDEVICE_CONTEXT Dev, ULONG64 Done);  /* caller holds Lock; jobs to Done ended */
 
 /* uapi.c */
 mk_s32 MkDrmIoctl(PDEVICE_CONTEXT Dev, PFILE_CONTEXT File, ULONG Nr, PUCHAR Arg, SIZE_T ArgSize);

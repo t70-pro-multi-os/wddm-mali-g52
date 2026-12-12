@@ -90,15 +90,16 @@ def cut(data, seq):
 
 
 def guard_checks(path, ring_next):
-    """GUARD: boots 5 and 6 refused on boot 4's GPU_ID, boot 7 on the override."""
+    """GUARD: boots 5 and 6 refused on boot 4's GPU_ID, boot 7 on the override;
+    boots 8 to 10 on a probation of 3, the third refused by it."""
     data = open(path, "rb").read()
     r = rec.Ring(data)
     hung = ring_next
     runs = r.starts()
-    check(len(runs) >= 3, "guard: %d starts" % len(runs))
-    if len(runs) < 3:
+    check(len(runs) >= 6, "guard: %d starts" % len(runs))
+    if len(runs) < 6:
         return
-    w5, k6, w7 = runs[-3:]
+    w5, k6, w7, w8, w9, w10 = runs[-6:]
     check([e["step"] for e in w5] == [0x01, rec.GUARD, 0x71] and [e["step"] for e in k6] == [0x01, rec.GUARD, 0x71],
           "guard: boots 5 and 6 are START, GUARD, STOP")
     for e in (w5[1], k6[1]):
@@ -107,10 +108,24 @@ def guard_checks(path, ring_next):
     check(w7[1]["step"] == rec.GUARD and w7[1]["status"] == 0 and w7[1]["v"] == (0x50, hung, ord("K") | 4 << 8, 2),
           "guard: boot 7 on the override")
     check(w7[-1]["step"] == 0x0F, "guard: boot 7 started")
-    # As the next start's guard sees it now: the GPU came up.
+    # The probation: each start counted right after START, before its
+    # GUARD entry; the third refused with verdict 5, nothing hung.
+    for n, run_ in ((1, w8), (2, w9), (3, w10)):
+        check([e["step"] for e in run_[:3]] == [0x01, rec.PROBATION, rec.GUARD] and
+              run_[1]["status"] == 0 and run_[1]["v"][:2] == (n, 3),
+              "probation: start %d of 3 counted: %s" % (n, [(hex(e["step"]), e["v"]) for e in run_[:3]]))
+    for run_ in (w8, w9):
+        check(run_[2]["status"] == 0 and run_[2]["v"][3] == 0 and run_[-1]["step"] == 0x0F,
+              "probation: boot of session %d up" % run_[0]["session"])
+    ready = [e for e in w9 if e["step"] == 0x57]
+    check([e["step"] for e in w10] == [0x01, rec.PROBATION, rec.GUARD, 0x71] and
+          w10[2]["status"] == 0xC0000483 and ready and w10[2]["v"] == (0x57, ready[-1]["seq"], ord("W") | w9[0]["session"] << 8, 5),
+          "probation: the third start refused: %s" % (w10[2]["v"],))
+    # As the next start's guard sees it now: the refusal of the probation
+    # is passed over, and the GPU came up at the boot before it.
     gr = r.guard()
-    ready = [e for e in w7 if e["step"] == 0x57]
-    check(not gr[0] and gr[1] == 0x57 and ready and gr[2] == ready[-1]["seq"], "guard: goes on after boot 7: %s" % (gr,))
+    check(not gr[0] and gr[1] == 0x57 and ready and gr[2] == ready[-1]["seq"] and gr[4] is None,
+          "guard: goes on after the probation's refusal: %s" % (gr[:4],))
     # As boot 6 and boot 7 saw it: refused, carried by the GUARD entries.
     for before, by in ((w5[-1]["seq"], w5[1]["seq"]), (k6[-1]["seq"], k6[1]["seq"])):
         gr = rec.Ring(cut(data, before)).guard()
@@ -125,8 +140,17 @@ def guard_checks(path, ring_next):
                  "0x72 GUARD        STATUS_DEVICE_HARDWARE_ERROR",
                  "verdict 1 (refused: a step hung); hung at 0x50 GPU_ID; its seq %d; by malikm, session byte 4" % hung,
                  "verdict 2 (one try: the override was 1 and is deleted); hung at 0x50 GPU_ID",
-                 "verdict 0 (go: nothing hung); last came back from 0x3F OFF_DONE"):
+                 "verdict 0 (go: nothing hung); last came back from 0x3F OFF_DONE",
+                 "0x73 PROBATION    STATUS_SUCCESS",
+                 "start 3 of 3",
+                 "verdict 5 (refused by the probation: its starts are used up, or the count could not be written); "
+                 "last came back from 0x57 GPU_READY",
+                 "on probation: start 1 of 3",
+                 "on probation: start 3 of 3",
+                 "REFUSED BY THE PROBATION: start 3 of 3; nothing hung, the GPU was not powered"):
         check(want in out, "guard ring: not in the output: " + want)
+    check(out.count("REFUSED BY THE PROBATION") == 1 and out.count("REFUSED BY THE START GUARD") == 2,
+          "guard ring: refusals in the summaries")
     cpath = path + ".cut"
     open(cpath, "wb").write(cut(data, k6[-1]["seq"]))
     code, out = run(cpath, "--summary")

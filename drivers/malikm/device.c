@@ -69,8 +69,9 @@ static NTSTATUS MtPrepare(WDFDEVICE Device, PDEVICE_CONTEXT Dev, WDFCMRESLIST Tr
     MtRecOpen(&Dev->Mt->Rec, WdfDeviceWdmGetPhysicalDevice(Device), WdfDeviceWdmGetDeviceObject(Device), 'K');
     MtRecPut(&Dev->Mt->Rec, MT_STEP_START, STATUS_SUCCESS, count, 0, 0, 0);
     /* A power sequence that hung the SoC at an earlier start is not run
-     * again unless asked: the start fails here, before SPM0 or MFG_TOP is
-     * touched (mt6789.h, the start guard). */
+     * again unless asked, and while the probation is set this start is
+     * counted and refused at its limit: the start fails here, before SPM0
+     * or MFG_TOP is touched (mt6789.h, the start guard). */
     st = MtGuardStart(&Dev->Mt->Rec, &MkParamsPath);
     MkLog(Dev, L"Mt6789Guard", NT_SUCCESS(st) ? 0 : (ULONG)st);
     if (!NT_SUCCESS(st))

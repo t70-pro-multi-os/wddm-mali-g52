@@ -6,6 +6,8 @@
 #include "mock/ntddk.h"
 
 void *MockThreadType;
+FAST_MUTEX *MockLockWatch;
+KEVENT MockLockWaited = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 1};
 
 void KeInitializeEvent(PKEVENT e, int type, BOOLEAN state)
 {

@@ -9,15 +9,17 @@
  * can be soft-stopped part way and resumed from JS_TAIL. Physical addresses are host addresses.
  */
 #include <stdio.h>
-#include <unistd.h>
+#include <errno.h>
+#include <time.h>
 #include "mock/ntddk.h"
 #include "../../drivers/malikm/malikm.h"
 #include "sim.h"
 
 ULONG sim_regs[0x20000 / 4];
-unsigned sim_delay_us;
 struct sim_stats sim;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t held = PTHREAD_COND_INITIALIZER;
+static int hold, holding;
 static ULONG job_raw, mmu_raw, gpu_raw;
 static int as_locked;
 ULONG sim_tile_budget;
@@ -25,7 +27,9 @@ ULONG sim_tile_budget;
 /* A slot's chain while it is on the "GPU". A chain runs synchronously when
  * it is started, except a fragment job given more tiles than sim_tile_budget:
  * it stays active, part done, until sim_run() gives it more or a stop
- * arrives, which is how a long job and a stop meeting it are modelled. */
+ * arrives, which is how a long job and a stop meeting it are modelled. A
+ * WRITE_VALUE job started under sim_hold() waits in the start until
+ * sim_release(). */
 static struct {
     int active;
     ULONG64 jc;                                /* the job being run */
@@ -154,8 +158,13 @@ static int run_chain(unsigned slot, ULONG budget)
             }
             if (h[10] != 6)                    /* only immediate 32 */
                 return -1;
-            if (sim_delay_us)
-                usleep(sim_delay_us);
+            if (hold) {                        /* sim_hold(): lock let go meanwhile */
+                holding = 1;
+                pthread_cond_broadcast(&held);
+                while (hold)
+                    pthread_cond_wait(&held, &lock);
+                holding = 0;
+            }
             *dst = h[12];
             sim.writes++;
         } else if (type == 9) {                /* FRAGMENT, as the simulator has it */
@@ -250,6 +259,36 @@ static void slot_command(unsigned slot, ULONG v)
         sim.hard_stops++;
         finish(slot, JS_STATUS_TERMINATED, 1);
     }
+}
+
+void sim_hold(void)
+{
+    pthread_mutex_lock(&lock);
+    hold = 1;
+    pthread_mutex_unlock(&lock);
+}
+
+void sim_release(void)
+{
+    pthread_mutex_lock(&lock);
+    hold = 0;
+    pthread_cond_broadcast(&held);
+    pthread_mutex_unlock(&lock);
+}
+
+int sim_wait_held(unsigned seconds)
+{
+    struct timespec dl;
+    int r = 0, h;
+
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += seconds;
+    pthread_mutex_lock(&lock);
+    while (!holding && r != ETIMEDOUT)
+        r = pthread_cond_timedwait(&held, &lock, &dl);
+    h = holding;
+    pthread_mutex_unlock(&lock);
+    return h;
 }
 
 void sim_run(unsigned slot, ULONG tiles)

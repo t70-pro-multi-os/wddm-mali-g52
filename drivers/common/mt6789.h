@@ -373,6 +373,7 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_DSTATE          0x70u           /* maliwddm SetPowerState / malikm D0 entry and exit */
 #define MT_STEP_STOP            0x71u
 #define MT_STEP_GUARD           0x72u           /* the start guard's verdict (MtGuardDecide) */
+#define MT_STEP_PROBATION       0x73u           /* the probation's count of this start (MtProbationCount) */
 
 /* 0xD0..0xDF: the operating point (MtPowerSetOpp, the governor, the cap).
  * Not steps of the sequences: no BEGIN, nothing the start guard scans. */
@@ -393,9 +394,10 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 
 /* TRUE for an entry that is flushed to disk before the driver goes on: a
  * BEGIN, a failure, and the end of each sequence (the power sequences, the
- * GPU's start and stop, a driver start and stop, the guard), so that a
- * record whose newest sequence entry on disk is a BEGIN means a hang there,
- * not a crash elsewhere before the lazy flush. */
+ * GPU's start and stop, a driver start and stop, the guard and the
+ * probation's count), so that a record whose newest sequence entry on
+ * disk is a BEGIN means a hang there, not a crash elsewhere before the
+ * lazy flush. */
 BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status);
 
 /* ---- the start guard ----
@@ -428,7 +430,7 @@ typedef struct _MT_GUARD {
 
 /* The ring as read back, before this start appends to it. Entries being
  * written when the value was saved (Seq 0) are passed over; so are GUARD
- * entries that let a start go on. */
+ * entries that let a start go on, and those the probation refused. */
 void MtGuardScan(const UCHAR *Buf, MT_GUARD *G);
 
 /* GUARD's V[3]; V[0] to V[2] are MT_GUARD's Step, Seq and Who. */
@@ -437,9 +439,33 @@ void MtGuardScan(const UCHAR *Buf, MT_GUARD *G);
 #define MT_GUARD_OVERRIDE       2u      /* a step hung, the override was 1 and is deleted: one try */
 #define MT_GUARD_UNCLEARED      3u      /* a step hung, the override could not be deleted: the start fails */
 #define MT_GUARD_STALE          4u      /* nothing hung; an override that was 1 is deleted */
+#define MT_GUARD_PROBATION      5u      /* nothing hung; the probation refuses: the start fails */
 
 /* What a refused start fails with. */
 #define MT_GUARD_STATUS         STATUS_DEVICE_HARDWARE_ERROR
+
+/* ---- the probation ----
+ * A start that goes through but leaves the panel dark hangs no step, so
+ * the guard has nothing to go by, and the driver would start the same way
+ * at every boot. For a driver's first starts, the device-round scripts set
+ * Mt6789Probation = N (REG_DWORD, 1 or more) under its service Parameters
+ * key. While it is there, every start counts itself in
+ * Mt6789ProbationBoots there, on disk before anything of the GPU's power
+ * or the display, and the start that makes the count N (or cannot write
+ * it) fails the way a refused one does. With N = 3, the third start comes
+ * up on the basic display driver. The scripts delete both values once the
+ * screen has been seen to work. Nothing of a probation's refusal is
+ * carried: without the values, the next start goes on. */
+
+#define MT_PROBATION_VALUE      L"Mt6789Probation"
+#define MT_PROBATION_BOOTS      L"Mt6789ProbationBoots"
+
+typedef struct _MT_PROBATION {
+    BOOLEAN Set;                /* Mt6789Probation is there, 1 or more */
+    ULONG Limit;                /* its value */
+    ULONG Boots;                /* this start's count: the one read, plus one */
+    NTSTATUS Written;           /* writing that count, flushed */
+} MT_PROBATION;
 
 typedef struct _MT_GUARD_IO {
     void *Ctx;
@@ -447,13 +473,36 @@ typedef struct _MT_GUARD_IO {
     BOOLEAN (*Read)(void *Ctx, ULONG *Value);
     /* Delete it, on disk before returning. */
     NTSTATUS (*Clear)(void *Ctx);
+    /* Mt6789Probation and Mt6789ProbationBoots; FALSE when the first is
+     * not there, Boots 0 when the second is not. */
+    BOOLEAN (*ProbRead)(void *Ctx, ULONG *Limit, ULONG *Boots);
+    /* Mt6789ProbationBoots = Boots, on disk before returning. */
+    NTSTATUS (*ProbWrite)(void *Ctx, ULONG Boots);
 } MT_GUARD_IO;
+
+/* This start's count, while the probation is set: read, one more, written
+ * and flushed. Io NULL, or a limit of 0: not set, nothing written. */
+void MtProbationCount(const MT_GUARD_IO *Io, MT_PROBATION *P);
+/* The probation refuses this start: the count reached the limit, or it
+ * could not be written. */
+BOOLEAN MtProbationRefuses(const MT_PROBATION *P);
 
 /* The verdict for this start: STATUS_SUCCESS to go on, MT_GUARD_STATUS to
  * fail. V gets the GUARD entry's values. Io NULL: no override can be set.
  * Only a value of exactly 1 is an override; it is deleted when it is used,
- * and also when nothing hung, so none is left set for a later hang. */
-NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4]);
+ * and also when nothing hung, so none is left set for a later hang.
+ * Probation: MtProbationRefuses for this start. A start the probation
+ * refuses neither uses nor deletes an override; when a step hung, its
+ * verdict is MT_GUARD_REFUSED, which carries the step on as always. */
+NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, BOOLEAN Probation, ULONG V[4]);
+
+/* A start's guard, in order: the probation's count, on disk first, and
+ * its PROBATION entry (V[0] the count, V[1] the limit; the status that of
+ * the write); then the verdict and its GUARD entry. Both go through Rec,
+ * as an MT_IO's record function. Returns the verdict's status. */
+NTSTATUS MtGuardRun(const MT_GUARD *G, const MT_GUARD_IO *Io,
+                    void (*Rec)(void *Ctx, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D),
+                    void *RecCtx);
 
 /* 0x80..0x9F: the panel, from maliwddm (panel_calc.h, docs/MT6789-PANEL.md) */
 #define MT_STEP_PANEL_OPEN      0x80u           /* GPU0's connections and PNLG */
@@ -708,10 +757,11 @@ void MtRecKick(MT_REC *R);
 /* PASSIVE_LEVEL: the last write and flush; the work item is done after. */
 void MtRecClose(MT_REC *R);
 /* PASSIVE_LEVEL, right after MtRecOpen and before anything of the GPU's
- * power: the start guard (MtGuardDecide) with the override read from, and
- * deleted in, the key Params (the service's Parameters key, a full
- * registry path; NULL or empty for none). The GUARD entry is written and
- * flushed. STATUS_SUCCESS to go on, MT_GUARD_STATUS to fail the start. */
+ * power or the display: the start guard (MtGuardRun) with the override
+ * and the probation read from, and written in, the key Params (the
+ * service's Parameters key, a full registry path; NULL or empty for none).
+ * The GUARD entry is written and flushed. STATUS_SUCCESS to go on,
+ * MT_GUARD_STATUS to fail the start. */
 NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params);
 
 #define MT_DVFS_ENTER_FAILS     8u      /* Enter refused this many times in a row: DVFS off */

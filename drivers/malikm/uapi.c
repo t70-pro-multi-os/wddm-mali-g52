@@ -62,9 +62,10 @@ static void BoFree(PDEVICE_CONTEXT Dev, MK_BO *Bo)
     ExFreePoolWithTag(Bo, POOL_TAG_BO);
 }
 
-static BOOLEAN BoIdle(PDEVICE_CONTEXT Dev, MK_BO *Bo)
+/* Not mapped, and no job after Done lists it. */
+static BOOLEAN BoIdle(MK_BO *Bo, ULONG64 Done)
 {
-    return Bo->Maps == 0 && Bo->LastSeq <= (ULONG64)Dev->CompletedSeq;
+    return Bo->Maps == 0 && Bo->LastSeq <= Done;
 }
 
 void MkBoRelease(PDEVICE_CONTEXT Dev, MK_BO *Bo)
@@ -76,12 +77,18 @@ void MkBoRelease(PDEVICE_CONTEXT Dev, MK_BO *Bo)
 
 void MkReapZombies(PDEVICE_CONTEXT Dev)
 {
+    MkReapZombiesTo(Dev, (ULONG64)Dev->CompletedSeq);
+}
+
+/* The worker passes the job it has just finished, before it publishes it. */
+void MkReapZombiesTo(PDEVICE_CONTEXT Dev, ULONG64 Done)
+{
     PLIST_ENTRY e = Dev->Zombies.Flink;
 
     while (e != &Dev->Zombies) {
         MK_BO *bo = CONTAINING_RECORD(e, MK_BO, Link);
         e = e->Flink;
-        if (BoIdle(Dev, bo)) {
+        if (BoIdle(bo, Done)) {
             RemoveEntryList(&bo->Link);
             BoFree(Dev, bo);
         }
