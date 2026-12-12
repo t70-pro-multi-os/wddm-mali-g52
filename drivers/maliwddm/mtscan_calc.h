@@ -436,14 +436,25 @@ MTS_INLINE int MtsForget(MTS_FLIPS *F, mts_u64 Owner)
     return F->Shown.Buf == MTS_BUF_DIRECT && F->Shown.Owner == Owner;
 }
 
-/* OVL reads the framebuffer again (fallback, stop, bugcheck), which the
- * caller has given the picture of the flip shown (its Seq is kept). */
-MTS_INLINE void MtsToFb(MTS_FLIPS *F)
+/* OVL reads the framebuffer in place of the primary it read, which lost
+ * its pages (MtsForget returned 1) and whose picture the caller has put in
+ * the framebuffer (its Seq is kept). A frame waiting is another primary's
+ * or a back buffer's, newer than that picture: it stays, to be shown at
+ * the next blank. */
+MTS_INLINE void MtsShownGone(MTS_FLIPS *F)
 {
-    F->Pending.Buf = MTS_BUF_NONE;
     F->Shown.Buf = MTS_BUF_FB;
     F->Shown.Pa = F->FbPa;
     F->Shown.Owner = 0;
+}
+
+/* OVL reads the framebuffer again (fallback, stop, bugcheck, a change of
+ * the ports), which the caller has given the picture of the flip shown
+ * (its Seq is kept). A frame waiting is dropped. */
+MTS_INLINE void MtsToFb(MTS_FLIPS *F)
+{
+    F->Pending.Buf = MTS_BUF_NONE;
+    MtsShownGone(F);
 }
 
 /* ---- the copy into a back buffer ---- */
@@ -557,6 +568,43 @@ MTS_INLINE mts_u32 MtsDirectWhy(const mts_u64 *Pfn, mts_u32 Pages, mts_u32 W, mt
     if (pa + ((mts_u64)Pitch * H) > Limit)
         return MTS_DIRECT_RANGE;
     return MTS_DIRECT_OK;
+}
+
+/* ---- 4. a flip the scan-out shows at all ----
+ * With SupportDirectFlip a flip may name an application's primary as well
+ * as DWM's own (docs/MT6789-DISPLAY.md, "Direct and independent flip"),
+ * and the driver must not flip to one it cannot show. One that has the
+ * framebuffer's shape is read in place (section 3); any other is copied
+ * into a back buffer, which takes 32-bit pixels in the framebuffer's byte
+ * order: A8R8G8B8 (21) or X8R8G8B8 (22), or no format given (0), as every
+ * primary had before formats were checked. The copy clips or turns a
+ * primary of another size. Anything else is not shown: the flip is done
+ * with the picture as it stands. W, H and Pitch as the copy takes them
+ * (0 already replaced by the framebuffer's). */
+
+#define MTS_FLIP_OK             0u
+#define MTS_FLIP_FORMAT         1u      /* not 32-bit pixels in the framebuffer's byte order */
+#define MTS_FLIP_EMPTY          2u      /* no rows or no columns */
+#define MTS_FLIP_PITCH          3u      /* rows shorter than the width */
+#define MTS_FLIP_SHORT          4u      /* its rows run past the allocation */
+#define MTS_FLIP_REASONS        5u
+
+MTS_INLINE int MtsFlipFormat(mts_u32 Format)
+{
+    return Format == 0u || Format == 21u || Format == 22u;
+}
+
+MTS_INLINE mts_u32 MtsFlipWhy(mts_u32 Format, mts_u32 W, mts_u32 H, mts_u32 Pitch, mts_u64 Bytes)
+{
+    if (!MtsFlipFormat(Format))
+        return MTS_FLIP_FORMAT;
+    if (W == 0 || H == 0)
+        return MTS_FLIP_EMPTY;
+    if ((mts_u64)Pitch < (mts_u64)W * 4u)
+        return MTS_FLIP_PITCH;
+    if ((mts_u64)Pitch * H > Bytes)
+        return MTS_FLIP_SHORT;
+    return MTS_FLIP_OK;
 }
 
 #endif

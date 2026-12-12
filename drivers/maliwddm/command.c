@@ -1043,6 +1043,12 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
         A->FlipCopySkips++;     /* Hold: HdmiDiag 2 keeps its test pattern on the screen */
         return;
     }
+#ifdef MALI_SOC_MT6789
+    /* With direct flip an application's allocation may come here too: one
+     * of another format is not shown (counted there). */
+    if (!MwScanShowable(A, P))
+        return;
+#endif
     src = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
     if (src == NULL) {
         A->FlipCopySkips++;

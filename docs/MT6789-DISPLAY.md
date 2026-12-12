@@ -531,6 +531,100 @@ Moving those copies to the Mali was looked at and not done:
   rotator. It belongs to the multimedia owner, like the IOMMU, and could
   later take 90 and 270 degrees through a lease of its own.
 
+## Direct and independent flip
+
+On the MT6789 `maliwddm` sets `DXGK_DRIVERCAPS.SupportDirectFlip` and
+`FlipCaps.FlipIndependent` (setting `DirectFlip`, default 1). DWM may then
+flip a full-screen application's swap chain buffer in place of its own
+primary, and with independent flip the OS flips it without DWM composing
+at all. Both come to the driver the same way: `SetVidPnSourceAddress` with
+an allocation that is not DWM's.
+
+### What OVL can scan out
+
+OVL's layer on the MT6789 (stock `mtk_drm_6789.c`, `mtk_disp_ovl.c`)
+reads, linear: RGB565 and BGR565, RGB888 and BGR888, the 32-bit RGBA
+orders (RGBA, BGRA, ARGB, ABGR, and the X variants), UYVY and YUYV,
+ABGR2101010, ABGR16161616F and C8. It also decodes AFBC 1.2 with MTK's
+32x8 tiles (`AFBC_V1_2_MTK_1`). It addresses 32 bits (no 34-bit
+addressing on this SoC).
+
+The driver uses one of these: linear 32-bit pixels in the framebuffer's
+byte order, `D3DDDIFMT_A8R8G8B8` (21) or `D3DDDIFMT_X8R8G8B8` (22),
+B8G8R8A8 in DXGI's terms. This is the layout the firmware set the layer up
+for. Every other format would need the layer's format, byte-swap and pitch
+fields rewritten with the address in the same blank, and a way back for
+the next DWM frame. AFBC also needs Mesa to render AFBC 1.2 with 32x8
+tiles, and the layer's decoder (`OVL_DATAPATH_CON`, the header and the
+body) programmed. Neither is done.
+
+A flip's allocation, then, is:
+
+- **read in place** if it has the framebuffer's width, height and pitch,
+  that format, is not cached by the CPU, and has an address OVL may read:
+  a slot in the IOMMU's window through mtkvcu's lease, or one contiguous
+  run below 4 GiB without it. This is the same test as for DWM's own
+  primaries (`MtsShapeWhy`, "Zero-copy scan-out");
+- **copied** into a back buffer if it has that format but not the rest
+  (another size, a wider pitch, no slot free, cached). The copy clips or
+  turns it as for DWM's primaries;
+- **not shown** otherwise (`MtsFlipWhy`): another format, no rows, rows
+  shorter than its width or past its end. The flip is reported done with
+  the picture as it stands, counted (`FlipCopySkips`) and recorded
+  (`SCAN_FLIP` 1). Mode 0's copy, which HDMI also uses, refuses the same
+  allocations. `SupportDirectFlip` requires that the KMD never flips
+  to an allocation it cannot show; this is how it doesn't. DWM is meant to
+  ask first (below), so this is the KMD's last check, not the normal way
+  back to composition.
+
+An application's primaries get IOMMU slots as they are mapped, as DWM's
+do. The window has ten slots of 12 MiB. Three hold the back buffers, which
+leaves seven for DWM's primaries (two or three) and an application's swap
+chain. A primary that finds no slot is copied, and gets one when a slot
+is free at its next mapping.
+
+When the buffer OVL shows loses its pages (`MwScanUnmap`: an application
+leaves full screen, or its swap chain is resized), OVL goes to the
+framebuffer with that buffer's picture copied there. A frame waiting
+behind it is another primary's (DWM's next frame) or a back buffer's: it
+stays and is shown at the next blank, instead of being reported done
+unseen.
+
+### What the UMD must check (`CheckDirectFlipSupport`)
+
+DWM calls the UMD's `pfnCheckDirectFlipSupport` (D3D11.1 DDI,
+`D3D11_1DDI_DEVICEFUNCS`) before it presents an application's swap chain
+by direct flip, after every mode change, and when it makes its own swap
+chain again. `hResource1` is the application's resource and `hResource2`
+DWM's. Set `*pSupported` TRUE only if all of these hold:
+
+- both are primaries (`D3D10_DDI_BIND_PRESENT`, created with
+  `pPrimaryDesc`) on the same `VidPnSourceId`;
+- the same width and height, and the framebuffer's (the mode's) size;
+- `DXGI_FORMAT_B8G8R8A8_UNORM` or `B8G8R8X8_UNORM`, or their `_SRGB`
+  forms (the same bytes);
+- one sample, not stereo, one array slice and one mip level;
+- linear, with the pitch DWM's own primary has (the width times four,
+  rounded up to 64 bytes: 8960 for 2240);
+- not CPU-cached (`MW_ALLOC_CACHED` clear).
+
+`D3D11_1DDI_CHECK_DIRECT_FLIP_IMMEDIATE` may be accepted with the rest:
+the flip is a change of the layer's address and can be latched at the next
+blank like any other.
+
+The KMD can only check what the allocation's private data says. The
+shim's primary path today writes `D3DDDIFMT_A8R8G8B8` into
+`MW_ALLOCATION_INFO.Format` whatever the resource's format is. For direct
+flip it must write the format the resource really has (A8B8G8R8 is 32,
+A2B10G10R10 31, A16B16G16R16F 113). Otherwise an RGBA application buffer
+is shown with red and blue swapped instead of being refused. The pitch it
+writes must be the real one too.
+
+`maliwddm` sees the same `MW_ALLOCATION_INFO` (width, height, pitch,
+format, `MW_ALLOC_PRIMARY`, `MW_ALLOC_CACHED`). A UMD check that follows
+the list above never meets a flip the KMD refuses. If the two ever
+disagree, the KMD's check wins and `SCAN_FLIP` 1 shows the allocation.
+
 ## Rotation
 
 What the hardware can do:
@@ -627,6 +721,7 @@ identity. That is exactly a diagonal 3x3 matrix, which CCORR0 applies:
 | `Gamma` | 1 | 0: no gamma ramp reported or used. |
 | `GammaDither` | 0 | 1: DITHER0 to 8 bits while a scaled ramp is on. |
 | `ScanIommu` | 1 | 0: never use the display IOMMU's lease; only contiguous primaries below 4 GB are read in place. |
+| `DirectFlip` | 1 | 0: `SupportDirectFlip` and `FlipIndependent` not reported; DWM composes every frame. |
 
 ## The scan-out escape (`MW_ESCAPE_SCANOUT`)
 
@@ -647,7 +742,7 @@ for the next start; 1 and 3 only report. On the MT6789 the fields are:
 | `Faults` | fallbacks to mode 0 |
 | `FaultAddr` | latches put off to the next blank |
 
-The record steps 0xA0 to 0xAF are in [MT6789-RECORD.md](MT6789-RECORD.md).
+The record steps 0xA0 to 0xB0 are in [MT6789-RECORD.md](MT6789-RECORD.md).
 
 ## Tested on the host, and only on the tablet
 
@@ -667,6 +762,15 @@ The record steps 0xA0 to 0xAF are in [MT6789-RECORD.md](MT6789-RECORD.md).
   reference, at the panel's size and at odd sizes and pitches, and the
   shapes it refuses;
 - which primaries may be read in place;
+- which flips are shown at all (`MtsFlipWhy`): the formats, empty
+  allocations, short pitches and allocations shorter than their rows, and
+  that whatever may be read in place is shown (200,000 random shapes);
+- direct flip through the window: DWM's three primaries and an
+  application's four filling the ten slots (the next one copied), flips
+  alternating between them read in place, the application's buffer on the
+  screen going while DWM's frame waits (that frame kept and shown at the
+  next blank), and the application's swap chain made again in the same
+  slots;
 - the display IOMMU's slots: the window's checks, fixed scenarios (an
   address readable only once entered and invalidated and only for its own
   primary, the hold after a slot leaves the screen, a slot handed out again

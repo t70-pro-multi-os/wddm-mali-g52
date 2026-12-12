@@ -251,6 +251,27 @@ IOMMU_LIFE = {0: "off", 1: "waiting", 2: "queued", 3: "deferred to D0", 4: "boun
 IOMMU_GOING = {1: "query-remove", 2: "removal complete", 3: "removal cancelled"}
 
 
+# D3DDDIFORMAT values a flip's allocation may carry.
+D3D_FORMATS = {0: "no format", 20: "R8G8B8", 21: "A8R8G8B8", 22: "X8R8G8B8", 23: "R5G6B5", 31: "A2B10G10R10",
+               32: "A8B8G8R8", 33: "X8B8G8R8", 35: "A2R10G10B10", 113: "A16B16G16R16F"}
+FLIP_WHY = {0: "shown", 1: "not 32-bit pixels in the framebuffer's byte order", 2: "no rows or columns",
+            3: "rows shorter than the width", 4: "rows past the allocation"}
+
+
+def scan_flip(w, v):
+    e = v[0] & 0xFF
+    if e == 0:
+        return ["direct flip " + ("offered" if v[1] else "not offered"),
+                "independent flip " + ("offered" if v[2] else "not offered"), "DirectFlip %d" % v[3]]
+    if e == 1:
+        return ["a flip not shown: " + FLIP_WHY.get((v[0] >> 8) & 0xFF, "why %d" % ((v[0] >> 8) & 0xFF)),
+                "refusals %d" % (v[0] >> 16), "format %d (%s)" % (v[1], D3D_FORMATS.get(v[1], "?")),
+                "%dx%d, pitch %d" % (v[2] & 0xFFFF, v[2] >> 16, v[3])]
+    if e == 2:
+        return ["at the stop: flips not shown %d" % v[1]]
+    return ["event %d" % e]
+
+
 def scan_iommu(w, v):
     # iommu_mt6789.c MTD_IO_EV_*.
     e = v[0]
@@ -555,6 +576,7 @@ STEPS = {
                                          en_cfg("POSTMASK0", v[2]), "DITHER0 REG15 " + h(v[3])]),
     0xAE: ("COLOR_SET", color_set),
     0xAF: ("SCAN_IOMMU", scan_iommu),
+    0xB0: ("SCAN_FLIP", scan_flip),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)

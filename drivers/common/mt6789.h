@@ -246,6 +246,7 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_COLOR_STATE2    0xADu
 #define MT_STEP_COLOR_SET       0xAEu
 #define MT_STEP_SCAN_IOMMU      0xAFu
+#define MT_STEP_SCAN_FLIP       0xB0u
 
 /* ---- the power sequence ---- */
 
