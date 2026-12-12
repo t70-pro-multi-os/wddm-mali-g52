@@ -93,10 +93,11 @@ its step is the one that did not come back.
 | 0x02 | RESOURCES | both | found (1 Mali, 2 MFG_TOP, 4 OVL, 8 DSI, 0x10 DISP_PWM) | memory ranges | ranges at no known address | known ranges shorter than the block |
 | 0x09 | MFGTOP_MAP | both | MFG_TOP address, low | high | | |
 | 0x03 | SPM_FIND | both | SPM0 interfaces found (must be 1) | | | |
-| 0x04 | SPM_QUERY | both | interface size | interface version | | |
+| 0x04 | SPM_QUERY | both | interface size | interface version (2 with the hop and the efuse, 1 without) | | |
 | 0x05 | SPM_ACQUIRE | both | | | | |
 | 0x06 | SPM_ENTER | both | 1 power on, 0 power off | | | |
 | 0x06 | SPM_ENTER, status `STATUS_DEVICE_NOT_READY` | both | lease held | lease poisoned | | |
+| 0x06 | SPM_ENTER, failed, V[0] = 2 | W | 2: for a change of the operating point | times refused in a row | lease held | lease poisoned |
 | 0x07 | SPM_LEAVE | both | left poisoned | failed step | GPU clock, Hz | 1 power on, 0 power off |
 | 0x08 | SPM_RELEASE | both | 1: not given back, the lease is poisoned | | | |
 | 0x0F | START_DONE | W | GPU up | interrupt sources | child devices | GPU powered |
@@ -195,6 +196,38 @@ GPU_ID is written with BEGIN before the first read of the GPU: a record
 that ends there means the GPU's registers did not answer. FIRST_JOB is the
 first job after each power-on, written from the ISR.
 
+### The operating point (maliwddm, `drivers/common/mt6789_power.c`)
+
+DVFS and its records are in [MT6789-POWER.md](MT6789-POWER.md#dvfs).
+Rows are the stock table's, 0 (1100 MHz) to 44 (390 MHz). Modes: 0 off
+(the fixed point), 1 on, 2 shadow. Parts of a change: 0 none, 1 state
+(the rails or MFGPLL were not at the row the driver had), 2 voltage (a
+selector write or its readback), 3 post-divider, 4 the hop, 5 rate
+(MFGPLL not at the new rate after the hop).
+
+| Step | Name | V[0] | V[1] | V[2] | V[3] |
+|---|---|---|---|---|---|
+| 0xD0 | DVFS_START | asked \| mode << 8 \| hop << 16 \| table valid << 17 | fastest row | where it came from: 0 no efuse reader, 1 the segment, 2 the read failed \| efuse byte << 8 \| `Mt6789DvfsTop` << 24 (0xFF not set) | the efuse read's status |
+| 0xD1 | OPP | from \| to << 8 \| rail steps << 16 \| part << 24 | `MFGPLL_CON1` after | `vgpu` selector read back \| `vsram_gpu` selector read back << 8 \| row the rails hold << 16 \| row the clock runs at << 24 | us waited for the rails |
+| 0xD1 | OPP, shadow | from \| to << 8 \| 1 << 23 | | | |
+| 0xD2 | OPP_REFUSED | at \| asked << 8 | fastest row \| ceiling << 8 \| mode << 16 | GPU on \| uncertain << 1 \| an earlier change failed << 2 \| hop << 3 | refusals so far (0: refused by `MtPowerSetOpp` itself) |
+| 0xD3 | OPP_CAP | percent | ceiling \| ceiling before << 8 | power budget, mW | row \| shadow row << 8 \| mode << 16 |
+| 0xD4 | OPP_SUMMARY | changes | fastest row \| slowest row << 8 \| row now << 16 \| ceiling << 24 | mean load, % \| mode << 8 \| samples << 16 | ms the period covers |
+| 0xD5 | DVFS_STOP | changes | refused \| failed << 16 | row \| ceiling << 8 \| mode << 16 \| shadow row << 24 | changes not recorded one by one |
+
+The governor can change the row every 2 ms, and each entry made at
+`PASSIVE_LEVEL` writes the 16 KiB value to the registry, so a start
+records: DVFS_START; the first 32 changes (OPP) and the first 32 moves of
+the ceiling (OPP_CAP) one by one; every failed change; the first four
+refusals; then OPP_SUMMARY at most once a minute, and only when the
+minute had a change; and DVFS_STOP, with the totals, when the adapter
+stops. None of these is a step of the sequences: no BEGIN, and the start
+guard does not look at them. A failed change is flushed like every
+failure. DVFS_START with `STATUS_INTERNAL_ERROR` means the table in the
+driver broke its own rules (`MtOppTableValid`) and DVFS stayed off.
+A DVFS_STOP with a failure right after DVFS_START means the timer or the
+worker thread could not be made: the fixed point for that start.
+
 ## The start guard
 
 maliwddm starts at every boot, so a power sequence that hangs the SoC
@@ -276,9 +309,12 @@ maliwddm, the GPU coming up from what the firmware left:
 W 0x01 START, 0x72 GUARD (V3 = 0), 0x02 RESOURCES (V0 = 0x1F), 0x0A POST_DISPLAY, 0x0B POST_FB,
   0x0C DFBI, 0x0D DFBI_FB (V0 = 0), 0x0E EDID,
   0x09 MFGTOP_MAP, 0x03 SPM_FIND (V0 = 1), 0x04 SPM_QUERY, 0x05 SPM_ACQUIRE,
-  0x06 SPM_ENTER, 0x10..0x13 the survey, 0x20..0x2E each step, 0x2F ON_DONE,
-  0x07 SPM_LEAVE, 0x50..0x57 the GPU, 0x0F START_DONE
+  0xD0 DVFS_START, 0x06 SPM_ENTER, 0x10..0x13 the survey, 0x20..0x2E each
+  step, 0x2F ON_DONE, 0x07 SPM_LEAVE, 0x50..0x57 the GPU, 0x0F START_DONE
 ```
+
+With DVFS on, OPP entries follow as the GPU gets work, then OPP_SUMMARY
+entries; DVFS_STOP comes before the power-off at the stop.
 
 A record that stops at a BEGIN entry names the step that hung; one that
 stops elsewhere ran out of time before the next flush (an entry made at

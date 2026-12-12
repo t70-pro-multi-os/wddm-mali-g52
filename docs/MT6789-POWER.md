@@ -11,10 +11,10 @@ The code is shared by both drivers:
 
 | File | |
 |---|---|
-| `drivers/common/mt6789_power.c` | the sequences, against an access interface (no WDK call) |
-| `drivers/common/mt6789_calc.c` | the operating table, PLL arithmetic, resources by address, framebuffer checks, the record ring |
-| `drivers/common/mt6789_host.c` | the Windows side: SPM0's lease, MFG_TOP's mapping, the record in the registry |
-| `drivers/common/MfgPowerInterface.h` | SPM0's interface, copied unchanged from Mu-Silicium `Windows/MtkSpm` |
+| `drivers/common/mt6789_power.c` | the sequences and the operating point's changes, against an access interface (no WDK call) |
+| `drivers/common/mt6789_calc.c` | the operating table, PLL arithmetic, the governor and the power model, resources by address, framebuffer checks, the record ring |
+| `drivers/common/mt6789_host.c` | the Windows side: SPM0's lease, MFG_TOP's mapping, the record in the registry, DVFS's timer and worker |
+| `drivers/common/MfgPowerInterface.h` | SPM0's interface, copied unchanged from Mu-Silicium `Windows/MtkSpm` (version 2, asked for below, is in `mt6789.h` until it is there) |
 | `drivers/maliwddm/mt6789.c`, `drivers/malikm/device.c` | where each driver starts, stops and changes power |
 | `tests/mt6789-host` | the sequences against a model of the SoC, in CI |
 
@@ -40,8 +40,9 @@ See also [MT6789-RECORD.md](MT6789-RECORD.md) for the record.
   itself.
 - **The driver** finds SPM0 by the device interface (exactly one), opens it
   for `FILE_READ_ATTRIBUTES` while it holds the lease, queries the
-  interface (version 1, every function present) and takes the lease once
-  per start. It never maps SPM, INFRACFG_AO, TOPCKGEN or APMIXEDSYS, and
+  interface (version 2 first, then 1; every function of the version
+  present) and takes the lease once per start. Version 2, which DVFS
+  needs, is not in SPM0 yet ("What SPM0 has to add"). It never maps SPM, INFRACFG_AO, TOPCKGEN or APMIXEDSYS, and
   never calls the PMIC PRM broker directly.
 
 When the GPU is powered:
@@ -78,6 +79,14 @@ against stock sources instead of the hardware:
   SRC differ, the driver follows KO.
 - Mu-Silicium's `MtkMali` (`Mfg.c`) and `GpuPowerDxe`, which run the same
   sequence; where they differ from KO, KO wins.
+- **6.12**: MediaTek's `kernel_device_modules-6.12` for the MT6789, the
+  tree the T70's kernel fork carries and the one the installed modules
+  name in their paths: `gpufreq/v2_legacy/gpufreq_mt6789.[ch]` (its table
+  equals KO's), `ged/src/ged_dvfs.c` and `ged/include/ged_global.h` (the
+  governor), `clk/mediatek/clk-fhctl*.c` (frequency hopping). KO and the
+  stock `fhctl.ko` were checked for the paths DVFS takes: KO calls
+  `clk_set_rate` on `clk_fhctl` ("fail to hopping PCW"), and `fhctl.ko`
+  carries the MCUPM method the DT selects.
 
 ## Where the T70 module differs from MediaTek's source
 
@@ -145,13 +154,247 @@ on in the stock DT.
 
 ## The operating point
 
-One point, KO's opp44: 390 MHz (MFGPLL post-divider 4, PCW `0xF0000`,
-`CON1` `0x020F0000`), `vgpu` 675 mV (selector 28), `vsram_gpu` 750 mV
-(selector 40). Nothing changes it while the GPU runs; the stock driver's
-DVFS (which moves the frequency by hopping MFGPLL) is not done. A voltage
-outside the table is never written: the selectors come from that row, the
-row is checked against the table before anything is touched, and the host
-model refuses any other value.
+The GPU starts at KO's opp44: 390 MHz (MFGPLL post-divider 4, PCW
+`0xF0000`, `CON1` `0x020F0000`), `vgpu` 675 mV (selector 28), `vsram_gpu`
+750 mV (selector 40). With DVFS off, the default, nothing changes it. With
+DVFS on, the governor below moves it through the stock table. A voltage
+outside the table is never written: the selectors come from a row, the
+table is checked against the stock rules before DVFS starts
+(`MtOppTableValid`), and the host model refuses any other value.
+
+### The table
+
+The stock table, 45 rows (KO, equal to 6.12's `gpufreq_mt6789.h` and to
+the DT's `/soc/opp-table0`). `vsram_gpu` is `max(vgpu, 750 mV)`. The
+post-divider is 2 from 962 MHz up and 4 below. `CON1` is what the driver
+writes, the module's own PCW arithmetic (`__gpufreq_calculate_pcw`:
+rounded to the nearest, as `clk-pll.c`); its rate is within 1 kHz of the
+row. Model mW is the module's power model (`__gpufreq_get_dyn_pgpu`,
+977 mW at 1100 MHz and 850 mV, scaling with f V^2), which the thermal cap
+uses.
+
+| Row | MHz | VGPU mV | VSRAM_GPU mV | Post-divider | `MFGPLL_CON1` | Model mW | Segment |
+|---|---|---|---|---|---|---|---|
+| 0 | 1100 | 900.00 | 900.00 | 2 | `0x01152762` | 1077 | MT6789T only |
+| 1 | 1086 | 893.75 | 893.75 | 2 | `0x0114E276` | 1055 | MT6789T only |
+| 2 | 1072 | 887.50 | 887.50 | 2 | `0x01149D8A` | 1025 | MT6789T only |
+| 3 | 1058 | 881.25 | 881.25 | 2 | `0x0114589E` | 995 | MT6789T only |
+| 4 | 1045 | 875.00 | 875.00 | 2 | `0x0114189E` | 965 | MT6789T only |
+| 5 | 1031 | 868.75 | 868.75 | 2 | `0x0113D3B1` | 945 | MT6789T only |
+| 6 | 1017 | 862.50 | 862.50 | 2 | `0x01138EC5` | 916 | MT6789T only |
+| 7 | 1003 | 856.25 | 856.25 | 2 | `0x011349D9` | 889 | both, MT6789 top |
+| 8 | 990 | 850.00 | 850.00 | 2 | `0x011309D9` | 879 | both |
+| 9 | 976 | 843.75 | 843.75 | 2 | `0x0112C4EC` | 842 | both |
+| 10 | 962 | 831.25 | 831.25 | 2 | `0x01128000` | 799 | both |
+| 11 | 948 | 825.00 | 825.00 | 4 | `0x02247627` | 790 | both |
+| 12 | 935 | 818.75 | 818.75 | 4 | `0x0223F627` | 765 | both |
+| 13 | 921 | 812.50 | 812.50 | 4 | `0x02236C4F` | 731 | both |
+| 14 | 907 | 806.25 | 806.25 | 4 | `0x0222E276` | 707 | both |
+| 15 | 893 | 800.00 | 800.00 | 4 | `0x0222589E` | 699 | both |
+| 16 | 880 | 793.75 | 793.75 | 4 | `0x0221D89E` | 676 | both |
+| 17 | 868 | 787.50 | 787.50 | 4 | `0x02216276` | 645 | both |
+| 18 | 857 | 781.25 | 781.25 | 4 | `0x0220F627` | 622 | both |
+| 19 | 846 | 775.00 | 775.00 | 4 | `0x022089D9` | 614 | both |
+| 20 | 835 | 768.75 | 768.75 | 4 | `0x02201D8A` | 593 | both |
+| 21 | 823 | 762.50 | 762.50 | 4 | `0x021FA762` | 572 | both |
+| 22 | 812 | 756.25 | 756.25 | 4 | `0x021F3B14` | 552 | both |
+| 23 | 801 | 756.25 | 756.25 | 4 | `0x021ECEC5` | 544 | both |
+| 24 | 790 | 750.00 | 750.00 | 4 | `0x021E6276` | 537 | both |
+| 25 | 778 | 743.75 | 750.00 | 4 | `0x021DEC4F` | 517 | both |
+| 26 | 767 | 737.50 | 750.00 | 4 | `0x021D8000` | 498 | both |
+| 27 | 756 | 731.25 | 750.00 | 4 | `0x021D13B1` | 491 | both |
+| 28 | 745 | 725.00 | 750.00 | 4 | `0x021CA762` | 472 | both |
+| 29 | 733 | 718.75 | 750.00 | 4 | `0x021C313B` | 454 | both |
+| 30 | 722 | 712.50 | 750.00 | 4 | `0x021BC4EC` | 437 | both |
+| 31 | 711 | 706.25 | 750.00 | 4 | `0x021B589E` | 430 | both |
+| 32 | 700 | 700.00 | 750.00 | 4 | `0x021AEC4F` | 413 | both |
+| 33 | 674 | 700.00 | 750.00 | 4 | `0x0219EC4F` | 400 | both |
+| 34 | 648 | 700.00 | 750.00 | 4 | `0x0218EC4F` | 381 | both |
+| 35 | 622 | 693.75 | 750.00 | 4 | `0x0217EC4F` | 358 | both |
+| 36 | 596 | 693.75 | 750.00 | 4 | `0x0216EC4F` | 346 | both |
+| 37 | 570 | 693.75 | 750.00 | 4 | `0x0215EC4F` | 326 | both |
+| 38 | 545 | 687.50 | 750.00 | 4 | `0x0214F627` | 306 | both |
+| 39 | 519 | 687.50 | 750.00 | 4 | `0x0213F627` | 293 | both |
+| 40 | 493 | 687.50 | 750.00 | 4 | `0x0212F627` | 275 | both |
+| 41 | 467 | 681.25 | 750.00 | 4 | `0x0211F627` | 262 | both |
+| 42 | 441 | 681.25 | 750.00 | 4 | `0x0210F627` | 250 | both |
+| 43 | 415 | 681.25 | 750.00 | 4 | `0x020FF627` | 231 | both |
+| 44 | 390 | 675.00 | 750.00 | 4 | `0x020F0000` | 213 | both, fixed point |
+
+The chip's segment picks where the table starts
+(`__gpufreq_init_segment_id`, the low byte of efuse `0x11C10000 + 0x78`,
+DT `efuse_segment_cell`): 2 is MT6789T, rows 0 to 44; any other value is
+MT6789, rows 7 to 44. When the efuse cannot be read the module takes its
+engineering segment, from row 0; this driver takes row 7 then, since an
+MT6789 may not run row 0. SPM0's interface version 1 has no efuse reader,
+so until version 2 is there the top is row 7. The setting `Mt6789DvfsTop`
+can only lower it. The module's AVS (PTPOD efuse `0x5C0` to `0x5C8`) and
+aging margins are not applied: both only lower voltages, so the table as
+written is the safe side of what stock runs.
+
+No Vcore or DVFSRC coupling: `gpufreq_mt6789.c`, GED and the kbase
+platform make no `dvfsrc` or Vcore request for the GPU's rate (GED's
+`gpu_bm` only sends the GPU's numbers to the QoS firmware for bandwidth
+accounting). The GPU's rails are its own.
+
+### How stock changes it
+
+`__gpufreq_generic_commit_gpu`, followed step for step
+(`MtPowerSetOpp`):
+
+- Faster: the rails first, then the frequency. Slower: the frequency
+  first, then the rails. So the rails always hold at least what the clock
+  running needs.
+- The rails move in springboard steps (`__gpufreq_set_springboard`): one
+  step never puts `vsram_gpu` more than 200 mV above `vgpu`, nor below it.
+  In each step `vsram_gpu` goes before `vgpu` on the way up and after it
+  on the way down. A rail that does not move is not written (the
+  regulator core skips a selector equal to the current one).
+- After each step the longer of the two settle times (`vgpu`: rise
+  dV/8 mV per us + 9 us, fall dV/4 + 9; `vsram_gpu`: + 8 instead of + 9),
+  then each rail written is read back until it reads the new selector.
+- The frequency moves by hopping MFGPLL: `clk_set_rate` on `clk_fhctl`,
+  the PLL's DDS slewed to the new PCW with no relock and no mux change.
+  Where the post-divider changes (rows 10 and 11), stock writes it after
+  the hop on the way up and before it on the way down, then waits 20 us,
+  so the clock never passes the faster of the two rows. The module parks
+  `mfg_pll_sel` on the 26 MHz reference and relocks only in builds without
+  FHCTL; the T70's does have it (DT `fhctl-supply`, method `fhctl-mcupm`),
+  and the earlier fork's parking of the mux was not stock.
+- Before anything is written the driver reads MFGPLL and both selectors:
+  they have to be at the row it has. After the hop it reads `CON1` back:
+  it has to be the new row's.
+
+A failure stops the change where it is. By the order above the rails then
+still hold at least the clock's row; the record says which part failed
+(MT6789-RECORD.md, OPP) and where the rails and the clock are. DVFS stops
+until the next start, the GPU keeps running there, and the next power-on
+is at the fixed point.
+
+### DVFS
+
+The switch is the `Mt6789Dvfs` setting ([SETTINGS.md](SETTINGS.md)):
+
+| Value | |
+|---|---|
+| 0, not set | the fixed point, as before DVFS. **The default.** |
+| 1 | DVFS. Without SPM0's version 2 (the hop) it runs as 2. |
+| 2 | shadow: the governor runs on the real load and the record says what it would do (OPP entries marked shadow, the summaries); nothing is changed |
+
+The default stays 0 until a tablet round has shown DVFS working: SPM0
+with version 2, a DVFS_START with the hop, changes recorded without a
+failure, the GPU's power and temperature under load no worse than the
+fixed point's (below, "Still open"). Then the default in `mt6789.c`
+(`MwSetting(A, MT_DVFS_VALUE, MT_DVFS_OFF)`) becomes `MT_DVFS_ON`. Shadow
+mode needs no new SPM0 and shows the governor's decisions on the real
+load before anything changes.
+
+**The governor** is GED's loading-based policy, as it runs without frame
+information (`ged_dvfs.c`, default step mode `0x103`):
+
+- every 2 ms (`GED_DEFAULT_SLIDE_STRIDE_SIZE`) a sample: the share of the
+  time a job chain ran. As kbase counts it on a job manager GPU: from a
+  chain's start on a slot to its end (maliwddm's job path,
+  `MwMt6789Load`).
+- the load is the time-weighted mean of the last 8 ms
+  (`GED_DEFAULT_SLIDE_WINDOW_SIZE`), newest first, the oldest sample cut
+  to the window.
+- with the margin 30 (`GED_DVFS_TIMER_BASED_DVFS_MARGIN`): up at 70%,
+  down below 70% x the next row's rate / this row's (65 to 69%; the last
+  row takes the row before's). Bounds 95 and 20.
+- load 95% or more: three rows faster; below 20%: one row slower; at the
+  up threshold or more: one row faster; at the down threshold or less:
+  one row slower; kept within the fastest row allowed (the cap) and row
+  44.
+
+The timer is a high-resolution one at `DISPATCH_LEVEL`; a row it asks
+for is changed by a worker thread at `PASSIVE_LEVEL` (real-time priority)
+inside the lease. The timer runs only while the GPU is on, and stops at
+idle once the GPU is at row 44 with an empty window; the next submission
+starts it again. The row is kept across a power-off: the next power-on is
+at it, as stock keeps its current point.
+
+**The thermal cap**: Windows' passive cooling percentage (100 no limit)
+is a power budget of that share of the top row's model power; the cap is
+the slowest row whose model power reaches it, as the module's
+`__gpufreq_get_idx_by_pgpu` for a power limit (50% of row 7's 889 mW is
+row 29, 733 MHz; 0% is row 44). A faster row is left at once. The entry
+is `MwMt6789GpuCap(A, Percent)`. GPU0 has one cooling interface, which
+the panel answers on `mt6789-panel` (MT6789-PANEL.md, "The thermal cap");
+after the two meet, its `PassiveCooling` hands the same percentage to
+`MwMt6789GpuCap` too, so the zone that lists GPU0 in `_TZD` limits the
+backlight and the GPU together. A cap set before the first power-on is
+kept for it.
+
+**Entry points** for the rest of maliwddm (runtime power, thermal), all
+small and usable from a `PASSIVE_LEVEL` worker that may itself be inside
+a power-on or -off: `MwMt6789SetOpp(A, Row)`, `MwMt6789CurrentOpp(A)`
+(any IRQL), `MwMt6789GpuCap(A, Percent)`. Power-on, power-off, changes and
+the cap are serialised by one mutex in `MT_HOST` (`MtHostPowerOn` and
+`MtHostPowerOff` take it too), and the governor's timer is stopped inside
+the power-off before the GPU goes down.
+
+malikm stays at the fixed point.
+
+### What SPM0 has to add
+
+The lease already gives the PMIC selector writes (`0x1526` and `0x1BF4`
+bits 6 to 0, live, with their readback). Two things are missing.
+
+**The hop.** MFGPLL's frequency hopping is in the FHCTL block,
+`0x1000CE00` (APMIXEDSYS `+0xE00`): MFGPLL is hopper 6, its `CFG`,
+`UPDNLMT`, `DDS`, `DVFS`, `MON` at `+0xEB4` to `+0xEC4`, and the block's
+`HP_EN`, `CLK_CON`, `RST_CON`, `SLOPE0` and `SLOPE1` at `+0xE00` to
+`+0xE14` are shared by every PLL. The DT's method is `fhctl-mcupm`: the
+module asks MCUPM to hop (an IPI, `FH_DCTL_CMD_GENERAL_DFS`), and MCUPM
+hops the CPU PLLs through the same shared registers. The lease reaches
+those offsets, but a read-modify-write of `HP_EN` from the AP can lose
+MCUPM's own, so the driver does not hop through `Write32`: the hop is
+SPM0's, which owns APMIXEDSYS and can do it the way stock does (the MCUPM
+IPI) or, with MCUPM known not to touch FHCTL under Windows, by the AP
+flow (`clk-fhctl-ap.c`: DDS synced to the PCW, hopper enabled in `CFG`
+and `HP_EN`, the new PCW with `DVFS` bit 31, `MON` polled until it reads
+it, the PCW written back to `CON1`, `HP_EN` cleared).
+
+**The efuse.** The segment at `0x11C10000 + 0x78` (and, for AVS later,
+the GPU's PTP values at `+0x5C0`, `+0x5C4`, `+0x5C8`), read only.
+
+The exact addition, a version 2 of the MFG power interface with a new
+GUID. `drivers/common/mt6789.h` carries the same definition until
+`MfgPowerInterface.h` does, and queries version 2 first, then 1:
+
+```c
+/* Version 2: version 1, then the MFGPLL hop and the efuse read. */
+static const GUID GUID_MTK_MFG_POWER_INTERFACE_V2 =
+    {0x1feeb8e3,0x7008,0x4350,{0x9f,0x81,0x7d,0xbe,0x63,0xe1,0xd9,0xa9}};
+#define MTK_MFG_POWER_INTERFACE_VERSION_2 2U
+typedef struct {
+    MTK_MFG_POWER_INTERFACE V1;     /* Header.Size = sizeof(V2), Version = 2 */
+    NTSTATUS (NTAPI *MfgPllHop)(PVOID Context,ULONGLONG Token,ULONG Pcw);
+    NTSTATUS (NTAPI *EfuseRead32)(PVOID Context,ULONGLONG Token,ULONG Offset,PULONG Value);
+} MTK_MFG_POWER_INTERFACE_V2;
+```
+
+- `MfgPllHop`: valid between Enter and Leave, at `PASSIVE_LEVEL`, with
+  MFGPLL enabled. Moves MFGPLL's PCW to `Pcw` (bits 21 to 0) by hopping:
+  no relock, `mfg_pll_sel`, `MFGPLL_CON0` and the post-divider in
+  `MFGPLL_CON1` [26:24] untouched. Returns once `MFGPLL_CON1`'s PCW reads
+  `Pcw` (the driver reads it back as well), within a bounded time (stock
+  allows the slope `0x6003C97` and polls `MON`). `STATUS_INVALID_PARAMETER`
+  for a PCW whose VCO at the current post-divider is outside 1.5 to
+  3.8 GHz, or with MFGPLL off; this is an out-of-contract call and may
+  poison the lease as other such calls do. Serialised against MCUPM's
+  hopping.
+- `EfuseRead32`: valid between Enter and Leave, `PASSIVE_LEVEL`. One
+  32-bit read at `0x11C10000 + Offset`, for `Offset` `0x78`, `0x5C0`,
+  `0x5C4` and `0x5C8` only; any other offset is refused.
+- The PMIC: nothing new. The live selector writes `MtPowerSetOpp` makes
+  are the ones the executor already allows; a rule that a write moves a
+  selector by at most 200 mV (`MT_BUCK_DIFF_UV`), or keeps `0x1BF4` at or
+  above `0x1526`, would match what the driver does and could be added.
+
+Without version 2 nothing breaks: DVFS asked for runs as shadow, and the
+record's DVFS_START says why (hop no).
 
 ## Power on
 
@@ -230,7 +473,11 @@ unless the override asks for one try
 - The stock driver waits up to 5 ms per step and carries on after a
   timeout. This driver stops at the first step that does not complete,
   records it and turns off what it turned on.
-- One fixed operating point; no DVFS, no per-chip AVS or aging adjustment.
+- DVFS is off unless set, and needs SPM0's version 2 for the hop; no
+  per-chip AVS or aging adjustment; with the efuse unread the top is row
+  7, not the engineering segment's row 0.
+- A failed change stops DVFS until the next start, at the row it reached;
+  the stock module logs it and carries on.
 - The selectors are written before the rails are enabled, so `vsram_gpu`
   never runs below `vgpu`.
 - `SRAM_PDN_ACK` is not part of a domain's "off" state (Mu-Silicium's
@@ -266,10 +513,51 @@ PMIC write that changes bits outside the executor's mask. The test checks:
   override gives one try and is deleted first, a try that hangs elsewhere
   names the new step, and a clean start goes on.
 
+For the operating point (`tests/mt6789-host/dvfs.c`) the model also
+refuses, at every write while the GPU runs, a rail pair more than 200 mV
+apart or `vsram_gpu` under `vgpu`, rails below what the running clock's
+row needs, a PCW change through `CON1` and a hop with MFGPLL off or
+outside its VCO range. The test checks:
+
+- the table against the stock rules, the module's PCWs, springboards,
+  settle times and power model, the segment's top row and the cap's
+  lookup;
+- the governor against GED's four cases at a row, the last row's
+  threshold, the bounds, the window and its history, and the busy time
+  across chains, including a reader that finds a writer in the middle;
+- every change between two rows, for both segments (3469 changes), event
+  for event against the stock commit written out on its own in the test
+  from `gpufreq_mt6789.c` (selector writes, hop, post-divider, in order),
+  with the stock settle times summed exactly, and the next power-on at the
+  new row;
+- refusals touching nothing: outside the table, above the top, without a
+  hop, uncertain, the GPU off (the row kept for the next power-on), and
+  the hardware not at the row the driver has;
+- every single access of 13 representative changes failing, with and
+  without the failing write taking effect (258 runs): no forbidden state,
+  the PCW at one of the two rows, the failure recorded, no change after
+  it, and the next power-off and power-on (at the fixed point) clean; a
+  hop that says done and does not move, and a rail that does not read
+  back, stop at the right part;
+- the DVFS layer: the switch and its fallbacks, set_opp and its refusals,
+  the cap with the GPU on and off, shadow mode touching nothing, the
+  governor driving the changes from row 44 to the top and back through
+  every row, the cap holding it, a failure turning DVFS off, and the
+  records' limits and summaries;
+- the decoder on a start with DVFS (`dvfs.bin`, `record-test.py`).
+
 ## Still open
 
 - Nothing of this has run on the tablet. The first start's record shows
   what the preloader leaves and how far the sequence gets.
+- DVFS: only the tablet can show the chip's segment (and so whether rows
+  0 to 6 exist on it), whether MCUPM hops MFGPLL or leaves FHCTL to the
+  AP under Windows (so how SPM0 implements the hop), what one change costs
+  through SPM0's gate and the PMIC executor (each change enters the lease,
+  and the governor can ask every 2 ms), the governor's decisions on real
+  load (shadow mode first), each row's stability under load, and the GPU's
+  temperature and power against the fixed point's. The thermal zone that
+  lists GPU0 is the WoA thermal side's.
 - Whether dxgkrnl connects more than GPU0's first interrupt line. The ISR
   reads the job, MMU and GPU status on any line, and a timer polls the job
   status while work is in flight, so one line is enough.
