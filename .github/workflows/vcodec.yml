@@ -1,0 +1,72 @@
+name: vcodec
+
+# The MT6789 codec service's host side: the extractor for the stock files
+# and vcuhost, the ELF loader that runs the stock codec daemon. CI has no
+# stock files; a made-up daemon (vcodec/tests/fakevpud) built with clang's
+# Android target stands in for it, on AArch64 Linux and Windows ARM64.
+on:
+  push:
+    paths:
+      - 'vcodec/**'
+      - 'tools/stock-vcodec/**'
+      - '.github/workflows/vcodec.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extractor:
+    name: stock-vcodec extractor
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends erofs-utils android-sdk-libsparse-utils libarchive-tools
+      - name: Fixture package through every step
+        run: python3 tools/stock-vcodec/test-stock-vcodec.py
+
+  host-linux:
+    name: vcuhost on AArch64 Linux
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+      - name: Build
+        run: |
+          make -C vcodec/host vcuhost vcuhost.exe
+          make -C vcodec/tests/fakevpud
+      - name: Made-up daemon
+        run: python3 vcodec/tests/fakevpud/check.py --host vcodec/host/vcuhost --root vcodec/tests/fakevpud/root
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vcuhost-windows
+          path: |
+            vcodec/host/vcuhost.exe
+            vcodec/tests/fakevpud/root
+            vcodec/tests/fakevpud/check.py
+
+  host-windows:
+    name: vcuhost on Windows ARM64
+    needs: host-linux
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: vcuhost-windows
+          path: art
+      - name: Made-up daemon
+        shell: pwsh
+        run: |
+          python --version
+          python art\tests\fakevpud\check.py --host art\host\vcuhost.exe --root art\tests\fakevpud\root
+          if ($LASTEXITCODE) { throw "check failed ($LASTEXITCODE)" }
