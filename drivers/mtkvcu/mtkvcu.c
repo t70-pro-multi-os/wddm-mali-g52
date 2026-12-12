@@ -5,22 +5,32 @@
  * codec service (vcodec/host) and talks to this driver as it talks to
  * mtk_vcu on Android.
  *
- * This first part does the IPI contract (vcu_core.c, the same code the
- * host tests run), takes the daemon's shared memory, keeps the record,
- * and checks the ACPI resources. It never maps or touches a codec
- * register: that needs VDEC and VENC powered, which needs SPM0's codec
- * lease, which MtkSpm does not have yet. Until then IOCTL_MTKVCU_MAP and
- * the buffer, cache and GCE calls are refused, and the daemon gets the
- * error the Linux driver would give for a call it cannot serve.
+ * It does the IPI contract (vcu_core.c, the same code the host tests
+ * run), takes the daemon's shared memory, keeps the record, and checks the
+ * ACPI resources. It never maps or touches a codec register: that needs
+ * VDEC and VENC powered, which needs SPM0's codec lease, which MtkSpm does
+ * not have yet. Until then IOCTL_MTKVCU_MAP and the buffer, cache and GCE
+ * calls are refused, and the daemon gets the error the Linux driver would
+ * give for a call it cannot serve.
+ *
+ * It also owns the multimedia IOMMU and the SMI larbs (mmu_core.c, the
+ * same code tests/mtkvcu-host runs), which sit in the DISP domain, not the
+ * codecs': it takes the IOMMU when the firmware left no table in use, and
+ * leases the display a window of it (MtkMmIommuInterface.h). Until MtkSpm
+ * reports DISP's power to it, DISP is taken to be on whenever the panel
+ * is, which the firmware's display handoff requires.
  */
 #include <ntddk.h>
 #include <wdf.h>
 #include "vcu_core.h"
+#include "mmu_core.h"
 #include "mtkvcu_ioctl.h"
+#include "MtkMmIommuInterface.h"
 
 #define TAG 'uCtM'
 
 static const GUID GUID_DEVINTERFACE_MTKVCU = MTKVCU_INTERFACE_GUID_INIT;
+static UNICODE_STRING IommuRef = RTL_CONSTANT_STRING(L"\\" MTK_MM_IOMMU_REFERENCE);
 
 /* The ranges of VCU0's _CRS (docs/MT6789-VIDEO.md section 6). */
 static const struct {
@@ -35,8 +45,22 @@ static const struct {
 	{ 0x14002000, 0x1000 },		/* SMI common */
 	{ 0x14016000, 0x5000 },		/* MM IOMMU */
 	{ 0x10228000, 0x4000 },		/* GCE */
+	{ 0x14003000, 0x1000 },		/* larb0 (OVL0) */
+	{ 0x14004000, 0x1000 },		/* larb1 (OVL0_2L) */
 };
 #define NRANGES (sizeof(known_ranges) / sizeof(known_ranges[0]))
+#define R_IOMMU 6
+#define R_LARB0 8
+#define R_LARB1 9
+#define IOMMU_GSIV 335
+
+/* The IOMMU's tables: one physically contiguous, write-combined block,
+ * below 2^35 (the walker's reach), holding the 64 KiB first level on a
+ * 64 KiB boundary, the pool of second levels and the page faulting
+ * accesses go to. 256 second levels cover 256 MiB: the display's window
+ * and framebuffer. */
+#define L2_POOL 256u
+#define TABLE_BYTES (0x10000u + MMU_L1_BYTES + L2_POOL * MMU_L2_BYTES + 0x1000u)
 
 /* The record: docs/MT6789-RECORD.md's layout, writer 'V'. */
 #define REC_MAGIC 0x47523754u
@@ -45,11 +69,30 @@ static const struct {
 enum {
 	VCU_START = 0xE0,
 	VCU_SPM_LEASE = 0xE1,
+	VCU_IOMMU = 0xE4,
 	VCU_SERVICE = 0xE5,
 	VCU_HELLO = 0xE6,
 	VCU_MAP = 0xE9,
+	VCU_LEASE = 0xEA,
 	VCU_STOP = 0xEF,
 };
+
+/* VCU_IOMMU's events (V[0] bits 7:0; bit 8: DISP taken to be on) */
+enum {
+	IO_EV_BOOT = 0,		/* PT_BASE, CTRL, INT_CONTROL0 | INT_MAIN_CONTROL << 16 */
+	IO_EV_BOOT_PORTS = 1,	/* larb0 ports 1 | 2 << 16, larb1 ports 0 | 1 << 16, FAULT_ST1 */
+	IO_EV_TAKEN = 2,	/* PT_BASE written, table PA high, second levels */
+	IO_EV_RUNNING = 3,	/* a table in use: left alone, no lease */
+	IO_EV_RESTORED = 4,	/* PT_BASE read back */
+	IO_EV_STOP = 5,		/* faults, last FAULT_ST1, last fault VA */
+	IO_EV_NO_TABLE = 6,	/* the tables could not be allocated */
+	IO_EV_NO_IRQ = 7,	/* no GSIV 335 to connect: interrupts, first and last raw vector */
+};
+#define IO_DISP_ASSUMED 0x100u
+
+/* VCU_LEASE's events (V[0]) */
+enum { LEASE_ACQUIRE = 1, LEASE_RELEASE = 2 };
+
 
 #pragma pack(push, 1)
 typedef struct {
@@ -84,6 +127,19 @@ typedef struct {
 	PMDL ShmemMdl;
 	ULONG Hellos;
 	RECORD *Rec;
+	KMUTEX RecLock;
+	/* the IOMMU and the larbs */
+	PUCHAR Regs[MMU_BLKS];
+	PVOID Table;
+	PHYSICAL_ADDRESS TablePa;
+	FAST_MUTEX MmuLock;
+	BOOLEAN MmuMine;	/* no table in use at the start: ours to take in D0 */
+	struct mmu_core Mmu;
+	struct mmu_boot Boot;
+	unsigned short L2Of[MMU_L1_ENTRIES];
+	uint8_t L2Used[L2_POOL];
+	MTK_MM_IOMMU_DISPLAY_INTERFACE Lease;
+	volatile LONG LeaseRefs;
 } DEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, Ctx)
 
@@ -97,6 +153,7 @@ static void RecWrite(DEVICE_CONTEXT *c, USHORT step, NTSTATUS status, ULONG v0, 
 
 	if (!r || KeGetCurrentIrql() != PASSIVE_LEVEL)
 		return;
+	KeWaitForSingleObject(&c->RecLock, Executive, KernelMode, FALSE, NULL);
 	r->H.Next++;
 	e = &r->E[(r->H.Next - 1) % REC_ENTRIES];
 	e->Seq = 0;
@@ -117,6 +174,7 @@ static void RecWrite(DEVICE_CONTEXT *c, USHORT step, NTSTATUS status, ULONG v0, 
 			ZwFlushKey(WdfRegistryWdmGetHandle(key));
 		WdfRegistryClose(key);
 	}
+	KeReleaseMutex(&c->RecLock, FALSE);
 }
 
 static void RecOpen(DEVICE_CONTEXT *c)
@@ -192,6 +250,285 @@ static void OsUnlock(void *ctx, unsigned inst)
 }
 
 static const struct vcu_core_ops OsOps = { OsNowMs, OsWait, OsWake, OsLock, OsUnlock };
+
+/* mmu_core's operating system part. */
+static uint32_t MmuRd(void *ctx, unsigned blk, uint32_t off)
+{
+	return READ_REGISTER_ULONG((volatile ULONG *)(((DEVICE_CONTEXT *)ctx)->Regs[blk] + off));
+}
+
+static void MmuWr(void *ctx, unsigned blk, uint32_t off, uint32_t val)
+{
+	WRITE_REGISTER_ULONG((volatile ULONG *)(((DEVICE_CONTEXT *)ctx)->Regs[blk] + off), val);
+}
+
+/* The tables are write-combined; the walker reads memory, not the CPU's
+ * caches. Complete the table writes before the register write after. */
+static void MmuSync(void *ctx)
+{
+	UNREFERENCED_PARAMETER(ctx);
+	KeMemoryBarrier();
+#if defined(_M_ARM64)
+	__dsb(_ARM64_BARRIER_SY);
+#endif
+}
+
+static void MmuDelay(void *ctx, unsigned us)
+{
+	UNREFERENCED_PARAMETER(ctx);
+	KeStallExecutionProcessor(us);
+}
+
+static const struct mmu_ops MmuOps = { MmuRd, MmuWr, MmuSync, MmuDelay };
+
+static NTSTATUS MmuStatus(int r)
+{
+	switch (r) {
+	case MMU_OK:
+		return STATUS_SUCCESS;
+	case MMU_E_RANGE:
+		return STATUS_INVALID_PARAMETER;
+	case MMU_E_NOMEM:
+		return STATUS_INSUFFICIENT_RESOURCES;
+	case MMU_E_TIMEOUT:
+		return STATUS_IO_TIMEOUT;
+	case MMU_E_BUSY:
+		return STATUS_DEVICE_BUSY;
+	default:
+		return STATUS_DEVICE_NOT_READY;
+	}
+}
+
+/* The display lease (MtkMmIommuInterface.h): the context is the device's. */
+C_ASSERT(sizeof(PFN_NUMBER) == sizeof(uint64_t));
+
+static VOID NTAPI LeaseReference(PVOID ctx)
+{
+	InterlockedIncrement(&((DEVICE_CONTEXT *)ctx)->LeaseRefs);
+}
+
+static VOID NTAPI LeaseDereference(PVOID ctx)
+{
+	InterlockedDecrement(&((DEVICE_CONTEXT *)ctx)->LeaseRefs);
+}
+
+static NTSTATUS NTAPI LeaseAcquire(PVOID ctx, ULONGLONG FbPa, ULONG FbBytes, PULONGLONG Token, PULONG WindowBase,
+				   PULONG WindowSize)
+{
+	DEVICE_CONTEXT *c = ctx;
+	uint64_t token = 0;
+	uint32_t base = 0, size = 0;
+	NTSTATUS s;
+
+	if (!Token || !WindowBase || !WindowSize || KeGetCurrentIrql() != PASSIVE_LEVEL)
+		return STATUS_INVALID_PARAMETER;
+	ExAcquireFastMutex(&c->MmuLock);
+	s = MmuStatus(mmu_disp_acquire(&c->Mmu, FbPa, FbBytes, &token, &base, &size));
+	ExReleaseFastMutex(&c->MmuLock);
+	*Token = token;
+	*WindowBase = base;
+	*WindowSize = size;
+	RecWrite(c, VCU_LEASE, s, LEASE_ACQUIRE, base, (ULONG)FbPa, FbBytes);
+	return s;
+}
+
+static NTSTATUS NTAPI LeaseMap(PVOID ctx, ULONGLONG Token, ULONG Iova, const PFN_NUMBER *Pfn, ULONG Pages)
+{
+	DEVICE_CONTEXT *c = ctx;
+	NTSTATUS s;
+
+	ExAcquireFastMutex(&c->MmuLock);
+	s = MmuStatus(mmu_disp_map(&c->Mmu, Token, Iova, (const uint64_t *)Pfn, Pages));
+	ExReleaseFastMutex(&c->MmuLock);
+	return s;
+}
+
+static VOID NTAPI LeaseUnmap(PVOID ctx, ULONGLONG Token, ULONG Iova, ULONG Pages)
+{
+	DEVICE_CONTEXT *c = ctx;
+
+	ExAcquireFastMutex(&c->MmuLock);
+	mmu_disp_unmap(&c->Mmu, Token, Iova, Pages);
+	ExReleaseFastMutex(&c->MmuLock);
+}
+
+static NTSTATUS NTAPI LeaseInvalidate(PVOID ctx, ULONGLONG Token, ULONG Iova, ULONG Bytes)
+{
+	DEVICE_CONTEXT *c = ctx;
+	NTSTATUS s;
+
+	ExAcquireFastMutex(&c->MmuLock);
+	s = MmuStatus(mmu_disp_invalidate(&c->Mmu, Token, Iova, Bytes));
+	ExReleaseFastMutex(&c->MmuLock);
+	return s;
+}
+
+/* Up to the display's interrupt: register writes only, no lock. */
+static NTSTATUS NTAPI LeasePorts(PVOID ctx, ULONGLONG Token, ULONG Ovl, BOOLEAN Translate)
+{
+	return MmuStatus(mmu_disp_ports(&((DEVICE_CONTEXT *)ctx)->Mmu, Token, Ovl, Translate != FALSE));
+}
+
+static ULONG NTAPI LeaseFaults(PVOID ctx, ULONGLONG Token, PULONG LastIova)
+{
+	return mmu_disp_faults(&((DEVICE_CONTEXT *)ctx)->Mmu, Token, (uint32_t *)LastIova);
+}
+
+static VOID NTAPI LeaseRelease(PVOID ctx, ULONGLONG Token)
+{
+	DEVICE_CONTEXT *c = ctx;
+	struct mmu_disp d;
+	BOOLEAN mine;
+
+	ExAcquireFastMutex(&c->MmuLock);
+	d = c->Mmu.disp;
+	mine = c->Mmu.owned && d.held && d.token == Token;
+	mmu_disp_release(&c->Mmu, Token);
+	ExReleaseFastMutex(&c->MmuLock);
+	if (mine && KeGetCurrentIrql() == PASSIVE_LEVEL)
+		RecWrite(c, VCU_LEASE, STATUS_SUCCESS, LEASE_RELEASE, d.maps | d.unmaps << 16,
+			 d.invalidates | d.timeouts << 16, (ULONG)d.faults | d.switches << 16);
+}
+
+static BOOLEAN EvtMmuIsr(WDFINTERRUPT irq, ULONG msg)
+{
+	UNREFERENCED_PARAMETER(msg);
+	return mmu_isr(&Ctx(WdfInterruptGetDevice(irq))->Mmu) ? TRUE : FALSE;
+}
+
+/* The tables, and the IOMMU's state as the firmware left it (read only).
+ * Never fails the device: without them there is only no lease. */
+static void MmuPrepare(DEVICE_CONTEXT *c, WDFCMRESLIST raw, WDFCMRESLIST translated)
+{
+	PHYSICAL_ADDRESS low, high, skip;
+	ULONGLONG l1;
+	ULONG off, i, seen = 0, first = 0, last = 0;
+	PUCHAR va;
+	struct mmu_boot *b = &c->Boot;
+
+	if (!c->Regs[MMU_BLK_IOMMU] || !c->Regs[MMU_BLK_LARB0] || !c->Regs[MMU_BLK_LARB1])
+		return;
+	if (!c->Table) {
+		low.QuadPart = 0;
+		high.QuadPart = (LONGLONG)(MMU_PA_LIMIT - 1);
+		skip.QuadPart = 0;
+		c->Table = MmAllocateContiguousMemorySpecifyCache(TABLE_BYTES, low, high, skip, MmWriteCombined);
+		if (!c->Table) {
+			RecWrite(c, VCU_IOMMU, STATUS_INSUFFICIENT_RESOURCES, IO_EV_NO_TABLE | IO_DISP_ASSUMED,
+				 TABLE_BYTES, 0, 0);
+			return;
+		}
+		c->TablePa = MmGetPhysicalAddress(c->Table);
+	}
+	l1 = ((ULONGLONG)c->TablePa.QuadPart + MMU_L1_BYTES - 1) & ~(ULONGLONG)(MMU_L1_BYTES - 1);
+	off = (ULONG)(l1 - (ULONGLONG)c->TablePa.QuadPart);
+	va = (PUCHAR)c->Table + off;
+	/* Write-combined memory: whole aligned words only. */
+	for (i = 0; i < 0x1000 / 4; i++)
+		((volatile ULONG *)(va + MMU_L1_BYTES + L2_POOL * MMU_L2_BYTES))[i] = 0;
+	mmu_core_init(&c->Mmu, &MmuOps, c, (volatile uint32_t *)va, l1, (volatile uint32_t *)(va + MMU_L1_BYTES),
+		      l1 + MMU_L1_BYTES, L2_POOL, c->L2Of, c->L2Used, l1 + MMU_L1_BYTES + L2_POOL * MMU_L2_BYTES);
+	mmu_snapshot(&c->Mmu, b);
+	RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_BOOT | IO_DISP_ASSUMED, b->pt_base, b->ctrl,
+		 (b->int_control0 & 0xffff) | b->int_main << 16);
+	RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_BOOT_PORTS | IO_DISP_ASSUMED,
+		 (b->port[0] & 0xffff) | b->port[1] << 16, (b->port[2] & 0xffff) | b->port[3] << 16, b->fault_st1);
+	if (mmu_verdict(b) != MMU_VERDICT_OWN) {
+		RecWrite(c, VCU_IOMMU, STATUS_DEVICE_BUSY, IO_EV_RUNNING | IO_DISP_ASSUMED, b->pt_base,
+			 (b->port[0] & 1) | (b->port[1] & 1) << 1 | (b->port[2] & 1) << 2 | (b->port[3] & 1) << 3, 0);
+		return;
+	}
+	/* The IOMMU's own interrupt only: the codecs' and GCE's stay
+	 * unconnected until their power is ours. */
+	for (i = 0; i < WdfCmResourceListGetCount(raw) && i < WdfCmResourceListGetCount(translated); i++) {
+		PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(raw, i);
+		WDF_INTERRUPT_CONFIG cfg;
+		WDFINTERRUPT irq;
+
+		if (r->Type != CmResourceTypeInterrupt)
+			continue;
+		if (!seen++)
+			first = r->u.Interrupt.Vector;
+		last = r->u.Interrupt.Vector;
+		if (r->u.Interrupt.Vector != IOMMU_GSIV)
+			continue;
+		WDF_INTERRUPT_CONFIG_INIT(&cfg, EvtMmuIsr, NULL);
+		cfg.InterruptRaw = r;
+		cfg.InterruptTranslated = WdfCmResourceListGetDescriptor(translated, i);
+		if (NT_SUCCESS(WdfInterruptCreate(c->Device, &cfg, WDF_NO_OBJECT_ATTRIBUTES, &irq)))
+			c->MmuMine = TRUE;
+		break;
+	}
+	if (!c->MmuMine)
+		RecWrite(c, VCU_IOMMU, STATUS_NOT_FOUND, IO_EV_NO_IRQ | IO_DISP_ASSUMED, seen, first, last);
+}
+
+static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+	DEVICE_CONTEXT *c = Ctx(device);
+	BOOLEAN was;
+	int r;
+
+	/* Taken at the first entry, restored at every later one: DISP is
+	 * taken to be on (MtkSpm does not report its power yet), so the IOMMU
+	 * kept its state through our own Dx, and restoring is harmless. */
+	UNREFERENCED_PARAMETER(previous);
+	if (!c->MmuMine)
+		return STATUS_SUCCESS;
+	ExAcquireFastMutex(&c->MmuLock);
+	was = c->Mmu.owned != 0;
+	r = was ? mmu_restore(&c->Mmu) : mmu_take(&c->Mmu, &c->Boot);
+	ExReleaseFastMutex(&c->MmuLock);
+	if (!was)
+		RecWrite(c, VCU_IOMMU, MmuStatus(r), IO_EV_TAKEN | IO_DISP_ASSUMED, mmu_ttbr(c->Mmu.l1_pa),
+			 (ULONG)(c->Mmu.l1_pa >> 32), L2_POOL);
+	else
+		RecWrite(c, VCU_IOMMU, MmuStatus(r), IO_EV_RESTORED | IO_DISP_ASSUMED,
+			 MmuRd(c, MMU_BLK_IOMMU, MMU_PT_BASE), 0, 0);
+	return STATUS_SUCCESS;
+}
+
+static void MmuRelease(DEVICE_CONTEXT *c)
+{
+	ULONG i;
+
+	if (c->Mmu.owned) {
+		ExAcquireFastMutex(&c->MmuLock);
+		mmu_drop(&c->Mmu);
+		ExReleaseFastMutex(&c->MmuLock);
+		RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_STOP | IO_DISP_ASSUMED, c->Mmu.faults, c->Mmu.last_st1,
+			 c->Mmu.last_va);
+	}
+	c->MmuMine = FALSE;
+	for (i = 0; i < MMU_BLKS; i++) {
+		if (c->Regs[i])
+			MmUnmapIoSpace(c->Regs[i], 0x1000);
+		c->Regs[i] = NULL;
+	}
+	/* Only a surprise removal gets here with the lease referenced (the
+	 * query callbacks below refuse otherwise): its calls fail from here on
+	 * (mmu_drop), and the tables stay until the device goes. */
+	if (c->Table && !InterlockedCompareExchange(&c->LeaseRefs, 0, 0)) {
+		MmFreeContiguousMemorySpecifyCache(c->Table, TABLE_BYTES, MmWriteCombined);
+		c->Table = NULL;
+	}
+}
+
+/* The display holds the lease's interface from another device stack: the
+ * device stays while it does. */
+static NTSTATUS EvtQueryStopRemove(WDFDEVICE device)
+{
+	return InterlockedCompareExchange(&Ctx(device)->LeaseRefs, 0, 0) ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+}
+
+static VOID EvtDeviceCleanup(WDFOBJECT device)
+{
+	DEVICE_CONTEXT *c = Ctx(device);
+
+	if (c->Table)
+		MmFreeContiguousMemorySpecifyCache(c->Table, TABLE_BYTES, MmWriteCombined);
+	c->Table = NULL;
+}
 
 /* The service's calls. */
 static int32_t VcuCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
@@ -331,9 +668,17 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outLen
 static VOID EvtFileCreate(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJECT file)
 {
 	DEVICE_CONTEXT *c = Ctx(device);
+	PUNICODE_STRING name = WdfFileObjectGetFileName(file);
 	NTSTATUS s = STATUS_SUCCESS;
 
-	/* The INF makes the device exclusive; this is the second lock. */
+	/* The IOMMU lease's interface: kernel-mode opens, for
+	 * IRP_MN_QUERY_INTERFACE; they are not the codec service. */
+	if (name && RtlEqualUnicodeString(name, &IommuRef, TRUE)) {
+		WdfRequestComplete(request, WdfRequestGetRequestorMode(request) == KernelMode ? STATUS_SUCCESS
+											 : STATUS_ACCESS_DENIED);
+		return;
+	}
+	/* One codec service at a time. */
 	if (InterlockedCompareExchangePointer((PVOID volatile *)&c->Service, file, NULL) != NULL)
 		s = STATUS_SHARING_VIOLATION;
 	else
@@ -360,7 +705,6 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 	ULONG i, k, unknown = 0;
 	NTSTATUS s;
 
-	UNREFERENCED_PARAMETER(raw);
 	RecOpen(c);
 	for (i = 0; i < WdfCmResourceListGetCount(translated); i++) {
 		PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(translated, i);
@@ -380,11 +724,20 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 			c->Found |= 1u << k;
 		else
 			unknown++;
+		if (k == R_IOMMU || k == R_LARB0 || k == R_LARB1) {
+			unsigned blk = k == R_IOMMU ? MMU_BLK_IOMMU : k == R_LARB0 ? MMU_BLK_LARB0 : MMU_BLK_LARB1;
+
+			/* Bank 0's page of the IOMMU; the secure banks are not ours. */
+			if (!c->Regs[blk])
+				c->Regs[blk] = MmMapIoSpaceEx(d->u.Memory.Start, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+		}
 	}
 	s = c->Found == (1u << NRANGES) - 1 ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
 	RecWrite(c, VCU_START, s, c->Found, c->Ranges, c->Interrupts, unknown);
 	/* MtkSpm has no codec lease yet (docs/MT6789-VIDEO.md section 7). */
 	RecWrite(c, VCU_SPM_LEASE, STATUS_NOT_FOUND, 0, 0, 0, 0);
+	if (NT_SUCCESS(s))
+		MmuPrepare(c, raw, translated);
 	return s;
 }
 
@@ -393,6 +746,7 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 	DEVICE_CONTEXT *c = Ctx(device);
 
 	UNREFERENCED_PARAMETER(translated);
+	MmuRelease(c);
 	RecWrite(c, VCU_STOP, STATUS_SUCCESS, c->Core.sends, c->Core.timeouts, c->Hellos, 0);
 	if (c->Rec) {
 		ExFreePoolWithTag(c->Rec, TAG);
@@ -407,6 +761,8 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	WDF_FILEOBJECT_CONFIG fo;
 	WDF_OBJECT_ATTRIBUTES attr;
 	WDF_IO_QUEUE_CONFIG q;
+	WDF_QUERY_INTERFACE_CONFIG qi;
+	UNICODE_STRING ref;
 	DEVICE_CONTEXT *c;
 	WDFDEVICE device;
 	NTSTATUS s;
@@ -416,13 +772,16 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
 	pnp.EvtDevicePrepareHardware = EvtPrepareHardware;
 	pnp.EvtDeviceReleaseHardware = EvtReleaseHardware;
+	pnp.EvtDeviceD0Entry = EvtD0Entry;
+	pnp.EvtDeviceQueryStop = EvtQueryStopRemove;
+	pnp.EvtDeviceQueryRemove = EvtQueryStopRemove;
 	WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
 	WDF_FILEOBJECT_CONFIG_INIT(&fo, EvtFileCreate, WDF_NO_EVENT_CALLBACK, EvtFileCleanup);
 	WdfDeviceInitSetFileObjectConfig(init, &fo, WDF_NO_OBJECT_ATTRIBUTES);
 	WdfDeviceInitSetIoInCallerContextCallback(init, EvtIoInCallerContext);
-	WdfDeviceInitSetExclusive(init, TRUE);
 
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, DEVICE_CONTEXT);
+	attr.EvtCleanupCallback = EvtDeviceCleanup;
 	s = WdfDeviceCreate(&init, &attr, &device);
 	if (!NT_SUCCESS(s))
 		return s;
@@ -433,6 +792,8 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	for (i = 0; i < VCU_CODEC_MAX; i++)
 		ExInitializeFastMutex(&c->InstLock[i]);
 	KeInitializeEvent(&c->Never, NotificationEvent, FALSE);
+	KeInitializeMutex(&c->RecLock, 0);
+	ExInitializeFastMutex(&c->MmuLock);
 	vcu_core_init(&c->Core, &OsOps, c);
 
 	WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&q, WdfIoQueueDispatchParallel);
@@ -440,7 +801,29 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	s = WdfIoQueueCreate(device, &q, WDF_NO_OBJECT_ATTRIBUTES, NULL);
 	if (!NT_SUCCESS(s))
 		return s;
-	return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_MTKVCU, NULL);
+	s = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_MTKVCU, NULL);
+	if (!NT_SUCCESS(s))
+		return s;
+
+	/* The display IOMMU lease. */
+	c->Lease.Header.Size = sizeof(c->Lease);
+	c->Lease.Header.Version = MTK_MM_IOMMU_DISPLAY_VERSION;
+	c->Lease.Header.Context = c;
+	c->Lease.Header.InterfaceReference = LeaseReference;
+	c->Lease.Header.InterfaceDereference = LeaseDereference;
+	c->Lease.Acquire = LeaseAcquire;
+	c->Lease.Map = LeaseMap;
+	c->Lease.Unmap = LeaseUnmap;
+	c->Lease.Invalidate = LeaseInvalidate;
+	c->Lease.Ports = LeasePorts;
+	c->Lease.Faults = LeaseFaults;
+	c->Lease.Release = LeaseRelease;
+	WDF_QUERY_INTERFACE_CONFIG_INIT(&qi, (PINTERFACE)&c->Lease, &GUID_MTK_MM_IOMMU_DISPLAY_INTERFACE_V1, NULL);
+	s = WdfDeviceAddQueryInterface(device, &qi);
+	if (!NT_SUCCESS(s))
+		return s;
+	RtlInitUnicodeString(&ref, MTK_MM_IOMMU_REFERENCE);
+	return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_MTK_MM_IOMMU, &ref);
 }
 
 DRIVER_INITIALIZE DriverEntry;

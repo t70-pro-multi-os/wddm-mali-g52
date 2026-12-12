@@ -47,7 +47,7 @@
       <TreatWarningAsError>true</TreatWarningAsError>
       <!-- _KERNEL_MODE is predefined by the WDK toolset; redefining it is C4117. -->
       <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\vcodec\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\vcodec\include;$(MSBuildThisFileDirectory)..\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Inf>
       <SpecifyArchitecture>true</SpecifyArchitecture>
@@ -62,6 +62,7 @@
   <ItemGroup>
     <ClCompile Include="mtkvcu.c" />
     <ClCompile Include="vcu_core.c" />
+    <ClCompile Include="mmu_core.c" />
   </ItemGroup>
 
   <ItemGroup>

@@ -10,7 +10,9 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no register access until SPM0 has the codec lease |
+| mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
+| The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
+| The eFuse words for the stock decoder (section 6) | firmware and ASL change specified for the WoA session; service side not written |
 | DXVA decode (H.264 first) | designed below, not written |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | ASL below; not in the firmware yet |
@@ -76,9 +78,10 @@ From `vcodec/host` running the stock daemon (section 4): firmware version
 and VC-1; output layouts MM21, MT21 (and their 10-bit and compressed
 forms), NV12 and YV12; limits H.264 1920x1088, HEVC 4096x2176, VP9
 1920x1088, VP8 2048x1088, MPEG-2 and MPEG-4 1920x1088, H.263 1408x1152.
-The decoder reads `/proc/device-tree/chosen/atag,devinfo` (eFuse words
-the bootloader copies there) and limits itself to 720p when it is
-missing; on the tablet the service has to give it the same words.
+The decoder and encoder read `/proc/device-tree/chosen/atag,devinfo`
+(eFuse words the bootloader copies there) for their limits; on the
+tablet the service gives them the same words (section 6, "The eFuse
+words").
 
 ## 2. Design (option B: the stock libraries on Windows)
 
@@ -102,7 +105,7 @@ missing; on the tablet the service has to give it the same words.
   infrastructure (section 3).
 - **MtkVcodec service** is `vcodec/host` running the stock daemon as a
   SYSTEM service. In place of `/dev/vcu` it opens mtkvcu's device, which
-  only that service may open; each ioctl of the contract
+  only SYSTEM may open and only one service at a time; each ioctl of the contract
   (`vcodec/include/vcu_uapi.h`) becomes a DeviceIoControl with the same
   structure, and each mapping of the register windows or shared memory
   becomes a mapping the driver makes into the service's process. The
@@ -155,23 +158,109 @@ question.
 
 ## 3. The shared multimedia infrastructure
 
-The multimedia IOMMU (0x14016000 and its banks), SMI common and the
-larbs, and the GCE are used by the codec and by the display. For now the
-video driver owns them and offers a small leased interface the display
-side can take later, in the style of MtkSpm's MFG lease:
+The multimedia IOMMU (`iommu@14016000`), SMI common, the larbs and GCE
+are used by the codecs and by the display. mtkvcu owns them and leases
+the display what it needs. This part of mtkvcu does not depend on the
+codec power lease or the codec service: the IOMMU, SMI common and larbs
+0 and 1 are in the DISP power domain, which is on whenever the panel
+is.
 
-- `GUID_DEVINTERFACE_MTK_MM_INFRA` and
-  `MTK_MM_INFRA_INTERFACE` V1 from mtkvcu: `Acquire(Client, &Token)`
-  for a named client (display), `MapPages`/`UnmapPages` on the client's
-  own IOMMU domain, `EnablePorts(Token, Larb, PortMask)` limited to the
-  client's larb ports, `GceSubmit`/`GceWait` on the client's GCE
-  threads, `Release`. All at PASSIVE_LEVEL.
-- Translation is turned on only for the video larb ports (larb4 ports 0
-  to 13, larb7 ports 0 to 12). Display ports stay as the firmware left
-  them; mtkvcu never writes them.
-- mtkvcu programs the IOMMU page table base only if the firmware left the
-  IOMMU off; if it is on (the display's scanout may use it), mtkvcu
-  stops and records it rather than replace a table it did not build.
+### The IOMMU when Windows starts
+
+From the stock LK and Mu-Silicium sources:
+
+- LK never writes the IOMMU (0x14016000 to 0x1401AFFF). Its display
+  setup clears `F_MMU_EN` (bit 0 of `SMI_LARB_NONSEC_CON`, 0x380 + 4 x
+  port) on ports 0 to 4 of larb0 and larb1, so every display port,
+  OVL's included, bypasses it.
+- Mu-Silicium writes no IOMMU, SMI or larb register. Its display handoff
+  (`MtkDisplayAcquireLkHandoff`) requires OVL's ports to bypass, DISP
+  powered, and these MMSYS clocks ungated (`CG_CON0` 0x14000100):
+  APB, RDMA, SMI_INFRA, SMI_COMMON, DSI0, SMI_GALS and SMI_IOMMU.
+- maliwddm only reads `CG_CON0`; nothing on Windows gates those clocks.
+
+So when Windows starts the IOMMU is expected to be unprogrammed (or to
+hold a table nothing uses) with its clock on, and the display reads
+physical addresses. mtkvcu checks this before it writes anything:
+
+- **Case A, the expected one.** No table in use: the page table base is
+  0, or no OVL port has `F_MMU_EN` set. mtkvcu takes the IOMMU (below)
+  and publishes the lease.
+- **Case B.** A table in use: a nonzero page table base and at least one
+  OVL port translating. mtkvcu does not replace that table, does not
+  write into it (its layout and owner are unknown), and publishes no
+  lease; the display then stays on its CPU copy. The record says so
+  (`VCU_IOMMU` event 3) with the base and the ports, which is what a
+  design for adding a domain to a running table would start from.
+
+The check reads only: the page table base, control, the interrupt
+controls, `FAULT_ST1` and the four OVL ports, all recorded (`VCU_IOMMU`
+events 0 and 1) before any write.
+
+### Taking the IOMMU (`drivers/mtkvcu/mmu_core.c`)
+
+As MediaTek's `mtk_iommu.c` does for the MT6789 (`mt6789_data`) with
+the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
+
+- one table shared by every domain, ARMv7 short descriptors with the
+  MediaTek bits for physical addresses up to 35 bits and 34-bit IO
+  addresses: a 64 KiB first level and 1 KiB second levels;
+- the tables are one physically contiguous, write-combined block below
+  2^35: the first level, 256 second levels (256 MiB, the display's
+  window and the framebuffer) and the page faulting accesses are sent
+  to; a barrier after each change makes it visible to the walker;
+- bank 0 only (0x14016000); the secure banks are the TEE's. Domains as
+  on Android: the display's IO addresses 0 to 4 GiB (bank 0), the
+  codecs' 4 to 8 GiB (bank 1 through the larb's `BANK_SEL`, later);
+- the IOMMU's interrupt (GSIV 335) records translation faults and
+  clears them. Unlike the Linux driver it does not invalidate the TLB:
+  a range invalidation the display is waiting for must not be
+  interleaved with another, and an entry only ever goes in after its
+  range is invalidated;
+- at every D0 entry after the first, the registers, the table base and
+  the leased ports' setting are written again and the TLB invalidated.
+
+### The display's lease
+
+`drivers/common/MtkMmIommuInterface.h` is the interface, written to the
+contract in docs/MT6789-DISPLAY.md ("The IOMMU lease"):
+
+- discovery through `GUID_DEVINTERFACE_MTK_MM_IOMMU` (reference string
+  `iommu`, kernel-mode opens only, which are not the codec service) and
+  `IRP_MN_QUERY_INTERFACE` for `GUID_MTK_MM_IOMMU_DISPLAY_INTERFACE_V1`;
+- `Acquire` enters the framebuffer at its own address, invalidates it,
+  and reserves a 128 MiB window at the first 256 MiB boundary from
+  0x10000000 that is clear of it, with its second levels attached, so
+  `Map` never allocates;
+- `Map`, `Unmap` and `Invalidate` under mtkvcu's own mutex; `Ports`
+  and `Faults` take no lock (register writes and counters);
+- `Release` sets the ports back to bypass, then takes the window's and
+  the framebuffer's entries out and invalidates them;
+- while the interface is referenced mtkvcu refuses to be stopped or
+  removed.
+
+`tests/mtkvcu-host` runs `mmu_core.c` against a model of the IOMMU
+(registers, invalidation and its completion, a TLB, the table walker)
+and of the larbs: the encodings, the boot check, taking, each call of
+the lease, a stalled invalidation, faults, power restore, release, every
+framebuffer placement the window must avoid, and a random run of
+mapping, unmapping, invalidating and port switching that compares every
+translation with the entries the display was given.
+
+### DISP taken to be on
+
+MtkSpm does not report DISP's power to anyone yet; the codec lease's
+`ParentGet` and `ParentPut` (section 7) are where it will. Until then
+mtkvcu takes DISP to be on whenever its device is in D0, which holds as
+long as nothing on Windows turns DISP off: the firmware leaves it on for
+the panel and no driver gates it. Every `VCU_IOMMU` entry carries bit 8
+in V[0] while this assumption is in force, so a record shows which
+entries were made under it. With `ParentGet` the IOMMU part holds DISP
+while the display's lease is held or a codec runs, and restores the
+IOMMU at each power-on.
+
+The codec larbs (larb4, larb7) are in the VDEC and VENC domains; their
+ports are switched only under the codec lease.
 
 ## 4. Running the stock daemon on Windows (`vcodec/host`)
 
@@ -202,6 +291,7 @@ library for AArch64 Linux and Windows ARM64:
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
 | `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory |
 | `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
+| `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3) |
 
 The parameter set rebuilding of section 2 gets host tests against the
 streams in `tests/data`: the rebuilt SPS, PPS and slice headers must be
@@ -219,18 +309,33 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xE1 | VCU_SPM_LEASE | interface version (`STATUS_NOT_FOUND` until MtkSpm has the codec lease) | | | |
 | 0xE2 | VCU_POWER | domain (1 VDEC, 2 VENC) | 1 on, 0 off | PWR_CON after | bus protection status after |
 | 0xE3 | VCU_LARB | larb | ports enabled | MMU_EN of port 0 before | after |
-| 0xE4 | VCU_IOMMU | IOMMU control before | page table base before, low | high | taken (1) or refused (0) |
+| 0xE4 | VCU_IOMMU | event, below; bit 8: DISP taken to be on (section 3) | | | |
 | 0xE5 | VCU_SERVICE | service process id | 1 attached, 0 gone | messages sent | timeouts |
 | 0xE6 | VCU_HELLO | firmware version, first 4 bytes | decoder capability | encoder capability | hellos since start |
 | 0xE7 | VCU_IPI_TIMEOUT | IPI id | message id | instance | ms waited |
 | 0xE8 | VCU_IRQ | VDEC or VENC | status register | | |
 | 0xE9 | VCU_MAP | mmap offset, low | length | | |
+| 0xEA | VCU_LEASE | 1 display lease acquired, 2 released | acquired: window base; released: maps, unmaps << 16 | acquired: framebuffer address, low; released: invalidations, timeouts << 16 | acquired: framebuffer bytes; released: faults, port switches << 16 |
 | 0xEF | VCU_STOP | messages sent | timeouts | hellos | |
+
+`VCU_IOMMU`'s events (V[0] bits 7 to 0) and their V[1] to V[3]:
+
+| Event | When | V[1] | V[2] | V[3] |
+|---|---|---|---|---|
+| 0 | the IOMMU as found, before any write | page table base | control (0x110) | `INT_CONTROL0`, `INT_MAIN_CONTROL` << 16 |
+| 1 | the OVL ports as found | larb0 port 1, port 2 << 16 | larb1 port 0, port 1 << 16 | `FAULT_ST1` |
+| 2 | taken (status: the first invalidation's) | page table base written | table address bits 63 to 32 | second-level tables |
+| 3 | a table in use, left alone, no lease (case B) | page table base | OVL ports translating, a bit each in event 1's order | |
+| 4 | restored at D0 entry | page table base read back | | |
+| 5 | given up at stop | faults | last `FAULT_ST1` | last fault address |
+| 6 | no memory for the tables | bytes asked for | | |
+| 7 | no GSIV 335 among the interrupts: not taken | interrupts | first vector | last vector |
 
 ## 6. ACPI needs
 
 One new device in the T70 Pro DSDT, after SPM0. Nothing else in the DSDT
-changes; GPU0 keeps its ranges (none of these overlap them).
+changes; GPU0 keeps its ranges (none of these overlap them). The memory
+ranges are in the order of `VCU_START`'s bits.
 
 ```
         // MT6789 video codec: VDEC, VENC, their larbs, the multimedia IOMMU,
@@ -253,6 +358,8 @@ changes; GPU0 keeps its ranges (none of these overlap them).
                 Memory32Fixed (ReadWrite, 0x14002000, 0x1000)  // SMI common
                 Memory32Fixed (ReadWrite, 0x14016000, 0x5000)  // MM IOMMU and banks 0..3
                 Memory32Fixed (ReadWrite, 0x10228000, 0x4000)  // GCE
+                Memory32Fixed (ReadWrite, 0x14003000, 0x1000)  // larb0 (OVL0's ports)
+                Memory32Fixed (ReadWrite, 0x14004000, 0x1000)  // larb1 (OVL0_2L's ports)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 490 } // VDEC
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 374 } // VENC
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 267 } // GCE
@@ -266,6 +373,110 @@ high (`interrupts = <0 SPI 4 0>`), GSIV = SPI + 32. The 0x16000000 range
 covers every VDEC register block and larb4 (0x1602E000); the daemon maps
 the same 0x40000. The IOMMU bank interrupts (336 to 339) are left out
 until the driver handles bank faults.
+
+Checked against GPU0's `_CRS` (the woa/gpu-acpi branch of
+Silicium-ACPI): its memory ranges are 0x13000000, 0x13FBF000,
+0x14000000 (MMSYS config, 0x1000), 0x14005000 (0x2000), 0x14007000,
+0x14009000 (0x7000), 0x14013000 and 0x1100E000, its interrupts 428 to
+430. It lists none of the IOMMU (0x14016000 to 0x1401AFFF), larb0, larb1,
+SMI common or GSIV 335, and must not: they are VCU0's alone. The
+display reaches them only through the lease (section 3).
+
+The display's lease needs nothing else from ACPI: the MMSYS clocks of
+the IOMMU and SMI (`CG_CON0`, in GPU0's MMSYS range) are left ungated by
+the firmware and only read by maliwddm.
+
+### The eFuse words (`atag,devinfo`)
+
+**What the stock files read.** The bootloader copies eFuse words into
+the device tree as `/chosen` `atag,devinfo`: a little-endian word count,
+220 (0xDC), then 220 words, 884 bytes. Most words are eFuse shadow
+registers of the block at 0x11C10000 (word 0 is 0x11C10020, word 3 is
+0x11C10040); a few are LK's own (word 7 mixes 0x11C10050 with a cached
+byte, word 10 is 0x56AB0004, word 29 is 0x11C107A0 or 0x11C107CC, word 30
+the cached byte, word 49 is 0xEEEEEEEE, words 212 to 219 are 0).
+
+- The decoder and the encoder (`libvcodecdrv_v3a.so`) read the first 404
+  bytes and use word 3 (byte 16, eFuse 0x11C10040). Decoder: bits 7 and 6
+  pick the size limit (00 and 01: 2560x1440; 10: 1920x1088; 11:
+  2048x1088, with `vendor.mtk.vcodec.720p` at its default), bit 8 turns
+  HEVC off, bit 10 VP9, bit 12 10-bit decoding. When the file cannot be
+  read the decoder takes 1920x1088 and keeps HEVC, VP9 and 10-bit.
+  Encoder: bits 8 and 13; its limit is 2560x1440 either way.
+- `libvcodec_oal.so` reads word 20 (byte 0x54, the chip code register at
+  0x08000000), from `/sys/bus/platform/drivers/dev_info/dev_info` first.
+
+**How Windows gets them: the firmware passes LK's own bytes.**
+Mu-Silicium already keeps LK's boot device tree: `BootStatusDxe`
+publishes a validated copy as the `gFdtTableGuid` configuration table
+(and in the handoff page at 0x43F7F048, 0x43F7F050, 0x43F7F058), and
+`MtkUsbPhyPlatform.c` (`ReadBootIntrCal`) already reads `atag,devinfo`
+word 108 from it rather than the eFuse registers. The words come from
+the same place on Windows as on Android, special words included, and
+nothing on Windows reads the eFuse block.
+
+The GPU's DVFS needs eFuse words of the same table: word 78
+(0x11C10078, its segment) and words 66 to 68 (0x11C105C0, 0x11C105C4,
+0x11C105C8), none of them one of LK's special words. So the firmware
+publishes the bytes once, and each device that needs them reads them
+through a method of its own.
+
+The change for the WoA session (firmware and ACPI):
+
+1. A small DXE driver, after `BootStatusDxe`, reads `/chosen`
+   `atag,devinfo` from that copy with the checks of `ReadBootIntrCal`
+   (the copy is the one published, the property exists, its length is
+   exactly 884 and its count is 220).
+2. If they pass, it installs one SSDT through `EFI_ACPI_TABLE_PROTOCOL`,
+   as `DriverDiskDxe` installs its own: the template below, built with
+   iasl at firmware build time, with the 884 bytes copied over the
+   buffer's contents (found by the template's fill pattern, length
+   checked) and the checksum fixed. If any check fails it installs
+   nothing.
+3. In the DSDT, VCU0 and GPU0 each get `DVIN`, which returns the bytes,
+   or an empty buffer when the firmware installed no SSDT.
+
+```
+DefinitionBlock ("", "SSDT", 2, "HANA", "T70DVINF", 1)
+{
+    // LK's /chosen atag,devinfo, byte for byte: count (220), then the
+    // words, little-endian.
+    Scope (\_SB)
+    {
+        Name (DVIF, Buffer (884) { /* filled at boot */ })
+    }
+}
+```
+
+```
+    // DSDT, once at \_SB scope:
+    External (\_SB.DVIF, BuffObj)
+
+        // In Device (VCU0) and in Device (GPU0):
+        Method (DVIN, 0, Serialized)
+        {
+            If (CondRefOf (\_SB.DVIF))
+            {
+                Return (\_SB.DVIF)
+            }
+            Return (Buffer (Zero) {})
+        }
+```
+
+On the Windows side (not written yet): mtkvcu evaluates VCU0's `DVIN`
+(`IOCTL_ACPI_EVAL_METHOD`), takes the buffer when its length is 884 and
+its count 220, and gives it to the codec service, and vcuhost serves it
+as `/proc/device-tree/chosen/atag,devinfo` (`libvcodec_oal.so` falls
+back to it, as the `dev_info` file does not exist). An empty buffer
+means no file, which the stock files handle as above. maliwddm reads
+GPU0's `DVIN` the same way for words 66 to 68 and 78 (bytes 268 to 279
+and 316 of the buffer).
+
+Reading the eFuse block from mtkvcu instead would work (the eFuse
+shadow registers are read-only, and NTC0 already lists parts of the
+block for MtkThermal), but it gives other values than Android's for
+LK's special words and moves the source of the values away from the
+bootloader, so it is not done.
 
 ## 7. What MtkSpm needs to add
 
@@ -342,21 +553,19 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
   answers queries but never decodes.
 - Power: that the VDEC and VENC sequences come up under SPM0's lease and
   the parent domain stays on for the display.
-- The IOMMU: whether the firmware leaves it on for the display, and that
-  enabling the video ports does not disturb scanout.
-- The eFuse words the decoder reads, and whether NV12 output is written
-  by the decoder or needs the MM21 pass.
+- The IOMMU: that the firmware leaves no table in use (`VCU_IOMMU`
+  events 0 and 1), that taking it does not disturb scanout, and that the
+  display's ports translate through the lease.
+- That the firmware's `DVIN` carries the eFuse words, and whether NV12
+  output is written by the decoder or needs the MM21 pass.
 - Every profile's output against software decode, and the encoder's
   output in a player.
 
 ## 10. Open questions
 
-- The eFuse words: the decoder reads `atag,devinfo`; the values come
-  from the tablet's own device tree (no device access is planned for
-  this). Until then it limits itself to 720p.
 - The GUIDs of the SPM0 codec lease, and whether SPM0 can own the Vcore
   floor (DVFSRC) on Windows; this is the WoA session's call.
-- Whether the multimedia IOMMU is on when Windows starts; if it is, the
-  display owns its table and the video side needs a domain in it.
+- When MtkSpm reports DISP's power (`ParentGet`, `ParentPut`), so the
+  IOMMU part no longer takes DISP to be on.
 - Secure video (Widevine L1 on Windows) is out of scope: the stock
   secure path (`svp-mtee`) runs in the TEE.

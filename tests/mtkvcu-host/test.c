@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * mtkvcu's IOMMU part (drivers/mtkvcu/mmu_core.c) against a model of the
+ * MT6789 multimedia IOMMU and its larbs: a register file with the
+ * invalidation and interrupt side effects, a table walker that reads the
+ * tables as the hardware does (MediaTek's 34-bit short-descriptor format,
+ * physical address bits 34:32 in the extra entry bits), and a TLB that
+ * keeps what it walked until it is invalidated. The display lease is
+ * checked against docs/MT6789-DISPLAY.md, "The IOMMU lease".
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mmu_core.h"
+
+static int failures;
+#define CHECK(c)                                                                 \
+	do {                                                                     \
+		if (!(c)) {                                                      \
+			fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); \
+			failures++;                                              \
+		}                                                                \
+	} while (0)
+
+/* ---- the model ---- */
+
+#define L1_PA 0x140000000ull	/* above 4 GiB: bit 32 in the base register */
+#define L2_PA 0x200100000ull	/* bit 33 in every table entry */
+#define PROT_PA 0x1fff0000ull
+#define L2_COUNT 256u
+#define TLB_SIZE 4096u
+
+static uint32_t *l1_mem, *l2_mem;
+static unsigned short l2_of[MMU_L1_ENTRIES];
+static uint8_t l2_used[L2_COUNT];
+static uint32_t regs[MMU_BLKS][0x400];
+static unsigned writes, inval_all, inval_range, stall_polls, syncs;
+static uint32_t last_wr_off[64];
+static unsigned last_wr_n;
+
+struct tlb_entry {
+	int valid;
+	uint64_t iova, pa;
+};
+static struct tlb_entry tlb[TLB_SIZE];
+
+static void tlb_drop(uint64_t start, uint64_t end)
+{
+	for (unsigned i = 0; i < TLB_SIZE; i++)
+		if (tlb[i].valid && tlb[i].iova >= start && tlb[i].iova <= end)
+			tlb[i].valid = 0;
+}
+
+static uint32_t m_rd(void *ctx, unsigned blk, uint32_t off)
+{
+	(void)ctx;
+	return regs[blk][off / 4];
+}
+
+static uint64_t tlb_iova(uint32_t v)
+{
+	return (v & 0xfffff000u) | ((uint64_t)(v & 3u) << 32);
+}
+
+static void m_wr(void *ctx, unsigned blk, uint32_t off, uint32_t val)
+{
+	(void)ctx;
+	writes++;
+	if (blk == MMU_BLK_IOMMU && last_wr_n < 64)
+		last_wr_off[last_wr_n++] = off;
+	if (blk == MMU_BLK_IOMMU && off == MMU_INVALIDATE) {
+		if (val & MMU_INV_ALL) {
+			inval_all++;
+			tlb_drop(0, ~0ull);
+		}
+		if (val & MMU_INV_RANGE) {
+			inval_range++;
+			tlb_drop(tlb_iova(regs[blk][MMU_INVLD_START / 4]),
+				 tlb_iova(regs[blk][MMU_INVLD_END / 4]) | 0xfffu);
+			if (!stall_polls)
+				regs[blk][MMU_CPE_DONE / 4] = 1;
+		}
+		return;
+	}
+	if (blk == MMU_BLK_IOMMU && off == MMU_INT_CONTROL0 && (val & MMU_INT_CLR)) {
+		regs[blk][MMU_FAULT_ST0 / 4] = 0;
+		regs[blk][MMU_FAULT_ST1 / 4] = 0;
+		val &= ~MMU_INT_CLR;
+	}
+	regs[blk][off / 4] = val;
+}
+
+static void m_sync(void *ctx)
+{
+	(void)ctx;
+	syncs++;
+}
+
+static void m_udelay(void *ctx, unsigned us)
+{
+	(void)ctx;
+	(void)us;
+	if (stall_polls && --stall_polls == 0)
+		regs[MMU_BLK_IOMMU][MMU_CPE_DONE / 4] = 1;
+}
+
+static const struct mmu_ops ops = { m_rd, m_wr, m_sync, m_udelay };
+
+static uint32_t *phys(uint64_t pa)
+{
+	if (pa >= L1_PA && pa < L1_PA + MMU_L1_BYTES)
+		return l1_mem + (pa - L1_PA) / 4;
+	if (pa >= L2_PA && pa < L2_PA + (uint64_t)L2_COUNT * MMU_L2_BYTES)
+		return l2_mem + (pa - L2_PA) / 4;
+	return NULL;
+}
+
+static uint64_t ext_pa(uint32_t e, uint32_t mask)
+{
+	return (e & mask) | ((e >> 9) & 1ull) << 32 | ((e >> 4) & 1ull) << 33 | ((e >> 5) & 1ull) << 34;
+}
+
+/* The walker: the physical address for iova, or ~0 for a fault. */
+static uint64_t walk(uint64_t iova)
+{
+	uint32_t base = regs[MMU_BLK_IOMMU][MMU_PT_BASE / 4], e1, e2;
+	uint32_t *t1, *t2;
+
+	if (!base)
+		return ~0ull;
+	t1 = phys((base & ~7u) | ((uint64_t)(base & 7u) << 32));
+	if (!t1)
+		return ~0ull;
+	e1 = t1[(iova >> 20) & 0x3fff];
+	if ((e1 & 3u) != 1u || !(e1 & 8u))
+		return ~0ull;
+	t2 = phys(ext_pa(e1, 0xfffffc00u));
+	if (!t2)
+		return ~0ull;
+	e2 = t2[(iova >> 12) & 0xff];
+	if (!(e2 & 2u) || (e2 & 0xdc2u) != 0xc42u)
+		return ~0ull;
+	return ext_pa(e2, 0xfffff000u) | (iova & 0xfff);
+}
+
+/* A larb port reading through the TLB. */
+static uint64_t xlate(uint64_t iova)
+{
+	unsigned h = (unsigned)((iova >> 12) % TLB_SIZE);
+
+	if (tlb[h].valid && tlb[h].iova == (iova & ~0xfffull))
+		return tlb[h].pa | (iova & 0xfff);
+	{
+		uint64_t pa = walk(iova);
+
+		if (pa != ~0ull) {
+			tlb[h].valid = 1;
+			tlb[h].iova = iova & ~0xfffull;
+			tlb[h].pa = pa & ~0xfffull;
+		}
+		return pa;
+	}
+}
+
+static struct mmu_core M;
+
+static void reset_model(void)
+{
+	memset(regs, 0, sizeof(regs));
+	memset(tlb, 0, sizeof(tlb));
+	writes = inval_all = inval_range = stall_polls = syncs = last_wr_n = 0;
+	/* What the firmware leaves: bits other than MMU_EN set on the ports,
+	 * register defaults in the IOMMU. */
+	regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] = 0x2;
+	regs[MMU_BLK_LARB0][LARB_PORT(2) / 4] = 0x2;
+	regs[MMU_BLK_LARB0][LARB_PORT(3) / 4] = 0x1;	/* not a lease port */
+	regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] = 0x0;
+	regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] = 0x8;
+	regs[MMU_BLK_IOMMU][MMU_CTRL / 4] = 0x1;
+	regs[MMU_BLK_IOMMU][MMU_MISC_CTRL / 4] = 0x000a000a;
+	regs[MMU_BLK_IOMMU][MMU_WR_LEN_CTRL / 4] = 0x00200020;
+	regs[MMU_BLK_IOMMU][MMU_DCM_DIS / 4] = 0x3;
+	mmu_core_init(&M, &ops, NULL, l1_mem, L1_PA, l2_mem, L2_PA, L2_COUNT, l2_of, l2_used, PROT_PA);
+}
+
+static unsigned l2_in_use(void)
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < L2_COUNT; i++)
+		n += l2_used[i];
+	return n;
+}
+
+#define FB_PA 0x7e000000ull
+#define FB_BYTES 12544000u	/* 2240 x 1400 x 4 */
+#define FB_PAGES ((FB_BYTES + 4095u) / 4096u)
+
+/* ---- the checks ---- */
+
+static void test_snapshot_and_verdict(void)
+{
+	struct mmu_boot b;
+
+	reset_model();
+	mmu_snapshot(&M, &b);
+	CHECK(writes == 0);
+	CHECK(b.pt_base == 0 && b.port[0] == 0x2 && b.port[3] == 0x8);
+	CHECK(mmu_verdict(&b) == MMU_VERDICT_OWN);
+
+	/* A table with a translating display port is left alone. */
+	regs[MMU_BLK_IOMMU][MMU_PT_BASE / 4] = 0x40000000;
+	regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] |= LARB_MMU_EN;
+	mmu_snapshot(&M, &b);
+	CHECK(mmu_verdict(&b) == MMU_VERDICT_RUNNING);
+	writes = 0;
+	CHECK(mmu_take(&M, &b) == MMU_E_BUSY);
+	CHECK(writes == 0 && !M.owned);
+
+	/* A table no port uses is replaced. */
+	regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] &= ~LARB_MMU_EN;
+	mmu_snapshot(&M, &b);
+	CHECK(mmu_verdict(&b) == MMU_VERDICT_OWN);
+}
+
+static void take(void)
+{
+	struct mmu_boot b;
+
+	reset_model();
+	mmu_snapshot(&M, &b);
+	CHECK(mmu_take(&M, &b) == MMU_OK);
+}
+
+static void test_take(void)
+{
+	uint32_t *r = regs[MMU_BLK_IOMMU];
+	unsigned i, pt = 99, inv = 99;
+
+	take();
+	CHECK(M.owned);
+	CHECK(r[MMU_CTRL / 4] == (0x1u | MMU_CTRL_MON_EN | MMU_CTRL_TF_PROT_TO_PROGRAM));
+	CHECK(r[MMU_DCM_DIS / 4] == 0);
+	CHECK(r[MMU_WR_LEN_CTRL / 4] == 0);
+	CHECK(r[MMU_MISC_CTRL / 4] == 0);
+	CHECK(r[MMU_INT_CONTROL0 / 4] == MMU_INT_CONTROL0_EN);
+	CHECK(r[MMU_INT_MAIN_CONTROL / 4] == MMU_INT_MAIN_EN);
+	CHECK(r[MMU_IVRP_PADDR / 4] == (uint32_t)PROT_PA);
+	CHECK(r[MMU_PT_BASE / 4] == (0x40000000u | 1u));
+	CHECK(mmu_ttbr(L1_PA) == 0x40000001u);
+	for (i = 0; i < last_wr_n; i++) {
+		if (last_wr_off[i] == MMU_PT_BASE)
+			pt = i;
+		if (last_wr_off[i] == MMU_INVALIDATE)
+			inv = i;
+	}
+	CHECK(pt < inv && inv != 99 && inval_all == 1);
+	/* Nothing is entered, and no port changed. */
+	CHECK(walk(0) == ~0ull && walk(FB_PA) == ~0ull);
+	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == 0x2 && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == 0x8);
+	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(3) / 4] == 0x1);
+}
+
+static void test_encodings(void)
+{
+	CHECK(mmu_pte_page(0x7e001000ull) == (0x7e001000u | 0xc42u));
+	CHECK(mmu_pte_page(0x17e001000ull) == (0x7e001000u | 0xc42u | 0x200u));
+	CHECK(mmu_pte_page(0x27e001000ull) == (0x7e001000u | 0xc42u | 0x10u));
+	CHECK(mmu_pte_page(0x47e001000ull) == (0x7e001000u | 0xc42u | 0x20u));
+	CHECK(mmu_pte_table(0x200100400ull) == (0x00100400u | 0x9u | 0x10u));
+	CHECK(mmu_ttbr(0x40000000ull) == 0x40000000u);
+}
+
+static uint64_t token;
+static uint32_t wbase, wsize;
+
+static void acquire(void)
+{
+	take();
+	CHECK(mmu_disp_acquire(&M, FB_PA, FB_BYTES, &token, &wbase, &wsize) == MMU_OK);
+}
+
+static void test_acquire(void)
+{
+	uint64_t t2;
+	uint32_t b2, s2, i;
+
+	take();
+	/* Stale translations of the framebuffer must go before Acquire returns. */
+	tlb[(FB_PA >> 12) % TLB_SIZE] = (struct tlb_entry){ 1, FB_PA, 0x12345000ull };
+	writes = 0;
+	CHECK(mmu_disp_acquire(&M, FB_PA, FB_BYTES, &token, &wbase, &wsize) == MMU_OK);
+	CHECK(token != 0);
+	CHECK((wbase & (MMU_DISP_ALIGN - 1)) == 0 && wbase != 0);
+	CHECK((uint64_t)wbase + wsize <= MMU_DISP_LIMIT);
+	CHECK(wsize >= 60u << 20 && wsize == MMU_DISP_WINDOW);
+	CHECK(wbase + wsize <= FB_PA || wbase >= FB_PA + FB_BYTES);
+	for (i = 0; i < FB_PAGES; i++)
+		CHECK(xlate(FB_PA + (uint64_t)i * 4096) == FB_PA + (uint64_t)i * 4096);
+	CHECK(walk(FB_PA + (uint64_t)FB_PAGES * 4096) == ~0ull);
+	CHECK(walk(wbase) == ~0ull && walk(wbase + wsize - 4096) == ~0ull);
+	/* The ports are left as they are. */
+	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == 0x2 && regs[MMU_BLK_LARB0][LARB_PORT(2) / 4] == 0x2);
+	CHECK(regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] == 0x0 && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == 0x8);
+	/* One lease at a time. */
+	CHECK(mmu_disp_acquire(&M, FB_PA, FB_BYTES, &t2, &b2, &s2) == MMU_E_BUSY);
+	/* A framebuffer the window cannot avoid, or one above 4 GiB, is refused. */
+	mmu_disp_release(&M, token);
+	CHECK(mmu_disp_acquire(&M, 0x100000000ull, 4096, &t2, &b2, &s2) == MMU_E_RANGE);
+	CHECK(mmu_disp_acquire(&M, FB_PA + 1, FB_BYTES, &t2, &b2, &s2) == MMU_E_RANGE);
+	/* A framebuffer where the first window would be: the window moves. */
+	CHECK(mmu_disp_acquire(&M, 0x10000000ull, FB_BYTES, &t2, &b2, &s2) == MMU_OK);
+	CHECK(b2 >= 0x10000000u + FB_BYTES);
+	mmu_disp_release(&M, t2);
+	CHECK(l2_in_use() == 0);
+	/* Not owned: nothing to lease. */
+	reset_model();
+	CHECK(mmu_disp_acquire(&M, FB_PA, FB_BYTES, &t2, &b2, &s2) == MMU_E_STATE);
+}
+
+/* The window the display gets, wherever the framebuffer is: what its
+ * MtiInit asks of a window (docs/MT6789-DISPLAY.md, "The IOMMU lease"):
+ * 64 KiB aligned, below 4 GiB, clear of the framebuffer, and room for the
+ * back buffers and two primaries in framebuffer-sized slots. */
+static void test_placements(void)
+{
+	static const uint32_t sizes[] = { FB_BYTES, 3840u * 2160u * 4u, 4096u };
+	uint64_t fb, t;
+	uint32_t b, w, k, pages, slot;
+
+	take();
+	for (k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+		pages = (sizes[k] + 4095u) / 4096u;
+		slot = (sizes[k] + MMU_DISP_ALIGN - 1) & ~(MMU_DISP_ALIGN - 1);
+		for (fb = 0; fb + sizes[k] <= MMU_DISP_LIMIT; fb += 0x2345000ull) {
+			CHECK(mmu_disp_acquire(&M, fb, sizes[k], &t, &b, &w) == MMU_OK);
+			CHECK((b & (MMU_DISP_ALIGN - 1)) == 0 && b != 0);
+			CHECK((uint64_t)b + w <= MMU_DISP_LIMIT);
+			CHECK((uint64_t)b + w <= fb || b >= fb + (uint64_t)pages * 4096);
+			CHECK(w / slot >= 2 + 2);
+			CHECK(walk(fb) == fb && walk(fb + (uint64_t)(pages - 1) * 4096) == fb + (uint64_t)(pages - 1) * 4096);
+			mmu_disp_release(&M, t);
+			CHECK(l2_in_use() == 0);
+		}
+	}
+}
+
+static void test_map(void)
+{
+	uint64_t pfn[8];
+	unsigned before, i;
+	static uint32_t saved[L2_COUNT * MMU_L2_ENTRIES];
+
+	acquire();
+	for (i = 0; i < 8; i++)
+		pfn[i] = (0x180000000ull >> 12) + 7 * i;	/* above 4 GiB, scattered */
+	/* Outside the window, or crossing its end: refused, nothing written. */
+	memcpy(saved, l2_mem, sizeof(saved));
+	CHECK(mmu_disp_map(&M, token, wbase - 4096, pfn, 1) == MMU_E_RANGE);
+	CHECK(mmu_disp_map(&M, token, wbase + wsize - 4096, pfn, 2) == MMU_E_RANGE);
+	CHECK(mmu_disp_map(&M, token, wbase + 1, pfn, 1) == MMU_E_RANGE);
+	CHECK(mmu_disp_map(&M, token + 1, wbase, pfn, 1) == MMU_E_STATE);
+	/* All or nothing: a bad address in the middle leaves no entry. */
+	pfn[5] = MMU_PA_LIMIT / 4096;
+	CHECK(mmu_disp_map(&M, token, wbase, pfn, 8) == MMU_E_RANGE);
+	CHECK(memcmp(saved, l2_mem, sizeof(saved)) == 0);
+	pfn[5] = (0x400000000ull >> 12) + 3;	/* bit 34 */
+	/* Map enters and does not invalidate. */
+	tlb[(wbase >> 12) % TLB_SIZE] = (struct tlb_entry){ 1, wbase, 0x55555000ull };
+	before = inval_range + inval_all;
+	syncs = 0;
+	CHECK(mmu_disp_map(&M, token, wbase, pfn, 8) == MMU_OK);
+	CHECK(inval_range + inval_all == before && syncs > 0);
+	for (i = 0; i < 8; i++)
+		CHECK(walk(wbase + i * 4096u + 0x10) == pfn[i] * 4096 + 0x10);
+	CHECK(xlate(wbase) == 0x55555000ull);	/* stale until invalidated */
+	CHECK(mmu_disp_invalidate(&M, token, wbase, 8 * 4096) == MMU_OK);
+	CHECK(xlate(wbase) == pfn[0] * 4096);
+	/* Unmap takes them out; after the invalidation nothing is readable. */
+	mmu_disp_unmap(&M, token, wbase, 8);
+	CHECK(xlate(wbase) == pfn[0] * 4096);
+	CHECK(mmu_disp_invalidate(&M, token, wbase, 8 * 4096) == MMU_OK);
+	for (i = 0; i < 8; i++)
+		CHECK(xlate(wbase + i * 4096u) == ~0ull);
+	/* The framebuffer's entries are not the window's to change. */
+	CHECK(mmu_disp_invalidate(&M, token, (uint32_t)FB_PA, 4096) == MMU_E_RANGE);
+	mmu_disp_unmap(&M, token, (uint32_t)FB_PA, 1);
+	CHECK(walk(FB_PA) == FB_PA);
+	mmu_disp_release(&M, token);
+}
+
+static void test_invalidate_timeout(void)
+{
+	uint64_t pfn = 0x90000;
+
+	acquire();
+	CHECK(mmu_disp_map(&M, token, wbase, &pfn, 1) == MMU_OK);
+	/* Done after a few polls: complete. */
+	stall_polls = 5;
+	CHECK(mmu_disp_invalidate(&M, token, wbase, 4096) == MMU_OK);
+	CHECK(regs[MMU_BLK_IOMMU][MMU_CPE_DONE / 4] == 0);
+	/* Never done: an error, and everything is dropped. */
+	stall_polls = 1000;
+	inval_all = 0;
+	CHECK(mmu_disp_invalidate(&M, token, wbase, 4096) == MMU_E_TIMEOUT);
+	CHECK(inval_all == 1);
+	stall_polls = 0;
+	mmu_disp_release(&M, token);
+}
+
+static void test_ports(void)
+{
+	uint32_t *l0 = regs[MMU_BLK_LARB0], *l1 = regs[MMU_BLK_LARB1];
+
+	acquire();
+	CHECK(mmu_disp_ports(&M, token, 0, 1) == MMU_OK);
+	CHECK(l0[LARB_PORT(1) / 4] == (0x2u | LARB_MMU_EN) && l0[LARB_PORT(2) / 4] == (0x2u | LARB_MMU_EN));
+	CHECK(l1[LARB_PORT(0) / 4] == 0x0 && l1[LARB_PORT(1) / 4] == 0x8);
+	CHECK(l0[LARB_PORT(3) / 4] == 0x1 && l0[LARB_PORT(0) / 4] == 0);
+	CHECK(mmu_disp_ports(&M, token, 0, 1) == MMU_OK);	/* idempotent */
+	CHECK(l0[LARB_PORT(1) / 4] == (0x2u | LARB_MMU_EN));
+	CHECK(mmu_disp_ports(&M, token, 1, 1) == MMU_OK);
+	CHECK(l1[LARB_PORT(0) / 4] == LARB_MMU_EN && l1[LARB_PORT(1) / 4] == (0x8u | LARB_MMU_EN));
+	CHECK((l1[LARB_PORT(1) / 4] & LARB_BANK_MASK) == 0);
+	CHECK(mmu_disp_ports(&M, token, 0, 0) == MMU_OK);
+	CHECK(l0[LARB_PORT(1) / 4] == 0x2 && l0[LARB_PORT(2) / 4] == 0x2);
+	CHECK(mmu_disp_ports(&M, token, 2, 1) == MMU_E_RANGE);
+	CHECK(mmu_disp_ports(&M, token ^ 1, 1, 0) == MMU_E_STATE);
+	CHECK(l1[LARB_PORT(0) / 4] == LARB_MMU_EN);
+	/* Release puts the translating ones back to bypass. */
+	mmu_disp_release(&M, token);
+	CHECK(l1[LARB_PORT(0) / 4] == 0x0 && l1[LARB_PORT(1) / 4] == 0x8);
+	CHECK(mmu_disp_ports(&M, token, 1, 1) == MMU_E_STATE);
+}
+
+static void test_faults(void)
+{
+	uint32_t *r = regs[MMU_BLK_IOMMU], last = 0, pt, p1;
+
+	acquire();
+	CHECK(mmu_disp_ports(&M, token, 1, 1) == MMU_OK);
+	pt = r[MMU_PT_BASE / 4];
+	p1 = regs[MMU_BLK_LARB1][LARB_PORT(1) / 4];
+	/* Nothing pending: not ours. */
+	CHECK(mmu_isr(&M) == 0);
+	/* A translation fault on MMU 0 in the window. */
+	r[MMU_FAULT_ST1 / 4] = 1u;
+	r[MMU0_FAULT_VA / 4] = (wbase + 0x3000u) | 1u;	/* layer bit */
+	r[MMU0_INT_ID / 4] = 0x1234;
+	writes = 0;
+	CHECK(mmu_isr(&M) == 1);
+	CHECK(mmu_disp_faults(&M, token, &last) == 1 && last == wbase + 0x3000u);
+	CHECK(r[MMU_FAULT_ST1 / 4] == 0 && r[MMU_INT_CONTROL0 / 4] == MMU_INT_CONTROL0_EN);
+	CHECK(writes == 1);	/* only the clear */
+	CHECK(r[MMU_PT_BASE / 4] == pt && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == p1);
+	/* On MMU 1, in the video domain (bank 1): not the display's. */
+	r[MMU_FAULT_ST1 / 4] = 1u << 7;
+	r[MMU1_FAULT_VA / 4] = 0x00200000u | (1u << 9);
+	CHECK(mmu_isr(&M) == 1);
+	CHECK(mmu_disp_faults(&M, token, &last) == 1 && M.faults == 2);
+	/* Another error only. */
+	r[MMU_FAULT_ST0 / 4] = 1u << 2;
+	CHECK(mmu_isr(&M) == 1 && mmu_disp_faults(&M, token, NULL) == 1);
+	CHECK(mmu_disp_faults(&M, token + 2, &last) == 0 && last == 0);
+	mmu_disp_release(&M, token);
+}
+
+static void test_restore(void)
+{
+	uint64_t pfn = 0x123456;
+	uint32_t *r = regs[MMU_BLK_IOMMU];
+
+	acquire();
+	CHECK(mmu_disp_map(&M, token, wbase + 0x10000, &pfn, 1) == MMU_OK);
+	CHECK(mmu_disp_invalidate(&M, token, wbase + 0x10000, 4096) == MMU_OK);
+	CHECK(mmu_disp_ports(&M, token, 0, 1) == MMU_OK);
+	/* DISP off and on: the registers are back at their defaults. */
+	memset(regs, 0, sizeof(regs));
+	regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] = 0x2;
+	regs[MMU_BLK_LARB0][LARB_PORT(2) / 4] = 0x2;
+	memset(tlb, 0x0, sizeof(tlb));
+	CHECK(walk(FB_PA) == ~0ull);
+	CHECK(mmu_restore(&M) == MMU_OK);
+	CHECK(r[MMU_PT_BASE / 4] == mmu_ttbr(L1_PA));
+	CHECK(r[MMU_INT_MAIN_CONTROL / 4] == MMU_INT_MAIN_EN && r[MMU_IVRP_PADDR / 4] == (uint32_t)PROT_PA);
+	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == (0x2u | LARB_MMU_EN));
+	CHECK(regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] == 0);
+	CHECK(xlate(FB_PA + 4096) == FB_PA + 4096);
+	CHECK(xlate(wbase + 0x10000) == pfn * 4096);
+	mmu_disp_release(&M, token);
+}
+
+static void test_release_and_drop(void)
+{
+	uint64_t pfn[3] = { 0x80000, 0x80001, 0x80002 }, t2;
+	uint32_t b2, s2, i;
+
+	acquire();
+	CHECK(mmu_disp_map(&M, token, wbase + wsize - 3 * 4096, pfn, 3) == MMU_OK);
+	CHECK(mmu_disp_invalidate(&M, token, wbase + wsize - 3 * 4096, 3 * 4096) == MMU_OK);
+	CHECK(xlate(wbase + wsize - 4096) == 0x80002000ull);
+	CHECK(l2_in_use() > 0);
+	mmu_disp_release(&M, token);
+	CHECK(l2_in_use() == 0);
+	CHECK(xlate(wbase + wsize - 4096) == ~0ull && xlate(FB_PA) == ~0ull);
+	for (i = 0; i < MMU_L1_ENTRIES; i++)
+		CHECK(l1_mem[i] == 0);
+	CHECK(mmu_disp_map(&M, token, wbase, pfn, 1) == MMU_E_STATE);
+	mmu_disp_release(&M, token);	/* twice: nothing */
+	CHECK(mmu_disp_acquire(&M, FB_PA, FB_BYTES, &t2, &b2, &s2) == MMU_OK);
+	CHECK(t2 != token && b2 == wbase && s2 == wsize);
+	CHECK(mmu_disp_ports(&M, t2, 1, 1) == MMU_OK);
+	mmu_drop(&M);
+	CHECK(!M.owned && regs[MMU_BLK_IOMMU][MMU_PT_BASE / 4] == 0);
+	CHECK(regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] == 0 && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == 0x8);
+	CHECK(regs[MMU_BLK_IOMMU][MMU_INT_MAIN_CONTROL / 4] == 0);
+	CHECK(mmu_isr(&M) == 0);
+	CHECK(mmu_disp_map(&M, t2, b2, pfn, 1) == MMU_E_STATE);
+}
+
+/* Random maps, unmaps and invalidations of slots against a model of the
+ * entries: after each invalidation the walker and the TLB agree with it,
+ * and nothing outside the window and the framebuffer is ever entered. */
+static uint64_t rnd_state = 0x9e3779b97f4a7c15ull;
+static uint64_t rnd(void)
+{
+	rnd_state ^= rnd_state << 13;
+	rnd_state ^= rnd_state >> 7;
+	rnd_state ^= rnd_state << 17;
+	return rnd_state;
+}
+
+#define SLOT_BYTES 0xc00000u	/* 12 MiB, as the display's slots */
+#define SLOTS 10u
+#define SLOT_PAGES (SLOT_BYTES / 4096u)
+
+static void test_random(void)
+{
+	static uint64_t want[SLOTS][SLOT_PAGES], pfn[SLOT_PAGES];
+	static int mapped[SLOTS], dirty[SLOTS];
+	unsigned step, s, i;
+
+	acquire();
+	memset(want, 0, sizeof(want));
+	memset(mapped, 0, sizeof(mapped));
+	memset(dirty, 0, sizeof(dirty));
+	for (step = 0; step < 3000; step++) {
+		uint32_t iova;
+
+		s = (unsigned)(rnd() % SLOTS);
+		iova = wbase + s * SLOT_BYTES;
+		switch (rnd() % 4) {
+		case 0: {
+			unsigned n = 1 + (unsigned)(rnd() % SLOT_PAGES);
+			int bad = rnd() % 8 == 0;
+
+			for (i = 0; i < n; i++)
+				pfn[i] = (rnd() % (MMU_PA_LIMIT / 4096 - 0x40000)) + 0x40000;
+			if (bad)
+				pfn[rnd() % n] = MMU_PA_LIMIT / 4096 + (rnd() & 0xffff);
+			if (mmu_disp_map(&M, token, iova, pfn, n) == MMU_OK) {
+				CHECK(!bad);
+				for (i = 0; i < n; i++)
+					want[s][i] = pfn[i] * 4096;
+				mapped[s] = 1;
+				dirty[s] = 1;
+			} else {
+				CHECK(bad);
+			}
+			break;
+		}
+		case 1:
+			mmu_disp_unmap(&M, token, iova, SLOT_PAGES);
+			memset(want[s], 0, sizeof(want[s]));
+			mapped[s] = 0;
+			dirty[s] = 1;
+			break;
+		default:
+			CHECK(mmu_disp_invalidate(&M, token, iova, SLOT_BYTES) == MMU_OK);
+			dirty[s] = 0;
+			for (i = 0; i < 16; i++) {
+				unsigned p = (unsigned)(rnd() % SLOT_PAGES);
+				uint64_t got = xlate((uint64_t)iova + p * 4096u);
+
+				CHECK(got == (want[s][p] ? want[s][p] : ~0ull));
+			}
+			break;
+		}
+	}
+	(void)mapped;
+	(void)dirty;
+	for (i = 0; i < MMU_L1_ENTRIES; i++) {
+		uint64_t at = (uint64_t)i << 20;
+		int inside = (at >= wbase && at < (uint64_t)wbase + wsize) ||
+			     (at + MMU_SECTION > FB_PA && at < FB_PA + FB_BYTES);
+
+		CHECK(inside || l1_mem[i] == 0);
+	}
+	for (i = 0; i < FB_PAGES; i += 97)
+		CHECK(walk(FB_PA + (uint64_t)i * 4096) == FB_PA + (uint64_t)i * 4096);
+	mmu_disp_release(&M, token);
+	CHECK(l2_in_use() == 0);
+}
+
+int main(void)
+{
+	l1_mem = aligned_alloc(MMU_L1_BYTES, MMU_L1_BYTES);
+	l2_mem = aligned_alloc(4096, (size_t)L2_COUNT * MMU_L2_BYTES);
+	if (!l1_mem || !l2_mem)
+		return 2;
+	test_encodings();
+	test_snapshot_and_verdict();
+	test_take();
+	test_acquire();
+	test_placements();
+	test_map();
+	test_invalidate_timeout();
+	test_ports();
+	test_faults();
+	test_restore();
+	test_release_and_drop();
+	test_random();
+	free(l1_mem);
+	free(l2_mem);
+	if (failures) {
+		fprintf(stderr, "mtkvcu-host: %d failed\n", failures);
+		return 1;
+	}
+	printf("mtkvcu-host: all passed\n");
+	return 0;
+}
