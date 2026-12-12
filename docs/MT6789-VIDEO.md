@@ -78,6 +78,11 @@ From `vcodec/host` running the stock daemon (section 4): firmware version
 and VC-1; output layouts MM21, MT21 (and their 10-bit and compressed
 forms), NV12 and YV12; limits H.264 1920x1088, HEVC 4096x2176, VP9
 1920x1088, VP8 2048x1088, MPEG-2 and MPEG-4 1920x1088, H.263 1408x1152.
+The encoder takes NV12, NV21, I420 and YV12 (in one plane or several),
+24-bit and 32-bit RGB, and writes H.264, HEVC, HEIF, MPEG-4 and H.263;
+it gives sizes only for H.264 (Baseline, Main and High up to level 5.0)
+and HEVC (Main up to 5.0), 128x128 to 2560x1440, and HEVC only when it
+has the eFuse words.
 The decoder and encoder read `/proc/device-tree/chosen/atag,devinfo`
 (eFuse words the bootloader copies there) for their limits; on the
 tablet the service gives them the same words (section 6, "The eFuse

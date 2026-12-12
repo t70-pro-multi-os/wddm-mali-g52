@@ -40,6 +40,22 @@
  * (initialised, so not in .bss). */
 struct venc_vsi fake_venc_vsi[INSTS] = { { .sync_mode = 1 }, { .sync_mode = 1 } };
 
+#define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
+
+/* The encoder's QUERY_CAP answers, where the stock library keeps its
+ * own: H.264 Baseline, Main and High (a mask of the V4L2 menu's
+ * profiles) up to level 4.1 (the menu's index) from NV12 in one or two
+ * planes. */
+struct mtk_video_fmt fake_venc_formats[MTK_MAX_ENC_CODECS_SUPPORT] = {
+	{ FOURCC('N', 'M', '1', '2'), 2, 2, 0 },
+	{ FOURCC('N', 'V', '1', '2'), 2, 1, 0 },
+	{ FOURCC('H', '2', '6', '4'), 1, 1, 0 },
+};
+
+struct mtk_codec_framesizes fake_venc_sizes[MTK_MAX_ENC_CODECS_SUPPORT] = {
+	{ FOURCC('H', '2', '6', '4'), 0x15, 12, 0, { 2, 1920, 2, 2, 1088, 2 } },
+};
+
 /* A frame as it came, with the configuration in force when it did: an
  * asynchronous encoder encodes it later as it was asked to then. */
 struct qframe {
@@ -816,6 +832,7 @@ int fakeenc_message(int fd, const struct share_obj *msg, struct share_obj *out)
 		struct venc_vcu_ipi_msg_init init;
 		struct venc_vcu_ipi_msg_set_param set;
 		struct venc_vcu_ipi_msg_enc enc;
+		struct venc_vcu_ipi_query_cap_ack cap;
 		struct venc_msg_head h;
 	} a;
 	struct inst *in;
@@ -824,7 +841,20 @@ int fakeenc_message(int fd, const struct share_obj *msg, struct share_obj *out)
 
 	memset(&a, 0, sizeof(a));
 	a.h.ctx_id = h->ctx_id;
-	if (h->msg_id == AP_IPIMSG_ENC_INIT) {
+	if (h->msg_id == AP_IPIMSG_ENC_QUERY_CAP) {
+		const struct venc_ap_ipi_query_cap *m = (const void *)msg->share_buf;
+
+		a.h.msg_id = VCU_IPIMSG_ENC_QUERY_CAP_DONE;
+		a.h.ap_inst_addr = m->h.ap_inst_addr;
+		a.cap.ap_data_addr = m->ap_data_addr;
+		a.cap.id = m->id;
+		if (m->id == GET_PARAM_VENC_CAP_SUPPORTED_FORMATS)
+			a.cap.vcu_data_addr = (uint64_t)(uintptr_t)fake_venc_formats;
+		else if (m->id == GET_PARAM_VENC_CAP_FRAME_SIZES)
+			a.cap.vcu_data_addr = (uint64_t)(uintptr_t)fake_venc_sizes;
+		else
+			a.h.status = VENC_IPI_MSG_STATUS_FAIL;
+	} else if (h->msg_id == AP_IPIMSG_ENC_INIT) {
 		const struct venc_ap_ipi_msg_init *m = (const void *)msg->share_buf;
 
 		property_get("vendor.fakeenc.async", v, "0");

@@ -9,8 +9,8 @@ Works with vcuhost on Linux and vcuhost.exe on Windows. Checks, in order:
 TPIDR_EL0 stays per thread; a root without the daemon fails cleanly; the
 daemon and its library load with every import provided and their
 constructors run; the daemon's hello carries the library's self-test
-result (no failures) and the QUERY_CAP answers come back from the shared
-memory as the library wrote them; LK's devinfo (--devinfo) reaches the
+result (no failures) and the decoder's and the encoder's QUERY_CAP
+answers come back from the shared memory as the library wrote them; LK's devinfo (--devinfo) reaches the
 daemon as /proc/device-tree/chosen/atag,devinfo, and none, an empty file
 or bytes that are not LK's devinfo leave no file; --devinfo-driver
 without mtkvcu fails cleanly.
@@ -56,6 +56,10 @@ EXPECTED = [
     'format NV12 type 2 planes 2',
     'size H264 profile 100 level 41: 16x16 to 1920x1088, step 16/16',
     'size VP90 profile 0 level 0: 64x64 to 4096x2304, step 64/64',
+    'encoder format NM12 type 2 planes 2',
+    'encoder format NV12 type 2 planes 1',
+    'encoder format H264 type 1 planes 1',
+    'encoder size H264 profile 21 level 12: 2x2 to 1920x1088, step 2/2',
 ]
 NO_DEVINFO = 'devinfo: no file'
 

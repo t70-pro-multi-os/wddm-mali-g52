@@ -14,8 +14,9 @@
  *      address of a table in that data, and the decoder instances'
  *      messages (AP_IPIMSG_DEC_*) with the library's made-up decoder
  *      (fakedec.c);
- *   4. serve the encoder instances' messages (AP_IPIMSG_ENC_*) from
- *      another with the library's made-up encoder (fakeenc.c).
+ *   4. serve the encoder's QUERY_CAP and its instances' messages
+ *      (AP_IPIMSG_ENC_*) from another, with the library's made-up encoder
+ *      (fakeenc.c).
  *
  * The library's self-test result goes in the hello: the encoder
  * capability is its failure count, and the firmware version names the

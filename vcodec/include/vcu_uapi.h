@@ -535,6 +535,7 @@ VCU_UAPI_CHECK(vsi_flags, VCU_OFF(vdec_vsi, input_driven) == 4096 &&
  */
 enum venc_codec_type { VENC_H264 = 13, VENC_H265, VENC_HEIF, VENC_VP8, VENC_MPEG4, VENC_HYBRID_H264, VENC_H263 };
 enum mtk_venc_hw_id { MTK_VENC_CORE_0 = 0, MTK_VENC_CORE_1 = 1, MTK_VENC_CORE_2 = 2, MTK_VENC_HW_NUM = 3 };
+#define MTK_MAX_ENC_CODECS_SUPPORT 64
 #define VCU_IPIMSG_VENC_SEND_ASYNC_BASE 0x5000
 
 enum venc_ipi_msg_id {
@@ -913,6 +914,7 @@ VCU_UAPI_CHECK(enc_msg_sizes, sizeof(struct venc_ap_ipi_msg_init) == 24 &&
 				      sizeof(struct venc_vcu_ipi_msg_common) == 32 && sizeof(struct venc_vcu_ipi_msg_init) == 32 &&
 				      sizeof(struct venc_vcu_ipi_msg_set_param) == 56 && sizeof(struct venc_vcu_ipi_msg_enc) == 40 &&
 				      sizeof(struct venc_vcu_ipi_msg_waitisr) == 32 && sizeof(struct venc_vcu_ipi_msg_get_bs) == 40 &&
+				      sizeof(struct venc_ap_ipi_query_cap) == 40 &&
 				      sizeof(struct venc_vcu_ipi_query_cap_ack) == 48);
 VCU_UAPI_CHECK(enc_msg_fields, VCU_OFF(venc_ap_ipi_msg_set_param, param_id) == 16 &&
 				       VCU_OFF(venc_ap_ipi_msg_enc, fb_num_planes) == 44 &&
