@@ -7,7 +7,20 @@
 #ifndef MTKVCU_IOCTL_H
 #define MTKVCU_IOCTL_H
 
+/* The kernel build has no <stdint.h> of its own (the compiler's is the
+ * user-mode runtime's), so mtkvcu gets the few types it needs here. */
+#ifdef _KERNEL_MODE
+#ifndef VCU_KERNEL_STDINT
+#define VCU_KERNEL_STDINT
+typedef unsigned __int8 uint8_t;
+typedef __int32 int32_t;
+typedef unsigned __int32 uint32_t;
+typedef __int64 int64_t;
+typedef unsigned __int64 uint64_t;
+#endif
+#else
 #include <stdint.h>
+#endif
 
 /* {320afe6d-2f93-4e20-9647-ef713955f1a9} */
 #define MTKVCU_INTERFACE_GUID_INIT \

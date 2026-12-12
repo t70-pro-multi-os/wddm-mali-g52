@@ -9,7 +9,20 @@
 #ifndef VCU_UAPI_H
 #define VCU_UAPI_H
 
+/* The kernel build has no <stdint.h> of its own (the compiler's is the
+ * user-mode runtime's), so mtkvcu gets the few types it needs here. */
+#ifdef _KERNEL_MODE
+#ifndef VCU_KERNEL_STDINT
+#define VCU_KERNEL_STDINT
+typedef unsigned __int8 uint8_t;
+typedef __int32 int32_t;
+typedef unsigned __int32 uint32_t;
+typedef __int64 int64_t;
+typedef unsigned __int64 uint64_t;
+#endif
+#else
 #include <stdint.h>
+#endif
 
 /* ioctl numbers, Linux encoding: dir << 30 | size << 16 | 'v' << 8 | nr. */
 #define VCU_IOC(dir, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | (0x76u << 8) | (nr))
