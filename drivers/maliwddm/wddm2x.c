@@ -433,7 +433,8 @@ static ULONG64 MaliPte(const DXGK_PTE *P, BOOLEAN Leaf)
         return 0;
     if (!Leaf)
         return MkmTable(pa);
-    return MkPteLeaf(pa, P->ReadOnly, P->NoExecute);
+    /* != 0: the fields are ULONGLONG bits, the parameters int. */
+    return MkPteLeaf(pa, P->ReadOnly != 0, P->NoExecute != 0);
 }
 
 static volatile LONG PtUpdates, PtEntries, PtRefusedMode;
