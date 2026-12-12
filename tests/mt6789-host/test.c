@@ -125,6 +125,24 @@ static void TestResources(void)
     r[2].Start = 0x11000000;
     CHECK(MtResPick(r, 3, &p) == STATUS_SUCCESS && p.Unknown == 1, "unknown range");
     CHECK(MtResPick(r, 0, &p) == STATUS_DEVICE_CONFIGURATION_ERROR && p.Have == 0, "none");
+    /* maliwddm's scan-out and colour ranges (docs/MT6789-DISPLAY.md), and
+     * OVL0 and OVL0_2L listed together with RDMA0. */
+    {
+        const MT_RES disp[] = {
+            { MT_GPU_PA, 0x4000 }, { MT_MFGTOP_PA, 0x1000 }, { MT_OVL_PA, 0x3000 }, { MT_DSI_PA, 0x1000 },
+            { MT_MMSYS_PA, 0x1000 }, { MT_PQ_PA, 0x7000 }, { MT_RDMA_PA, 0x1000 },
+        };
+        CHECK(MtResPick(disp, 7, &p) == STATUS_SUCCESS && p.Unknown == 0 && p.Short == 0 &&
+                  p.Have == (MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_MMSYS | MT_HAVE_PQ |
+                             MT_HAVE_RDMA),
+              "display ranges: 0x%X", (unsigned)p.Have);
+        CHECK(MtResPick(disp, 6, &p) == STATUS_SUCCESS && !(p.Have & MT_HAVE_RDMA), "RDMA0 inside OVL's range");
+        r[0] = disp[0];
+        r[1] = disp[1];
+        r[2] = disp[5];
+        r[2].Length = 0x5000;
+        CHECK(MtResPick(r, 3, &p) == STATUS_SUCCESS && p.Short == 1 && !(p.Have & MT_HAVE_PQ), "colour range short");
+    }
 }
 
 /* ---- the framebuffer ---- */

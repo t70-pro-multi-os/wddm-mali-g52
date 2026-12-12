@@ -72,7 +72,10 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 
 | Name | Default | Meaning |
 |---|---|---|
-| `ScanOut` | 1 | The VOP2 reads primaries directly. 0: every frame is copied into the firmware framebuffer. |
+| `ScanOut` | 1 | The VOP2 reads primaries directly. 0: every frame is copied into the firmware framebuffer. On the MT6789: 1 scan mode 2b (DSI0's frame done) if GPU0 has the interrupt, else 2a (OVL's address switched in the blank); 2: 2a only ([MT6789-DISPLAY.md](MT6789-DISPLAY.md)). |
+| `Gamma` | 1 | MT6789: the gamma ramp (Night light) on CCORR0. 0: not reported. |
+| `GammaDither` | 0 | MT6789: 1 sets DITHER0 to 8 bits while a scaled ramp is on. |
+| `ScanIommu` | 1 | MT6789, 2a and 2b: OVL reads primaries in place through the display IOMMU when its owner leases it. 0: never; only primaries physically contiguous below 4 GB are read in place ([MT6789-DISPLAY.md](MT6789-DISPLAY.md)). |
 | `ScaledModes` | 1 | Below `HdmiHpd` 3: smaller source modes, upscaled by the VOP2. 0: the firmware's size only. |
 | `RotateFlips` | 0 | At 180 degrees, the driver also rotates flips of the screen's own size. |
 | `HdmiHpd` | 3 on an HDMI boot, 0 on a DSI panel boot | 0: nothing. 1: poll HPD and read the EDID, trace only. 2: report plug, unplug and the EDID to Windows, no mode set. 3: the driver's own HDMI mode set and HDMI audio. A value set by hand wins over the boot default. |

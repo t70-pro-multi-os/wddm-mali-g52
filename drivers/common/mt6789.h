@@ -25,11 +25,16 @@
 #define MT_GPU_SIZE             0x4000u
 #define MT_MFGTOP_PA            0x13FBF000ULL   /* mfg_top_config */
 #define MT_MFGTOP_SIZE          0x1000u
-/* The display's blocks, which GPU0 also lists for later use: told from the
- * two above and otherwise left alone. */
+/* The display's blocks GPU0 may also list: told from the two above here,
+ * mapped by address by maliwddm's scan-out and colour (scanout_mt6789.c,
+ * docs/MT6789-DISPLAY.md). */
 #define MT_OVL_PA               0x14005000ULL   /* OVL0 and OVL0_2L */
 #define MT_DSI_PA               0x14013000ULL
 #define MT_PWM_PA               0x1100E000ULL   /* DISP_PWM0 */
+#define MT_RDMA_PA              0x14007000ULL   /* RDMA0 */
+#define MT_MMSYS_PA             0x14000000ULL   /* mmsys_config: routing and clock gates */
+#define MT_PQ_PA                0x14009000ULL   /* COLOR0 to DITHER0 */
+#define MT_PQ_SIZE              0x7000u
 
 typedef struct _MT_RES {
     ULONG64 Start;
@@ -41,6 +46,9 @@ typedef struct _MT_RES {
 #define MT_HAVE_OVL             0x04u
 #define MT_HAVE_DSI             0x08u
 #define MT_HAVE_PWM             0x10u
+#define MT_HAVE_RDMA            0x20u
+#define MT_HAVE_MMSYS           0x40u
+#define MT_HAVE_PQ              0x80u
 
 typedef struct _MT_RES_PICK {
     ULONG Have;                 /* MT_HAVE_* */
@@ -319,6 +327,25 @@ NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4]);
 #define MT_STEP_RPM_CONTROL     0xC8u           /* DxgkDdiPowerRuntimeControlRequest */
 #define MT_STEP_RPM_REFUSED     0xC9u           /* an F-state request no component has */
 #define MT_STEP_RPM_STOP        0xCAu
+
+/* 0xA0..0xBF: maliwddm's scan-out, colour and display IOMMU (scanout_mt6789.c,
+ * color_mt6789.c, iommu_mt6789.c) */
+#define MT_STEP_SCAN_RESOURCES  0xA0u
+#define MT_STEP_SCAN_FIND       0xA1u
+#define MT_STEP_SCAN_CHECK      0xA2u
+#define MT_STEP_SCAN_BUFFERS    0xA3u
+#define MT_STEP_SCAN_MODE       0xA4u
+#define MT_STEP_SCAN_LOCK       0xA5u
+#define MT_STEP_SCAN_IRQ        0xA6u
+#define MT_STEP_SCAN_FALLBACK   0xA7u
+#define MT_STEP_SCAN_ROTATE     0xA8u
+#define MT_STEP_SCAN_POWER      0xA9u
+#define MT_STEP_SCAN_STOP       0xAAu
+#define MT_STEP_COLOR_PATH      0xABu
+#define MT_STEP_COLOR_STATE     0xACu
+#define MT_STEP_COLOR_STATE2    0xADu
+#define MT_STEP_COLOR_SET       0xAEu
+#define MT_STEP_SCAN_IOMMU      0xAFu
 
 /* ---- the power sequence ---- */
 

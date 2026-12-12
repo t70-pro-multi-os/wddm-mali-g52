@@ -591,6 +591,15 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
     }
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT: {
         MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
+#ifdef MALI_SOC_MT6789
+        /* A primary the display reads in place lets go of its pages even
+         * with the GPU down (scanout_mt6789.c). */
+        if (alloc != NULL && !a->GpuUp && alloc->ScanIova != 0) {
+            ExAcquireFastMutex(&a->MmuLock);
+            MwScanUnmap(a, alloc);
+            ExReleaseFastMutex(&a->MmuLock);
+        }
+#endif
         if (alloc == NULL || !a->GpuUp)
             return STATUS_SUCCESS;
         a->Unmaps++;

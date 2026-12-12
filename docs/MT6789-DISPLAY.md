@@ -1,0 +1,662 @@
+# MT6789 display: scan-out modes, rotation and colour
+
+How `maliwddm` puts dxgkrnl's flips on the T70 Pro's internal panel
+(`drivers/maliwddm/scanout_mt6789.c`, `iommu_mt6789.c`, `color_mt6789.c`,
+with the arithmetic in `mtscan_calc.h`, `mtiova_calc.h` and
+`mtcolor_calc.h`), what it needs from GPU0 in ACPI and from the multimedia
+IOMMU's owner, and where each fact comes from.
+
+## Sources
+
+| Tag | What |
+|---|---|
+| DRM | MediaTek's 6.12 kernel modules (`kernel_device_modules`), in the kernel's `drivers/gpu/drm/mediatek/mediatek_v2/`: `platform/mtk_drm_6789.c` and `.h` (the MT6789 data, routing registers), `mtk_disp_ovl.c`, `mtk_disp_rdma.c`, `mtk_dsi.c`, `mtk_drm_crtc.c`, `mtk_disp_ccorr.c`, `mtk_disp_gamma.c`, `mtk_disp_dither.c`, `mtk_disp_color.c`, `mtk_disp_aal.c`, `mtk_disp_postmask.c`, `mtk_disp_inlinerotate.c` |
+| CLK | the same kernel's `drivers/clk/mediatek/clk-mt6789-mmsys.c` (MMSYS clock gates) |
+| IOMMU | the same kernel's `drivers/iommu/mtk_iommu.c` (`mt6789_data`, `mt6789_multi_dom`, `mtk_iommu_tlb_flush_range_sync`) and the kernel's `drivers/memory/mtk-smi.c` (`SMI_LARB_NONSEC_CON`, `mtk_smi_larb_mt6789`); the DT's `iommu@14016000`, `smi_larb0`, `smi_larb1` and `dt-bindings/memory/mt6789-larb-port.h` |
+| DT | the T70 Pro's stock device tree (`dispsys_config@14000000`, `disp_*@1400x000`, `dsi@14013000`, `mdp@1f000000`) |
+| LK | the stock LK image's display code: its path table, connect and per-block config routines |
+| MU | Mu-Silicium's `MtkDisplayCore.c` (`ReadLkAccessState`), which accepts the firmware's display only on LK's routes 0 and 1 |
+| WDK | `d3dkmddi.h`, `d3dukmdt.h`, `d3dkmdt.h` (10.0.26100) |
+
+## What the firmware leaves
+
+- The route is LK's scenario 0, the stock DRM's main path:
+  OVL0_2L → OVL0 → RDMA0 (direct link) → COLOR0 → CCORR0 → AAL0 → GAMMA0 →
+  POSTMASK0 → DITHER0 → DSI0 (LK path table; DRM `mtk_drm_6789.c` main
+  path). MMSYS `0xF0C` = 1 (RDMA0 to COLOR0), `0xF20` bit 0 (DITHER0 to
+  DSI0), `0xF30` = 1 (DSI0 from DITHER0). With RDMA0 straight into DSI0
+  (scenario 1) `0xF0C` and `0xF30` are 0. MU checks the same.
+- DSI0 runs in video mode, 4 lanes. The panel is 2240 x 1400 with 1670
+  lines a frame (VSA + VBP 40, VFP about 230). With the DRM's line model (a
+  low-power gap every line, PHY timings as LK programs them) a line is
+  9.975 µs and a frame 16.659 ms: 60.028 Hz. The driver measures it rather
+  than trust this.
+- OVL0 and OVL0_2L, RDMA0, DSI0 and the colour blocks all have
+  `need_bypass_shadow` on the MT6789 (DRM `mtk_drm_6789.c`; OVL_EN bit 22
+  is that bypass, `mtk_disp_ovl.c`). A register takes effect as it is
+  written; nothing is latched at the start of a frame. The stock driver
+  avoids tearing only by timing: its GCE packet waits for `disp_dsi0_eof`
+  before writing (`mtk_drm_crtc.c`, `mtk_crtc_wait_frame_done`).
+- One OVL layer reads the GOP framebuffer (`0x7E000000`, pitch 8960). The
+  driver finds it by address: the first enabled layer of OVL0 (0 to 3),
+  then OVL0_2L (0 and 1), whose `L_ADDR` (`0xF40 + 0x20 n`) is the
+  framebuffer's. On the T70 it is OVL0 layer 1 (`0x14005F60`).
+- OVL addresses are 32 bits on the MT6789 (`is_support_34bits` false; the
+  display IOMMU is left in bypass by the firmware), so whatever OVL reads
+  must be below 4 GB.
+- OVL's `FLOW_CTRL_DBG` (`0x240`) bits 9:0 are its state: 0x1 idle, 0x2
+  waiting for the start of frame, 0x20 fetching (DRM `ovl_printf_status`).
+  `ADDCON_DBG` (`0x244`) bits 28:16 are the row it produces. RDMA0's FIFO
+  holds about six lines, so OVL runs that far ahead of DSI0 and finishes a
+  frame about 70 µs before DSI0's end of frame.
+
+## Mode 0: copy
+
+Every flip is copied by the CPU into the GOP framebuffer the panel shows
+(`command.c`, `ShowPrimary`), turned if the path is rotated. No display
+register is written. This is the fallback whenever a check below fails or
+`ScanOut` is 0. It can tear: the copy runs while OVL reads.
+
+## Mode 2a: the layer's address switched in the blank
+
+### The buffers
+
+dxgkrnl's primaries are system-memory allocations of the one aperture
+segment: their pages are not contiguous, they may be cached for the CPU,
+and the UMD writes them on the CPU. OVL needs one contiguous run below
+4 GB, not written while it reads. So the driver owns two or three back
+buffers of its own (`MmAllocateContiguousMemorySpecifyCache`, below 4 GB,
+write-combined like the framebuffer, the framebuffer's size and pitch).
+The copy thread copies each flip into one of them, turned for a rotated
+path, and the layer's address is switched to it in the vertical blank.
+
+- A back buffer OVL reads (Shown) or is about to read (Pending) is never
+  written; the copy waits for a free one.
+- The GOP framebuffer is never a back buffer: it is where OVL goes back to
+  (fallback, D3, stop, bugcheck), with the picture on the screen copied
+  there first.
+- A copy of a flip older than the one waiting or on the screen is dropped
+  when it finishes.
+- A primary that OVL can read as it is is scanned in place, with no copy:
+  the framebuffer's size, pitch and format, not cached for the CPU, path
+  not rotated, and either reached through the display IOMMU
+  ([Zero-copy scan-out](#zero-copy-scan-out)) or, with the IOMMU's ports
+  bypassed as the firmware leaves them, one contiguous run below 4 GB
+  (`MtsDirectWhy`), which VidMm rarely gives. When such a primary loses its
+  pages (`UNMAP_APERTURE_SEGMENT`, destroy), OVL goes back to the
+  framebuffer with its picture first, under `MmuLock`, before the pages go.
+- The vsync reports the flip whose pixels OVL reads (`ShownAddr`), as
+  mode 0 does.
+
+
+### When the address is written
+
+The emulated vsync (the high-resolution timer, `VsyncTimer` 1) is aimed at
+the panel's own blank instead of running at the mode's nominal period.
+
+1. The phase. Each tick reads `FLOW_CTRL_DBG` and `ADDCON_DBG` between two
+   reads of the interrupt time. While OVL fetches, the row and the line
+   period place that frame's row 0 in time (`MtsPhaseSample`). Rows within
+   16 of either edge are not used. Two frames give the period; after eight
+   samples that agree within four lines it is locked, and each agreeing
+   sample trims it by a quarter of its error. Three that disagree in a row
+   start it again; a gap of more than 240 frames keeps the period and
+   re-learns only the phase.
+2. While learning, each tick comes an eighth of a frame later than the
+   period, so the ticks walk through the frame and land in the picture
+   (after 90 such ticks, the mode's period).
+3. Locked, each tick is aimed 12 rows into the blank, and every eighth 32
+   rows before the picture ends, to sample the phase again (`MwScanAim`,
+   `MtsAim`). A tick set less than 600 µs ahead goes to the next frame.
+4. At a tick the frame waiting is latched (`MtsLatch`) only if OVL is
+   waiting for the start of frame and, with the phase locked and sampled
+   in the last two seconds, the next start of frame is more than VSA + VBP
+   + 16 rows away. OVL idle (the panel stopped) is always safe. A sampling
+   tick that lands up to 400 µs before the blank waits for it. The write
+   and its checks run under the interrupt's lock; OVL is read again after
+   the write, and a write that OVL may have caught after its start of
+   frame is counted (`LateLatch`).
+
+### Checks
+
+At the start, any of these keeps mode 0 (the reason is in the record,
+`SCAN_CHECK` and `SCAN_MODE`):
+
+- OVL among GPU0's ranges, its clock not gated (MMSYS `CG_CON0`, when MMSYS
+  is listed), a layer on that reads the framebuffer, the framebuffer below
+  4 GB;
+- OVL on with its shadow bypassed, the layer not flipped, its pitch, size,
+  offset and OVL's ROI the framebuffer's;
+- RDMA0 on and in direct link (when listed), DSI0 in video mode;
+- OVL seen fetching and waiting within 50 ms, with a plausible row;
+- two back buffers at least, the copy thread running.
+
+While running, every eighth vsync, any of these goes back to mode 0 from
+the copy thread: the layer's address not what was written (twice in a
+row), OVL or the layer no longer as found, OVL underflowing at eight looks
+in a row, a flip waiting 2 s for a blank, or the escape asking for it.
+
+### Power, stop, bugcheck
+
+- Leaving D0: OVL to the framebuffer with the picture, FRAME_DONE off, no
+  register touched until D0.
+- D0 again: the layer must read the framebuffer as found, or mode 0. The
+  phase is learned again; FRAME_DONE is enabled again if it was.
+- Stop: OVL to the framebuffer with the picture, the interrupt off, the
+  colour blocks as found, the back buffers freed after 40 ms.
+- Bugcheck (`SystemDisplayEnable`): OVL to the framebuffer at once,
+  without any lock.
+
+## Mode 2b: DSI0's frame done
+
+The stock DRM's vblank on the MT6789 is DSI0's `FRAME_DONE` (`INTSTA` bit
+4, `mtk_dsi.c`, which calls `mtk_crtc_vblank_irq` for it in video mode). It
+comes at the end of the last active line, as the front porch starts, when
+OVL has read the whole frame and about 2.3 ms of blank remain.
+
+- Only when GPU0 lists GSIV 333 and DSI0's range, and `ScanOut` is 1.
+  Otherwise 2a, with `SCAN_MODE` giving the reason.
+- At the start, before the interrupt is connected, DSI0 `INTEN` is set to
+  0 and `FRAME_DONE` cleared, then `INTEN` = `FRAME_DONE` only. Nothing
+  else this driver does not acknowledge stays enabled: the line is level
+  triggered.
+- `INTSTA` bits are cleared by writing 0 to them (`writel(~status)` in the
+  DRM ISR). The ISR writes `~FRAME_DONE`, which clears that bit and leaves
+  every other bit as it is, for anyone who polls them. Any other enabled
+  source found set is disabled.
+- On `FRAME_DONE` the ISR latches the waiting frame (OVL is waiting, so it
+  is in the blank) and reports the vsync to dxgkrnl itself; the emulated
+  vsync stays quiet.
+- Probation: 2b starts after three `FRAME_DONE`s within 30 ticks; none and
+  the interrupt goes off again (2a). If they stop for 30 ticks while OVL
+  runs and the source is visible, back to 2a.
+- While dxgkrnl wants no vsync and nothing waits, `FRAME_DONE` is masked
+  (an idle desktop takes no interrupt a frame), and unmasked by the next
+  tick or flip.
+
+The panel's own code (brightness, panel power, the bridge) must not enable
+or clear `FRAME_DONE`; it may poll other `INTSTA` bits and clear them by
+writing 0 to just those bits. Nothing may gate MMSYS clocks or the DIS
+power domain while this driver scans out without calling
+`MwScanPower(A, FALSE)` first.
+
+## Zero-copy scan-out
+
+Without it, a flip that changes the whole screen costs the copy thread a
+12.5 MB copy, and at 60 Hz that copy cannot keep up. The stock stack copies
+nothing: its OVL reads each gralloc buffer in place through the display
+IOMMU. This driver does the same once the IOMMU's owner leases it
+(`iommu_mt6789.c`, `mtiova_calc.h`). Until then the copy stays, as it is
+today, and it remains the fallback for everything the IOMMU path refuses.
+
+### Why the IOMMU, not contiguous memory
+
+There were two ways to let OVL read a primary where it lies.
+
+(a) **A physically contiguous segment below 4 GB for primaries.** Its
+memory would come from a firmware carve-out described to Windows, or from
+one contiguous allocation at the start. Rejected, because:
+
+- **New paging operations.** A memory segment is filled and emptied by
+  `DXGK_OPERATION_TRANSFER`, `FILL` and `DISCARD_CONTENT`. This driver
+  supports none of them (`memory.c`, `wddm2x.c`).
+- **Paging and rendering would overlap.** Paging work here runs on the CPU
+  when the paging buffer is built, while render submissions run later and
+  asynchronously. VidMm assumes paging runs in queue order with the GPU's
+  work. Adding a segment would mean putting every paging operation, and
+  the aperture unmaps around it, into submission order: a change to the
+  GPU queue and memory core that touches all GPU work, which only the
+  tablet could prove.
+- **Fixed limits.**
+  - The segment is a fixed reservation (about 50 MB for four primaries).
+    The fifth primary would be copied again.
+  - An eviction reads write-combined memory with the CPU at about 100 to
+    200 MB/s: 60 to 125 ms per primary.
+  - Every placement change remaps the GPU's addresses.
+- **`AccessedPhysically` does not help.** It gives contiguous pages only
+  in a memory segment, never in system memory (WDK documentation of
+  `DXGK_ALLOCATIONINFOFLAGS`).
+
+(b) **OVL reads through the display IOMMU.** Chosen, because:
+
+- It needs no new segment, no change to VidMm's paging, and no reserved
+  memory.
+- Every primary of the framebuffer's shape qualifies, wherever its pages
+  are.
+- It is what the stock DRM does on this SoC.
+- It is how this driver already scans out on the RK3576 (`scanout.c`: a
+  fixed range of IO addresses per primary, filled from the same page list
+  at `MAP_APERTURE_SEGMENT`, the firmware framebuffer entered at its own
+  address). That design has run on a board.
+- The risk sits in one place, the lease, and every failure falls back to
+  the copy.
+
+The IOMMU, its SMI larbs and GCE belong to the multimedia driver. So this
+driver writes no IOMMU or larb register itself; it asks for what it needs
+through a lease ([The IOMMU lease](#the-iommu-lease)). Neither the firmware
+nor ACPI needs to change.
+
+### What it costs
+
+One frame is 2240 x 1400 XRGB with a pitch of 8960: 12,544,000 bytes, 3063
+pages.
+
+| Per frame | Copy (2a today) | Through the IOMMU |
+|---|---|---|
+| CPU | reads 12.5 MB of write-combined primary and writes 12.5 MB of write-combined back buffer | one 32-bit register write in the blank, under the interrupt's lock |
+| CPU time | at the 160 to 185 MB/s this copy ran at on the RK3576, 68 to 78 ms: about 13 to 15 full-screen frames a second at most | about a microsecond |
+| DRAM traffic | 37.6 MB (2.26 GB/s at 60 Hz) | 12.5 MB of OVL reads plus at most about 12 KB of page-table reads (0.75 GB/s at 60 Hz), the same as the stock driver |
+| Memory | three back buffers, 37.6 MB | the same back buffers, mapped once; the IO window is address space, not memory; its page tables are the owner's (v7s, 1 KiB per MiB: 128 KiB for 128 MiB) |
+
+Writing a primary's 3063 entries and invalidating that range happens once
+per mapping (`MAP_APERTURE_SEGMENT`), never per flip. The MT6789's own copy
+time is `T_FlipCopyUsAvg` and `T_FlipCopyUsMax` ([PERF.md](PERF.md));
+`T_FlipsScanned` and `SCAN_STOP` count the flips read in place.
+
+### How the driver uses it
+
+1. **Start** (2a or 2b chosen, before anything is published):
+   - The lease is acquired. Its window is cut into slots of the
+     framebuffer's size rounded to 64 KiB (12 MiB each, ten in 128 MiB).
+   - Each back buffer gets a slot, entered and invalidated.
+   - In a blank, with OVL on the framebuffer and nothing waiting, OVL's
+     ports go to translation. The framebuffer is entered at its own
+     address, so the picture does not change. From then on the back
+     buffers are named by their slots' addresses.
+2. **Map** (`MAP_APERTURE_SEGMENT`, `MmuLock` held): a primary qualifies if
+   it has the framebuffer's size, pitch and format and is not cached. It
+   gets a free slot; its pages are entered and the range invalidated.
+   Only then is the slot ready, and only its own primary's flips may use
+   its address.
+3. **Flip**: under the interrupt's lock the address must still be readable
+   (`MtiReadable`). It is then queued and written in the blank, as in 2a.
+   Otherwise the flip is copied.
+4. **Unmap**, in this order:
+   1. The primary's waiting frame is dropped, and its slot is closed to new
+      frames.
+   2. If OVL shows the primary, its picture goes into the framebuffer and
+      OVL is moved there in a blank.
+   3. The entries come out only once OVL neither shows nor waits for the
+      slot, and 40 ms have passed since it last left the screen. A write
+      late in the blank means OVL may finish one more frame from the old
+      address.
+   4. The range is invalidated, and only then is the slot free again.
+5. **Fault** (the lease's count, checked every eighth vsync):
+   - Nothing but the framebuffer is readable from then on, and no slot is
+     handed out.
+   - The copy thread falls back to mode 0, putting OVL on the framebuffer
+     with the picture.
+   - The ports go back to bypass in a blank.
+6. **D3 and D0**: OVL goes to the framebuffer before D3, as now. In D0 the
+   ports' setting is asked for again; the owner restores the IOMMU at the
+   power-on itself.
+7. **Stop**: OVL goes to the framebuffer, the ports to bypass in a blank,
+   every entry comes out, and the lease is given back.
+8. **Bugcheck**: OVL goes to the framebuffer at once, with no call to the
+   lease. The framebuffer's entry is there in either port state.
+
+The invariants of 2a hold:
+
+- **Nothing OVL reads is written.** A primary's pixels are released to the
+  renderer only when its flip is reported done. That happens at the write
+  that moves OVL off it, as with the contiguous primaries before.
+- **The GOP framebuffer is never a slot.** The window may not overlap it
+  (`MtiInit`), and its entry is never pointed anywhere else.
+- **Registers change only in the blank.** That covers both layer addresses
+  and the ports.
+
+The CPU copy remains, automatically, for:
+
+- no lease, `ScanIommu` 0, a window too small, a back buffer that could
+  not be entered, or ports that would not switch;
+- a primary of another size, pitch or format, a cached one, or a rotated
+  path (`MwFlipDegrees`);
+- no free slot, or entries that failed;
+- an address not readable at the flip (after a fault, or a primary mapped
+  before the switch);
+- every fallback 2a already has.
+
+`SCAN_IOMMU` (0xAF) records each of these.
+
+### The IOMMU lease
+
+The video engineer owns the multimedia IOMMU (`iommu@14016000`), the SMI
+larbs and GCE, and publishes a lease for them in the style of
+`drivers/common/MfgPowerInterface.h`. This section is what the display
+needs from that lease. `MTD_IOMMU` in `drivers/maliwddm/mtdisp.h` is the
+consumer's side of it, and `Bind` in `iommu_mt6789.c` is where the binding
+goes; it finds nothing until the lease is published.
+
+**Facts the lease rests on:**
+
+- **The IOMMU** (kernel `mtk_iommu.c`, `mt6789_data`):
+  - ARMv7 short-descriptor page tables with 4-byte entries (`ARM_V7S`, no
+    permission bits), one table shared by the domains.
+  - The display's domain covers IO addresses 0 to 4 GiB
+    (`mt6789_multi_dom`).
+  - Range invalidation as `mtk_iommu_tlb_flush_range_sync`
+    (`REG_MMU_INVLD_START_A` 0x024 and on).
+  - Interrupt: GIC SPI 303, level high (GSIV 335).
+- **The larbs** (`smi_larb0` at 0x14003000, `smi_larb1` at 0x14004000, both
+  in the DISP power domain): a port translates when bit 0 (`F_MMU_EN`) of
+  its `SMI_LARB_NONSEC_CON` (0x380 + 4 x port) is set (kernel
+  `mtk-smi.c`). The firmware leaves OVL's ports bypassed.
+- **OVL's ports** (`mt6789-larb-port.h`):
+
+  | OVL | Port | Larb | Register |
+  |---|---|---|---|
+  | OVL0 | `OVL_RDMA0` | larb0 port 2 | `0x14003388` |
+  | OVL0 | `OVL_HDR` | larb0 port 1 | `0x14003384` |
+  | OVL0_2L | `OVL_2L_RDMA0` | larb1 port 1 | `0x14004384` |
+  | OVL0_2L | `OVL_2L_HDR` | larb1 port 0 | `0x14004380` |
+
+  OVL issues 32-bit addresses (`is_support_34bits` false).
+
+**Discovery.** As `mt6789_host.c` finds the MFG power lease:
+
+- a device interface GUID for `IoGetDeviceInterfaces`;
+- `IRP_MN_QUERY_INTERFACE` for an interface GUID, version 1;
+- an `INTERFACE` header (`InterfaceReference`, `InterfaceDereference`)
+  followed by the calls below.
+
+The GUIDs are the owner's to define.
+
+**The calls**, in the order the display uses them:
+
+1. **`Acquire(FbPa, FbBytes) -> Token, WindowBase, WindowSize`**,
+   `PASSIVE_LEVEL`.
+   - Reserves a window of IO addresses for this lease alone, in the
+     display's domain:
+     - below 4 GiB and 64 KiB aligned;
+     - not overlapping `[FbPa, FbPa + FbBytes)`;
+     - large enough for the back buffers and two primaries (60 MiB for
+       this panel; the driver refuses less); 128 MiB, ten slots, asked
+       for.
+   - Enters the GOP framebuffer at IO address == physical address and
+     invalidates it before returning.
+   - Allocates the window's page tables in advance, so that `Map` never
+     allocates.
+   - Leaves the ports as they are.
+2. **`Map(Token, Iova, Pfn[], Pages)`**, at `APC_LEVEL` or below (the
+   display holds `MmuLock`, a fast mutex). It may take the owner's own
+   mutex, but it does not wait on hardware.
+   - Writes entries for 4 KiB pages inside the window only, and makes them
+     visible to the table walker (cleans its cache lines).
+   - All or nothing: on failure no entry from this call stays in.
+   - Does not invalidate.
+3. **`Unmap(Token, Iova, Pages)`**, same IRQL. Removes entries inside the
+   window and never fails.
+4. **`Invalidate(Token, Iova, Bytes)`**, same IRQL.
+   - Invalidates that range of the IOMMU's TLB and returns once the
+     invalidation is complete. After that the larbs translate only through
+     the current entries.
+   - With DISP powered off it returns success, and the owner invalidates
+     everything at the next power-on, before any larb traffic.
+5. **`Ports(Token, Ovl, Translate)`**: sets or clears `F_MMU_EN` on that
+   OVL's two ports.
+   - Callable at any IRQL up to the display's interrupt. The display calls
+     it under `DxgkCbSynchronizeExecution`, in the blank.
+   - Register writes only: no waits, no lock that is unsafe there.
+   - Idempotent. The owner updates its saved state with it.
+   - With DISP off it only records the setting, and applies it at the next
+     power-on.
+6. **`Faults(Token, &LastIova) -> Count`**, at `DISPATCH_LEVEL` or below.
+   - Returns translation faults on the leased ports since `Acquire`, and
+     the last faulting IO address.
+   - The owner's ISR (SPI 303) records and clears them. It must not reset
+     the IOMMU or switch the ports for them: the display falls back by
+     itself.
+7. **`Release(Token)`**, `PASSIVE_LEVEL`, in this order:
+   1. If the ports still translate, puts them back to bypass at their next
+      idle moment, before anything below.
+   2. Removes the window's entries and the framebuffer's, and invalidates.
+   3. Frees the tables and dereferences the interface.
+
+**Power.**
+
+- The owner restores the IOMMU (table base, enable, invalidation) and the
+  leased ports' setting at every DISP power-on, before OVL fetches.
+- It never removes the lease's entries while the lease is held.
+- The display moves OVL to the framebuffer before it leaves D0
+  (`MwScanPower`), and in D0 asks for the ports' setting again.
+
+**Other users.** Nothing else maps into the window, changes the leased
+ports, or moves the framebuffer's entry.
+
+### The copies that remain, and the GPU
+
+With the IOMMU path these copies remain:
+
+- a primary of the rotated size;
+- a present with the Rotate flag;
+- anything the IOMMU path refuses;
+- mode 0.
+
+DWM renders pre-rotated primaries of the panel's size at every rotation,
+so the first two are rare.
+
+Moving those copies to the Mali was looked at and not done:
+
+- **From the KMD.** Valhall has no copy engine. A copy is a compute or
+  fragment job, so the KMD would need:
+  - its own shader binary and job descriptors;
+  - GPU mappings of the back buffers;
+  - a place on a job slot beside the desktop's work.
+
+  `maliwddm` has no job builder. A bad job would fault or hang the GPU
+  under DWM and reset it. That is worse than a slow frame.
+- **From the UMD.** The UMD would need the back buffers as allocations it
+  can render into, plus a new handshake for when OVL is done with each. It
+  is a new interface between UMD and KMD for the rare copies that are left.
+- **MDP.** MDP's memory-to-memory path (RDMA to WROT) is the hardware
+  rotator. It belongs to the multimedia owner, like the IOMMU, and could
+  later take 90 and 270 degrees through a lease of its own.
+
+## Rotation
+
+What the hardware can do:
+
+- OVL flips a layer horizontally and vertically, which together are 180°:
+  the layer address then points at the picture's last byte (DRM
+  `mtk_disp_ovl.c`; the stock driver uses it only for a panel declared
+  `MTK_PANEL_ROTATE_180`). There is no 90° or 270° in OVL or RDMA.
+- The inline rotator (`mtk_disp_inlinerotate.c`) is not on the MT6789, and
+  the DT has no node for it.
+- 90° and 270° would need MDP's memory-to-memory path (MDP RDMA0 to WROT0,
+  `mdp@1f000000`): its own IOMMU ports, GCE command buffers, and WROT
+  programming that lives in MediaTek's user-space library, not in the
+  kernel source for this SoC. A whole second driver.
+- A GPU blit from the KMD would need a job builder in the kernel driver,
+  which `maliwddm` does not have ([the copies that
+  remain](#the-copies-that-remain-and-the-gpu)).
+
+So the turn is done by the CPU, in the copy into the back buffer that 2a
+makes anyway (`MtsFrameCopy` with `rotate.h`'s `MwRotCopy`, the same
+mapping as the Basic Display Driver sample). The copy already happens for
+every flip, so turning it costs about the same as not; the result is
+switched in the blank like any other frame, so a rotated desktop does not
+tear either. The OVL flip would save nothing at 180° except for primaries
+read in place, and would add a second piece of layer state to keep right
+across fallback, D3 and stop. The rotation caps stay as they were
+(`SupportSmoothRotation`, the path's rotation and offset support).
+
+## Colour
+
+### What Windows asks for
+
+At WDDM 2.0 (the default here) Windows sets a gamma ramp per path through
+`UpdateActiveVidPnPresentPath`
+(`D3DKMDT_VIDPN_PRESENT_PATH.GammaRamp`) when the driver reports
+`DXGK_DRIVERCAPS.GammaRampCaps.Gamma_Rgb256x3x16`. Night light is such a
+ramp. The 3x4 matrix (`D3DDDI_GAMMARAMP_MATRIX_3x4`, WDDM 2.3) and the
+transform with its own gamma (`MATRIX_V2`, WDDM 2.6) are asked for only
+from drivers that set them in `ColorTransformCaps` (WDDM 2.2 on, the same
+union as `GammaRampCaps`); this driver sets neither, so they are not asked
+for, and any such ramp, like `DXGI_1`, is refused with
+`STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED`.
+
+### What the blocks do with it
+
+A Night light ramp scales each channel by a factor and is otherwise the
+identity. That is exactly a diagonal 3x3 matrix, which CCORR0 applies:
+
+- `MtcRampKind` fits a factor per channel through 0 and accepts the ramp
+  if every entry is within half an 8-bit step (128 of 65535) of the fit;
+  the identity needs nothing; any other shape (a curve, a black level) is
+  refused. Factors above 1 are clamped: they could only clip.
+- CCORR0 (DRM `mtk_disp_ccorr.c`): nine 13-bit coefficients, 2048 = 1.0,
+  two's complement (DT `ccorr-bit` 13), two to a register from `0x80`, the
+  first in the upper half. `CFG` (`0x20`): bit 0 relay, bit 1 engine, bit 2
+  `GAMMA_OFF` (the matrix on the values as they are, which is what a ramp
+  is applied to), bit 10 the 8-bit switch, kept as found. `SIZE` (`0x30`)
+  width << 16 | height, `SHADOW` (`0xA0`) bit 2 bypass. The offsets
+  (`0x100` to `0x108`) are written 0. The identity ramp puts every
+  register back as the firmware left it.
+- GAMMA0 is not used: its 12-bit table's word layout on this SoC comes
+  from user space in the stock driver and is not in any source here (the
+  MT8195 layout is only an inference).
+- DITHER0 (`mtk_disp_dither.c`): with `GammaDither` 1, while a scaled ramp
+  is on and the firmware left DITHER0 in relay, it gets LK's set for a
+  24-bit panel (`REG6` 0x3004, `REG12` 0x11, `REG15` 0x20200001, `REG16`
+  0x20202020, engine on, shadow bypassed), and back as found after. Off by
+  default: LK's set assumes 10 bits reach DITHER0, the stock kernel's
+  (0x40400001 / 0x40404040) 12, and nothing settles which is right for this
+  path; a wrong shift would change the whole picture.
+- COLOR0, AAL0, GAMMA0 and POSTMASK0 are read for the record and left
+  alone. LK's own config routines for these blocks are never reached on
+  route 0 (only from a temporary route 3), so their state at handoff is
+  whatever lets the picture through now; the record shows it.
+
+### When and whether
+
+- The routing is never changed. Colour is used only if MMSYS says the
+  blocks are in the path (route 0), their clocks run (`CG_CON0` mask
+  0x16700: AAL0 8, CCORR0 9, COLOR0 10, GAMMA0 13, POSTMASK0 14, DITHER0
+  16), and MMSYS, CCORR0, DITHER0 and OVL are among GPU0's ranges. Only
+  then is `Gamma_Rgb256x3x16` reported.
+- Each set is written in a blank (found as in 2a: OVL waiting, the phase
+  if locked; the thread sleeps until a millisecond before the blank), under
+  the interrupt's lock. A set that found no blank within 40 ms is written
+  anyway and counted.
+- Out of D0 a set is kept and written in D0.
+
+## Settings (GPU0's Device Parameters)
+
+| Value | Default | |
+|---|---|---|
+| `ScanOut` | 1 | 0: mode 0 only. 1: 2b if GPU0 has the interrupt, else 2a. 2: 2a, the interrupt left off. |
+| `Gamma` | 1 | 0: no gamma ramp reported or used. |
+| `GammaDither` | 0 | 1: DITHER0 to 8 bits while a scaled ramp is on. |
+| `ScanIommu` | 1 | 0: never use the display IOMMU's lease; only contiguous primaries below 4 GB are read in place. |
+
+## The scan-out escape (`MW_ESCAPE_SCANOUT`)
+
+`Mode` 0 or 2 asks for mode 0 from now on; 4 and 5 store `ScanOut` 0 or 1
+for the next start; 1 and 3 only report. On the MT6789 the fields are:
+
+| Field | |
+|---|---|
+| `Status` | 1 in 2a or 2b, 4 a back buffer or primary on the screen, 8 in 2b; ~0 without the display blocks |
+| `Mmu0Status` | the measured refresh rate, mHz (2a: the phase; 2b: `FRAME_DONE`) |
+| `Mmu1Status` | why the mode is not higher (`MTD_WHY_*`, `mtdisp.h`) |
+| `Flips` | layer address writes |
+| `Maps` | primaries that could be read in place (through the IOMMU or contiguous) |
+| `ToFbs` | returns to the framebuffer |
+| `Mismatch` | writes OVL may have caught after its start of frame |
+| `NoSlot` | flips that found no free back buffer |
+| `FbPa` | the framebuffer |
+| `Faults` | fallbacks to mode 0 |
+| `FaultAddr` | latches put off to the next blank |
+
+The record steps 0xA0 to 0xAF are in [MT6789-RECORD.md](MT6789-RECORD.md).
+
+## Tested on the host, and only on the tablet
+
+`tests/mtdisplay-host` (CI) checks:
+
+- the phase against a simulated panel at 58, 60, 60.028 and 62.5 Hz on a
+  60 Hz mode, with the timer up to 300 µs late and 2 µs read jitter: lock
+  within 60 ticks, the rate within 3 mHz, every tick aimed into the blank
+  landing in the window OVL is safe in, the predicted blank right half a
+  second ahead, relocking after a 10 s gap and after a phase jump, an
+  outlier not losing the lock;
+- the flips: fixed scenarios, then 400,000 random events checking after
+  each that no buffer OVL reads or will read is written, that the
+  framebuffer is never a back buffer, that addresses are written only in
+  a blank and that the screen never goes back to an older flip;
+- the turned copy at 0, 90, 180 and 270 degrees against a per-pixel
+  reference, at the panel's size and at odd sizes and pitches, and the
+  shapes it refuses;
+- which primaries may be read in place;
+- the display IOMMU's slots: the window's checks, fixed scenarios (an
+  address readable only once entered and invalidated and only for its own
+  primary, the hold after a slot leaves the screen, a slot handed out again
+  only after its entries are out, the port switches' conditions, a
+  fault), then 40 random runs of 40,000 maps, unmaps, flips, copies,
+  vsyncs, port switches and faults against a model of the IOMMU's entries
+  and of what OVL may still be reading. After every event: what OVL reads,
+  may still read and will read next has entries behind it; no slot is
+  handed out with entries in; the ports switch only with OVL on the
+  framebuffer. The same runs without the hold must find a violation;
+- the ramp's classification, CCORR's packing, two's complement, `CFG`,
+  `SIZE`, offsets, DITHER's set, the path and clock checks.
+
+`tests/mt6789-host` checks the new GPU0 ranges are recognised and that
+`tools/mt6789-record.py` decodes every new step.
+
+Only the tablet shows: that the layer found is the one the panel shows;
+that the line counter reads as described in video mode and the phase locks
+on the real panel; that a write in the blank does not tear (and how often
+`LateLatch` counts); whether `FRAME_DONE` arrives once a frame; the colour
+blocks' state at handoff and whether CCORR changes the picture as
+expected; the cost of the copies.
+
+For the IOMMU path, once the lease exists, only the tablet shows:
+
+- that the owner's entries, invalidation and port switch work, and that
+  the switch to translation does not disturb the picture;
+- that OVL keeps up at 60 Hz through the IOMMU without underflow;
+- how long a primary's mapping takes;
+- that DISP's power-off and power-on keep the setting and the entries;
+- that a full-screen flip at 60 Hz needs no copy (`T_FlipsScanned` against
+  `T_FlipCopyUsAvg`, `SCAN_STOP`);
+- that no fault is ever counted (`SCAN_IOMMU`).
+
+## ACPI needs (GPU0, `_CRS`)
+
+GPU0 now lists the Mali, MFG_TOP, OVL0 and OVL0_2L (`0x14005000`,
+0x2000), DSI0 (`0x14013000`, 0x1000), DISP_PWM0 and GSIV 428 to 430. Mode
+2a works with that as it is: the RDMA0 check and the clock checks are
+skipped when their ranges are missing.
+
+For the full checks, colour and 2b, add:
+
+```
+Memory32Fixed (ReadWrite, 0x14000000, 0x1000) // MMSYS config: routing and clock gates, read only
+Memory32Fixed (ReadWrite, 0x14007000, 0x1000) // RDMA0, read only
+Memory32Fixed (ReadWrite, 0x14009000, 0x7000) // COLOR0 .. DITHER0 (0x1400A000 unused)
+Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 333 } // DSI0 FRAME_DONE
+```
+
+- Addresses and sizes as the stock DT: `dispsys_config@14000000` 0x1000,
+  `disp_rdma0@14007000`, `disp_color0@14009000`, `disp_ccorr0@1400b000`,
+  `disp_aal0@1400c000`, `disp_gamma0@1400d000`, `disp_postmask0@1400e000`,
+  `disp_dither0@1400f000`, each 0x1000 (`0x1400A000` is a reserved node).
+  OVL0's range may instead grow to 0x3000 to take in RDMA0; the driver
+  finds each block by address inside any range.
+- `dsi@14013000` has `interrupts = <0 0x12d 4 0>`: SPI 301, level high,
+  GSIV 333. List it only together with DSI0's range and a `maliwddm` that
+  has 2b; GPU0's other interrupts are unchanged.
+- MMSYS and RDMA0 are only read. Only CCORR0 and DITHER0 (and OVL's layer
+  address, DSI0's `INTEN`/`INTSTA`) are written.
+- No other device in the DSDT claims these ranges (DISP lists only its
+  handoff record). Ranges added for the panel's own needs go in the same
+  `_CRS`.
+- The translated interrupt's vector is recorded (`SCAN_RESOURCES`); the
+  driver takes 333 as either the vector or the level, which on the tablet
+  will show which Windows gives.
+
+Zero-copy scan-out needs no ACPI or firmware change. GPU0 must not list the
+display IOMMU (`0x14016000`), the larbs (`0x14003000`, `0x14004000`) or the
+IOMMU's interrupt (GSIV 335): they belong to the device of the IOMMU's
+owner, whose lease is the only way this driver reaches them.

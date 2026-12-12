@@ -16,6 +16,9 @@ NTSTATUS MtResPick(const MT_RES *Res, ULONG Count, MT_RES_PICK *Pick)
         { MT_OVL_PA, 0x2000u, MT_HAVE_OVL },
         { MT_DSI_PA, 0x1000u, MT_HAVE_DSI },
         { MT_PWM_PA, 0x1000u, MT_HAVE_PWM },
+        { MT_RDMA_PA, 0x1000u, MT_HAVE_RDMA },
+        { MT_MMSYS_PA, 0x1000u, MT_HAVE_MMSYS },
+        { MT_PQ_PA, MT_PQ_SIZE, MT_HAVE_PQ },
     };
     BOOLEAN twice = FALSE;
 

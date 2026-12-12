@@ -1094,6 +1094,7 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     MW_ALLOCATION *p;
+    ULONG scan = 0;
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
@@ -1106,10 +1107,17 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         MwTickAdd(&a->VsyncTicks, &a->VsyncGapMaxTicks, a->LastVsyncTick);
     a->LastVsyncTick = MwTick();
     p = a->ScanAlloc;
+#ifdef MALI_SOC_MT6789
+    /* Scan modes 2a and 2b latch, copy and report their own way
+     * (scanout_mt6789.c); 0 is mode 0, the copy below. */
+    scan = MwScanTick(a);
+#endif
     /* Compare flips, not allocations. On the TaishanPi 3M the compositor
      * flipped 71 times and one frame reached the framebuffer: it flips to
      * the same primary again and again, with new pixels in it. */
-    if (a->CopyThread != NULL) {
+    if (scan != 0) {
+        /* done */
+    } else if (a->CopyThread != NULL) {
         LONG seq = a->FlipSeq;
         if (seq != a->ShownSeq) {
             if (InterlockedCompareExchange(&a->CopyBusy, 1, 0) == 0) {
@@ -1173,7 +1181,8 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     if ((a->Vsyncs & 7) == 0)
         MwScanCheck(a);
     a->Vsyncs++;
-    if (Synchronize(a, SyncVsync, a))
+    /* 2: DSI0's frame-done interrupt reports the vsync (2b). */
+    if (scan != 2 && Synchronize(a, SyncVsync, a))
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
 
@@ -1204,6 +1213,18 @@ static void VsyncExNext(MW_ADAPTER *A)
         due = A->VsyncBase + A->VsyncN * p;
         A->VsyncLate++;
     }
+#ifdef MALI_SOC_MT6789
+    {
+        /* Scan mode 2a aims the tick at the panel's own blank
+         * (scanout_mt6789.c); the period counts from there. */
+        LONGLONG aim = MwScanAim(A, p);
+        if (aim > 0) {
+            due = now + aim;
+            A->VsyncBase = due;
+            A->VsyncN = 0;
+        }
+    }
+#endif
     ExInitializeSetTimerParameters(&sp);
     ExSetTimer(A->VsyncEx, -(due - now), 0, &sp);
 }
@@ -1277,6 +1298,7 @@ static VOID CopyThread(PVOID Context)
     /* The Cortex-A72 cores are 4 to 7 on the RK3576. */
     KAFFINITY big = (KAFFINITY)0xF0 & KeQueryActiveProcessors();
 #endif
+    BOOLEAN own;
 
     if (big != 0)
         KeSetSystemAffinityThreadEx(big);
@@ -1289,7 +1311,13 @@ static VOID CopyThread(PVOID Context)
         /* HdmiExtend wakes this thread for source 1 too: source 0's copy only
          * when the vsync DPC asked for it (CopyBusy). Without HdmiExtend
          * every wake is source 0's, as it always was. */
-        if (!MwDualOn(a) || a->CopyBusy) {
+        own = FALSE;
+#ifdef MALI_SOC_MT6789
+        /* Scan modes 2a and 2b copy into their own back buffers
+         * (scanout_mt6789.c). */
+        own = MwScanCopy(a);
+#endif
+        if (!own && (!MwDualOn(a) || a->CopyBusy)) {
             LONG seq = a->FlipSeq;
             MW_ALLOCATION *p = a->ScanAlloc;
             PHYSICAL_ADDRESS addr = a->ScanAddr;

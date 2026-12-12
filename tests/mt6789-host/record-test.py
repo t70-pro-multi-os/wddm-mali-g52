@@ -163,6 +163,46 @@ def main():
     check(rec.BEGIN == 0x8000 and "BEGIN" in re.findall(r"#define\s+MT_STEP_(BEGIN)\s+0x8000u", hdr),
           "BEGIN is 0x8000")
 
+    # maliwddm's scan-out and colour entries (scanout_mt6789.c,
+    # color_mt6789.c), as the drivers lay out their four values.
+    def text(step, v, status=0):
+        return "; ".join(rec.fields({"step": step, "v": v, "writer": ord("W"), "status": status}))
+    for step, v, want in (
+            (0xA0, [0x7FF, 0x10004, 428, 333], ["OVL0 OVL0_2L RDMA0 DSI0 MMSYS", "DITHER0", "GSIV 333 1",
+                                                "last vector 333"]),
+            (0xA1, [0 | 1 << 4 | 0x2 << 8, 0x400001, 0x2000, 8960], ["OVL0 layer 1, SRC_CON 0x2", "L_PITCH or L1_ADDR"]),
+            (0xA2, [0, 1, 0x1, 0x22 | 1386 << 16], ["why 0 (none)", "eng_act", "wait_SOF", "last row 1386"]),
+            (0xA2, [8, 1, 0, 0], ["why 8 (DSI0 in command mode)"]),
+            (0xA3, [3, 12546048, 0x81000000, 0x83000000], ["back buffers 3"]),
+            (0xA4, [2, 17, 1 | 0x7FF << 8, 1670 | 1400 << 16], ["mode 2a (blank)", "no GSIV 333", "ScanOut 1",
+                                                                 "lines 1670, active 1400"]),
+            (0xA5, [60028, 123, 40, 0 | 7 << 16], ["60.028 Hz", "12.3 us", "relearned 0, skipped 7"]),
+            (0xA6, [2, 3, 0x10, 60028], ["2b", "frame done 3", "60.028 Hz"]),
+            (0xA6, [3, 0, 0x10, 30], ["never arrived", "probe ticks 30"]),
+            (0xA7, [13, 2, 100, 200], ["a flip waited 2 s", "from 2a (blank)"]),
+            (0xA8, [90, 2, 1400 << 16 | 2240, 90], ["turned 90", "copied turned", "primary 1400x2240"]),
+            (0xA9, [1, 3, 1, 0], ["D0", "mode 2b (frame done)"]),
+            (0xAA, [10, 20, 3 | 1 << 16, 4 | 5 << 16], ["deferred 3, late 1", "in place 4, stale 5"]),
+            (0xAB, [1 | 1 << 8 | 0 << 16 | 1 << 24, 0, 1 | 2 | 0 << 8, 0x7FF],
+             ["RDMA0_SOUT 1 DITHER0_MOUT 1 RDMA0_SEL_IN 0 DSI0_SEL_IN 1", "in path 1, usable"]),
+            (0xAB, [0, 0x200, 3 << 8, 0x7FF], ["in path 0, not in the path"]),
+            (0xAC, [0x406 | 1 << 31, 2240 << 16 | 1400, 0x1, 0x2 | 1 << 31],
+             ["CCORR0 EN 1 CFG 0x406", "GAMMA0 EN 0 CFG 0x1", "DITHER0 EN 1 CFG 0x2"]),
+            (0xAD, [0x80, 0x1, 0x1, 0x20200001], ["COLOR0 CFG_MAIN 0x00000080", "DITHER0 REG15 0x20200001"]),
+            (0xAE, [2 | 1 << 8 | 1 << 16 | 1 << 17, 2048 | 1700 << 16, 1270, 1],
+             ["RGB256x3x16, gains, in blank 1, DITHER set 1", "R 2048 G 1700 of 2048", "B 1270 of 2048"]),
+            (0xAF, [1, 0, 0, 0], ["no lease"]),
+            (0xAF, [2, 1, 0x40000000, 0x3000000], ["window refused: too small", "size 0x03000000"]),
+            (0xAF, [4, 0x40000000, 0x8000000, 10 | 3 << 8], ["ports translate", "10 slots, 3 back buffers"]),
+            (0xAF, [5, 3, 1, 0], ["Ports failed", "to translation", "ports now bypass"]),
+            (0xAF, [6, 2, 0x40C00000, 0], ["faults 2", "last IO address 0x40C00000"]),
+            (0xAF, [7, 21, 1, 0], ["why 21 (IOMMU fault)", "after a fault", "at a fallback"]),
+            (0xAF, [9, 12, 9 | 1 << 16, 2 | 5 << 16], ["emptied 9, kept 1", "no slot 2, flips refused 5"]),
+            (0xA7, [22, 2, 0, 0], ["why 22 (IO address not entered)"])):
+        got = text(step, v)
+        for w_ in want:
+            check(w_ in got, "step 0x%02X: %r not in %r" % (step, w_, got))
+
     # The ring as TestRecordFile made it.
     r = rec.Ring(data)
     check(r.next == 695 and r.session == 4, "Next %d, Session %d" % (r.next, r.session))

@@ -1233,6 +1233,11 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
         (void)MwJobInterrupt(a);
         mine = TRUE;
     }
+#ifdef MALI_SOC_MT6789
+    /* DSI0's frame done, when GPU0 has GSIV 333 (scanout_mt6789.c). */
+    if (MwScanIsr(a))
+        mine = TRUE;
+#endif
     MwRing(MW_RING_ISR, mine, 0);
     MwProfEnd(&a->Prof[MW_DDI_ISR], t0);
     (void)MwDdiExit(&S_Interrupt, STATUS_SUCCESS);
@@ -1263,6 +1268,9 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
     /* Work found the GPU off between uses: the power-on (fstate_mt6789.c). */
     if (InterlockedExchange(&a->GpuWake, 0) != 0)
         MwFsWake(a);
+    /* A flip taken at interrupt level, or a blank passed: the copy thread
+     * (scanout_mt6789.c). */
+    MwScanDpc(a);
 #endif
     InterlockedExchange64(&a->LastDpcTick, (LONG64)MwTick());
     MwProfEnd(&a->Prof[MW_DDI_DPC], t0);
@@ -1344,6 +1352,11 @@ static NTSTATUS DriverCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
 #endif
     if (FITS(size, DXGK_DRIVERCAPS, SupportSmoothRotation))
         caps->SupportSmoothRotation = TRUE;
+#ifdef MALI_SOC_MT6789
+    /* The 256-entry gamma ramp, which Night light needs, when the colour
+     * blocks are in the path (color_mt6789.c). */
+    caps->GammaRampCaps.Gamma_Rgb256x3x16 = MwColorGammaCap(A) ? 1 : 0;
+#endif
     /* WddmProbe only: the copy node, and GpuMmu in shape 1 (wddm2x.c). */
     Mw2xDriverCaps(A, caps, size);
     return STATUS_SUCCESS;
