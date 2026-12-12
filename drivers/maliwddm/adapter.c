@@ -1330,6 +1330,8 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
 /* KMTQAITYPE_UMDRIVERPRIVATE: what the UMD may offer (MW_UMD_ADAPTER_INFO,
  * docs/D3D11-UMD.md). Read from the settings at each query, PASSIVE.
  * The UMD's input, if any, is not looked at. */
+static ULONG UmdFlags(MW_ADAPTER *A);
+
 static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
 {
     MW_UMD_ADAPTER_INFO u;
@@ -1372,6 +1374,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * docs/CHROMIUM-VIDEO.md). 0 turns it off. Read at each query like
      * UmdRedirect. */
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11", 1) == 1 ? 1 : 0;
+    /* The switches MW_ESCAPE_UMD hands out, for the UMD's first frames,
+     * before its first report. */
+    u.UmdFlags = UmdFlags(A);
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;
@@ -1673,6 +1678,10 @@ static ULONG UmdFlags(MW_ADAPTER *A)
      * no stale or ghost rectangles were seen. */
     if (MwSetting(A, L"UmdCopyBatch", 1) != 0)
         f |= MW_UMD_FLAG_COPY_BATCH;
+    /* On unless 0, where the KMD carries out blt presents in queue order
+     * (command.c): the UMD drops its wait for the GPU before them. */
+    if (MwPresentInOrder(A) && MwSetting(A, L"UmdPresentInOrder", 1) != 0)
+        f |= MW_UMD_FLAG_PRESENT_IN_ORDER;
     return f;
 }
 

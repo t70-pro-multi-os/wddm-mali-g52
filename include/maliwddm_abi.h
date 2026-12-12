@@ -196,6 +196,12 @@ typedef struct _MW_UMD_COUNT {
 #define MW_UMD_FLAG_COPY_BATCH  0x8     /* UmdCopyBatch (on unless 0): a GPU copy is a draw in
                                          * the batches the UMD has open, not two flushes and
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
+#define MW_UMD_FLAG_PRESENT_IN_ORDER 0x10    /* UmdPresentInOrder (on unless 0): a blt or colour-fill
+                                         * present (pfnPresentCb, not a flip) is carried out after
+                                         * the chains submitted before it have ended, and its fence
+                                         * completes after it, so the UMD need not wait for the GPU
+                                         * before one. Not handed out by a KMD that cannot (no copy
+                                         * thread), nor by one that predates it */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {
@@ -251,7 +257,9 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * domain or compute shaders (Mesa patch 0080,
                                          * docs/CHROMIUM-VIDEO.md C1); 0 nothing
                                          * changes (default 0) */
-    mw_u32 Reserved[4];
+    mw_u32 UmdFlags;                    /* MW_UMD_FLAG_* as MW_ESCAPE_UMD hands them out at
+                                         * this query; 0 from a KMD that predates it */
+    mw_u32 Reserved[3];
 } MW_UMD_ADAPTER_INFO;
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0

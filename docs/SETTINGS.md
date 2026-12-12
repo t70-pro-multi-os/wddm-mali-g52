@@ -41,8 +41,9 @@ noted. Details in [D3D11-UMD.md](D3D11-UMD.md).
 | `UmdReadbackOneCopy` | 1 | A read-back present copies the frame once. |
 | `UmdMergeSubmit` | 1 | A batch's vertex/tiler and fragment chains go out as one render. |
 | `UmdCopyBatch` | 1 | A GPU copy becomes a draw in the open batch, with no flush. |
+| `UmdPresentInOrder` | 1 | The UMD is told (`MW_UMD_FLAG_PRESENT_IN_ORDER`) that maliwddm carries out a blt present after the job chains before it, so it does not wait for the GPU before one. maliwddm keeps presents in order either way. |
 
-The last four reach running processes within about a second.
+The last five reach running processes within about a second.
 
 ### Video decode
 

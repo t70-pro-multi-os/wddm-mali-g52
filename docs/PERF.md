@@ -353,7 +353,7 @@ UMD's present copy.
 |---|---|---|---|
 | DWM's flip of a rendered-into primary | a flush; no copy, no wait | nothing to do | done |
 | DWM's copies before a present | batched (0075) | nothing to do | done |
-| A window's blt model present | a GPU copy into the present surface, a wait for the whole GPU, then maliwddm's CPU blt of that surface at submit | the present op carried out after the job chains before it; then the UMD drops the wait | KMD core, below |
+| A window's blt model present | a GPU copy into the present surface, a wait for the whole GPU, then maliwddm's CPU blt of that surface at submit | the present op carried out after the job chains before it (KMD, done: `MW_UMD_FLAG_PRESENT_IN_ORDER`); then the UMD drops the wait | UMD, next |
 | A window's blt model back buffer | linear: PIPE_BIND_DISPLAY_TARGET is in Panfrost's shared mask, so every frame was written uncompressed | not a display target on Panfrost: AFBC like any render target | UMD, 0922 |
 | Primaries | linear, 12.5 MB written and scanned out uncompressed a frame | AFBC primaries scanned out by OVL | display, below |
 | Shared surfaces (flip model buffers, redirection, DComp) | linear | the modifier in `SharedResourceDesc` and the opener creating with it; only once nothing reads them on the CPU or scans them out linear | later, below |
@@ -382,18 +382,27 @@ back buffer's modifier in the UMD log is not linear.
 
 ### What the KMD and the display need for the rest
 
-**The blt model present in queue order** (KMD core). `MwSubmitCommand`
-carries out an `MW_PRESENT_OP` at submit, on the CPU (`DoPresent`,
-`drivers/maliwddm/command.c`), without waiting for the job chains
-submitted before it. The UMD therefore waits for the whole GPU before
-each blt model present (`d3d10_wait_idle` in `PresentImpl`), which stops
-the CPU from preparing the next frame while the GPU draws this one.
-Needed: the present op carried out once the chains submitted before it on
-that context have completed (behind the last one's fence, on the copy
-thread), with the cache clean and invalidate of the cached source as now,
-and its own fence completed after the blt. A new `MW_UMD_FLAG_*` bit,
-handed out by `MW_ESCAPE_UMD` and the adapter query as the others are,
-tells the UMD to drop the wait.
+**The blt model present in queue order** (KMD core, done; the UMD's
+side is next). `MwSubmitCommand` carried out an `MW_PRESENT_OP` at submit,
+on the CPU, without waiting for the job chains submitted before it, so the
+UMD waits for the whole GPU before each blt model present
+(`d3d10_wait_idle` in `PresentImpl`), which stops the CPU from preparing
+the next frame while the GPU draws this one. Now the present waits in the
+node's queue like any submission (`drivers/maliwddm/present_calc.h`):
+when every chain submitted before it has ended, Kick hands it to the copy
+thread, which carries it out (`DoPresent`, with the cache clean and
+invalidate of a cached source as before); no chain submitted after it
+starts meanwhile, since one may write what it reads, and its fence
+completes after it, in order. The node's queue holds every context's
+submissions in order, so "before it" covers the context's own chains. A
+preemption hands back a present that has not reached the head, and waits
+for one being carried out; after a reset its end completes nothing.
+`MW_UMD_FLAG_PRESENT_IN_ORDER` (0x10, setting `UmdPresentInOrder`, on
+unless 0) says so, through `MW_ESCAPE_UMD` and, for the first frames,
+`MW_UMD_ADAPTER_INFO.UmdFlags`; the UMD drops `d3d10_wait_idle` before a
+blt model present when it is set. `tests/present-host` checks the order
+against a model of the queue: chains, presents, faults, the GPU going
+down, preemption and resets at random.
 
 **AFBC primaries** (display). The MT6789's OVL reads AFBC
 (`AFBC_V1_2_MTK_1` in `mtk_drm_6789.c` of the stock 6.12 kernel modules,
