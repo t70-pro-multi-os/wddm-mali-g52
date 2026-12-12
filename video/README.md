@@ -84,6 +84,18 @@ yuv420p`) with the md5 vdectest prints as `output md5`:
 
 All made with `-f lavfi -i testsrc=size=WxH:rate=25 -frames:v N -pix_fmt yuv420p`.
 
+For the MT6789 backend's H.264 parameter sets (`tests/mtkvdec-host`),
+made the same way with FFmpeg 9.0.2 and libx264 core 165, output md5
+from `ffmpeg -i F -f rawvideo -pix_fmt yuv420p`:
+
+| File | sha256 | Made with | Output md5 |
+|---|---|---|---|
+| `testsrc-176x144-baseline.264` | `aa7e506a...` | `-c:v libx264 -profile:v baseline -preset medium -x264-params keyint=12:min-keyint=12:scenecut=0 -bsf:v h264_mp4toannexb -f h264`, 12 frames (CAVLC, no B, POC type 2) | `6a9fe37659c1a894759b8cdb044a403c` |
+| `testsrc-176x144-cip.264` | `a667d152...` | `-c:v libx264 -profile:v high -preset medium -bf 2 -x264-params keyint=12:min-keyint=12:scenecut=0:constrained-intra=1:deblock=-2,-1:chroma-qp-offset=3 -bsf:v h264_mp4toannexb -f h264`, 12 frames | `e84e500ddaca23e911c29e99c517253e` |
+| `testsrc-176x144-cqm-slices.264` | `d695649e...` | `-c:v libx264 -profile:v high -preset medium -bf 3 -x264-params keyint=16:min-keyint=16:scenecut=0:cqm=jvt:slices=3:b-pyramid=normal:ref=4:weightp=2:weightb=1 -bsf:v h264_mp4toannexb -f h264`, 16 frames (scaling matrices, 3 slices, weighted prediction, referenced B) | `64ef09787b5511ad5b11fe5f0d152e99` |
+| `testsrc-176x144-mbaff.264` | `aeebc8de...` | `-c:v libx264 -profile:v high -preset medium -bf 2 -x264-params keyint=12:min-keyint=12:scenecut=0:interlaced=1:tff=1 -bsf:v h264_mp4toannexb -f h264`, 12 frames (MBAFF) | `04e5cdf6e3069e921f0b59b2b06bf607` |
+| `testsrc-180x100-cavlc-crop.264` | `85477f9b...` | `-c:v libx264 -profile:v main -preset medium -bf 2 -x264-params keyint=12:min-keyint=12:scenecut=0:cabac=0 -bsf:v h264_mp4toannexb -f h264` at 180x100, 12 frames (CAVLC with B, cropping) | `21ae0804a534f2e51b4f14e4e7b787c2` |
+
 ## Register logs
 
 `tests/vdec-host/reglog.md5` holds, per test stream, the md5 of the

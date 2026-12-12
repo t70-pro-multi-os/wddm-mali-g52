@@ -13,7 +13,7 @@ what is done.
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | firmware and ASL change specified for the WoA session; service side not written |
-| DXVA decode (H.264 first) | designed below, not written |
+| DXVA decode (H.264 first) | H.264 parameter sets from DXVA written and tested on the host (`video/mtk`); the IPI backend not written |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | ASL below; not in the firmware yet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
@@ -140,6 +140,23 @@ DXVA hands over. The backend therefore:
    the same reference lists, which is what the host tests check;
 3. ignores the decoder's display queue (DXVA does its own output order)
    and only uses its free list to know when a texture is no longer read.
+
+For H.264 (`video/mtk/h264_ps.h`, which lists every choice):
+
+- the SPS has id 0 and the PPS the id the slice headers name; every
+  value the slices' decoding depends on is DXVA's;
+- what DXVA does not carry is chosen so that it changes nothing: High
+  profile (High 10, 4:2:2 or 4:4:4 Predictive when the format needs
+  it), the smallest level that holds the picture and its references
+  (3.1 or more when DXVA says the stream's level is), frame_num gaps
+  allowed (the application's parser has handled them), the cropping of
+  the decoder's sample size, and VUI asking for no reordering, so the
+  decoder holds no picture for display order;
+- the scaling lists in force go in the PPS when any is not flat;
+- `pic_order_cnt_type` 1 (DXVA lacks its offsets) and slice groups are
+  refused; field pictures keep the MBAFF flag of the last frame;
+- the sets go to the decoder before a picture's slices only when they
+  change.
 
 Profiles are offered only for codecs that pass on the tablet, in the
 order H.264, HEVC Main, VP9 profile 0, VP8, MPEG-2, MPEG-4 Part 2, H.263.
@@ -293,9 +310,25 @@ library for AArch64 Linux and Windows ARM64:
 | `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
 | `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3) |
 
-The parameter set rebuilding of section 2 gets host tests against the
-streams in `tests/data`: the rebuilt SPS, PPS and slice headers must be
-the stream's own, bit for bit, for every picture.
+The parameter sets of section 2 are tested on the host
+(`tests/mtkvdec-host`, CI in vcodec.yml) against the H.264 streams in
+`tests/data` (baseline, main with CAVLC and cropping, high with B
+pictures, scaling matrices with three slices and weighted prediction,
+constrained intra with deblocking and chroma offsets, MBAFF; their
+recipes are in `video/README.md`):
+
+- every picture, as the repository's H.264 parser gives it to DXVA, has
+  its sets built from the DXVA values alone; the stream rebuilt from
+  those sets and the original slices, parsed again, must give the same
+  DXVA picture parameters, scaling lists, cropping and slices for every
+  picture;
+- the same with every value the slice headers do not depend on changed
+  per picture (chroma offsets, initial QPs, constrained intra, scaling
+  lists, the level's side of 3.1, direct 8x8 inference), so each is seen
+  to reach the sets;
+- FFmpeg decodes the original and the rebuilt stream to the same
+  pictures;
+- refusals, and no start code inside any set over every picture size.
 
 ## 5. Records
 
