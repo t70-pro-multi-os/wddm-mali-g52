@@ -280,6 +280,13 @@ static void ToFb(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN Copy)
         ExReleaseFastMutex(&A->MmuLock);
 }
 
+/* iommu_mt6789.c's way to the framebuffer before OVL's ports change
+ * (CopyLock held, MmuLock not). */
+void MtdToFb(MW_ADAPTER *A, MW_MTDISP *D)
+{
+    ToFb(A, D, TRUE);
+}
+
 /* ---- the resources ---- */
 
 static BOOLEAN Clocked(MW_MTDISP *D, ULONG Block)
@@ -672,6 +679,7 @@ void MwScanStart(MW_ADAPTER *A)
         MwLog(A, L"ScanOutAtStart", 0);
         return;
     }
+    MtdIoInit(A, D);
     /* ScanOut: 0 copy only; 1 (the default) 2b if GPU0 has the interrupt,
      * else 2a; 2 2a, the interrupt left off. */
     D->Setting = MwSetting(A, L"ScanOut", 1);
@@ -705,6 +713,7 @@ void MwScanStart(MW_ADAPTER *A)
     A->ScanOn = D->Mode != MTD_MODE_COPY;
     IrqStart(A, D);
     RecMode(A, D);
+    MtdIoWatch(A, D);
     MwLog(A, L"ScanOutAtStart", (ULONG)D->Mode | why << 8);
 }
 
@@ -721,6 +730,7 @@ void MwScanStop(MW_ADAPTER *A)
     A->ScanShowing = FALSE;
     if (D == NULL)
         return;
+    MtdIoQuiet(A, D);
     if (D->Mode != MTD_MODE_COPY && !D->Paused && !D->Bugcheck) {
         LARGE_INTEGER frames;
         ToFb(A, D, TRUE);
@@ -1279,17 +1289,13 @@ static BOOLEAN SyncResume(PVOID Context)
     return TRUE;
 }
 
-/* SetPowerState for the adapter (adapter.c), PASSIVE_LEVEL. Leaving D0:
- * the last picture into the framebuffer and OVL there, the interrupt off,
- * no register touched until D0 again. In D0 again: the layer must read
- * the framebuffer as it was found, or copying it is. */
-void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
+/* Leaving D0: the last picture into the framebuffer and OVL there, the
+ * interrupt off, no register touched until D0 again. In D0 again: the
+ * layer must read the framebuffer as it was found, or copying it is. */
+static void Power(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN On)
 {
-    MW_MTDISP *D = A->Mt.Disp;
     ULONG why = 0;
 
-    if (D == NULL || D->Bugcheck)
-        return;
     if (!On) {
         if (D->Paused)
             return;
@@ -1333,6 +1339,20 @@ void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
     MtdColorResume(A, D);
     MwMt6789Rec(A, MT_STEP_SCAN_POWER, why == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL, 1, (ULONG)D->Mode,
                 D->IrqProbe, why);
+}
+
+/* SetPowerState for the adapter (adapter.c), PASSIVE_LEVEL: one step
+ * against a late bind or a hand-back of the IOMMU's lease; in D0 again, a
+ * bind that waited for it follows. */
+void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
+{
+    MW_MTDISP *D = A->Mt.Disp;
+
+    if (D == NULL || D->Bugcheck)
+        return;
+    MtdIoHold(D);
+    Power(A, D, On);
+    MtdIoLet(A, D, On);
 }
 
 /* ---- the rest of the scanout.c API ---- */

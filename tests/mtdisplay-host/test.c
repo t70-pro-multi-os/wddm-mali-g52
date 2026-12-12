@@ -27,6 +27,17 @@
  *   fail, so the check has teeth;
  * - the lease's discovery (MtiBind) against a fake owner failing each
  *   step, and every window the owner hands out against the slots;
+ * - the lease's state (MTI_LIFE) as the owner arrives before or after the
+ *   start, in D3, goes while the display scans, cancels its removal or
+ *   disappears, again and again, and in random orders: nothing held once
+ *   a query-remove returns, never two binds queued, every bind given back
+ *   once;
+ * - the late bind and the hand-back step by step among maps, unmaps,
+ *   flips, copies, vsyncs, D3 and D0, with the IOMMU model's checks plus:
+ *   no primary read in place while the gate is shut, no address left from
+ *   the other side of a change, the newest flip shown at the end; the
+ *   same runs leaving the slot addresses at the hand-back, or changing
+ *   with a frame waiting, must fail;
  * - the ramp's classification and CCORR's and DITHER's register values.
  */
 #include <math.h>
@@ -1093,6 +1104,828 @@ static void TestOwnerWindows(void)
           refused);
 }
 
+/* ---- the lease's life (MTI_LIFE) ---- */
+
+/* iommu_mt6789.c's handling of each event, against the fake owner: the
+ * start's bind and the watch (MtdIoStart, MtdIoWatch), an arrival, the
+ * worker (LateWork), a power change (MtdIoLet), the owner's query-remove,
+ * removal and cancel (TargetCb, Going), and the stop (MtdIoQuiet,
+ * MtdIoStop). The ports and slots are left to the model further on. */
+typedef struct {
+    MTI_LIFE L;
+    FAKE_OWNER F;
+    MTI_BIND_IO Io;
+    int Bound, Queued, Target, Paused, Scanning, Spun;
+    mts_u32 StartPaths;
+    unsigned Binds, Drops;
+} RIG;
+
+static void RigInit(RIG *R, mts_u32 Owners)
+{
+    memset(R, 0, sizeof(*R));
+    R->Io.Ctx = &R->F;
+    R->Io.Find = FoFind;
+    R->Io.Open = FoOpen;
+    R->Io.Query = FoQuery;
+    R->Io.Acquire = FoAcquire;
+    R->Io.Release = FoRelease;
+    R->Io.Deref = FoDeref;
+    R->Io.Close = FoClose;
+    R->F.Paths = Owners;
+    R->F.If.Size = BIND_IF_SIZE;
+    R->F.If.Version = 1;
+    R->F.If.Calls = 1;
+    R->F.If.Deref = 1;
+    R->Scanning = 1;
+}
+
+static int RigBind(RIG *R, mts_u32 *Paths)
+{
+    MTI_BIND b;
+    mts_s32 st;
+
+    R->F.Len = 0;
+    st = MtiBind(&R->Io, BIND_IF_SIZE, FB, IO_FB_BYTES, &b);
+    if (Paths != NULL)
+        *Paths = b.Paths;
+    if (st < 0)
+        return 0;
+    R->Bound = 1;
+    R->Binds++;
+    return 1;
+}
+
+static void RigDrop(RIG *R)
+{
+    if (!R->Bound)
+        return;
+    MtiBindDrop(&R->Io, 1, BIND_TOKEN, 1);
+    R->Bound = 0;
+    R->Drops++;
+}
+
+static void RigArrive(RIG *R)
+{
+    if (MtiLifeArrived(&R->L))
+        R->Queued = 1;
+}
+
+static void RigStart(RIG *R)
+{
+    MtiLifeStart(&R->L, 1, 0);
+    if (RigBind(R, &R->StartPaths)) {
+        MtiLifeStart(&R->L, 1, 1);
+        R->Target = 1;
+    }
+}
+
+static void RigWatch(RIG *R)
+{
+    if (!R->Bound && R->StartPaths == 0 && R->F.Paths != 0)
+        RigArrive(R);
+}
+
+static void RigWork(RIG *R)
+{
+    for (unsigned n = 0; R->Queued; n++) {
+        if (n == 4) {
+            R->Spun = 1;        /* the worker would go round for ever */
+            R->Queued = 0;
+            break;
+        }
+        if (MtiLifeWork(&R->L, R->Paused, R->Scanning, R->Bound, R->Target)) {
+            int ok = RigBind(R, NULL);
+            if (ok)
+                R->Target = 1;
+            MtiLifeBound(&R->L, ok);
+        }
+        R->Queued = R->L.State == MTI_LIFE_QUEUED;
+    }
+}
+
+static void RigPower(RIG *R, int On)
+{
+    R->Paused = !On;
+    if (MtiLifePower(&R->L, On))
+        R->Queued = 1;
+}
+
+/* Going: the lease handed back before the callback returns. */
+static void RigQueryRemove(RIG *R)
+{
+    (void)MtiLifeGoing(&R->L);
+    RigDrop(R);
+}
+
+/* The removal complete (after a query-remove, or a surprise removal):
+ * the registration ends; Back: an owner is there again already. */
+static void RigRemoved(RIG *R, mts_u32 Back)
+{
+    (void)MtiLifeGoing(&R->L);
+    RigDrop(R);
+    R->Target = 0;
+    R->F.Paths = Back;
+    if (Back != 0)
+        RigArrive(R);
+}
+
+static void RigCancelled(RIG *R)
+{
+    R->Target = 0;
+    RigArrive(R);
+}
+
+static void RigStop(RIG *R)
+{
+    MtiLifeStop(&R->L);
+    R->Target = 0;
+    RigWork(R);
+    R->Queued = 0;
+    RigDrop(R);
+}
+
+/* What must hold after every event. */
+static int RigOk(const RIG *R)
+{
+    const FAKE_OWNER *f = &R->F;
+
+    if (f->Bad != 0 || R->Spun)
+        return 0;
+    if (R->Bound != (f->Open && f->Refs == 1 && f->Lease))
+        return 0;
+    if (!R->Bound && (f->Open || f->Refs != 0 || f->Lease))
+        return 0;
+    if (R->L.State == MTI_LIFE_BOUND && !R->Bound)
+        return 0;
+    if (R->Bound && R->L.State != MTI_LIFE_BOUND && R->L.State != MTI_LIFE_OFF)
+        return 0;
+    if (R->L.State == MTI_LIFE_QUEUED && !R->Queued)
+        return 0;
+    return R->Binds - R->Drops == (unsigned)R->Bound;
+}
+
+static void TestLife(void)
+{
+    RIG r;
+    unsigned len;
+
+    /* The owner there before the adapter starts: the start binds, an
+     * arrival after it changes nothing. */
+    RigInit(&r, 1);
+    RigStart(&r);
+    RigWatch(&r);
+    CHECK(r.Bound && r.L.State == MTI_LIFE_BOUND && !r.Queued && r.Target && RigOk(&r), "before the start: bound, %u",
+          r.L.State);
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(r.Binds == 1 && r.L.Arrivals == 1 && r.L.Binds == 0 && RigOk(&r), "a late arrival with the lease held");
+    RigStop(&r);
+    CHECK(!r.Bound && r.Drops == 1 && r.L.State == MTI_LIFE_OFF && RigOk(&r), "the stop gives it back");
+
+    /* The owner after the start: nothing held until it arrives, then the
+     * worker binds. */
+    RigInit(&r, 0);
+    RigStart(&r);
+    RigWatch(&r);
+    CHECK(!r.Bound && r.L.State == MTI_LIFE_WAITING && !r.Queued && strcmp(r.F.Log, "F") == 0 && RigOk(&r),
+          "after the start: waiting, %u, %s", r.L.State, r.F.Log);
+    r.F.Paths = 1;
+    RigArrive(&r);
+    CHECK(r.Queued && r.L.State == MTI_LIFE_QUEUED && !r.Bound, "the arrival queues the worker");
+    RigArrive(&r);
+    CHECK(r.Queued && r.L.State == MTI_LIFE_QUEUED && r.L.Arrivals == 2, "a second arrival queues nothing more");
+    RigWork(&r);
+    CHECK(r.Bound && r.L.State == MTI_LIFE_BOUND && r.L.Binds == 1 && r.Target && strcmp(r.F.Log, "FOQA") == 0 &&
+              RigOk(&r),
+          "bound late: %u, %s", r.L.State, r.F.Log);
+    RigStop(&r);
+    CHECK(!r.Bound && RigOk(&r), "stopped");
+
+    /* Between the start's look and the watch: the watch sees it. */
+    RigInit(&r, 0);
+    RigStart(&r);
+    r.F.Paths = 1;
+    RigWatch(&r);
+    RigWork(&r);
+    CHECK(r.Bound && r.L.Binds == 1 && RigOk(&r), "arrived before the watch: bound");
+    RigStop(&r);
+
+    /* The start found the owner and failed (a lease held elsewhere): not
+     * tried again until it arrives again. */
+    RigInit(&r, 1);
+    r.F.AcquireSt = ST_BUSY;
+    RigStart(&r);
+    RigWatch(&r);
+    CHECK(!r.Bound && !r.Queued && r.L.State == MTI_LIFE_WAITING && RigOk(&r), "busy at the start: waiting");
+    r.F.AcquireSt = 0;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(r.Bound && RigOk(&r), "bound at the next arrival");
+    RigStop(&r);
+
+    /* Arrival during D3: deferred, bound in D0. */
+    RigInit(&r, 0);
+    RigStart(&r);
+    RigWatch(&r);
+    RigPower(&r, 0);
+    r.F.Paths = 1;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(!r.Bound && r.L.State == MTI_LIFE_DEFERRED && r.L.Deferred == 1 && !r.Queued && strcmp(r.F.Log, "F") == 0 &&
+              RigOk(&r),
+          "in D3: deferred, the owner untouched since the start: %u %s", r.L.State, r.F.Log);
+    RigArrive(&r);
+    CHECK(r.L.State == MTI_LIFE_DEFERRED && !r.Queued, "a second arrival in D3");
+    RigPower(&r, 0);
+    CHECK(!r.Queued, "D3 again: nothing");
+    RigPower(&r, 1);
+    CHECK(r.Queued && r.L.State == MTI_LIFE_QUEUED, "D0: queued");
+    RigPower(&r, 0);
+    RigWork(&r);
+    CHECK(!r.Bound && r.L.State == MTI_LIFE_DEFERRED && r.L.Deferred == 2 && RigOk(&r),
+          "out of D0 again before the worker ran: deferred again");
+    RigPower(&r, 1);
+    RigWork(&r);
+    CHECK(r.Bound && r.L.State == MTI_LIFE_BOUND && r.L.Binds == 1 && RigOk(&r), "D0: bound");
+    RigPower(&r, 0);
+    RigPower(&r, 1);
+    RigWork(&r);
+    CHECK(r.Binds == 1 && r.Bound && RigOk(&r), "D3 and D0 with the lease held: nothing more");
+    RigStop(&r);
+
+    /* The owner going while scanning: handed back at the query-remove,
+     * so the owner can go; bound again when it comes back. */
+    RigInit(&r, 1);
+    RigStart(&r);
+    RigWatch(&r);
+    RigQueryRemove(&r);
+    CHECK(!r.Bound && r.Drops == 1 && r.L.State == MTI_LIFE_WAITING && r.L.Releases == 1 && r.Target &&
+              strcmp(r.F.Log + r.F.Len - 3, "RDC") == 0 && RigOk(&r),
+          "query-remove: handed back, %s, still registered", r.F.Log);
+    RigRemoved(&r, 0);
+    CHECK(!r.Bound && !r.Target && !r.Queued && r.L.State == MTI_LIFE_WAITING && RigOk(&r), "removed: waiting");
+    r.F.Paths = 1;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(r.Bound && r.Binds == 2 && r.L.Binds == 1 && RigOk(&r), "back: bound again");
+
+    /* The removal cancelled: bound again at once. */
+    RigQueryRemove(&r);
+    RigCancelled(&r);
+    CHECK(r.Queued && !r.Target, "cancelled: queued");
+    RigWork(&r);
+    CHECK(r.Bound && r.Binds == 3 && r.Target && RigOk(&r), "cancelled: bound again");
+
+    /* A surprise removal: no query-remove first; handed back at the
+     * removal. */
+    RigRemoved(&r, 0);
+    CHECK(!r.Bound && r.Drops == 3 && !r.Target && RigOk(&r), "surprise removal: handed back");
+
+    /* The next owner's arrival before the last one's removal completes:
+     * the worker waits for the removal, which binds once it is done. */
+    r.F.Paths = 1;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(r.Bound && RigOk(&r), "bound");
+    RigQueryRemove(&r);
+    len = r.F.Len;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(!r.Bound && r.L.State == MTI_LIFE_WAITING && r.F.Len == len && RigOk(&r),
+          "an arrival during the last owner's removal: waits, %s", r.F.Log);
+    RigRemoved(&r, 1);
+    RigWork(&r);
+    CHECK(r.Bound && r.Target && RigOk(&r), "the removal done with the next owner there: bound");
+
+    /* A query-remove with a bind still queued drops the bind. */
+    RigQueryRemove(&r);
+    RigRemoved(&r, 0);
+    r.F.Paths = 1;
+    RigArrive(&r);
+    RigQueryRemove(&r);
+    CHECK(r.L.State == MTI_LIFE_WAITING, "the queued bind dropped");
+    RigWork(&r);
+    CHECK(!r.Bound && !r.Queued && RigOk(&r), "the worker binds nothing");
+    RigStop(&r);
+    CHECK(!r.Bound && RigOk(&r) && r.F.Bad == 0, "stopped after all that");
+
+    /* Copying (ScanIommu 0, or fallen back): an arrival binds nothing. */
+    RigInit(&r, 0);
+    RigStart(&r);
+    r.Scanning = 0;
+    r.F.Paths = 1;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(!r.Bound && r.L.State == MTI_LIFE_OFF && r.F.Len == 1 && RigOk(&r), "copying: off");
+    RigArrive(&r);
+    CHECK(!r.Queued, "off: arrivals do nothing");
+
+    /* A bind that fails: nothing held, the next arrival tries again. */
+    RigInit(&r, 0);
+    RigStart(&r);
+    r.F.Paths = 1;
+    r.F.AcquireSt = ST_NOT_READY;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(!r.Bound && r.L.State == MTI_LIFE_WAITING && r.L.Failed == 1 && RigOk(&r), "failed: waiting");
+    r.F.AcquireSt = 0;
+    RigArrive(&r);
+    RigWork(&r);
+    CHECK(r.Bound && RigOk(&r), "the next arrival binds");
+
+    /* Repeated arrivals and removals, D3 and D0 among them. */
+    for (unsigned n = 0; n < 50; n++) {
+        RigQueryRemove(&r);
+        if (n % 3 == 0) {
+            RigCancelled(&r);
+        } else {
+            RigRemoved(&r, 0);
+            if (n % 4 == 1)
+                RigPower(&r, 0);
+            r.F.Paths = 1;
+            RigArrive(&r);
+        }
+        RigWork(&r);
+        RigPower(&r, 1);
+        RigWork(&r);
+        if (!r.Bound || !RigOk(&r)) {
+            CHECK(0, "cycle %u: bound %d, state %u", n, r.Bound, r.L.State);
+            break;
+        }
+    }
+    CHECK(r.Binds == r.Drops + 1 && r.L.Releases >= 50 && r.F.Bad == 0, "50 cycles: %u binds, %u given back", r.Binds,
+          r.Drops);
+    RigStop(&r);
+    CHECK(r.Binds == r.Drops && RigOk(&r), "all given back");
+
+    /* The worker finding the lease held already binds nothing more. */
+    {
+        MTI_LIFE l;
+        MtiLifeStart(&l, 1, 0);
+        (void)MtiLifeArrived(&l);
+        CHECK(MtiLifeWork(&l, 0, 1, 1, 0) == 0 && l.State == MTI_LIFE_BOUND, "held already: bound, %u", l.State);
+    }
+}
+
+/* Every order of events, as the PnP manager and the power manager can
+ * send them. */
+static void TestLifeRandom(void)
+{
+    unsigned bad = 0, binds = 0, deferred = 0, cancels = 0, surprises = 0;
+
+    for (unsigned run = 0; run < 200; run++) {
+        RIG r;
+        int query = 0;
+
+        RigInit(&r, Rand() % 2);
+        RigStart(&r);
+        RigWatch(&r);
+        for (unsigned n = 0; n < 400; n++) {
+            unsigned e = Rand() % 100;
+            if (e < 15) {
+                if (r.F.Paths == 0) {
+                    r.F.Paths = 1;
+                    RigArrive(&r);
+                }
+            } else if (e < 45) {
+                RigWork(&r);
+            } else if (e < 60) {
+                RigPower(&r, Rand() % 3 != 0);
+            } else if (e < 70) {
+                if (r.Target && !query) {
+                    RigQueryRemove(&r);
+                    query = 1;
+                }
+            } else if (e < 80) {
+                if (r.Target) {
+                    surprises += !query;
+                    RigRemoved(&r, Rand() % 4 == 0);
+                    query = 0;
+                }
+            } else if (e < 87) {
+                if (r.Target && query) {
+                    RigCancelled(&r);
+                    query = 0;
+                    cancels++;
+                }
+            } else if (e < 90) {
+                r.F.AcquireSt = Rand() % 2 ? ST_BUSY : 0;
+            } else {
+                RigArrive(&r);
+            }
+            if (!RigOk(&r)) {
+                if (bad++ < 4)
+                    CHECK(0, "run %u event %u (%u): bound %d, state %u, queued %d, target %d", run, n, e, r.Bound,
+                          r.L.State, r.Queued, r.Target);
+                break;
+            }
+            /* Nothing of the display holds the owner after a query-remove. */
+            if (query && (r.F.Open || r.F.Refs || r.F.Lease)) {
+                if (bad++ < 4)
+                    CHECK(0, "run %u: the owner held after its query-remove", run);
+                break;
+            }
+        }
+        binds += r.L.Binds;
+        deferred += r.L.Deferred;
+        RigStop(&r);
+        if (!RigOk(&r) || r.Binds != r.Drops)
+            bad++;
+    }
+    CHECK(bad == 0, "%u runs went wrong", bad);
+    CHECK(binds > 1000 && deferred > 50 && cancels > 50 && surprises > 50,
+          "the runs covered little: %u late binds, %u deferred, %u cancels, %u surprise removals", binds, deferred,
+          cancels, surprises);
+}
+
+/* ---- the late bind and the hand-back, with the flips going on ----
+ * IoRun's model with no lease at the start: the lease bound late and
+ * handed back again and again, step by step as LateBind and Release take
+ * them, with VidMm's maps and unmaps, the flips, the copy thread and the
+ * vsyncs in between where the driver lets them run (the copy thread waits
+ * on CopyLock for the whole of either, a map or an unmap on MmuLock for
+ * their last part, a flip in place on the gate). After every event: OVL
+ * reads, may still read and is to read only addresses with something
+ * behind them; the picture on the screen never goes back to an older
+ * flip; and outside a change, every primary's address is one OVL may read
+ * as the ports are. At the end the newest flip is on the screen.
+ * Teeth: 1, the hand-back leaves the primaries' slot addresses as they
+ * are; 2, neither waits for the frame waiting before OVL goes to the
+ * framebuffer. Either must fail. */
+
+#define LATE_NONE       0u
+#define LATE_BIND       1u      /* LateBind: Bind, the space published, the gate shut */
+#define LATE_SLOTS      2u      /* BackSlots */
+#define LATE_LATCHED    3u      /* Gate: the frame waiting shown */
+#define LATE_TOFB       4u      /* MtdToFb */
+#define LATE_PORTS      5u      /* SwitchPorts(TRUE) in a blank */
+#define LATE_REPLAY     6u      /* Replay, then the gate open */
+#define BACK_GATE       11u     /* Release: the gate shut */
+#define BACK_LATCHED    12u
+#define BACK_TOFB       13u
+#define BACK_PORTS      14u     /* SwitchPorts(FALSE) */
+#define BACK_EMPTY      15u     /* the entries out, the space emptied, Replay, the gate open, Drop */
+
+typedef struct {
+    unsigned Binds, Backs, Deferred, Direct, SlotDirect, Pics;
+} LATE_COUNT;
+
+static int lateFirst;           /* the line of a run's first violation */
+
+#define LATE_BAD()                                                             \
+    do {                                                                       \
+        if (bad++ == 0 && lateFirst == 0)                                      \
+            lateFirst = __LINE__;                                              \
+    } while (0)
+
+static unsigned LateRun(unsigned N, unsigned Teeth, LATE_COUNT *K)
+{
+    IO_MODEL m;
+    RIG r;
+    mts_u64 own[IO_PRIMS], scan[IO_PRIMS];
+    mts_u32 leaving[IO_PRIMS];
+    int mapped[IO_PRIMS];
+    mts_s32 seq = 0, wantCopy = 0, fillSeq = 0, pic = 0, fbPic = 0, dropped = 0;
+    mts_u32 filling = MTS_NO_BACK;
+    unsigned step = LATE_NONE, bad = 0, query = 0;
+
+    memset(&m, 0, sizeof(m));
+    MtsFlipsInit(&m.F, FB, BackPa, 3, 0);
+    m.S.Fb = FB;                /* no lease: the space is empty, the ports bypassed */
+    m.Ovl = FB;
+    m.Now = 1;
+    for (unsigned k = 0; k < IO_PRIMS; k++) {
+        own[k] = 0x10000 + 0x100 * (mts_u64)k;
+        scan[k] = 0;
+        mapped[k] = 0;
+        leaving[k] = MTI_NONE;
+    }
+    RigInit(&r, 0);
+    RigStart(&r);
+    RigWatch(&r);
+    for (unsigned n = 0; n < N; n++) {
+        unsigned e = Rand() % 1000, k = Rand() % IO_PRIMS;
+        int copyHeld = step != LATE_NONE;       /* LateBind and Release hold CopyLock throughout */
+        int leavingAny = 0;
+        mts_u64 pa = 0;
+
+        for (unsigned j = 0; j < IO_PRIMS; j++)
+            leavingAny |= leaving[j] != MTI_NONE;
+        m.Now += Rand() % (unsigned)(IO_FRAME / 2);
+        if (e < 50) {
+            /* MwScanMap (MtdIoMap while translating). */
+            if (!mapped[k] && leaving[k] == MTI_NONE) {
+                mapped[k] = 1;
+                scan[k] = 0;
+                if (m.S.Port == MTI_PORT_TRANSLATE) {
+                    mts_u32 i = MtiTake(&m.S, own[k]);
+                    if (i != MTI_NONE) {
+                        if (m.Ent[i] != 0)
+                            LATE_BAD();
+                        m.Ent[i] = own[k];
+                        MtiMapped(&m.S, i, 1);
+                        scan[k] = MtiIova(&m.S, i);
+                    }
+                } else if (k % 2 == 0) {
+                    scan[k] = 0x90000000ull + ((mts_u64)k << 24);
+                }
+            }
+        } else if (e < 90) {
+            /* MwScanUnmap: off the screen with its picture, the slot closed. */
+            if (mapped[k]) {
+                mts_u32 i = MtiFind(&m.S, own[k]);
+                mapped[k] = 0;
+                scan[k] = 0;
+                if (m.F.Pending.Buf == MTS_BUF_DIRECT && m.F.Pending.Owner == own[k])
+                    dropped = m.F.Pending.Seq;  /* its pages gone before its blank: done as it stands */
+                if (MtsForget(&m.F, own[k])) {
+                    fbPic = pic;
+                    MtsToFb(&m.F);
+                    IoWrite(&m, FB);
+                }
+                if (i != MTI_NONE) {
+                    MtiLeave(&m.S, i);
+                    leaving[k] = i;
+                }
+            }
+        } else if (e < 150) {
+            /* MtdIoUnmap's wait (MmuLock held), the entries out. */
+            if (leaving[k] != MTI_NONE) {
+                mts_u32 i = leaving[k];
+                mts_u64 w = MtiUnmapWait(&m.S, i, &m.F, m.Now, IO_HOLD);
+                if (w == MTI_BUSY) {
+                    LATE_BAD();
+                } else if (w == 0) {
+                    m.Ent[i] = 0;
+                    MtiLeft(&m.S, i);
+                    leaving[k] = MTI_NONE;
+                }
+            }
+        } else if (e < 400) {
+            /* A flip: in place if readable now (never while the gate is
+             * shut), else to the copy thread. In D3 it is copied into the
+             * framebuffer, which OVL shows in D0. */
+            int moving = m.S.Moving;
+            seq++;
+            if (r.Paused) {
+                fbPic = pic = seq;
+                wantCopy = 0;
+            } else if (mapped[k] && scan[k] != 0 && MtiReadable(&m.S, own[k], scan[k])) {
+                if (moving)
+                    LATE_BAD();
+                MtsQueueDirect(&m.F, scan[k], 0x100 + (mts_u64)seq, seq, own[k], 0);
+                K->Direct++;
+                K->SlotDirect += m.S.Port == MTI_PORT_TRANSLATE;
+            } else {
+                wantCopy = seq;
+            }
+        } else if (e < 470) {
+            if (!copyHeld && !r.Paused && filling == MTS_NO_BACK && wantCopy != 0) {
+                filling = MtsPickBack(&m.F);
+                fillSeq = wantCopy;
+                wantCopy = 0;
+            }
+        } else if (e < 540) {
+            if (!copyHeld && filling != MTS_NO_BACK) {
+                (void)MtsFilled(&m.F, filling, 0x100 + (mts_u64)fillSeq, fillSeq, 0);
+                filling = MTS_NO_BACK;
+            }
+        } else if (e < 850) {
+            /* A vsync. */
+            if (!r.Paused) {
+                mts_s32 s = m.F.Pending.Seq;
+                if (MtsLatch(&m.F, (int)(Rand() % 2), &pa) == MTS_LATCH_WRITE) {
+                    if (!IoBacked(&m, pa))
+                        LATE_BAD();
+                    if (s < pic)
+                        LATE_BAD();
+                    pic = s;
+                    K->Pics++;
+                    IoWrite(&m, pa);
+                }
+            }
+        } else if (e < 900) {
+            /* The owner, the power manager; each runs once IoLock is free. */
+            unsigned what = Rand() % 6;
+            if (what == 0 && r.F.Paths == 0) {
+                r.F.Paths = 1;
+                RigArrive(&r);
+            } else if (step == LATE_NONE && what == 1 && !r.Paused) {
+                /* D3: the picture into the framebuffer, OVL there. */
+                if (m.F.Pending.Buf == MTS_BUF_NONE && filling == MTS_NO_BACK && m.Now >= m.PrevUntil) {
+                    fbPic = pic;
+                    MtiShownMoved(&m.S, m.F.Shown.Pa, FB, m.Now);
+                    MtsToFb(&m.F);
+                    IoWrite(&m, FB);
+                    RigPower(&r, 0);
+                }
+            } else if (step == LATE_NONE && what == 2 && r.Paused) {
+                RigPower(&r, 1);
+                m.PrevUntil = m.Now;
+            } else if (step == LATE_NONE && what == 3 && r.Target && !query && !leavingAny && filling == MTS_NO_BACK) {
+                /* The query-remove: Going hands the lease back. */
+                (void)MtiLifeGoing(&r.L);
+                query = 1;
+                if (r.Bound)
+                    step = BACK_GATE;
+            } else if (step == LATE_NONE && what == 4 && r.Target && query) {
+                if (Rand() % 3 == 0) {
+                    RigCancelled(&r);
+                } else {
+                    r.F.Paths = 0;
+                    r.Target = 0;
+                }
+                query = 0;
+            }
+        } else {
+            /* The worker, or the next step of what is under way. */
+            if (step == LATE_NONE && r.Queued && filling == MTS_NO_BACK) {
+                if (MtiLifeWork(&r.L, r.Paused, r.Scanning, r.Bound, r.Target))
+                    step = LATE_BIND;
+                else
+                    r.Queued = r.L.State == MTI_LIFE_QUEUED;
+                K->Deferred += r.L.State == MTI_LIFE_DEFERRED;
+            } else if (step == LATE_BIND) {
+                if (RigBind(&r, NULL)) {
+                    (void)MtiInit(&m.S, IO_BASE, 7u * 192u * 65536u, FB, IO_FB_BYTES, 3);
+                    m.S.FbIn = 1;
+                    m.S.Moving = 1;
+                    step = LATE_SLOTS;
+                } else {
+                    MtiLifeBound(&r.L, 0);
+                    r.Queued = r.L.State == MTI_LIFE_QUEUED;
+                    step = LATE_NONE;
+                }
+            } else if (step == LATE_SLOTS) {
+                for (unsigned b = 0; b < 3; b++) {
+                    mts_u32 i = MtiTake(&m.S, b + 1);
+                    if (i == MTI_NONE || m.Ent[i] != 0)
+                        LATE_BAD();
+                    else
+                        m.Ent[i] = b + 1;
+                    MtiMapped(&m.S, i, 1);
+                }
+                step = LATE_LATCHED;
+            } else if (step == LATE_LATCHED || step == BACK_LATCHED) {
+                if (m.F.Pending.Buf == MTS_BUF_NONE || (Teeth & 2))
+                    step++;
+            } else if (step == LATE_TOFB || step == BACK_TOFB) {
+                if (m.F.Pending.Buf != MTS_BUF_NONE && m.F.Pending.Seq > pic)
+                    LATE_BAD();              /* a newer frame dropped: never shown */
+                fbPic = pic;
+                MtiShownMoved(&m.S, m.F.Shown.Pa, FB, m.Now);
+                MtsToFb(&m.F);
+                IoWrite(&m, FB);
+                step++;
+            } else if (step == LATE_PORTS) {
+                if (m.Now >= m.PrevUntil) {
+                    if (!MtiCanTranslate(&m.S, m.Ovl, &m.F))
+                        LATE_BAD();
+                    m.S.Port = MTI_PORT_TRANSLATE;
+                    for (unsigned b = 0; b < 3; b++)
+                        m.F.BackPa[b] = MtiIova(&m.S, MtiFind(&m.S, b + 1));
+                    step = LATE_REPLAY;
+                }
+            } else if (step == LATE_REPLAY) {
+                if (!leavingAny) {
+                    for (unsigned j = 0; j < IO_PRIMS; j++) {
+                        mts_u32 i;
+                        if (!mapped[j] || MtiFind(&m.S, own[j]) != MTI_NONE)
+                            continue;
+                        scan[j] = 0;
+                        i = MtiTake(&m.S, own[j]);
+                        if (i == MTI_NONE)
+                            continue;
+                        if (m.Ent[i] != 0)
+                            LATE_BAD();
+                        m.Ent[i] = own[j];
+                        MtiMapped(&m.S, i, 1);
+                        scan[j] = MtiIova(&m.S, i);
+                    }
+                    m.S.Moving = 0;
+                    r.Target = 1;
+                    MtiLifeBound(&r.L, 1);
+                    r.Queued = r.L.State == MTI_LIFE_QUEUED;
+                    K->Binds++;
+                    step = LATE_NONE;
+                }
+            } else if (step == BACK_GATE) {
+                m.S.Moving = 1;
+                step = r.Paused ? BACK_PORTS : BACK_LATCHED;
+            } else if (step == BACK_PORTS) {
+                if (m.S.Port != MTI_PORT_TRANSLATE) {
+                    step = BACK_EMPTY;
+                } else if (r.Paused || m.Now >= m.PrevUntil) {
+                    if (!MtiCanBypass(&m.S, r.Paused ? FB : m.Ovl, &m.F))
+                        LATE_BAD();
+                    m.S.Port = MTI_PORT_BYPASS;
+                    for (unsigned b = 0; b < 3; b++)
+                        m.F.BackPa[b] = BackPa[b];
+                    step = BACK_EMPTY;
+                }
+            } else if (step == BACK_EMPTY) {
+                if (!leavingAny) {
+                    for (mts_u32 i = 0; i < m.S.Count; i++) {
+                        if (m.S.Slot[i].State == MTI_READY && m.S.Slot[i].Owner > 3 && !(Teeth & 1))
+                            for (unsigned j = 0; j < IO_PRIMS; j++)
+                                if (own[j] == m.S.Slot[i].Owner)
+                                    scan[j] = 0;
+                        m.Ent[i] = 0;
+                    }
+                    memset(&m.S, 0, sizeof(m.S));
+                    m.S.Fb = FB;
+                    for (unsigned j = 0; j < IO_PRIMS; j++)
+                        if (mapped[j] && scan[j] == 0 && j % 2 == 0)
+                            scan[j] = 0x90000000ull + ((mts_u64)j << 24);
+                    RigDrop(&r);
+                    K->Backs++;
+                    step = LATE_NONE;
+                }
+            }
+        }
+        /* After every event. */
+        if (!r.Paused) {
+            if (!IoBacked(&m, m.Ovl) || (m.Now < m.PrevUntil && m.Prev != 0 && !IoBacked(&m, m.Prev)))
+                LATE_BAD();
+        }
+        if (m.F.Pending.Buf != MTS_BUF_NONE && !IoBacked(&m, m.F.Pending.Pa))
+            LATE_BAD();
+        for (mts_u32 i = 0; i < m.S.Count; i++)
+            if (m.S.Slot[i].State == MTI_READY && m.Ent[i] != m.S.Slot[i].Owner)
+                LATE_BAD();
+        if (m.S.Port == MTI_PORT_TRANSLATE && !r.Bound)
+            LATE_BAD();
+        if (m.S.Moving && step == LATE_NONE)
+            LATE_BAD();                      /* the gate left shut */
+        if (step == LATE_NONE)
+            for (unsigned j = 0; j < IO_PRIMS; j++)
+                if (mapped[j] && scan[j] != 0 && !MtiReadable(&m.S, own[j], scan[j]))
+                    if (!(m.S.Port == MTI_PORT_TRANSLATE && MtiFind(&m.S, own[j]) == MTI_NONE && !MtiInWindow(&m.S, scan[j])))
+                        LATE_BAD();          /* an address left from the other side of a change */
+        if (query && (r.F.Open || r.F.Refs || r.F.Lease) && step == LATE_NONE)
+            LATE_BAD();                      /* the owner still held after its query-remove returned */
+        if (!RigOk(&r) && step == LATE_NONE)
+            LATE_BAD();
+        if (r.Paused && fbPic != pic)
+            LATE_BAD();
+    }
+    /* Drain: no more changes; the copy thread and the vsyncs catch up. */
+    for (unsigned n = 0; n < 100000 && step != LATE_NONE; n++) {
+        mts_u64 pa = 0;
+        m.Now += IO_FRAME / 4;
+        if (MtsLatch(&m.F, 1, &pa) == MTS_LATCH_WRITE) {
+            pic = m.F.Shown.Seq;
+            IoWrite(&m, pa);
+        }
+        if (step == LATE_LATCHED || step == BACK_LATCHED)
+            step = m.F.Pending.Buf == MTS_BUF_NONE ? step + 1 : step;
+        else
+            break;
+    }
+    if (step == LATE_NONE && !r.Paused) {
+        for (unsigned n = 0; n < 8; n++) {
+            mts_u64 pa = 0;
+            if (filling != MTS_NO_BACK) {
+                (void)MtsFilled(&m.F, filling, 0x100 + (mts_u64)fillSeq, fillSeq, 0);
+                filling = MTS_NO_BACK;
+            } else if (wantCopy != 0 && (filling = MtsPickBack(&m.F)) != MTS_NO_BACK) {
+                fillSeq = wantCopy;
+                wantCopy = 0;
+                continue;
+            }
+            m.Now += IO_FRAME;
+            if (MtsLatch(&m.F, 1, &pa) == MTS_LATCH_WRITE) {
+                pic = m.F.Shown.Seq;
+                IoWrite(&m, pa);
+            }
+        }
+        if (pic != seq && dropped != seq && Teeth == 0)
+            LATE_BAD();                      /* the newest flip never reached the screen */
+    }
+    return bad;
+}
+
+static void TestLateRandom(void)
+{
+    LATE_COUNT k, t;
+    unsigned bad = 0, b1 = 0, b2 = 0;
+
+    memset(&k, 0, sizeof(k));
+    for (unsigned run = 0; run < 40; run++)
+        bad += LateRun(40000, 0, &k);
+    CHECK(bad == 0, "%u violations across late binds and hand-backs, the first at line %d", bad, lateFirst);
+    CHECK(k.Binds > 400 && k.Backs > 300 && k.Deferred > 20 && k.SlotDirect > 5000 && k.Direct > k.SlotDirect,
+          "the runs covered little: %u binds, %u hand-backs, %u deferred, %u in place (%u through slots)", k.Binds,
+          k.Backs, k.Deferred, k.Direct, k.SlotDirect);
+    memset(&t, 0, sizeof(t));
+    for (unsigned run = 0; run < 40; run++)
+        b1 += LateRun(40000, 1, &t);
+    CHECK(b1 > 0, "leaving the primaries' slot addresses at the hand-back must be caught");
+    for (unsigned run = 0; run < 40; run++)
+        b2 += LateRun(40000, 2, &t);
+    CHECK(b2 > 0, "going to the framebuffer with a frame waiting must be caught");
+}
+
 /* ---- colour ---- */
 
 static void Ramp(mtc_u16 *R, double Gain, double Gamma, double Offset, int Noise)
@@ -1245,6 +2078,9 @@ int main(void)
     TestIovaRandom();
     TestBind();
     TestOwnerWindows();
+    TestLife();
+    TestLifeRandom();
+    TestLateRandom();
     TestRamps();
     TestCcorr();
     TestDither();

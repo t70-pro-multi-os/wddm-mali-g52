@@ -246,6 +246,17 @@ def main():
             (0xAF, [6, 2, 0x40C00000, 0], ["faults 2", "last IO address 0x40C00000"]),
             (0xAF, [7, 21, 1, 0], ["why 21 (IOMMU fault)", "after a fault", "at a fallback"]),
             (0xAF, [9, 12, 9 | 1 << 16, 2 | 5 << 16], ["emptied 9, kept 1", "no slot 2, flips refused 5"]),
+            (0xAF, [7, 0, 0, 2], ["ports bypass again", "the owner going"]),
+            (0xAF, [7, 0, 0, 3], ["a late bind undone"]),
+            (0xAF, [12, 1, 1, 1], ["the owner's interface arrived", "was waiting", "arrivals 1", "bind queued"]),
+            (0xAF, [12, 4, 2, 0], ["was bound", "nothing queued"]),
+            (0xAF, [13, 0x10000000, 0x8000000, 10 | 3 << 8 | 2 << 16],
+             ["bound late", "window 0x10000000", "10 slots, 3 back buffers, 2 primaries in place"]),
+            (0xAF, [14, 1, 4, 1], ["the owner's query-remove", "was bound", "lease handed back"]),
+            (0xAF, [14, 2, 1, 0], ["removal complete", "was waiting", "no lease held"]),
+            (0xAF, [14, 3, 1, 0], ["removal cancelled", "binds again"]),
+            (0xAF, [15, 2, 0, 0], ["arrived out of D0", "deferred 2"]),
+            (0xAF, [16, 1, 0, 0], ["not registered: the owner's removal"]),
             (0xA7, [22, 2, 0, 0], ["why 22 (IO address not entered)"])):
         got = text(step, v)
         for w_ in want:

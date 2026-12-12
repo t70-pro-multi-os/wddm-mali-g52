@@ -25,6 +25,9 @@
  *    reads the framebuffer with nothing from the window waiting.
  *  - A fault ends it: no slot is handed out again, and with the ports
  *    still translating only the framebuffer may be read.
+ *  - While the ports change after the start (Moving: a lease bound late,
+ *    or handed back while scanning) no primary is read in place; its
+ *    flip waits for the copy thread, which waits for the change.
  */
 #ifndef MTIOVA_CALC_H
 #define MTIOVA_CALC_H
@@ -69,6 +72,7 @@ typedef struct _MTI_SPACE {
     int FbIn;                   /* its entry is in and invalidated */
     mts_u32 Port;               /* MTI_PORT_* */
     int Failed;                 /* a fault was reported */
+    int Moving;                 /* the ports are being changed while scanning: no primary in place */
     MTI_SLOT Slot[MTI_MAX_SLOTS];
     mts_u32 Taken, Left, NoSlot;
 } MTI_SPACE;
@@ -175,6 +179,8 @@ MTS_INLINE int MtiReadable(const MTI_SPACE *S, mts_u64 Owner, mts_u64 Addr)
 {
     mts_u32 i;
 
+    if (S->Moving && Addr != S->Fb)
+        return 0;
     if (S->Port == MTI_PORT_BYPASS)
         return Addr != 0 && !MtiInWindow(S, Addr);      /* physical: never the window */
     if (Addr == S->Fb)
@@ -368,6 +374,128 @@ MTS_INLINE mts_s32 MtiBind(const MTI_BIND_IO *Io, mts_u32 IfSize, mts_u64 FbPa, 
     }
     B->Step = MTI_BIND_DONE;
     return st;
+}
+
+/* ---- the lease's life (iommu_mt6789.c) ----
+ * The owner's driver and this one start in either order (each waits on
+ * SPM0 only), and the owner may go and come back. The adapter's start
+ * binds if the owner is there; otherwise the owner's arrival does, on a
+ * worker, in D0 and while a scan mode is on, and the flips go through
+ * the IOMMU from the next one. The owner going (its query-remove, its
+ * removal) has the lease handed back first: the flips copied again, the
+ * ports bypassed, every entry out, then Release; a removal cancelled
+ * counts as an arrival. What each event leads to is decided here, under
+ * one spin lock; the binding and the handing back are done under the
+ * lease's mutex, which the power changes take as well. */
+
+#define MTI_LIFE_OFF            0u      /* nothing to bind for: ScanIommu 0, no scan mode, copying, stopped */
+#define MTI_LIFE_WAITING        1u      /* no lease: the owner's arrival binds */
+#define MTI_LIFE_QUEUED         2u      /* a bind is queued for the worker, or runs on it */
+#define MTI_LIFE_DEFERRED       3u      /* arrived out of D0: the bind waits for D0 */
+#define MTI_LIFE_BOUND          4u      /* the lease is held */
+
+typedef struct _MTI_LIFE {
+    mts_u32 State;
+    mts_u32 Arrivals;           /* the owner's interface arrived, or its removal was cancelled */
+    mts_u32 Binds;              /* bound by the worker */
+    mts_u32 Failed;             /* the worker's binds that failed */
+    mts_u32 Deferred;           /* binds that waited for D0 */
+    mts_u32 Releases;           /* handed back for the owner */
+} MTI_LIFE;
+
+/* The adapter's start: On with ScanIommu set and a scan mode chosen;
+ * Bound when the start's own bind holds the lease. */
+MTS_INLINE void MtiLifeStart(MTI_LIFE *L, int On, int Bound)
+{
+    L->Arrivals = L->Binds = L->Failed = L->Deferred = L->Releases = 0;
+    L->State = !On ? MTI_LIFE_OFF : Bound ? MTI_LIFE_BOUND : MTI_LIFE_WAITING;
+}
+
+/* The owner's interface arrived, or its removal was cancelled: 1 to
+ * queue the worker. Nothing while bound, queued or deferred already, or
+ * with nothing to bind for. */
+MTS_INLINE int MtiLifeArrived(MTI_LIFE *L)
+{
+    L->Arrivals++;
+    if (L->State != MTI_LIFE_WAITING)
+        return 0;
+    L->State = MTI_LIFE_QUEUED;
+    return 1;
+}
+
+/* The worker, under the lease's mutex: 1 to bind now. Bound: the lease
+ * is held already (the start's bind got there first). Scanning: a scan
+ * mode is still on and the IOMMU wanted. Removing: the last owner's
+ * removal is still under way (its cancel or the next arrival binds).
+ * Paused: out of D0, so the bind waits for D0. */
+MTS_INLINE int MtiLifeWork(MTI_LIFE *L, int Paused, int Scanning, int Bound, int Removing)
+{
+    if (L->State != MTI_LIFE_QUEUED)
+        return 0;
+    if (Bound) {
+        L->State = MTI_LIFE_BOUND;
+        return 0;
+    }
+    if (!Scanning) {
+        L->State = MTI_LIFE_OFF;
+        return 0;
+    }
+    if (Removing) {
+        L->State = MTI_LIFE_WAITING;
+        return 0;
+    }
+    if (Paused) {
+        L->State = MTI_LIFE_DEFERRED;
+        L->Deferred++;
+        return 0;
+    }
+    return 1;
+}
+
+/* The worker's bind done: Ok when the lease is held and the ports
+ * translate; otherwise nothing is held and the next arrival tries again. */
+MTS_INLINE void MtiLifeBound(MTI_LIFE *L, int Ok)
+{
+    if (L->State != MTI_LIFE_QUEUED)
+        return;
+    if (Ok) {
+        L->State = MTI_LIFE_BOUND;
+        L->Binds++;
+    } else {
+        L->State = MTI_LIFE_WAITING;
+        L->Failed++;
+    }
+}
+
+/* D0 again (On) or leaving it: 1 to queue the worker for a bind that
+ * waited for D0. */
+MTS_INLINE int MtiLifePower(MTI_LIFE *L, int On)
+{
+    if (!On || L->State != MTI_LIFE_DEFERRED)
+        return 0;
+    L->State = MTI_LIFE_QUEUED;
+    return 1;
+}
+
+/* The owner going (its query-remove, or its removal): 1 to hand the
+ * lease back now. A bind queued or deferred is dropped with it. */
+MTS_INLINE int MtiLifeGoing(MTI_LIFE *L)
+{
+    if (L->State == MTI_LIFE_BOUND) {
+        L->State = MTI_LIFE_WAITING;
+        L->Releases++;
+        return 1;
+    }
+    if (L->State == MTI_LIFE_QUEUED || L->State == MTI_LIFE_DEFERRED)
+        L->State = MTI_LIFE_WAITING;
+    return 0;
+}
+
+/* The adapter's stop: nothing is bound from here on; the stop hands back
+ * what is held. */
+MTS_INLINE void MtiLifeStop(MTI_LIFE *L)
+{
+    L->State = MTI_LIFE_OFF;
 }
 
 #endif
