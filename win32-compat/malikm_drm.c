@@ -821,6 +821,8 @@ static struct {
    /* Completion events on the D3DKMT path; optional, waits fall back to
     * WaitForIdle without it */
    KMT_FN SignalSynchronizationObject2;
+   /* Opening a D3D shared resource (malikm_import_shared); optional */
+   KMT_FN QueryResourceInfo, OpenResource;
 } kmt;
 
 struct wbo {
@@ -852,6 +854,9 @@ struct wbo {
     * from (malikm_present_begin_create): exportable, like vdec, so that
     * Panfrost marks it shared and neither caches nor replaces its BO. */
    int present;
+   /* Opened on this D3DKMT device from a D3D shared resource
+    * (malikm_import_shared): the resource, closed at GEM_CLOSE. */
+   D3DKMT_HANDLE kmt_resource;
 };
 static struct wbo *wbo;
 static uint32_t wbo_cap;
@@ -1282,6 +1287,7 @@ wddm_init(void)
    R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
    R(CreatePagingQueue); R(MakeResident);
    R(SignalSynchronizationObject2);
+   R(QueryResourceInfo); R(OpenResource);
 #undef R
    if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
        !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
@@ -1958,7 +1964,11 @@ wsubmit(const struct wchain *c, unsigned chains)
       bo->listed = mark;
       memset(&walloc[n], 0, sizeof(walloc[n]));
       walloc[n].hAllocation = bo->h;
-      walloc[n].WriteOperation = 1;
+      /* An opened shared resource that the jobs do not name is listed as
+       * read: the device that made it (the swap chain's D3D11 device) reads
+       * it while this one renders the next frame elsewhere, and a write
+       * reference would make each wait for the other. */
+      walloc[n].WriteOperation = !bo->kmt_resource;
       n++;
    }
    if (trace_on() && n != named)
@@ -3111,6 +3121,25 @@ wbo_live(void)
    return n;
 }
 
+/* A free BO handle, the table grown if need be; 0 when out of memory.
+ * Under wddm_lock. */
+static uint32_t
+wbo_slot(void)
+{
+   for (uint32_t i = 0; i < wbo_cap; i++)
+      if (!wbo[i].h)
+         return i + 1;
+   uint32_t cap = wbo_cap ? wbo_cap * 2 : 256;
+   struct wbo *n = realloc(wbo, cap * sizeof(*n));
+   if (!n)
+      return 0;
+   memset(n + wbo_cap, 0, (cap - wbo_cap) * sizeof(*n));
+   wbo = n;
+   uint32_t h = wbo_cap + 1;
+   wbo_cap = cap;
+   return h;
+}
+
 static int
 wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
 {
@@ -3261,29 +3290,18 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       }
       /* WDDM 2.x: before any render can name it, whichever way it came. */
       w_make_resident(ai.hAllocation);
-      uint32_t h = 0;
-      for (uint32_t i = 0; i < wbo_cap && !h; i++)
-         if (!wbo[i].h)
-            h = i + 1;
+      uint32_t h = wbo_slot();
       if (!h) {
-         uint32_t cap = wbo_cap ? wbo_cap * 2 : 256;
-         struct wbo *n = realloc(wbo, cap * sizeof(*n));
-         if (!n) {
-            if (shared == SHARED_PRESENT) {
-               w_destroy(ai.hAllocation);
-            } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
-               D3DDDICB_DEALLOCATE d = {0};
-               d.hResource = shared_next.rt_resource;
-               ddi.cb.pfnDeallocateCb(shared_next.device, &d);
-            } else if (!shared) {
-               w_destroy(ai.hAllocation);
-            }
-            return -MK_ENOMEM;
+         if (shared == SHARED_PRESENT) {
+            w_destroy(ai.hAllocation);
+         } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
+            D3DDDICB_DEALLOCATE d = {0};
+            d.hResource = shared_next.rt_resource;
+            ddi.cb.pfnDeallocateCb(shared_next.device, &d);
+         } else if (!shared) {
+            w_destroy(ai.hAllocation);
          }
-         memset(n + wbo_cap, 0, (cap - wbo_cap) * sizeof(*n));
-         wbo = n;
-         h = wbo_cap + 1;
-         wbo_cap = cap;
+         return -MK_ENOMEM;
       }
       wbo[h - 1] = (struct wbo){ai.hAllocation, where.Size, where.GpuVa, NULL};
       if (shared == SHARED_PRESENT) {
@@ -3442,6 +3460,18 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       if (bo->rt_resource) {
          /* A runtime resource's allocation goes back through the resource,
           * in malikm_shared_destroy. */
+         memset(bo, 0, sizeof(*bo));
+         return 0;
+      }
+      if (bo->kmt_resource) {
+         /* Opened from a D3D shared resource: closed with the resource, once
+          * no job submitted can still use it. A swap chain's images, so
+          * rare: a wait for idle rather than a place in wdead. */
+         D3DKMT_DESTROYALLOCATION da = {0};
+         wddm_idle("close an opened shared resource");
+         da.hDevice = wdevice;
+         da.hResource = bo->kmt_resource;
+         kmt.DestroyAllocation(&da);
          memset(bo, 0, sizeof(*bo));
          return 0;
       }
@@ -3856,6 +3886,104 @@ malikm_adapter_luid(void *luid)
       return 0;
    memcpy(luid, &wluid, sizeof(wluid));
    return 1;
+}
+
+/*
+ * A D3D shared resource as a BO of this process's D3DKMT device. The Vulkan
+ * driver's swap chain renders into D3D11 textures made with
+ * D3D11_RESOURCE_MISC_SHARED and presents them through DXGI
+ * (mesa-patches-panvk/vulkan/0005, 0006); share is such a texture's
+ * IDXGIResource::GetSharedHandle.
+ *
+ * D3DKMTQueryResourceInfo and D3DKMTOpenResource open the resource on this
+ * device, MW_ESCAPE_ALLOC_INFO gives its one allocation's fixed GPU address
+ * and size, and at WDDM 2.x the allocation is made resident here, as every
+ * BO is. GEM_CLOSE closes the resource. Only on the D3DKMT path: inside the
+ * Direct3D UMD the runtime opens shared resources (malikm_shared_begin_open).
+ *
+ * 0 and the BO's handle and size, or -1 and errno.
+ */
+int
+malikm_import_shared(int fd, void *share, uint32_t *handle, uint64_t *size)
+{
+   D3DKMT_QUERYRESOURCEINFO q = {0};
+   D3DKMT_OPENRESOURCE o = {0};
+   D3DDDI_OPENALLOCATIONINFO oa = {0};
+   MW_ESCAPE_ALLOC_INFO_DATA where = {0};
+   void *runtime = NULL, *resource = NULL, *total = NULL;
+   int err = EINVAL;
+   uint32_t h = 0;
+
+   if (!wddm_on() || !kmt.QueryResourceInfo || !kmt.OpenResource) {
+      errno = ENOSYS;
+      return -1;
+   }
+   wlock(__func__);
+   wselect_fd(fd);
+   if (ddi.on) {
+      err = ENOSYS;
+      goto out;
+   }
+   q.hDevice = wdevice;
+   q.hGlobalShare = (D3DKMT_HANDLE)(uintptr_t)share;
+   if (kmt.QueryResourceInfo(&q) < 0 || q.NumAllocations != 1) {
+      DebugPrintf("import: shared resource 0x%x: QueryResourceInfo failed or %u allocations\n",
+                  (unsigned)q.hGlobalShare, q.NumAllocations);
+      goto out;
+   }
+   /* calloc(1, 0) may give NULL: one byte at least. */
+   runtime = calloc(1, q.PrivateRuntimeDataSize + 1);
+   resource = calloc(1, q.ResourcePrivateDriverDataSize + 1);
+   total = calloc(1, q.TotalPrivateDriverDataSize + 1);
+   if (!runtime || !resource || !total) {
+      err = ENOMEM;
+      goto out;
+   }
+   o.hDevice = wdevice;
+   o.hGlobalShare = q.hGlobalShare;
+   o.NumAllocations = 1;
+   o.pOpenAllocationInfo = &oa;
+   o.pPrivateRuntimeData = runtime;
+   o.PrivateRuntimeDataSize = q.PrivateRuntimeDataSize;
+   o.pResourcePrivateDriverData = resource;
+   o.ResourcePrivateDriverDataSize = q.ResourcePrivateDriverDataSize;
+   o.pTotalPrivateDriverDataBuffer = total;
+   o.TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize;
+   if (kmt.OpenResource(&o) < 0 || !oa.hAllocation) {
+      DebugPrintf("import: shared resource 0x%x: OpenResource failed\n", (unsigned)q.hGlobalShare);
+      goto out;
+   }
+   where.Code = MW_ESCAPE_ALLOC_INFO;
+   where.hAllocation = oa.hAllocation;
+   if (w_escape(&where, sizeof(where)) < 0 || !where.GpuVa || !where.Size ||
+       !(h = wbo_slot())) {
+      D3DKMT_DESTROYALLOCATION da = {0};
+      DebugPrintf("import: shared resource 0x%x, allocation 0x%x: no GPU address or no slot\n",
+                  (unsigned)q.hGlobalShare, (unsigned)oa.hAllocation);
+      da.hDevice = wdevice;
+      da.hResource = o.hResource;
+      kmt.DestroyAllocation(&da);
+      err = h ? EINVAL : ENOMEM;
+      h = 0;
+      goto out;
+   }
+   w_make_resident(oa.hAllocation);
+   wbo[h - 1] = (struct wbo){oa.hAllocation, where.Size, where.GpuVa, NULL};
+   wbo[h - 1].kmt_resource = o.hResource;
+   *handle = h;
+   *size = where.Size;
+   if (trace_on())
+      fprintf(stderr, "malikm-wddm: bo %u va 0x%llx-0x%llx opened from shared resource 0x%x\n", h,
+              (unsigned long long)where.GpuVa, (unsigned long long)(where.GpuVa + where.Size),
+              (unsigned)q.hGlobalShare);
+out:
+   wunlock();
+   free(runtime);
+   free(resource);
+   free(total);
+   if (!h)
+      errno = err;
+   return h ? 0 : -1;
 }
 
 static struct sobj *

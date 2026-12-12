@@ -14,7 +14,9 @@
  * whether another buffer, one the job does not use, is busy (the BO cache
  * and WRITE_DISCARD maps ask with a timeout of 0), and wait for a syncobj.
  * Then the same waits on syncobjs with a state of their own, as the Vulkan
- * driver has them.
+ * driver has them. Last, a D3D shared resource opened as a BO
+ * (malikm_import_shared), as the Vulkan driver's swap chain opens its D3D11
+ * textures: its GPU address, how submissions list it, and its close.
  *
  *   test.exe            with completion events; the checks must hold
  *   test.exe noevents   the D3DKMT functions without the signal call, as
@@ -106,6 +108,17 @@ static struct {
 static uint32_t nevents;
 
 static volatile LONG n_renders, n_wait_for_idle, n_fence_polls, n_signals;
+
+/* The allocation list of the last Render. */
+static D3DDDI_ALLOCATIONLIST last_list[256];
+static UINT last_list_n;
+
+/* One D3D shared resource, opened as the resource RESOURCE with one
+ * allocation of SHARED_SIZE bytes. */
+#define SHARE 0x40000002
+#define RESOURCE 0x500
+#define SHARED_SIZE (1u << 20)
+static int shared_opened, shared_closed_idle = -1;
 
 /* The queue: one job at a time, JOB_MS each, in order. */
 static DWORD WINAPI
@@ -250,10 +263,34 @@ m_create_allocation(void *p)
    return 0;
 }
 
+static void
+free_alloc(D3DKMT_HANDLE h)
+{
+   for (int i = 0; i < MAX_ALLOCS; i++) {
+      if (allocs[i].h && allocs[i].h == h) {
+         VirtualFree(allocs[i].cpu, 0, MEM_RELEASE);
+         memset(&allocs[i], 0, sizeof(allocs[i]));
+      }
+   }
+}
+
+static D3DKMT_HANDLE shared_alloc;
+
 static NTSTATUS APIENTRY
 m_destroy_allocation(void *p)
 {
    D3DKMT_DESTROYALLOCATION *d = p;
+   if (d->hResource) {
+      /* Closing the opened resource: its allocation goes with it. */
+      if (d->hResource != RESOURCE || !shared_opened)
+         return M_INVALID;
+      AcquireSRWLockShared(&q_lock);
+      shared_closed_idle = completed == submitted;
+      ReleaseSRWLockShared(&q_lock);
+      free_alloc(shared_alloc);
+      shared_opened = 0;
+      return 0;
+   }
    for (UINT k = 0; k < d->AllocationCount; k++) {
       for (int i = 0; i < MAX_ALLOCS; i++) {
          if (allocs[i].h && allocs[i].h == d->phAllocationList[k]) {
@@ -292,6 +329,8 @@ m_render(void *p)
    if (r->hContext != CONTEXT || r->CommandLength == 0)
       return M_INVALID;
    InterlockedIncrement(&n_renders);
+   last_list_n = r->AllocationCount;
+   memcpy(last_list, alist, r->AllocationCount * sizeof(alist[0]));
    AcquireSRWLockExclusive(&q_lock);
    submitted++;
    WakeAllConditionVariable(&q_cv);
@@ -347,6 +386,48 @@ m_signal2(void *p)
    return 0;
 }
 
+static NTSTATUS APIENTRY
+m_query_resource_info(void *p)
+{
+   D3DKMT_QUERYRESOURCEINFO *q = p;
+   if (q->hDevice != DEVICE || q->hGlobalShare != SHARE)
+      return M_INVALID;
+   q->PrivateRuntimeDataSize = 16;
+   q->ResourcePrivateDriverDataSize = 0;
+   q->TotalPrivateDriverDataSize = sizeof(MW_ALLOCATION_INFO);
+   q->NumAllocations = 1;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_open_resource(void *p)
+{
+   D3DKMT_OPENRESOURCE *o = p;
+   int i;
+   if (o->hDevice != DEVICE || o->hGlobalShare != SHARE || o->NumAllocations != 1 ||
+       !o->pOpenAllocationInfo || o->TotalPrivateDriverDataBufferSize < sizeof(MW_ALLOCATION_INFO) ||
+       shared_opened)
+      return M_INVALID;
+   for (i = 0; i < MAX_ALLOCS && allocs[i].h; i++)
+      ;
+   if (i == MAX_ALLOCS)
+      return M_NO_MEMORY;
+   allocs[i].cpu = VirtualAlloc(NULL, SHARED_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+   if (!allocs[i].cpu)
+      return M_NO_MEMORY;
+   allocs[i].h = 0x1000 + i;
+   allocs[i].size = SHARED_SIZE;
+   allocs[i].va = next_va;
+   next_va += SHARED_SIZE;
+   shared_alloc = allocs[i].h;
+   o->pOpenAllocationInfo[0].hAllocation = allocs[i].h;
+   o->pOpenAllocationInfo[0].pPrivateDriverData = o->pTotalPrivateDriverDataBuffer;
+   o->pOpenAllocationInfo[0].PrivateDriverDataSize = sizeof(MW_ALLOCATION_INFO);
+   o->hResource = RESOURCE;
+   shared_opened = 1;
+   return 0;
+}
+
 static int with_events = 1;
 
 KMT_FN
@@ -368,6 +449,8 @@ malikm_kmt_test_resolve(const char *name)
       {"Render", m_render},
       {"WaitForIdle", m_wait_for_idle},
       {"SignalSynchronizationObject2", m_signal2},
+      {"QueryResourceInfo", m_query_resource_info},
+      {"OpenResource", m_open_resource},
    };
    if (!with_events && !strcmp(name, "SignalSynchronizationObject2"))
       return NULL;
@@ -477,6 +560,60 @@ syncobj_state_phase(uint32_t a)
    malikm_syncobj_state(0);
 }
 
+/* The write flag the last Render gave an allocation; -1 if not listed. */
+static int
+listed_write(D3DKMT_HANDLE h)
+{
+   for (UINT i = 0; i < last_list_n; i++)
+      if (last_list[i].hAllocation == h)
+         return last_list[i].WriteOperation;
+   return -1;
+}
+
+/* A D3D shared resource opened as a BO: its GPU address is its allocation's,
+ * a job that names it lists it as written, other jobs list it as read, and
+ * GEM_CLOSE closes the resource once the queue is idle. */
+static void
+import_phase(uint32_t a)
+{
+   uint32_t h = 0;
+   uint64_t size = 0;
+
+   CHECK(malikm_import_shared(fd, (void *)(uintptr_t)0x1234, &h, &size) == -1,
+         "a handle that is no shared resource was opened");
+   CHECK(malikm_import_shared(fd, (void *)(uintptr_t)SHARE, &h, &size) == 0 && h,
+         "the shared resource was not opened: errno %d", errno);
+   if (!h)
+      return;
+   CHECK(size == SHARED_SIZE, "the opened BO has %llu bytes, not %u", (unsigned long long)size,
+         SHARED_SIZE);
+
+   struct drm_panfrost_get_bo_offset off = {.handle = h};
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_GET_BO_OFFSET, &off) == 0, "no GPU address for the BO");
+   uint64_t va = 0;
+   for (int i = 0; i < MAX_ALLOCS; i++)
+      if (allocs[i].h && allocs[i].h == shared_alloc)
+         va = allocs[i].va;
+   CHECK(off.offset == va && va, "the BO's GPU address 0x%llx is not its allocation's 0x%llx",
+         (unsigned long long)off.offset, (unsigned long long)va);
+
+   submit(h, 0);
+   CHECK(listed_write(shared_alloc) == 1, "a job naming the opened BO listed it with write %d",
+         listed_write(shared_alloc));
+   submit(a, 0);
+   CHECK(listed_write(shared_alloc) == 0, "a job not naming the opened BO listed it with write %d",
+         listed_write(shared_alloc));
+
+   struct drm_gem_close c = {.handle = h};
+   CHECK(drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c) == 0, "GEM_CLOSE of the opened BO failed");
+   CHECK(!shared_opened, "GEM_CLOSE did not close the opened resource");
+   CHECK(shared_closed_idle == 1, "the opened resource was closed while a job could still use it");
+   printf("shared resource opened as a BO: %llu bytes at 0x%llx, listed as written when named"
+          " and as read when not, closed %s\n",
+          (unsigned long long)size, (unsigned long long)off.offset,
+          shared_closed_idle == 1 ? "after the queue went idle" : "too early");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -542,6 +679,7 @@ main(int argc, char **argv)
    }
 
    syncobj_state_phase(a);
+   import_phase(a);
 
    if (failures)
       printf("%d check(s) failed\n", failures);

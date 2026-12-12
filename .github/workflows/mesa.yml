@@ -353,7 +353,8 @@ jobs:
           # MALIKM_KMT_TEST, which hands it the test's mock KMD in place of
           # win32u's D3DKMT calls. Run with completion events and without:
           # the line each prints counts WaitForIdle calls, fence polls and
-          # the time "is it busy" questions blocked.
+          # the time "is it busy" questions blocked. Both also open a D3D
+          # shared resource as a BO, as panvk's D3D11 swap chain does.
           $db = Get-Content build\compile_commands.json -Raw | ConvertFrom-Json
           $e = $db | Where-Object { $_.file -match 'malikm_drm\.c$' } | Select-Object -First 1
           if (-not $e) { throw 'no compile command for malikm_drm.c' }
