@@ -3,7 +3,7 @@
 // vkprobe: what vulkaninfo says about the Mali under panvk, then a little
 // GPU work through it, with no Vulkan loader in between.
 //
-//   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--window <seconds>]
+//   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--window <seconds>] [--as-app]
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
 // vulkan_panfrost.dll in CI). The tool asks it for vk_icdGetInstanceProcAddr
@@ -15,7 +15,9 @@
 //
 // panvk turns the G52 (Bifrost v7) down unless
 // PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set; the tool sets it in its own
-// environment before the driver is loaded.
+// environment before the driver is loaded. With --as-app it does not, and
+// sees what a program sees: on Windows the G57 (Valhall v9) needs no
+// variable.
 //
 // It prints, in order:
 //   - the instance version, the physical devices, and for the first one its
@@ -699,16 +701,22 @@ main(int argc, char **argv)
    SetUnhandledExceptionFilter(crash_filter);
    const char *icd = NULL;
    double window_s = 0;
+   int as_app = 0;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--emulated"))
          emulated = 1;
       else if (!strcmp(argv[i], "--window") && i + 1 < argc)
          window_s = atof(argv[++i]);
+      else if (!strcmp(argv[i], "--as-app"))
+         as_app = 1;
       else
          icd = argv[i];
    }
    setvbuf(stdout, NULL, _IONBF, 0);
-   if (!getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"))
+   if (as_app)
+      printf("as a program: PAN_I_WANT_A_BROKEN_VULKAN_DRIVER %s\n",
+             getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER") ? "set by the caller" : "not set");
+   else if (!getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"))
       _putenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1");
 
    char self[MAX_PATH], path[MAX_PATH];

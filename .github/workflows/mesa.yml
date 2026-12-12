@@ -1680,15 +1680,23 @@ jobs:
           # judged (--emulated); the fence and event answers are.
           # As the G52 (Bifrost v7), then as the MT6789's G57 (Valhall v9,
           # MALIKM_FAKE_GPU=g57): panvk's job-manager v9 backend, which is
-          # what this tree adds.
+          # what this tree adds. The G57 run is a program's view
+          # (--as-app): no PAN_I_WANT_A_BROKEN_VULKAN_DRIVER. The G52 keeps
+          # that gate, so as a program it must see no device.
           $env:MALIKM_FAKE = '1'
           $env:PANVK_DEBUG = 'startup'
           $k = Run-Vk 'fake' '--emulated --window 3'
+          $k52app = Run-Vk 'fake-g52-app' '--emulated --as-app'
           $env:MALIKM_FAKE_GPU = 'g57'
-          $k57 = Run-Vk 'fake-g57' '--emulated --window 3'
+          $k57 = Run-Vk 'fake-g57' '--emulated --window 3 --as-app'
           Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:PANVK_DEBUG
 
           if ($n -ne 2) { throw "vkprobe with no Mali: exit $n, expected 2 (no device)" }
+          if ($k52app -ne 2) { throw "vkprobe as a program on the emulated G52: exit $k52app, expected 2 (v7 stays behind the variable)" }
+          $o52 = (Get-Content 'fake-g52-app.out' -ErrorAction SilentlyContinue) -join "`n"
+          if ($o52 -notmatch '0 physical device') { throw 'as a program, the emulated G52 was not left out of the physical devices' }
+          $o57 = (Get-Content 'fake-g57.out' -ErrorAction SilentlyContinue) -join "`n"
+          if ($o57 -notmatch 'PAN_I_WANT_A_BROKEN_VULKAN_DRIVER not set') { throw 'the G57 run was not a program''s view' }
           foreach ($r in @(@('fake', $k, 'Mali-G52'), @('fake-g57', $k57, 'Mali-G57'))) {
             $tag, $code, $gpu = $r
             $o = (Get-Content "$tag.out" -ErrorAction SilentlyContinue) -join "`n"

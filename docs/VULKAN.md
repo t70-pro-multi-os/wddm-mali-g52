@@ -419,3 +419,33 @@ Valhall encoding jobs check both trees; the Vulkan job runs `vkprobe` on
 the emulated kernel driver as the G52 and, with `MALIKM_FAKE_GPU=g57`, as
 the G57.
 
+### The G57 without `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`
+
+Upstream panvk asks for the variable on v6, v7, v9, v11 and v14. On
+Windows, `vulkan/0004` takes v9 out of that list: this ICD is built for the
+one Valhall job-manager GPU of the MT6789, and the device round judges it
+there, so programs see the G57 the way they see any installed GPU. The
+Bifrost G52 (v7) and the other architectures keep the gate; Linux builds
+are unchanged.
+
+`vkprobe --as-app` leaves the variable as the caller set it, which is how a
+program runs. CI runs it so on the emulated kernel driver: as the G57 it
+must find the device and pass every check; as the G52 it must find no
+device and exit 2. The device round's `b-check.ps1` runs `vkprobe
+--as-app --window 5` on the tablet.
+
+What CI can check of the API on the emulated GPU, which runs no job: the
+device, its properties, features, formats and memory types (vkprobe
+prints them, 174 extensions on the G57); object creation and destruction;
+fences, semaphores and events whose waits end on the shim's completion
+events. Work that has to run on the GPU (a fill, a copy, a clear read back)
+is checked only on the tablet. Further steps that fit the emulated GPU:
+vkprobe under the Khronos validation layer, if the runner can install the
+ARM64 Vulkan SDK; dEQP-VK's `api.info.*`, `api.device_init.*`,
+`api.object_management.*` and `api.version_check.*` groups, which need a
+Windows ARM64 build of the Vulkan CTS (large, so a separate, cached job).
+
+Not on the G57 yet: tessellation and geometry shaders. They come with the
+fork's `integration-4` line, which is not published yet; until it is, the
+PanVK pin stays on `integration-3`.
+
