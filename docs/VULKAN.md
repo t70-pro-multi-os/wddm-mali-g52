@@ -216,12 +216,25 @@ Taking ours out means presenting the Vulkan image itself:
   not shared resources the shim can open. Not possible as it is.
 - **Full screen, independent flip**: DWM flips an application's swap chain
   buffer to the screen instead of composing it, if the driver says it can.
-  KMD: `SupportDirectFlip` in its caps, and a flip
-  (`SetVidPnSourceAddress`) to an allocation that is not one of DWM's own
-  primaries; the display side already scans out any primary of the
-  panel's shape without a copy (2240x1400, pitch 8960, its format, not
-  CPU-cached). UMD: `CheckDirectFlipSupport` saying yes for swap chain
-  buffers of that shape. That removes DWM's composition, not our copy.
+  That removes DWM's composition, not our copy. What it takes:
+  - DWM asks through `pfnCheckDirectFlipSupport`, a function of the
+    D3D11.1 device table (WDDM 1.3). dwm.exe gets the D3D10.1 DDI today
+    ([D3D11-UMD.md](D3D11-UMD.md)), so it never asks; it would need the
+    D3D11.1 DDI. Our `CheckDirectFlipSupport11` (mesa-patches/0078's
+    `D3D11.cpp`) answers FALSE.
+  - The UMD would answer TRUE when the application's buffer can be
+    scanned out in place of DWM's primary: the same size and format, and
+    the layout the display takes. A flip model buffer is a shared
+    resource of ours: linear, its pitch `align(width * 4, 64)`, which is
+    8960 at 2240.
+  - KMD: `SupportDirectFlip` in `DXGK_DRIVERCAPS`, and a flip
+    (`SetVidPnSourceAddress`) to an allocation that is not one of DWM's
+    primaries. The display side scans out, without a copy, a primary that
+    has the framebuffer's size, pitch and format and is not CPU-cached,
+    through a slot of the display IOMMU's lease that it fills when it maps
+    the primary; anything else is copied. A shared allocation of the same
+    shape would need the same: created not cached, and given a slot when it
+    is mapped, as a primary is.
 - **AFBC instead of linear**: shared textures are linear, so the GPU
   writes and reads them uncompressed. An AFBC layout would need its
   modifier in the shared resource's description (`SharedResourceDesc`)
