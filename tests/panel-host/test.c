@@ -192,6 +192,19 @@ static void TestPwmWrite(void)
     CHECK(PwmLogIs(&m, 1, "00=00000000"), "off");
     CHECK(PNL_HIGH(con1) == 1753, "off keeps CON1");
 
+    /* D0 after loss of PWM configuration. Reuse the known 104 MHz pair
+     * and keep it across an unreadable sample and a repeated off. */
+    memset(&m, 0, sizeof(m));
+    CHECK(!PnlPwmResume(&pwm, ~0u, 0, 0) && pwm.Source == 2, "bad PWM sample");
+    CHECK(PnlPwmResume(&pwm, 0, 0, 0) && pwm.Period == 2047 && pwm.Div == 1, "PWM timing saved");
+    PnlPwmWrite(&r, &pwm, 0);
+    CHECK(m.N == 1 && !m.Reg[PNL_PWM_CON0/4], "divider waits for on");
+    m.N = 0;
+    PnlPwmWrite(&r, &pwm, 1753);
+    CHECK(PwmLogIs(&m, 5, "18=00010000", "1C=06D907FF", "0C=00000001", "0C=00000000", "00=00000001"),
+          "D0 restores divider and period before enable");
+    CHECK(PnlPwmResume(&pwm, 1, 0, 1023) && pwm.Source == 1 && !pwm.RestoreDiv, "new valid pair");
+
     /* Never programmed: the 26 MHz pair, CON0 once. */
     memset(&m, 0, sizeof(m));
     m.Reg[PNL_PWM_CON0 / 4] = 0x00000001u;
@@ -241,6 +254,8 @@ typedef struct {
     ULONG Dsi[PNL_DSI_BYTES / 4];
     int BusyReads;              /* INTSTA reads that say busy */
     int BusyForever;
+    int DsiWrites;
+    int TimingStuck;
     int ModeStuck;              /* DSI_MODE_CTRL ignores writes */
     int Ulps, Link;
     int Pin[PNL_ROLES];
@@ -280,6 +295,9 @@ static ULONG DsiRd(void *Ctx, ULONG Off)
 {
     MODEL *m = (MODEL *)Ctx;
     if (Off == PNL_DSI_INTSTA) {
+        /* The drain interval starts at the switch out of video mode. */
+        if (m->Link)
+            return PNL_DSI_BUSY;
         if (m->BusyForever || m->BusyReads > 0) {
             if (m->BusyReads > 0)
                 m->BusyReads--;
@@ -294,8 +312,9 @@ static void DsiWr(void *Ctx, ULONG Off, ULONG V)
 {
     MODEL *m = (MODEL *)Ctx;
     ULONG was = DSI(m, Off);
+    ++m->DsiWrites;
 
-    if (Off == PNL_DSI_MODE_CTRL && m->ModeStuck)
+    if ((Off == PNL_DSI_MODE_CTRL && m->ModeStuck) || (Off == 0x02C && m->TimingStuck))
         return;
     DSI(m, Off) = V;
     /* Into ULPS: the clock lane's ULPM after the data lane's, HS off. */
@@ -385,6 +404,9 @@ static void Lit(MODEL *M, PNL *P, ULONG Depth)
     DSI(M, PNL_DSI_PHY_LCCON) = 0x00000011u;
     DSI(M, PNL_DSI_PHY_LD0CON) = 0x00000020u;
     DSI(M, PNL_DSI_TIME_CON0) = 0x00AA0000u;
+    DSI(M, 0x02C) = 1400;
+    DSI(M, 0x024) = 32;
+    DSI(M, 0x110) = 0x2345u;
     M->Link = 1;
     M->Light = 1;
     M->Now = 1000;
@@ -446,25 +468,29 @@ static int LogIs(MODEL *M, const char *const *Want, int N)
 
 static const char *const OffPanel[] = {
     "pwm off",          "open 05",         "gpio edp_en=0", "sleep 50",      "gpio bl_power=0",
-    "sleep 10",         "open FF",         "link down",     "sleep 1",       "ulps in",
-    "sleep 1",          "gpio edp_rst=0",  "gpio vdd12=0",  "gpio avee=0",   "sleep 10",
+    "sleep 10",         "open FF",         "link down",     "sleep 1",
+    "gpio edp_rst=0",   "gpio vdd12=0",    "gpio avee=0",   "sleep 10",
     "gpio vdd33=0",     "sleep 5",         "gpio vdd18=0",  "sleep 10",      "gpio avdd=0",
+    "ulps in",          "sleep 1",
 };
 
 static const char *const OnPanel[] = {
-    "open FF",          "sleep 510",       "gpio edp_rst=1", "sleep 2",      "gpio avdd=1",
+    "open FF",          "sleep 509",       "ulps out",      "sleep 1",
+    "gpio edp_rst=1",   "sleep 2",         "gpio avdd=1",
     "gpio vdd18=1",     "gpio vdd33=1",    "gpio avee=1",    "gpio vdd12=1", "gpio edp_rst=0",
-    "gpio bl_power=1",  "ulps out",        "sleep 1",        "link up",      "sleep 500",
+    "gpio bl_power=1",  "link up",         "sleep 500",
     "gpio edp_en=1",    "pwm on",
 };
 
 static const ULONG OffSteps[] = {
     MT_STEP_BEGIN | MT_STEP_PANEL_OFF_BL,  MT_STEP_PANEL_GPIO_OPEN,   MT_STEP_PANEL_OFF_BL,
     MT_STEP_PANEL_GPIO_OPEN,               MT_STEP_BEGIN | MT_STEP_PANEL_OFF_DSI, MT_STEP_PANEL_OFF_DSI,
-    MT_STEP_BEGIN | MT_STEP_PANEL_OFF_RAILS, MT_STEP_PANEL_OFF_RAILS, MT_STEP_PANEL_OFF,
+    MT_STEP_BEGIN | MT_STEP_PANEL_OFF_RAILS, MT_STEP_PANEL_OFF_RAILS,
+    MT_STEP_BEGIN | MT_STEP_PANEL_ULPS, MT_STEP_PANEL_ULPS, MT_STEP_PANEL_OFF,
 };
 
 static const ULONG OnSteps[] = {
+    MT_STEP_BEGIN | MT_STEP_PANEL_PREPARE, MT_STEP_PANEL_PREPARE,
     MT_STEP_BEGIN | MT_STEP_PANEL_ON_RAILS, MT_STEP_PANEL_ON_RAILS, MT_STEP_BEGIN | MT_STEP_PANEL_ON_DSI,
     MT_STEP_PANEL_ON_DSI,                   MT_STEP_BEGIN | MT_STEP_PANEL_ON_BL, MT_STEP_PANEL_ON_BL,
     MT_STEP_PANEL_ON,
@@ -509,7 +535,7 @@ static void TestOrder(void)
     CHECK(r && r->V[0] == PNL_DEPTH_PANEL && r->V[1] == PNL_OFF && r->V[2] == 87 && r->V[3] == 1,
           "off summary");
     r = Last(&m, MT_STEP_PANEL_OFF_DSI);
-    CHECK(r && r->V[0] == 2 && r->V[1] == 0 && r->V[3] == (0x12u | 0x22u << 8), "OFF_DSI: lanes %X", r ? r->V[3] : 0);
+    CHECK(r && r->V[0] == 2 && r->V[1] == 0 && r->V[3] == (0x10u | 0x20u << 8), "OFF_DSI: lanes %X", r ? r->V[3] : 0);
     CHECK(PnlOff(&p) == STATUS_SUCCESS && m.N == (int)ARRAYSIZE(OffPanel), "a second off does nothing");
 
     Clear(&m);
@@ -521,7 +547,7 @@ static void TestOrder(void)
     CHECK(!(DSI(&m, PNL_DSI_MODE_CTRL) & PNL_DSI_SLEEP_MODE) && !(DSI(&m, PNL_DSI_START) & PNL_DSI_SLEEPOUT_START),
           "SLEEP_MODE and SLEEPOUT_START cleared");
     r = Last(&m, MT_STEP_PANEL_ON_RAILS);
-    CHECK(r && r->V[1] == 510, "waited %u", r ? r->V[1] : 0);
+    CHECK(r && r->V[1] == 509, "waited %u", r ? r->V[1] : 0);
     CHECK(PnlOn(&p) == STATUS_SUCCESS && m.N == (int)ARRAYSIZE(OnPanel), "a second on does nothing");
 
     /* The 510 ms counts from the rails going off. */
@@ -530,12 +556,12 @@ static void TestOrder(void)
     m.Now += 300;
     Clear(&m);
     PnlOn(&p);
-    CHECK(strcmp(m.Log[1], "sleep 210") == 0, "gap after 300 ms: %s", m.Log[1]);
+    CHECK(strcmp(m.Log[1], "sleep 209") == 0, "gap after 300 ms: %s", m.Log[1]);
     PnlOff(&p);
     m.Now += 600;
     Clear(&m);
     PnlOn(&p);
-    CHECK(strcmp(m.Log[1], "gpio edp_rst=1") == 0, "no gap after 600 ms: %s", m.Log[1]);
+    CHECK(strcmp(m.Log[1], "ulps out") == 0, "no gap after 600 ms: %s", m.Log[1]);
     CHECK(Agrees(&m, &p), "agrees");
 
     /* The backlight only. */
@@ -716,39 +742,99 @@ static void TestHibernate(void)
     MODEL m;
     PNL p;
 
-    /* No pin opened yet: lit as the firmware left it. */
-    Lit(&m, &p, PNL_DEPTH_PANEL);
-    PnlAdapterOn(&p, TRUE);
-    CHECK(p.State == PNL_LIT && Last(&m, MT_STEP_PANEL_FOUND), "fresh: lit");
+    const REC *r;
 
-    /* After an off: the firmware lit it again, the pins not known. */
-    Lit(&m, &p, PNL_DEPTH_PANEL);
-    PnlOff(&p);
-    PnlAdapterOn(&p, FALSE);
-    CHECK(p.State == PNL_OFF, "no hibernation: unchanged");
-    for (ULONG r = 0; r < PNL_ROLES; r++)
-        m.Pin[r] = r != PNL_EDP_RST;
-    m.Ulps = 0;
-    DSI(&m, PNL_DSI_MODE_CTRL) = 0x00000002u;
-    DSI(&m, PNL_DSI_START) = 0x00000001u;
-    DSI(&m, PNL_DSI_PHY_LCCON) = 0x00000011u;
-    DSI(&m, PNL_DSI_PHY_LD0CON) = 0x00000020u;
-    m.Link = 1;
-    m.Light = 0;
-    PnlAdapterOn(&p, TRUE);
-    CHECK(p.State == PNL_BROKEN, "after an off: not known");
-    Clear(&m);
-    CHECK(PnlOn(&p) == STATUS_SUCCESS && p.State == PNL_LIT && Agrees(&m, &p), "after an off: on");
-    {
-        static const char *const want[] = {
-            "open FF",         "gpio edp_rst=1", "sleep 2",          "gpio avdd=1",
-            "gpio vdd18=1",    "gpio vdd33=1",   "gpio avee=1",      "gpio vdd12=1",
-            "gpio edp_rst=0",  "gpio bl_power=1", "gpio bl_power=1", "sleep 500",
-            "gpio edp_en=1",   "pwm on",
-        };
-        CHECK(LogIs(&m, want, ARRAYSIZE(want)), "after an off: every pin, the link left streaming");
+    /* A failed hibernate is still the same off. Preserve the gap and
+     * defer all output while either device is powered down. */
+    for (ULONG depth = PNL_DEPTH_PWM; depth <= PNL_DEPTH_PANEL; ++depth) {
+        for (int first = 0; first < 2; ++first) {
+            for (int last = 0; last < 2; ++last) {
+                ULONG offAt;
+                Lit(&m, &p, depth);
+                CHECK(NT_SUCCESS(PnlPower(&p, first, FALSE, 3)) && !m.Light, "first off");
+                CHECK(NT_SUCCESS(PnlPower(&p, !first, FALSE, 3)) && !m.Light, "second off");
+                offAt = p.OffAt;
+                CHECK(p.Offs == 1 && Agrees(&m, &p), "one off per cycle");
+                Clear(&m);
+                CHECK(NT_SUCCESS(PnlPower(&p, !last, TRUE, 0)) && !m.Light && !p.Ons, "first D0");
+                if (last)
+                    CHECK(!m.N, "child D0 while adapter off never accesses the panel");
+                if (depth == PNL_DEPTH_PANEL)
+                    CHECK(p.OffAtValid && offAt == p.OffAt, "failed S4 keeps the gap");
+                CHECK(NT_SUCCESS(PnlPower(&p, last, TRUE, 0)) && p.Ons == 1 && Agrees(&m, &p), "last D0");
+                if (depth == PNL_DEPTH_PANEL) {
+                    r = Last(&m, MT_STEP_PANEL_ON_RAILS);
+                    CHECK(r && r->V[1] == 509, "gap across failed S4");
+                }
+                CHECK(Last(&m, MT_STEP_PANEL_FOUND) && Last(&m, MT_STEP_PANEL_POWER), "D0 record");
+                Clear(&m);
+                CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && NT_SUCCESS(PnlPower(&p, FALSE, TRUE, 0)) &&
+                    !m.N && p.Ons == 1, "repeat D0");
+            }
+        }
     }
-    CHECK(PnlOff(&p) == STATUS_SUCCESS && p.State == PNL_OFF && Agrees(&m, &p), "after an off: off again");
+
+    /* Adapter-only power and a missing link at the normal shallow depth. */
+    Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 3)) && !m.Light, "adapter D3");
+    DSI(&m, PNL_DSI_START) = 0;
+    DSI(&m, 0x02C) = DSI(&m, 0x110) = 0;
+    LinkUpdate(&m);
+    Clear(&m);
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && Agrees(&m, &p), "recover video on adapter D0");
+    r = Last(&m, MT_STEP_PANEL_TIMING);
+    CHECK(r && r->V[0] == ((1u << 5) | (1u << 9)) && !r->V[1] &&
+          DSI(&m, 0x02C) == 1400 && DSI(&m, 0x110) == 0x2345, "lost timings only");
+    CHECK(!Last(&m, MT_STEP_PANEL_ON_RAILS), "no power cycle at shallow depth");
+
+    /* A failed timing readback cannot turn on the light. Retry later. */
+    CHECK(NT_SUCCESS(PnlPower(&p, FALSE, FALSE, 0)), "monitor off");
+    DSI(&m, 0x02C) = 0;
+    m.TimingStuck = 1;
+    CHECK(PnlPower(&p, FALSE, TRUE, 0) == STATUS_DEVICE_HARDWARE_ERROR && !m.Light, "lost timing");
+    r = Last(&m, MT_STEP_PANEL_TIMING);
+    CHECK(r && r->V[1] == (1u << 5) && !NT_SUCCESS(r->St), "failed timing recorded");
+    m.TimingStuck = 0;
+    CHECK(NT_SUCCESS(PnlPower(&p, FALSE, TRUE, 0)) && Agrees(&m, &p), "timing retry");
+
+    /* Invalid register reads and an entirely unpowered bank must not
+     * trigger a speculative restore or a backlight flash. */
+    for (int bad = 0; bad < 3; ++bad) {
+        Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
+        PnlPower(&p, FALSE, FALSE, 0);
+        if (!bad) DSI(&m, 0x02C) = ~0u;
+        else if (bad == 1) DSI(&m, PNL_DSI_PHY_LD0CON) = ~0u;
+        else memset(m.Dsi, 0, sizeof(m.Dsi));
+        CHECK(PnlPower(&p, FALSE, TRUE, 0) == STATUS_DEVICE_NOT_READY && !m.Light &&
+            !m.DsiWrites && !NT_SUCCESS(Last(&m, MT_STEP_PANEL_POWER)->St), "unreadable DSI %d", bad);
+    }
+
+    /* No DSI assigned at all is distinct from a link that stopped. */
+    Lit(&m, &p, PNL_DEPTH_PWM);
+    p.Mode = 0;
+    p.Io.Dsi.Rd = NULL;
+    p.Io.Dsi.Wr = NULL;
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 3)) && !m.Light, "PWM D3");
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && m.Light && !m.DsiWrites, "PWM D0");
+
+    /* Firmware re-lit the link during S4. Do not assume pin levels or
+     * release bridge reset while streaming. */
+    Lit(&m, &p, PNL_DEPTH_PANEL);
+    PnlPower(&p, TRUE, FALSE, 3);
+    for (ULONG i = 0; i < PNL_ROLES; i++)
+        m.Pin[i] = i != PNL_EDP_RST;
+    m.Ulps = 0;
+    DSI(&m, PNL_DSI_MODE_CTRL) = 2;
+    DSI(&m, PNL_DSI_START) = 1;
+    DSI(&m, PNL_DSI_PHY_LCCON) = 0x11;
+    DSI(&m, PNL_DSI_PHY_LD0CON) = 0x20;
+    m.Link = m.Light = 1;
+    Clear(&m);
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && Agrees(&m, &p), "firmware resumed");
+    CHECK(!strcmp(m.Log[0], "pwm off") && !strcmp(m.Log[2], "link down") &&
+          !strcmp(m.Log[m.N-1], "pwm on"), "dark before reset, light last");
+    CHECK(Last(&m, MT_STEP_PANEL_PREPARE) && Last(&m, MT_STEP_PANEL_ON_RAILS), "re-sequenced");
+
 }
 
 int main(void)

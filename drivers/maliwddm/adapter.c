@@ -1172,15 +1172,19 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
         MwBacklightPower(a, State == PowerDeviceD0);
 #ifdef MALI_SOC_MT6789
         /* The panel off and on (panel_mt6789.c). */
-        MwPanelPower(a, State);
+        MwPanelPower(a, State, Action);
 #endif
     } else if (a != NULL) {
+#ifdef MALI_SOC_MT6789
+        /* The panel goes dark before scanout stops and lights last. */
+        if (State != PowerDeviceD0)
+            MwPanelAdapterPower(a, State, Action);
+#endif
         MwScanPower(a, State == PowerDeviceD0);
 #ifdef MALI_SOC_MT6789
-        /* The GPU off outside D0 and on again in it (mt6789.c); the panel
-         * as the firmware left it after hibernation (panel_mt6789.c). */
         MwMt6789Power(a, State);
-        MwPanelAdapterPower(a, State, Action);
+        if (State == PowerDeviceD0)
+            MwPanelAdapterPower(a, State, Action);
 #endif
         MwLog(a, L"AdapterPowerState", (ULONG)State);
     }

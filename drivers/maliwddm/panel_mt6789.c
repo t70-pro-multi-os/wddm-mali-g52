@@ -22,7 +22,7 @@
  *
  * Off and on. SetPowerState on the child: off when Windows turns the
  * display off (idle, the power button, the lid, Modern Standby), on when it
- * turns it on. How far an off goes is the setting PanelOffLevel (2 by
+ * turns it on. How far an off goes is the setting PanelOffLevel (1 by
  * default): 0 DISP_PWM0 only, 1 also edp_en and bl_power, 2 also the DSI
  * link and the panel's and bridge's rails. Less is done when GPU0 lacks the
  * GpioIo connections or the DSI link does not stream.
@@ -758,8 +758,8 @@ void MwPanelStart(MW_ADAPTER *A)
             DsiRd(A, PNL_DSI_PHY_LCCON) | DsiRd(A, PNL_DSI_PHY_LD0CON) << 8, DsiRd(A, PNL_DSI_INTSTA));
     }
 
-    /* How far an off goes. */
-    want = MwSetting(A, L"PanelOffLevel", PNL_DEPTH_PANEL);
+    /* Keep the full bridge power cycle opt-in until verified on hardware. */
+    want = MwSetting(A, L"PanelOffLevel", PNL_DEPTH_BACKLIGHT);
     if (want > PNL_DEPTH_PANEL)
         want = PNL_DEPTH_PANEL;
     if (want == PNL_DEPTH_PANEL && (have != PNL_ALL_ROLES || !streaming))
@@ -786,7 +786,7 @@ void MwPanelStop(MW_ADAPTER *A)
     if (!p->Started)
         return;
     KeWaitForSingleObject(&p->Seq, Executive, KernelMode, FALSE, NULL);
-    if (p->Pnl.State != PNL_LIT)
+    if (!p->Pnl.AdapterOff && p->Pnl.State != PNL_LIT)
         (void)PnlOn(&p->Pnl);
     KeAcquireSpinLock(&p->Lock, &irql);
     p->Tick = PN_RAMP_TICKS;
@@ -810,54 +810,60 @@ void MwPanelStop(MW_ADAPTER *A)
     p->DsiVa = NULL;
 }
 
-/* PASSIVE_LEVEL: SetPowerState on the child, the panel. Windows takes no
- * failure from it: what went wrong is in the record. */
-void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State)
+/* PASSIVE_LEVEL. Serialize both notifications and the optional read of
+ * the bridge with removal. Windows takes no failure from SetPowerState. */
+static void PanelPower(MW_ADAPTER *A, BOOLEAN Adapter, DEVICE_POWER_STATE State, POWER_ACTION Action)
 {
     MW_PANEL *p = Pn(A);
+    BOOLEAN on = State == PowerDeviceD0;
     NTSTATUS st;
+    ULONG ons;
 
     if (!p->Started)
         return;
     KeWaitForSingleObject(&p->Seq, Executive, KernelMode, FALSE, NULL);
-    st = State == PowerDeviceD0 ? PnlOn(&p->Pnl) : PnlOff(&p->Pnl);
-    KeReleaseMutex(&p->Seq, FALSE);
-    if (State == PowerDeviceD0 && p->Pnl.State == PNL_LIT && p->Pnl.Ons != 0)
+    if (!p->Started) {
+        KeReleaseMutex(&p->Seq, FALSE);
+        return;
+    }
+    ons = p->Pnl.Ons;
+    if (Adapter && on && p->Pnl.AdapterOff && p->PwmVa != NULL) {
+        ULONG en, con0, con1, source;
+        KIRQL irql;
+        Rec(A, MT_STEP_BEGIN | MT_STEP_PANEL_PWM, STATUS_PENDING, 0, 0, 0, 0);
+        KeAcquireSpinLock(&p->Lock, &irql);
+        en = PwmRd(A, PNL_PWM_EN);
+        con0 = PwmRd(A, PNL_PWM_CON0);
+        con1 = PwmRd(A, PNL_PWM_CON1);
+        p->PwmLive = FALSE;
+        if (!PnlPwmResume(&p->Pwm, en, con0, con1)) {
+            KeReleaseSpinLock(&p->Lock, irql);
+            Rec(A, MT_STEP_PANEL_PWM, STATUS_DEVICE_NOT_READY, en, con0, con1, 0);
+            KeReleaseMutex(&p->Seq, FALSE);
+            return;
+        }
+        p->High = (en & 1u) ? PNL_HIGH(con1) : 0;
+        source = p->Pwm.Source | p->Pwm.Period << 16;
+        KeReleaseSpinLock(&p->Lock, irql);
+        Rec(A, MT_STEP_PANEL_PWM, STATUS_SUCCESS, en, con0, con1, source);
+    }
+    st = PnlPower(&p->Pnl, Adapter, on, (ULONG)Action);
+    if (p->Pnl.State == PNL_LIT && p->Pnl.Ons != ons)
         BridgeCheck(A, 1);
     MwLog(A, L"PanelState", p->Pnl.State);
     if (!NT_SUCCESS(st))
         MwLog(A, L"Fail_Panel", (ULONG)st);
+    KeReleaseMutex(&p->Seq, FALSE);
 }
 
-/* PASSIVE_LEVEL: SetPowerState on the adapter. Back from hibernation the
- * firmware has run: the panel as it left it, DISP_PWM0's configuration
- * read again. */
+void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action)
+{
+    PanelPower(A, FALSE, State, Action);
+}
+
 void MwPanelAdapterPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action)
 {
-    MW_PANEL *p = Pn(A);
-    KIRQL irql;
-
-    if (!p->Started)
-        return;
-    if (State != PowerDeviceD0) {
-        p->Hibernated = Action == PowerActionHibernate;
-        return;
-    }
-    if (!p->Hibernated)
-        return;
-    p->Hibernated = FALSE;
-    KeWaitForSingleObject(&p->Seq, Executive, KernelMode, FALSE, NULL);
-    PnlAdapterOn(&p->Pnl, TRUE);
-    if (p->PwmVa != NULL) {
-        ULONG en = PwmRd(A, PNL_PWM_EN), con0 = PwmRd(A, PNL_PWM_CON0), con1 = PwmRd(A, PNL_PWM_CON1);
-        KeAcquireSpinLock(&p->Lock, &irql);
-        PnlPwmIdentify(&p->Pwm, en, con0, con1);
-        p->High = (en & 1u) != 0 ? PNL_HIGH(con1) : 0;
-        p->Dark = p->Pnl.State != PNL_LIT;
-        KeReleaseSpinLock(&p->Lock, irql);
-        Rec(A, MT_STEP_PANEL_PWM, STATUS_SUCCESS, en, con0, con1, p->Pwm.Source | p->Pwm.Period << 16);
-    }
-    KeReleaseMutex(&p->Seq, FALSE);
+    PanelPower(A, TRUE, State, Action);
 }
 
 #endif /* MALI_SOC_MT6789 */

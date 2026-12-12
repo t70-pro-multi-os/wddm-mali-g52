@@ -60,6 +60,20 @@ void PnlPwmIdentify(PNL_PWM *P, ULONG En, ULONG Con0, ULONG Con1)
     P->Source = PNL_SRC_RATIO;
 }
 
+BOOLEAN PnlPwmResume(PNL_PWM *P, ULONG En, ULONG Con0, ULONG Con1)
+{
+    if (En == ~0u || Con0 == ~0u || Con1 == ~0u)
+        return FALSE;
+    if (!PNL_PERIOD(Con1) && P->Period) {
+        /* Restore the divider with the duty, after the link is ready. */
+        P->RestoreDiv = TRUE;
+        P->Con0Written = FALSE;
+    } else {
+        PnlPwmIdentify(P, En, Con0, Con1);
+    }
+    return TRUE;
+}
+
 ULONG PnlBrightness(ULONG Percent)
 {
     ULONG b;
@@ -129,10 +143,11 @@ ULONG PnlPwmWrite(const PNL_REGS *R, PNL_PWM *P, ULONG High)
         R->Wr(R->Ctx, PNL_PWM_EN, R->Rd(R->Ctx, PNL_PWM_EN) & ~1u);
         return R->Rd(R->Ctx, PNL_PWM_CON1);
     }
-    if (P->Source == PNL_SRC_SET && !P->Con0Written) {
+    if ((P->Source == PNL_SRC_SET || P->RestoreDiv) && !P->Con0Written) {
         v = R->Rd(R->Ctx, PNL_PWM_CON0);
         R->Wr(R->Ctx, PNL_PWM_CON0, (v & ~PNL_CLKDIV_MASK) | (P->Div << 16));
         P->Con0Written = TRUE;
+        P->RestoreDiv = FALSE;
     }
     v = R->Rd(R->Ctx, PNL_PWM_CON1);
     R->Wr(R->Ctx, PNL_PWM_CON1, (v & ~(PNL_PERIOD_MASK | PNL_HIGH_MASK)) | P->Period | (High << 16));
@@ -246,38 +261,76 @@ static void DsiMask(PNL *P, ULONG Off, ULONG Clear, ULONG Set)
     DsiWr(P, Off, (DsiRd(P, Off) & ~Clear) | Set);
 }
 
+/* mtk_dsi.c: TXRX_CTRL, PSCTRL, VSA/VBP/VFP/VACT_NL, HSA/HBP/HFP_WC,
+ * PHY_TIMECON0..3. Only the static configuration, never IRQ or command state. */
+static const ULONG TimingOffsets[] = {
+    0x018, 0x01C, 0x020, 0x024, 0x028, 0x02C, 0x050, 0x054, 0x058, 0x110, 0x114, 0x118, 0x11C
+};
+C_ASSERT(ARRAYSIZE(TimingOffsets) == PNL_TIMINGS);
+
 static BOOLEAN DsiStreaming(PNL *P)
 {
-    return P->Io.Dsi.Rd != NULL && (DsiRd(P, PNL_DSI_MODE_CTRL) & 3u) != 0 && (DsiRd(P, PNL_DSI_START) & 1u) != 0;
+    ULONG mode, start;
+    if (P->Io.Dsi.Rd == NULL)
+        return FALSE;
+    mode = DsiRd(P, PNL_DSI_MODE_CTRL);
+    start = DsiRd(P, PNL_DSI_START);
+    return mode != ~0u && start != ~0u && (mode & 3u) != 0 && (start & 1u) != 0;
+}
+
+static ULONG DsiChanges(PNL *P)
+{
+    ULONG changed = 0, seen = 0;
+    for (ULONG i = 0; i < PNL_TIMINGS; ++i) {
+        ULONG v = DsiRd(P, TimingOffsets[i]);
+        if (v == ~0u)
+            return ~0u;
+        seen |= v;
+        if (v != P->Timing[i])
+            changed |= 1u << i;
+    }
+    /* With no readable timing at all, the clock/domain or PHY may be
+     * down. That is not something the panel owner can bring back. */
+    return seen ? changed : ~0u;
+}
+
+static BOOLEAN DsiReadable(PNL *P)
+{
+    return P->Io.Dsi.Rd && DsiRd(P, PNL_DSI_MODE_CTRL) != ~0u && DsiRd(P, PNL_DSI_START) != ~0u &&
+        DsiRd(P, PNL_DSI_PHY_LCCON) != ~0u && DsiRd(P, PNL_DSI_PHY_LD0CON) != ~0u &&
+        DsiRd(P, PNL_DSI_CON_CTRL) != ~0u && DsiRd(P, PNL_DSI_TIME_CON0) != ~0u &&
+        DsiRd(P, PNL_DSI_INTSTA) != ~0u && DsiChanges(P) != ~0u;
 }
 
 BOOLEAN PnlDsiFound(PNL *P)
 {
-    ULONG mode;
-
-    if (P->Io.Dsi.Rd == NULL)
+    ULONG lc, ld;
+    if (!DsiStreaming(P))
         return FALSE;
-    mode = DsiRd(P, PNL_DSI_MODE_CTRL);
-    if ((mode & 3u) == 0 || (DsiRd(P, PNL_DSI_START) & 1u) == 0)
+    lc = DsiRd(P, PNL_DSI_PHY_LCCON);
+    ld = DsiRd(P, PNL_DSI_PHY_LD0CON);
+    if ((lc | ld) & 2u)
         return FALSE;
-    P->Mode = mode & 3u;
-    P->Lccon = DsiRd(P, PNL_DSI_PHY_LCCON) & ~2u;
-    P->Ld0con = DsiRd(P, PNL_DSI_PHY_LD0CON) & ~2u;
+    for (ULONG i = 0; i < PNL_TIMINGS; ++i) {
+        P->Timing[i] = DsiRd(P, TimingOffsets[i]);
+        if (P->Timing[i] == ~0u)
+            return FALSE;
+    }
+    if (!(P->Timing[5] & 0x7fffu))
+        return FALSE;
+    P->Mode = DsiRd(P, PNL_DSI_MODE_CTRL) & 3u;
+    P->Lccon = lc;
+    P->Ld0con = ld;
     return TRUE;
 }
 
-/* mtk_dsi_stop_vdo_mode, then the DSI half of the LK driver's operation 8:
- * video off at the end of the frame, the engine idle, the lanes into ULPS
- * (LP-00), so nothing drives the bridge's inputs once its rails are off.
- * The MIPI TX PHY is not GPU0's and stays powered. Video is restarted if
- * the engine does not go idle. Rec: the mode before, the polls, INTSTA,
- * LCCON | LD0CON << 8 after. */
+/* Stop video and leave the lanes at LP-11 until the rails are down. */
 static NTSTATUS DsiStop(PNL *P)
 {
     ULONG mode = DsiRd(P, PNL_DSI_MODE_CTRL), polls, sta = 0;
     NTSTATUS st = STATUS_SUCCESS;
 
-    if ((mode & 3u) == 0) {
+    if (!DsiReadable(P) || (mode & 3u) == 0) {
         st = STATUS_INVALID_DEVICE_STATE;
         goto out;
     }
@@ -294,15 +347,16 @@ static NTSTATUS DsiStop(PNL *P)
         Rec(P, MT_STEP_PANEL_OFF_DSI, st, mode, polls, sta, 0);
         return st;
     }
+    if (DsiRd(P, PNL_DSI_MODE_CTRL) & 3u) {
+        st = STATUS_DEVICE_HARDWARE_ERROR;
+        goto out;
+    }
     DsiMask(P, PNL_DSI_START, 1u, 0);
     DsiMask(P, PNL_DSI_PHY_LCCON, 1u, 0);
     DsiMask(P, PNL_DSI_PHY_LD0CON, 1u, 0);
     P->Io.SleepMs(P->Io.Ctx, 1);
-    DsiMask(P, PNL_DSI_PHY_LD0CON, 2u, 0);
-    DsiMask(P, PNL_DSI_PHY_LD0CON, 0, 2u);
-    DsiMask(P, PNL_DSI_PHY_LCCON, 2u, 0);
-    DsiMask(P, PNL_DSI_PHY_LCCON, 0, 2u);
-    P->Io.SleepMs(P->Io.Ctx, 1);
+    if ((DsiRd(P, PNL_DSI_MODE_CTRL) & 3u) || (DsiRd(P, PNL_DSI_START) & 1u))
+        st = STATUS_DEVICE_HARDWARE_ERROR;
     Rec(P, MT_STEP_PANEL_OFF_DSI, st, mode, polls, sta,
         DsiRd(P, PNL_DSI_PHY_LCCON) | DsiRd(P, PNL_DSI_PHY_LD0CON) << 8);
     return st;
@@ -311,21 +365,50 @@ out:
     return st;
 }
 
-/* mtk_dsi_exit_ulps and the LK driver's operation 7 on resume (their DSI
- * half: SLEEP_MODE, the wake-up period, a SLEEPOUT_START pulse), the PHY
- * bits back to how they were while streaming, the engine reset as after
- * every ULPS exit, then video mode and a start pulse (operations 3, 4).
- * Rec: MODE_CTRL, START, LCCON | LD0CON << 8, INTSTA, after. */
-static NTSTATUS DsiStart(PNL *P)
+/* LK operation 8, after unprepare. The MIPI TX PHY remains powered. */
+static NTSTATUS DsiSleep(PNL *P)
 {
-    NTSTATUS st = STATUS_SUCCESS;
-    ULONG mode, start;
+    ULONG lc, ld;
+    NTSTATUS st;
+    Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_ULPS, STATUS_PENDING, 0, 0, 0, 0);
+    DsiMask(P, PNL_DSI_PHY_LD0CON, 3u, 0);
+    DsiMask(P, PNL_DSI_PHY_LD0CON, 0, 2u);
+    DsiMask(P, PNL_DSI_PHY_LCCON, 3u, 0);
+    DsiMask(P, PNL_DSI_PHY_LCCON, 0, 2u);
+    P->Io.SleepMs(P->Io.Ctx, 1);
+    lc = DsiRd(P, PNL_DSI_PHY_LCCON);
+    ld = DsiRd(P, PNL_DSI_PHY_LD0CON);
+    st = (lc & 3u) == 2u && (ld & 3u) == 2u ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+    Rec(P, MT_STEP_PANEL_ULPS, st, lc, ld, 0, 0);
+    return st;
+}
 
-    if (P->Io.Dsi.Rd == NULL || P->Mode == 0) {
-        /* Not found streaming at the start: nothing to restart it with. */
-        st = STATUS_INVALID_DEVICE_STATE;
-        Rec(P, MT_STEP_PANEL_ON_DSI, st, 0, 0, 0, 0);
-        return st;
+/* Restore only lost settings on an idle controller. Leave video stopped
+ * and both lanes at LP-11 before the bridge comes out of reset. */
+static NTSTATUS DsiPrepare(PNL *P)
+{
+    ULONG changed, left, lc, ld;
+    NTSTATUS st = STATUS_SUCCESS;
+    if (P->Io.Dsi.Rd == NULL || !P->Mode)
+        return STATUS_INVALID_DEVICE_STATE;
+    Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_PREPARE, STATUS_PENDING, P->Mode, 0, 0, 0);
+    changed = DsiChanges(P);
+    if (changed == ~0u || !DsiReadable(P) || (DsiRd(P, PNL_DSI_INTSTA) & PNL_DSI_BUSY)) {
+        Rec(P, MT_STEP_PANEL_PREPARE, STATUS_DEVICE_NOT_READY, changed, 0, 0, 0);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    DsiMask(P, PNL_DSI_START, 1u, 0);
+    DsiMask(P, PNL_DSI_MODE_CTRL, 3u, 0);
+    for (ULONG i = 0; i < PNL_TIMINGS; ++i)
+        if (changed & (1u << i))
+            DsiWr(P, TimingOffsets[i], P->Timing[i]);
+    left = DsiChanges(P);
+    if (changed || left)
+        Rec(P, MT_STEP_PANEL_TIMING, left ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_SUCCESS,
+            changed, left, P->Timing[5], DsiRd(P, TimingOffsets[5]));
+    if (left) {
+        Rec(P, MT_STEP_PANEL_PREPARE, STATUS_DEVICE_HARDWARE_ERROR, changed, left, 0, 0);
+        return STATUS_DEVICE_HARDWARE_ERROR;
     }
     DsiMask(P, PNL_DSI_MODE_CTRL, 0, PNL_DSI_SLEEP_MODE);
     DsiMask(P, PNL_DSI_TIME_CON0, 0xFFFFu, PNL_DSI_WAKEUP_PRD);
@@ -334,17 +417,32 @@ static NTSTATUS DsiStart(PNL *P)
     P->Io.SleepMs(P->Io.Ctx, 1);
     DsiMask(P, PNL_DSI_START, PNL_DSI_SLEEPOUT_START, 0);
     DsiMask(P, PNL_DSI_MODE_CTRL, PNL_DSI_SLEEP_MODE, 0);
-    DsiWr(P, PNL_DSI_PHY_LD0CON, P->Ld0con);
+    DsiWr(P, PNL_DSI_PHY_LD0CON, P->Ld0con & ~1u);
     DsiWr(P, PNL_DSI_PHY_LCCON, P->Lccon & ~1u);
     DsiMask(P, PNL_DSI_CON_CTRL, 0, 1u);
     DsiMask(P, PNL_DSI_CON_CTRL, 1u, 0);
+    lc = DsiRd(P, PNL_DSI_PHY_LCCON);
+    ld = DsiRd(P, PNL_DSI_PHY_LD0CON);
+    if (((lc | ld) & 3u) != 0 || (DsiRd(P, PNL_DSI_MODE_CTRL) & 3u) || (DsiRd(P, PNL_DSI_START) & 1u))
+        st = STATUS_DEVICE_HARDWARE_ERROR;
+    Rec(P, MT_STEP_PANEL_PREPARE, st, changed, left, lc, ld);
+    return st;
+}
+
+static NTSTATUS DsiStart(PNL *P)
+{
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG mode, start;
+    Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_ON_DSI, STATUS_PENDING, 0, 0, 0, 0);
     DsiMask(P, PNL_DSI_MODE_CTRL, 3u, P->Mode);
+    DsiMask(P, PNL_DSI_PHY_LD0CON, 0, P->Ld0con & 1u);
     DsiMask(P, PNL_DSI_PHY_LCCON, 0, P->Lccon & 1u);
     DsiMask(P, PNL_DSI_START, 1u, 0);
     DsiMask(P, PNL_DSI_START, 0, 1u);
     mode = DsiRd(P, PNL_DSI_MODE_CTRL);
     start = DsiRd(P, PNL_DSI_START);
-    if ((mode & 3u) != P->Mode || (start & 1u) == 0)
+    if ((mode & 3u) != P->Mode || !DsiStreaming(P) || DsiChanges(P) ||
+        DsiRd(P, PNL_DSI_PHY_LCCON) != P->Lccon || DsiRd(P, PNL_DSI_PHY_LD0CON) != P->Ld0con)
         st = STATUS_DEVICE_HARDWARE_ERROR;
     Rec(P, MT_STEP_PANEL_ON_DSI, st, mode, start,
         DsiRd(P, PNL_DSI_PHY_LCCON) | DsiRd(P, PNL_DSI_PHY_LD0CON) << 8, DsiRd(P, PNL_DSI_INTSTA));
@@ -379,9 +477,8 @@ static NTSTATUS RailsDown(PNL *P, ULONG *Done)
     return st;
 }
 
-static NTSTATUS RailsUp(PNL *P, BOOLEAN BlPower, ULONG *Done, ULONG *Waited)
+static NTSTATUS RailsUp(PNL *P, BOOLEAN BlPower, ULONG *Done)
 {
-    *Waited = RailsGap(P);
     return RunPins(P, RailsOn, ARRAYSIZE(RailsOn) - (BlPower ? 0 : 1), Done);
 }
 
@@ -414,12 +511,16 @@ static NTSTATUS DownToOff(PNL *P)
 
     P->Io.Backlight(P->Io.Ctx, FALSE);
     first = RunPins(P, BlOff, ARRAYSIZE(BlOff), &done);
+    if (!DsiReadable(P))
+        return NT_SUCCESS(first) ? STATUS_DEVICE_NOT_READY : first;
     if (DsiStreaming(P)) {
         st = DsiStop(P);
-        if (NT_SUCCESS(first))
-            first = st;
+        if (!NT_SUCCESS(st))
+            return NT_SUCCESS(first) ? st : first;
     }
     st = RailsDown(P, &done);
+    if (NT_SUCCESS(st))
+        st = DsiSleep(P);
     return NT_SUCCESS(first) ? st : first;
 }
 
@@ -479,7 +580,7 @@ NTSTATUS PnlOff(PNL *P)
     if (!NT_SUCCESS(st)) {
         /* Lit again: bl_power, edp_en, the PWM. */
         back = BacklightUp(P, TRUE, &done);
-        if (NT_SUCCESS(back))
+        if (NT_SUCCESS(back) && !P->AdapterOff && !P->ChildOff)
             P->Io.Backlight(P->Io.Ctx, TRUE);
         P->State = NT_SUCCESS(back) ? PNL_LIT : PNL_BROKEN;
         P->Unwinds++;
@@ -506,8 +607,8 @@ NTSTATUS PnlOff(PNL *P)
     Rec(P, MT_STEP_PANEL_OFF_RAILS, st, done, 0, Elapsed(P, t0), 0);
     if (!NT_SUCCESS(st)) {
         /* Back to streaming with the backlight off. */
-        ULONG waited;
-        back = RailsUp(P, FALSE, &done, &waited);
+        ULONG waited = RailsGap(P);
+        back = RailsUp(P, FALSE, &done);
         if (NT_SUCCESS(back))
             back = DsiStart(P);
         P->State = NT_SUCCESS(back) ? PNL_DARK : PNL_BROKEN;
@@ -515,7 +616,8 @@ NTSTATUS PnlOff(PNL *P)
         Rec(P, MT_STEP_PANEL_UNWIND, back, MT_STEP_PANEL_OFF_RAILS, P->State, done, waited);
         goto done;
     }
-    P->State = PNL_OFF;
+    st = DsiSleep(P);
+    P->State = NT_SUCCESS(st) ? PNL_OFF : PNL_BROKEN;
 done:
     Rec(P, MT_STEP_PANEL_OFF, st, P->State == PNL_OFF ? PNL_DEPTH_PANEL : P->DarkDepth, P->State,
         Elapsed(P, t0), P->Offs);
@@ -533,42 +635,62 @@ NTSTATUS PnlOn(PNL *P)
     P->Ons++;
     depth = from == PNL_DARK ? P->DarkDepth : from == PNL_OFF ? PNL_DEPTH_PANEL : P->Depth;
 
-    /* Open since the off, except from PNL_BROKEN after hibernation. */
-    if (depth >= PNL_DEPTH_BACKLIGHT) {
-        st = Open(P, depth == PNL_DEPTH_PANEL ? PNL_ALL_ROLES : PNL_BL_ROLES);
-        if (!NT_SUCCESS(st)) {
-            /* The pins stay where they are; from PNL_BROKEN the PWM at
-             * least is on, and the state still not known. */
-            if (from == PNL_BROKEN)
-                P->Io.Backlight(P->Io.Ctx, TRUE);
-            goto out;
-        }
+    if (P->Mode && !DsiReadable(P)) {
+        st = STATUS_DEVICE_NOT_READY;
+        Rec(P, MT_STEP_PANEL_PREPARE, st, ~0u, ~0u, 0, 0);
+        goto out;
     }
 
-    if (depth == PNL_DEPTH_PANEL) {
-        /* The rails (jdi_prepare), then the link. From PNL_BROKEN the link
-         * may still stream: it is left so. */
-        Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_ON_RAILS, STATUS_PENDING, from, 0, 0, 0);
-        st = RailsUp(P, TRUE, &done, &waited);
-        Rec(P, MT_STEP_PANEL_ON_RAILS, st, done, waited, Elapsed(P, t0), 0);
-        if (!NT_SUCCESS(st)) {
-            failed = MT_STEP_PANEL_ON_RAILS;
-            goto back;
+    /* Never start a sequence without all the connections it needs. */
+    if (depth >= PNL_DEPTH_BACKLIGHT) {
+        st = Open(P, depth == PNL_DEPTH_PANEL ? PNL_ALL_ROLES : PNL_BL_ROLES);
+        if (!NT_SUCCESS(st))
+            goto out;
+    }
+
+    /* Even a shallow off may find the video engine stopped. Do not
+     * cycle the rails to recover a link when this off left them up. */
+    if (depth == PNL_DEPTH_PANEL || (P->Mode &&
+        (!DsiStreaming(P) || (DsiRd(P, PNL_DSI_MODE_CTRL) & 3u) != P->Mode ||
+         DsiRd(P, PNL_DSI_PHY_LCCON) != P->Lccon || DsiRd(P, PNL_DSI_PHY_LD0CON) != P->Ld0con ||
+         DsiChanges(P)))) {
+        if (DsiStreaming(P)) {
+            Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_OFF_DSI, STATUS_PENDING, 0, 0, 0, 0);
+            st = DsiStop(P);
+            if (!NT_SUCCESS(st))
+                goto out;
         }
-        if (!DsiStreaming(P)) {
-            Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_ON_DSI, STATUS_PENDING, 0, 0, 0, 0);
-            st = DsiStart(P);
+        waited = RailsGap(P);
+        st = DsiPrepare(P);
+        if (!NT_SUCCESS(st)) {
+            /* No rail has been raised. Do not write to an unresponsive
+             * controller, and allow the next D0 to retry. */
+            if (depth == PNL_DEPTH_PANEL)
+                P->State = PNL_BROKEN;
+            goto out;
+        }
+        if (depth == PNL_DEPTH_PANEL) {
+            Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_ON_RAILS, STATUS_PENDING, from, 0, 0, 0);
+            st = RailsUp(P, TRUE, &done);
+            Rec(P, MT_STEP_PANEL_ON_RAILS, st, done, waited, Elapsed(P, t0), 0);
             if (!NT_SUCCESS(st)) {
-                failed = MT_STEP_PANEL_ON_DSI;
+                failed = MT_STEP_PANEL_ON_RAILS;
                 goto back;
             }
+        }
+        st = DsiStart(P);
+        if (!NT_SUCCESS(st)) {
+            failed = MT_STEP_PANEL_ON_DSI;
+            if (depth == PNL_DEPTH_PANEL)
+                goto back;
+            goto out;
         }
     }
 
     /* The backlight: edp_en 500 ms after the link, then the PWM. */
     Rec(P, MT_STEP_BEGIN | MT_STEP_PANEL_ON_BL, STATUS_PENDING, depth, 0, 0, 0);
     if (depth >= PNL_DEPTH_BACKLIGHT)
-        st = BacklightUp(P, depth == PNL_DEPTH_BACKLIGHT || from == PNL_BROKEN, &done);
+        st = BacklightUp(P, depth == PNL_DEPTH_BACKLIGHT, &done);
     if (NT_SUCCESS(st))
         P->Io.Backlight(P->Io.Ctx, TRUE);
     Rec(P, MT_STEP_PANEL_ON_BL, st, depth, done, Elapsed(P, t0), 0);
@@ -597,25 +719,51 @@ out:
     return st;
 }
 
-void PnlAdapterOn(PNL *P, BOOLEAN FirmwareRan)
+/* Only the adapter's D0 permits register access. Child changes while
+ * it is away update intent only. A failed S4 transition and a real resume
+ * both pass through here, with the same checks and the same rail timer. */
+NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action)
 {
-    ULONG mode = 0, start = 0, was = P->State;
-    BOOLEAN streaming;
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG was = P->State;
+    BOOLEAN wasOff = P->AdapterOff;
+    ULONG request = (Adapter ? 1u : 0u) | (On ? 2u : 0u);
 
-    if (!FirmwareRan)
-        return;
-    /* The firmware has run since (a resume from hibernation) and lit the
-     * panel, the link streaming. Lit as it left it if no pin of the panel
-     * is open: Windows has not touched them. Otherwise the GPIO controller
-     * may have put back the levels the last off left: not known, and the
-     * next on drives every pin. */
-    if (P->Io.Dsi.Rd != NULL) {
-        mode = DsiRd(P, PNL_DSI_MODE_CTRL);
-        start = DsiRd(P, PNL_DSI_START);
+    if (Adapter)
+        P->AdapterOff = !On;
+    else
+        P->ChildOff = !On;
+    if (wasOff && P->AdapterOff)
+        goto out;
+
+    if (Adapter && On && wasOff) {
+        ULONG mode = 0, start = 0;
+        if (P->Io.Dsi.Rd != NULL) {
+            mode = DsiRd(P, PNL_DSI_MODE_CTRL);
+            start = DsiRd(P, PNL_DSI_START);
+        }
+        /* The owner invalidated its PWM cache. Even a newly lit firmware
+         * display must remain dark until the child and adapter agree. */
+        P->Io.Backlight(P->Io.Ctx, FALSE);
+        if (P->State == PNL_OFF && DsiStreaming(P))
+            P->State = PNL_BROKEN;
+        Rec(P, MT_STEP_PANEL_FOUND, P->Mode && !DsiReadable(P) ?
+            STATUS_DEVICE_NOT_READY : STATUS_SUCCESS, was, P->State, mode, (start & 0xffu) | P->Open << 8);
     }
-    streaming = P->Io.Dsi.Rd == NULL || PnlDsiFound(P);
-    P->State = streaming && P->Open == 0 ? PNL_LIT : PNL_BROKEN;
-    P->OffAtValid = FALSE;
-    Rec(P, MT_STEP_PANEL_FOUND, streaming ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE, was, P->State, mode,
-        start | P->Open << 8);
+
+    if (P->AdapterOff || P->ChildOff) {
+        st = PnlOff(P);
+        if (!NT_SUCCESS(st) && P->State == PNL_LIT) {
+            /* Pin rollback restored a lit panel. Keep at least PWM off. */
+            P->Io.Backlight(P->Io.Ctx, FALSE);
+            P->State = PNL_DARK;
+            P->DarkDepth = PNL_DEPTH_PWM;
+        }
+    } else {
+        st = PnlOn(P);
+    }
+out:
+    Rec(P, MT_STEP_PANEL_POWER, st, request, Action, (P->AdapterOff ? 1u : 0u) | (P->ChildOff ? 2u : 0u),
+        was | (P->State << 8));
+    return st;
 }

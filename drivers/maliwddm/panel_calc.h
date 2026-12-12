@@ -57,13 +57,16 @@ typedef struct _PNL_PWM {
     ULONG Div, Period;          /* in use */
     ULONG Hz;                   /* the clock, 0 with PNL_SRC_RATIO */
     ULONG Source;               /* PNL_SRC_* */
-    BOOLEAN Con0Written;        /* PNL_SRC_SET: CON0 and the period, written once */
+    BOOLEAN Con0Written;        /* CON0 and the period, written once */
+    BOOLEAN RestoreDiv;         /* saved divider after loss of PWM timing */
 } PNL_PWM;
 
 /* The stock (divider, period) for 39385 ns at Hz (pwm-mtk-disp.c apply). */
 void PnlPwmPair(ULONG Hz, ULONG *Div, ULONG *Period);
 /* Fills P from the registers the firmware left. */
 void PnlPwmIdentify(PNL_PWM *P, ULONG En, ULONG Con0, ULONG Con1);
+/* Keep the last known divider and period if D0 finds a reset PWM. */
+BOOLEAN PnlPwmResume(PNL_PWM *P, ULONG En, ULONG Con0, ULONG Con1);
 
 /* Windows' level, 0..100, as the stock brightness 1..255: never 0, which
  * is off in the stock driver and visible in Windows' lowest level. */
@@ -125,7 +128,8 @@ NTSTATUS PnlMatchPins(const UCHAR *Pins, ULONG Count, UCHAR *Role, ULONG *Have);
 #define PNL_DSI_TIME_CON0       0x0A0u  /* [15:0] ULPS wake-up period */
 #define PNL_DSI_PHY_LCCON       0x104u  /* bit 0 LC_HS_TX_EN, bit 1 LC_ULPM_EN */
 #define PNL_DSI_PHY_LD0CON      0x108u  /* bit 0 L0_HS_TX_EN, bit 1 L0_ULPM_EN */
-#define PNL_DSI_BYTES           0x10Cu
+#define PNL_DSI_BYTES           0x120u
+#define PNL_TIMINGS             13u
 #define PNL_DSI_BUSY            0x80000000u
 #define PNL_DSI_SLEEP_MODE      0x00100000u
 #define PNL_DSI_SLEEPOUT_START  0x4u
@@ -181,7 +185,8 @@ typedef struct _PNL {
     ULONG Mode;                 /* DSI_MODE_CTRL [1:0] while streaming */
     ULONG Lccon, Ld0con;        /* DSI_PHY_LCCON, LD0CON while streaming */
     ULONG OffAt;                /* NowMs when the rails went off */
-    BOOLEAN OffAtValid;
+    ULONG Timing[PNL_TIMINGS];  /* static video and PHY timing at takeover */
+    BOOLEAN OffAtValid, AdapterOff, ChildOff;
     ULONG Offs, Ons, Unwinds;
 } PNL;
 
@@ -192,9 +197,6 @@ BOOLEAN PnlDsiFound(PNL *P);
  * otherwise the failure, with State what the way back reached. */
 NTSTATUS PnlOff(PNL *P);
 NTSTATUS PnlOn(PNL *P);
-/* The adapter back in D0. FirmwareRan: it was off for hibernation, and the
- * firmware has lit the panel again (PNL_LIT, if no connection of ours is
- * open), or what the pins are is not known (PNL_BROKEN, which the next
- * sequence runs through in full). Otherwise nothing changed while the
- * adapter was off. */
-void PnlAdapterOn(PNL *P, BOOLEAN FirmwareRan);
+/* Serialized by the owner. Adapter and child power can arrive in either
+ * order. The requested action is recorded, never used as evidence of a boot. */
+NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action);

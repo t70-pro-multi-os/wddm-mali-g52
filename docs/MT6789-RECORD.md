@@ -175,6 +175,15 @@ docs/MT6789-PANEL.md. Roles are bits: 1 edp_en, 2 edp_rst, 4 bl_power,
 | 0x90 | PANEL_UNWIND | the step that failed | state reached | roles written on the way back | ms waited |
 | 0x91 | PANEL_FOUND | state before | state after | `DSI_MODE_CTRL` | `DSI_START` \| roles open << 8 |
 | 0x92 | PANEL_STOP | state | offs | ons | unwinds |
+| 0x93 | PANEL_ULPS | LCCON | LD0CON | | |
+| 0x94 | PANEL_PREPARE | changed mask | remaining mask | LCCON | LD0CON |
+| 0x95 | PANEL_POWER | adapter bit 0, D0 bit 1 | power action | adapter off bit 0, child off bit 1 | before \| after << 8 |
+| 0x96 | PANEL_TIMING | changed mask | remaining mask | saved VACT_NL | current VACT_NL |
+
+The mask bits follow TXRX_CTRL, PSCTRL, VSA, VBP, VFP, VACT, HSA, HBP, HFP
+and PHY_TIMECON0 through 3, in order. All ones signals an invalid read.
+PANEL_PREPARE records entry to LP-11 before the bridge is powered.
+PANEL_ULPS follows the last rail going off.
 
 ### Runtime power (maliwddm)
 
@@ -211,10 +220,9 @@ programmed (the 26 MHz values are written). Its BEGIN comes before the
 first read of DISP_PWM0, PANEL_DSI's before the first of DSI0: a record
 that ends there means the block's clock is off. PANEL_LEVEL is written for
 the first level Windows sets after the start and after each on, not for
-every step of a slider. An off and an on with nothing failing take 15
-entries, BEGINs included, so the ring holds about thirty display-off cycles
-after a start. PANEL_FOUND comes when the adapter is back from
-hibernation.
+every step of a slider. PANEL_FOUND records what the adapter finds on
+return to D0. PANEL_POWER records each request, including a deferred child
+request while the adapter is down.
 
 ### Scan-out and colour (maliwddm)
 

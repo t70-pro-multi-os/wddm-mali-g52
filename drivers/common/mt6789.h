@@ -475,6 +475,10 @@ NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4]);
 #define MT_STEP_PANEL_UNWIND    0x90u           /* a sequence failed and went back */
 #define MT_STEP_PANEL_FOUND     0x91u           /* the adapter back in D0: the panel as found */
 #define MT_STEP_PANEL_STOP      0x92u
+#define MT_STEP_PANEL_ULPS      0x93u
+#define MT_STEP_PANEL_PREPARE   0x94u
+#define MT_STEP_PANEL_POWER     0x95u
+#define MT_STEP_PANEL_TIMING    0x96u
 
 /* 0xC0..0xCF: the GPU's runtime power, from maliwddm (fstate_calc.h,
  * docs/MT6789-RUNTIME-POWER.md) */
