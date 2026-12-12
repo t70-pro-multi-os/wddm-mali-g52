@@ -120,6 +120,48 @@ DFBI's is `STATUS_INVALID_PARAMETER` if the method's record fails
 MtkDisplay's checks. A format of 20 (R8G8B8) with a pitch of four bytes a
 pixel is used as 22 (X8R8G8B8).
 
+### The panel (maliwddm)
+
+`drivers/maliwddm/panel_calc.c` and `panel_mt6789.c`; the sequences are in
+docs/MT6789-PANEL.md. Roles are bits: 1 edp_en, 2 edp_rst, 4 bl_power,
+8 avdd, 0x10 vdd18, 0x20 vdd33, 0x40 avee, 0x80 vdd12. States: 0 lit,
+1 dark, 2 off, 3 broken. Depths: 0 PWM, 1 backlight, 2 panel.
+
+| Step | Name | V[0] | V[1] | V[2] | V[3] |
+|---|---|---|---|---|---|
+| 0x80 | PANEL_OPEN | roles with a connection | GpioIo connections \| I2C << 8 \| other << 16 | PNLG's pins 1 to 4, a byte each | pins 5 to 8 |
+| 0x81 | PANEL_PWM | `DISP_PWM_EN` | `DISP_PWM_CON_0` | `DISP_PWM_CON_1` | source \| firmware level << 8 \| period in use << 16 |
+| 0x82 | PANEL_DSI | `DSI_MODE_CTRL` | `DSI_START` | `DSI_PHY_LCCON` \| `DSI_PHY_LD0CON` << 8 | `DSI_INTSTA` |
+| 0x83 | PANEL_BRIDGE | chip number | firmware version | tries | 0 at the start, 1 after an on |
+| 0x84 | PANEL_LEVEL | Windows level, % | cap, % | high width | 1 dark (remembered for the next on) |
+| 0x84 | PANEL_LEVEL, status `STATUS_DEVICE_HARDWARE_ERROR` | level | cap | high width written | `DISP_PWM_CON_1` read back |
+| 0x85 | PANEL_CAP | cap, % | cap before | level | high width |
+| 0x86 | PANEL_GPIO_OPEN | roles asked | roles open after | roles open before | |
+| 0x87 | PANEL_GPIO | role (0 edp_en .. 7 vdd12) | pin | level | write in its list |
+| 0x88 | PANEL_OFF_BL | depth | roles written | ms since the off began | |
+| 0x89 | PANEL_OFF_DSI | `DSI_MODE_CTRL` before | busy polls (1 ms apart) | `DSI_INTSTA` | `LCCON` \| `LD0CON` << 8 after |
+| 0x8A | PANEL_OFF_RAILS | roles written | | ms since the off began | |
+| 0x8B | PANEL_OFF | depth reached | state | ms | offs so far |
+| 0x8C | PANEL_ON_RAILS | roles written | ms waited for the 510 ms gap | ms since the on began | |
+| 0x8D | PANEL_ON_DSI | `DSI_MODE_CTRL` | `DSI_START` | `LCCON` \| `LD0CON` << 8 | `DSI_INTSTA` |
+| 0x8E | PANEL_ON_BL | depth | roles written | ms since the on began | |
+| 0x8F | PANEL_ON | depth | state | ms | ons so far |
+| 0x90 | PANEL_UNWIND | the step that failed | state reached | roles written on the way back | ms waited |
+| 0x91 | PANEL_FOUND | state before | state after | `DSI_MODE_CTRL` | `DSI_START` \| roles open << 8 |
+| 0x92 | PANEL_STOP | state | offs | ons | unwinds |
+
+PANEL_PWM's source: 1 to 5 the 26, 104, 130, 65 and 16.25 MHz parents of
+`disp_pwm_sel` (the divider and period the firmware left match that
+clock's), 6 none of them (the duty is set as a share of the period), 7 not
+programmed (the 26 MHz values are written). Its BEGIN comes before the
+first read of DISP_PWM0, PANEL_DSI's before the first of DSI0: a record
+that ends there means the block's clock is off. PANEL_LEVEL is written for
+the first level Windows sets after the start and after each on, not for
+every step of a slider. An off and an on with nothing failing take 15
+entries, BEGINs included, so the ring holds about thirty display-off cycles
+after a start. PANEL_FOUND comes when the adapter is back from
+hibernation.
+
 ### Power on
 
 Each step has a BEGIN entry before it and its own entry after.

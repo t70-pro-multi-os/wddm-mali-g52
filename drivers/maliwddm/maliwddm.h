@@ -31,6 +31,35 @@
 
 #ifdef MALI_SOC_MT6789
 #include "../common/mt6789.h"
+#include "panel_calc.h"
+/* A connection resource opened through the resource hub. */
+typedef struct _MW_CONN {
+    HANDLE Handle;              /* NULL: not open */
+    PFILE_OBJECT File;          /* referenced while open */
+    PDEVICE_OBJECT Dev;
+} MW_CONN;
+
+/* The panel: brightness, its thermal cap, off and on (panel_mt6789.c). */
+typedef struct _MW_PANEL {
+    PNL Pnl;
+    PNL_PWM Pwm;
+    PVOID PwmVa, DsiVa;         /* DISP_PWM0, DSI0 */
+    MW_CONN Gpio[PNL_ROLES];    /* the GpioIo connections, by role, once opened */
+    LARGE_INTEGER GpioId[PNL_ROLES];
+    MW_CONN I2c;                /* the bridge's I2cSerialBus connection */
+    LARGE_INTEGER I2cId;
+    BOOLEAN I2cHave;
+    KMUTEX Seq;                 /* one sequence at a time */
+    KSPIN_LOCK Lock;            /* DISP_PWM0 and the ramp */
+    KTIMER Timer;
+    KDPC Dpc;
+    ULONG Level, FwLevel, Cap;  /* Windows' level, the firmware's, the thermal cap (percent) */
+    ULONG High, From, Target, Tick;
+    ULONG BadState, BadHigh, BadCon1;   /* a CON1 read-back that differed: 1 to record, 2 recorded */
+    BOOLEAN Started, Dark, Smooth, PwmLive, RecLevel, Hibernated;
+    ULONG Sets, Ramps;
+} MW_PANEL;
+
 /* The MT6789's GPU0 resources, GPU power and record (mt6789.c). */
 typedef struct _MW_MT6789 {
     MT_REC Rec;
@@ -40,6 +69,7 @@ typedef struct _MW_MT6789 {
     PHYSICAL_ADDRESS GpuPa, MfgTopPa;
     ULONG PostFormat;           /* the framebuffer's format as dxgkrnl handed it over */
     DEVICE_POWER_STATE Dstate;
+    MW_PANEL Panel;
 } MW_MT6789;
 #endif
 
@@ -1010,6 +1040,12 @@ void MwMt6789Display(MW_ADAPTER *A, NTSTATUS PostStatus);
 void MwMt6789DisplayBack(MW_ADAPTER *A, PDXGK_DISPLAY_INFORMATION Info);
 ULONG MwMt6789GpuHz(MW_ADAPTER *A, PULONG Raw);
 ULONG MwMt6789MaxHz(MW_ADAPTER *A);
+/* The panel (panel_mt6789.c). */
+void MwPanelStart(MW_ADAPTER *A);       /* PASSIVE, StartDevice after the display */
+void MwPanelStop(MW_ADAPTER *A);        /* PASSIVE, the stop and RemoveDevice; lit again; safe to repeat */
+void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State);  /* the child's SetPowerState */
+void MwPanelAdapterPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action);
+NTSTATUS MwPanelQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi);
 #endif
 
 /* hdmi.c: the RK3576 HDMI hardware, ported from edk2-rk3576 */

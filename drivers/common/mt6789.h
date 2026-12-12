@@ -220,6 +220,27 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_DSTATE          0x70u           /* maliwddm SetPowerState / malikm D0 entry and exit */
 #define MT_STEP_STOP            0x71u
 
+/* 0x80..0x9F: the panel, from maliwddm (panel_calc.h, docs/MT6789-PANEL.md) */
+#define MT_STEP_PANEL_OPEN      0x80u           /* GPU0's connections and PNLG */
+#define MT_STEP_PANEL_PWM       0x81u           /* DISP_PWM0 as the firmware left it */
+#define MT_STEP_PANEL_DSI       0x82u           /* DSI0 as the firmware left it */
+#define MT_STEP_PANEL_BRIDGE    0x83u           /* the bridge's chip number and firmware version */
+#define MT_STEP_PANEL_LEVEL     0x84u           /* a brightness level */
+#define MT_STEP_PANEL_CAP       0x85u           /* the thermal cap */
+#define MT_STEP_PANEL_GPIO_OPEN 0x86u
+#define MT_STEP_PANEL_GPIO      0x87u           /* a pin write that failed */
+#define MT_STEP_PANEL_OFF_BL    0x88u
+#define MT_STEP_PANEL_OFF_DSI   0x89u
+#define MT_STEP_PANEL_OFF_RAILS 0x8Au
+#define MT_STEP_PANEL_OFF       0x8Bu
+#define MT_STEP_PANEL_ON_RAILS  0x8Cu
+#define MT_STEP_PANEL_ON_DSI    0x8Du
+#define MT_STEP_PANEL_ON_BL     0x8Eu
+#define MT_STEP_PANEL_ON        0x8Fu
+#define MT_STEP_PANEL_UNWIND    0x90u           /* a sequence failed and went back */
+#define MT_STEP_PANEL_FOUND     0x91u           /* the adapter back in D0: the panel as found */
+#define MT_STEP_PANEL_STOP      0x92u
+
 /* ---- the power sequence ---- */
 
 /* The four regions of the MFG power lease (MTK_MFG_POWER_REGION), and

@@ -948,6 +948,10 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     /* Before the children are asked for: the backlight decides whether the
      * one child is an internal panel or HDMI (display.c). */
     MwBacklightStart(a);
+#ifdef MALI_SOC_MT6789
+    /* The MT6789's panel: brightness, its cap, off and on (panel_mt6789.c). */
+    MwPanelStart(a);
+#endif
     /* HDMI hot-plug (hpd.c): after the backlight, which says whether the
      * screen is the panel. Nothing at HdmiHpd 0. */
     MwHpdStart(a);
@@ -1073,6 +1077,9 @@ void MwAdapterStop(MW_ADAPTER *A)
     StopGpu(A);
     MwHpdStop(A);
     MwBacklightStop(A);
+#ifdef MALI_SOC_MT6789
+    MwPanelStop(A);
+#endif
     MwDisplayStop(A);
 #ifdef MALI_SOC_MT6789
     /* The lease given back and the record's last write. */
@@ -1104,6 +1111,9 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
         MwCommandStop(a);
         MwHpdStop(a);
         MwBacklightStop(a);
+#ifdef MALI_SOC_MT6789
+        MwPanelStop(a);
+#endif
     }
     KeFlushQueuedDpcs();
 #ifdef MALI_SOC_MT6789
@@ -1135,14 +1145,22 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
                                          IN_DEVICE_POWER_STATE State, IN_POWER_ACTION Action)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
+#ifndef MALI_SOC_MT6789
     UNREFERENCED_PARAMETER(Action);
-    if (Uid != DISPLAY_ADAPTER_HW_ID)
+#endif
+    if (Uid != DISPLAY_ADAPTER_HW_ID) {
         MwBacklightPower(a, State == PowerDeviceD0);
-    else if (a != NULL) {
+#ifdef MALI_SOC_MT6789
+        /* The panel off and on (panel_mt6789.c). */
+        MwPanelPower(a, State);
+#endif
+    } else if (a != NULL) {
         MwScanPower(a, State == PowerDeviceD0);
 #ifdef MALI_SOC_MT6789
-        /* The GPU off outside D0 and on again in it (mt6789.c). */
+        /* The GPU off outside D0 and on again in it (mt6789.c); the panel
+         * as the firmware left it after hibernation (panel_mt6789.c). */
         MwMt6789Power(a, State);
+        MwPanelAdapterPower(a, State, Action);
 #endif
         MwLog(a, L"AdapterPowerState", (ULONG)State);
     }
@@ -1160,10 +1178,15 @@ static VOID APIENTRY MwUnload(VOID)
     MwBcClose();
 }
 
-/* The brightness interface, for an internal panel only (backlight.c). */
+/* The brightness interface, for an internal panel only (backlight.c; on
+ * the MT6789 panel_mt6789.c, with its thermal cooling interface). */
 static NTSTATUS APIENTRY MwQueryInterface(IN_CONST_PVOID Context, IN_PQUERY_INTERFACE Qi)
 {
+#ifdef MALI_SOC_MT6789
+    NTSTATUS st = MwPanelQueryInterface((MW_ADAPTER *)Context, Qi);
+#else
     NTSTATUS st = MwBacklightQueryInterface((MW_ADAPTER *)Context, Qi);
+#endif
     /* Which interface was asked for and refused (P1: a 2.0 boot logged
      * Fail_QueryInterface 0xc00000bb, of an unknown interface). */
     if (!NT_SUCCESS(st) && Qi != NULL && Qi->InterfaceType != NULL) {
