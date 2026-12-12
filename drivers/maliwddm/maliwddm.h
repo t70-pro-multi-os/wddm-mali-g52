@@ -990,6 +990,9 @@ void MwCopyForget(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Freed);
 void MwAllocLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocDead(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocNoPages(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
+BOOLEAN MwAllocPinFor(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Held);
+void MwAllocUnpin(struct _MW_ALLOCATION *Alloc);
+BOOLEAN MwAllocLeaving(struct _MW_ALLOCATION *Alloc, PMDL Mdl);
 void MwDcClean(PVOID Va, SIZE_T Length);            /* cache.asm */
 void MwDcCleanInvalidate(PVOID Va, SIZE_T Length);
 void MwCommandStop(MW_ADAPTER *A);

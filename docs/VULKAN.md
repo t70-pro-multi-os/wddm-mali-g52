@@ -276,11 +276,15 @@ How type 2 stays coherent:
   (nothing to do on a write-combined mapping) and sends the rest to
   maliwddm as `MW_ESCAPE_SYNC_BO` (`maliwddm_abi.h`), 64 ops to an escape.
 - maliwddm cleans (`dc cvac`) or cleans and invalidates (`dc civac`) each
-  range on the allocation's system mapping, under `MmuLock` so the pages
-  stay the allocation's meanwhile: the same mapping and the same
+  range on the allocation's system mapping: the same mapping and the same
   instructions `MAP_APERTURE_SEGMENT` uses for a cached allocation when
   VidMm pages it in. The CPU's lines are by physical address, so cleaning
-  through that mapping covers the program's view of the same pages.
+  through that mapping covers the program's view of the same pages. The
+  allocation is pinned meanwhile, as a present pins what it copies, so
+  neither a destroy from another thread of the program nor an unmap takes
+  the pages away under it; both wait for the pin, and a long range stops
+  at the next megabyte once they do. `MmuLock` is held only to read where
+  the pages are.
 - An allocation that is not mapped has no pages for the escape, but the
   program's mapping still reads them, so `UNMAP_APERTURE_SEGMENT` cleans
   and invalidates a cached allocation as VidMm evicts it: a read after an
@@ -630,11 +634,11 @@ CI and on the tablet; there it also checks what the shader wrote.
 
 Given, on this branch: `MW_ESCAPE_SYNC_BO` (escape code 11,
 `maliwddm_abi.h`), the kernel side of panvk's host-cached memory
-(section 5). It is one function in `memory.c` (`MwEscapeSyncBo`), its
-prototype in `maliwddm.h` and one case in `MwEscape` (`adapter.c`), and it
-uses only what the paging path has: `MwAllocFromHandle`, the allocation's
-MDL and `MwDcClean`/`MwDcCleanInvalidate`. A maliwddm without it refuses
-the code, and panvk then gets 1.5 and no cached type.
+(section 5). It is `MwEscapeSyncBo` in `memory.c` and one case in
+`MwEscape` (`adapter.c`); it uses the allocation's MDL and
+`MwDcClean`/`MwDcCleanInvalidate` as the paging path does, and the pins
+presents take (`MwAllocPinHandle`, `MwAllocUnpin`). A maliwddm without it
+refuses the code, and panvk then gets 1.5 and no cached type.
 
 Still needed, for the GPU's timestamps (`vkCmdWriteTimestamp`, timestamp
 queries, `VK_KHR_calibrated_timestamps`, `VK_KHR_shader_clock`):

@@ -35,6 +35,12 @@ lint:
 	@grep -q 'in.FellBackBuild = ParamRead(L"WddmProbeFellBackBuild"' $(SRC)/version.c || { echo "FAIL: the sticky fallback is not read"; exit 1; }
 	@grep -q 'Mw2JournalMax(in.Want' $(SRC)/version.c || { echo "FAIL: the journal is not capped by Mw2JournalMax"; exit 1; }
 	@grep -q 'define MW_BC_SLOTS         MW2_JOURNAL_BOOTS' $(SRC)/probe.c || { echo "FAIL: journal boots not MW2_JOURNAL_BOOTS"; exit 1; }
+	@# MW_ESCAPE_SYNC_BO: its allocations pinned, never a bare handle lookup,
+	@# and no cache maintenance while MmuLock is held; an unmap drops a cached
+	@# allocation's lines.
+	@! sed -n '/^static void SyncBoOp(/,/^}/p;/^NTSTATUS MwEscapeSyncBo(/,/^}/p' $(SRC)/memory.c | grep -n 'MwAllocFromHandle' || { echo "FAIL: SYNC_BO uses an allocation it has not pinned"; exit 1; }
+	@sed -n '/^static void SyncBoOp(/,/^}/p' $(SRC)/memory.c | awk '/ExAcquireFastMutex/{l=1} /ExReleaseFastMutex/{l=0} l && /MwDc/{bad=1} /MwAllocPinHandle/{pin=1} END{exit bad || !pin}' || { echo "FAIL: SYNC_BO cleans under MmuLock, or without a pin"; exit 1; }
+	@sed -n '/case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT/,/^    default:/p' $(SRC)/memory.c | awk '/MwDcCleanInvalidate/{n++} END{exit n != 1}' || { echo "FAIL: UNMAP_APERTURE_SEGMENT leaves a cached allocation's lines"; exit 1; }
 	@echo "lint: ok"
 
 run: wddm2-host lint
