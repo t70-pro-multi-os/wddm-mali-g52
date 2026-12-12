@@ -186,6 +186,8 @@ jobs:
           if-no-files-found: error
       - name: the MT6789 panel's brightness curve, DISP_PWM0 writes and off/on sequences, one failure at a time (panel_calc.c)
         run: make -C tests/panel-host run
+      - name: the MT6789 GPU's runtime power, F-states against a model of the adapter, one failure and one reset at a time (fstate_calc.c)
+        run: make -C tests/fstate-host run
       - name: maliwddm's rotation against the Basic Display Driver sample's
         run: make -C tests/rotate-host run
       - name: maliwddm's HDMI arithmetic against the firmware's numbers
