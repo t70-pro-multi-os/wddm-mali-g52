@@ -448,11 +448,17 @@ word 108 from it rather than the eFuse registers. The words come from
 the same place on Windows as on Android, special words included, and
 nothing on Windows reads the eFuse block.
 
-The GPU's DVFS needs eFuse words of the same table: word 78
-(0x11C10078, its segment) and words 66 to 68 (0x11C105C0, 0x11C105C4,
-0x11C105C8), none of them one of LK's special words. So the firmware
-publishes the bytes once, and each device that needs them reads them
-through a method of its own.
+The GPU's DVFS reads the same words. The stock gpufreq module takes its
+segment from offset 0x78 of the `mediatek,devinfo` nvmem provider, and
+that provider reads offset R as word R / 4 of `atag,devinfo`: the
+segment is word 30, one of LK's special words (the low byte of eFuse
+0x11C10050). Its AVS words are 66 to 68 (eFuse 0x11C105C0, 0x11C105C4,
+0x11C105C8, plain copies in LK's table). Word 78 (the raw eFuse word at
+0x11C10078) is not used. The details are in
+[MT6789-POWER.md](MT6789-POWER.md) as the `mt6789-dvfs` branch has it
+("What the firmware has to publish").
+So the firmware publishes LK's bytes once, special words included, and
+each device that needs them reads them through a method of its own.
 
 The change for the WoA session (firmware and ACPI):
 
@@ -481,19 +487,17 @@ DefinitionBlock ("", "SSDT", 2, "HANA", "T70DVINF", 1)
 }
 ```
 
-```
-    // DSDT, once at \_SB scope:
-    External (\_SB.DVIF, BuffObj)
+The DSDT declares `External (\_SB.DVIF, BuffObj)` once at `\_SB` scope,
+and Device (VCU0) and Device (GPU0) each get the same method:
 
-        // In Device (VCU0) and in Device (GPU0):
-        Method (DVIN, 0, Serialized)
-        {
-            If (CondRefOf (\_SB.DVIF))
-            {
-                Return (\_SB.DVIF)
-            }
-            Return (Buffer (Zero) {})
-        }
+```asl
+Method (DVIN, 0, Serialized)
+{
+    If (CondRefOf (\_SB.DVIF)) {
+        Return (\_SB.DVIF)
+    }
+    Return (Buffer (Zero) {})
+}
 ```
 
 On the Windows side (not written yet): mtkvcu evaluates VCU0's `DVIN`
@@ -501,9 +505,10 @@ On the Windows side (not written yet): mtkvcu evaluates VCU0's `DVIN`
 its count 220, and gives it to the codec service, and vcuhost serves it
 as `/proc/device-tree/chosen/atag,devinfo` (`libvcodec_oal.so` falls
 back to it, as the `dev_info` file does not exist). An empty buffer
-means no file, which the stock files handle as above. maliwddm reads
-GPU0's `DVIN` the same way for words 66 to 68 and 78 (bytes 268 to 279
-and 316 of the buffer).
+means no file, which the stock files handle as above. maliwddm
+evaluates GPU0's `DVIN` once a start and takes word 30, the segment
+(bytes 124 to 127 of the buffer); words 66 to 68 (bytes 268 to 279) are
+there for AVS, which it does not apply.
 
 Reading the eFuse block from mtkvcu instead would work (the eFuse
 shadow registers are read-only, and NTC0 already lists parts of the
