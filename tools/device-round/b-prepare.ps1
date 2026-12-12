@@ -42,24 +42,26 @@ $script:disp = @()
 Step 'round A passed' {
   $a = Get-ChildItem (Join-Path $Bundle 'results') -Directory -Filter 'A-*' -ErrorAction SilentlyContinue |
        Sort-Object Name | Select-Object -Last 1
-  if (-not $a) { if (-not $Force) { $script:abort = 'no round A results (results\A-*)' }; return 'no round A results' }
+  if (-not $a) { if (-not $Force) { Add-Abort 'no round A results (results\A-*)' }; return 'no round A results' }
   $j = @(Get-Content (Join-Path $a.FullName 'summary.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json)
   $m3 = "$((@($j | Where-Object { $_.Name -eq 'm3-test: m3test (malikm alone, one job)' }) | Select-Object -First 1 | ForEach-Object { $_.Result }))"
   $tri = "$((@($j | Where-Object { $_.Name -eq 'm3-test: triangle, Panfrost, PAN_MESA_DEBUG=sync' }) | Select-Object -First 1 | ForEach-Object { $_.Result }))"
   $ok = ($m3 -match '^pass') -and ($tri -match '^pass')
-  if (-not $ok -and -not $Force) { $script:abort = "round A $($a.Name) did not pass m3test and the synced triangle" }
+  if (-not $ok -and -not $Force) { Add-Abort "round A $($a.Name) did not pass m3test and the synced triangle" }
+  if (-not $m3) { $m3 = '(not run)' }
+  if (-not $tri) { $tri = '(not run)' }
   "$($a.Name): m3test $m3; triangle with sync $tri"
 }
 Step 'driver packages in the store' {
   $d = @(Save-Drivers 'drivers-before.txt')
   $old = @($d | Where-Object { $_.Original -match '^mtkmali.*\.inf$' })
-  if ($old.Count -and -not $script:abort) { $script:abort = "the old GPU packages are still in the store: $(($old | ForEach-Object { $_.Oem }) -join ', ')" }
+  if ($old.Count) { Add-Abort "the old GPU packages are still in the store: $(($old | ForEach-Object { $_.Oem }) -join ', ')" }
   # MtkDisplay: the package DISP is installed with, else one by its name.
   $bound = @(Get-BoundInf "$DispId\*")
   $script:disp = @($d | Where-Object { $bound -contains $_.Oem })
   if (-not $script:disp.Count) { $script:disp = @($d | Where-Object { $_.Original -match '^mtkdisplay' }) }
-  if ($script:disp.Count -ne 1 -and -not $script:abort) {
-    $script:abort = "$($script:disp.Count) packages for $DispId (MtkDisplay), not 1: $(($script:disp | ForEach-Object { "$($_.Oem) $($_.Original)" }) -join ', ')"
+  if ($script:disp.Count -ne 1) {
+    Add-Abort "$($script:disp.Count) packages for $DispId (MtkDisplay), not 1$(if ($script:disp.Count) { ': ' + (($script:disp | ForEach-Object { "$($_.Oem) $($_.Original)" }) -join ', ') })"
   }
   "$($d.Count) package(s); MtkDisplay: $(($script:disp | ForEach-Object { "$($_.Oem) $($_.Original) $($_.DriverVer)" }) -join ', ')"
 }
@@ -68,12 +70,12 @@ Step 'GPU0, DISP and SPM0' {
   Save-Output 'disp-before.txt' { Get-DeviceReport "$DispId\*" | Format-List }
   Save-Output 'display-before.txt' { Get-CimInstance Win32_VideoController | Format-List Name, PNPDeviceID, Status, DriverVersion, InstalledDisplayDrivers, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate, VideoModeDescription }
   $spm = @(Get-SpmInterfaces | Where-Object { $_.Linked })
-  if (-not @(Get-GpuInstances | Where-Object { $_.Present }).Count -and -not $script:abort) { $script:abort = 'no GPU0' }
-  if ($spm.Count -ne 1 -and -not $script:abort) { $script:abort = "$($spm.Count) enabled SPM0 MFG power interfaces, not 1" }
+  if (-not @(Get-GpuInstances | Where-Object { $_.Present }).Count) { Add-Abort 'no GPU0' }
+  if ($spm.Count -ne 1) { Add-Abort "$($spm.Count) enabled SPM0 MFG power interfaces, not 1" }
   "$(Get-GpuLine); SPM0 interfaces enabled: $($spm.Count)"
 }
 Step 'package in the bundle' {
-  if (-not (Test-Path $pkg)) { $script:abort = "no $pkg"; return "missing $pkg" }
+  if (-not (Test-Path $pkg)) { Add-Abort "no $pkg"; return "missing $pkg" }
   $t = Get-Content $pkg -Raw
   Get-ChildItem (Split-Path $pkg) | Format-Table Name, Length -AutoSize | Out-File -Encoding utf8 (Join-Path $script:Out 'package.txt')
   "maliwddm DriverVer $([regex]::Match($t, '(?im)^\s*DriverVer\s*=\s*([^;\r\n]+)').Groups[1].Value.Trim())"
@@ -98,7 +100,7 @@ Step 'disable GPU0 (malikm stops, if it is bound)' {
 Step 'record after stop' { Save-Record 'stop' }
 Step 'remove malikm from the store' {
   $r = Remove-OurDriver '^malikm\.inf$'
-  if ($r -match '^still') { $script:abort = "malikm $r" }
+  if ($r -match '^still') { Add-Abort "malikm $r" }
   $r
 }
 
@@ -136,7 +138,7 @@ Step 'export MtkDisplay to C:\mali\keep\mtkdisplay' {
   $lines += Get-ChildItem $keepDir -Recurse -File | ForEach-Object { 'file={0} {1} {2}' -f $_.FullName.Substring($keepDir.Length + 1), $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
   $lines | Out-File -Encoding utf8 (Join-Path $Keep 'mtkdisplay.txt')
   Copy-Item (Join-Path $Keep 'mtkdisplay.txt') (Join-Path $script:Out 'keep-mtkdisplay.txt')
-  if ($miss.Count) { $script:abort = "the copy of MtkDisplay is not complete: $($miss -join ', ')"; return "INCOMPLETE: $($miss -join ', ')" }
+  if ($miss.Count) { Add-Abort "the copy of MtkDisplay is not complete: $($miss -join ', ')"; return "INCOMPLETE: $($miss -join ', ')" }
   "$($x.Oem) $($x.Original) $($x.DriverVer) kept in $keepDir"
 }
 
@@ -153,7 +155,7 @@ Step 'remove MtkDisplay from the store' {
   Write-Log "  pnputil /delete-driver $($x.Oem) /uninstall /force"
   & pnputil.exe /delete-driver $x.Oem /uninstall /force 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
   $left = @(Get-OurDrivers | Where-Object { $_.Oem -eq $x.Oem })
-  if ($left.Count) { $script:abort = "MtkDisplay $($x.Oem) is still in the store" ; return "still there" }
+  if ($left.Count) { Add-Abort "MtkDisplay $($x.Oem) is still in the store"; return "still there" }
   "removed $($x.Oem)"
 }
 Step 'DISP and the display after' {
