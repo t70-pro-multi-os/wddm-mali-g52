@@ -1,0 +1,35 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: submit the writers of a texture before it turns linear
+
+After enough whole-image CPU uploads, an AFBC/AFRC texture becomes linear:
+the staging BO of the upload becomes the texture's BO. An unsubmitted batch
+that renders into the texture builds its framebuffer descriptor from the
+texture's layout and BO when it is submitted, so it would write the older
+contents over the new upload, in the wrong layout. Submit such batches
+before the switch.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+(cherry picked from commit 8933c1f8b39d85dd8fcddf1489c35ae8403d6786
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/gallium/drivers/panfrost/pan_resource.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 53e3b8f..ebfcf84 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -2433,6 +2433,12 @@ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfe
+    if (trans->staging.rsrc) {
+       if (transfer->usage & PIPE_MAP_WRITE) {
+          if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
++            /* A batch that renders into the resource and is not submitted
++             * builds its framebuffer descriptor from the layout and BO the
++             * resource has when it is submitted: submit it before both
++             * change.
++             */
++            panfrost_flush_writer(ctx, prsrc, "AFBC/AFRC to linear conversion");
+ 
+             if (prsrc->owns_label) {
+                char *old_label = (char *)panfrost_bo_replace_label(prsrc->bo, "Discarded ptr-unmap BO", false);
