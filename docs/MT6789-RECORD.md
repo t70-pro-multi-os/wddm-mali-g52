@@ -44,6 +44,10 @@ Windows as a hive.
   work item.
 - The drivers open the record before they touch anything, and close it
   (one last flush) when they stop.
+- maliwddm's runtime power leaves out the successful entries of most of
+  its transitions (quiet, below and in
+  [MT6789-RUNTIME-POWER.md](MT6789-RUNTIME-POWER.md#the-record)). Their
+  failures are still written and flushed.
 
 ## Layout
 
@@ -156,6 +160,34 @@ docs/MT6789-PANEL.md. Roles are bits: 1 edp_en, 2 edp_rst, 4 bl_power,
 | 0x90 | PANEL_UNWIND | the step that failed | state reached | roles written on the way back | ms waited |
 | 0x91 | PANEL_FOUND | state before | state after | `DSI_MODE_CTRL` | `DSI_START` \| roles open << 8 |
 | 0x92 | PANEL_STOP | state | offs | ons | unwinds |
+
+### Runtime power (maliwddm)
+
+`drivers/maliwddm/fstate_calc.c` and `fstate_mt6789.c`; the design and the
+numbers are in [MT6789-RUNTIME-POWER.md](MT6789-RUNTIME-POWER.md). Why: 1
+F1 and the hold-off over, 2 D3, 3 F0, 4 D0, 5 a submission. A power-on
+that failed has bits 8 to 15 of its why: 1 `MtPowerOn`, 2 `MkGpuInit`.
+After the first two offs and ons of a start, transitions are quiet: their
+entries, and the power steps inside them, are left out unless something
+fails. RPM_OFF, RPM_ON, RPM_F, RPM_WAKE, RPM_BUSY and RPM_SLOW then come at
+counts 1, 2, 4, 8 and so on.
+
+| Step | Name | V[0] | V[1] | V[2] | V[3] |
+|---|---|---|---|---|---|
+| 0xC0 | RPM_DECLARE | runtime power declared | components | F1 latency, us | F1 residency, ms |
+| 0xC1 | RPM_F | component \| from << 8 \| to << 16 | GPU on before \| after << 1 | request number | us since asked |
+| 0xC2 | RPM_OFF | why | off number | us | longest, us |
+| 0xC3 | RPM_ON | why \| failed step << 8 | on number | us | us since asked (F0), else the same |
+| 0xC4 | RPM_BUSY, status `STATUS_DEVICE_BUSY` | chain running | queued | times put back | why |
+| 0xC5 | RPM_WAKE | F-state | wakes | requests | |
+| 0xC6 | RPM_SLOW | us since asked | declared us | times slow | on number |
+| 0xC7 | RPM_TDR | resets while held | node (0xFFFFFFFF all) | GPU powered | |
+| 0xC8 | RPM_CONTROL | the GUID's first 32 bits | in bytes | out bytes | calls |
+| 0xC9 | RPM_REFUSED, status `STATUS_INVALID_PARAMETER` | component | F-state | | |
+| 0xCA | RPM_STOP | offs | ons | longest F0, us | entries left out |
+
+RPM_OFF and RPM_ON in full have a BEGIN entry with the why and the number.
+RPM_DECLARE's status is that of the worker thread's creation.
 
 PANEL_PWM's source: 1 to 5 the 26, 104, 130, 65 and 16.25 MHz parents of
 `disp_pwm_sel` (the divider and period the firmware left match that
