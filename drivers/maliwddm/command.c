@@ -1190,6 +1190,13 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 
     if (a->Stopping || !a->VsyncOn)
         return;
+#ifdef MALI_SOC_MT6789
+    /* Scan mode 2a's tick inside the picture, only to place the frame's
+     * phase (scanout_mt6789.c): nothing of a vsync, which the same frame's
+     * tick in the blank reports. */
+    if (MwScanSample(a))
+        return;
+#endif
     /* The period the timer really keeps, which is the most flips a second
      * there can be. */
     if (a->LastVsyncTick != 0)

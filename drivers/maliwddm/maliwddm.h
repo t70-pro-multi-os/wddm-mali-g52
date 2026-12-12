@@ -1137,6 +1137,7 @@ ULONG MwScanTick(MW_ADAPTER *A);       /* the vsync tick: 0 mode 0, 1 report the
 LONGLONG MwScanAim(MW_ADAPTER *A, LONGLONG Period);  /* the next tick, 100 ns from now; 0 the period */
 BOOLEAN MwScanCopy(MW_ADAPTER *A);     /* the copy thread, CopyLock held; FALSE: copy as mode 0 */
 BOOLEAN MwScanShowable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);  /* mode 0's copy: whether to show P at all */
+BOOLEAN MwScanSample(MW_ADAPTER *A);   /* the vsync timer: TRUE when this tick only samples the phase (2a) */
 BOOLEAN MwScanIsr(MW_ADAPTER *A);
 void MwScanDpc(MW_ADAPTER *A);
 /* color_mt6789.c: the gamma ramp */
