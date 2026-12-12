@@ -801,8 +801,11 @@ munmap(void *addr, size_t len)
  *   SUBMIT         one MW_CMD_JOB through Render, the BOs as the allocation
  *                  list (the KMD patches each, which makes VidMm map them)
  *   WAIT_BO, syncobj waits
- *                  WaitForIdle: the KMD runs one queue in order, so
- *                  everything submitted before the wait is done after it
+ *                  the completion event of the submission waited for
+ *                  (SignalSynchronizationObject2 with a CPU event after
+ *                  each Render), or WaitForIdle where there is none: the
+ *                  KMD runs one queue in order, so everything submitted
+ *                  before the wait is done after it
  *   GET_PARAM      MW_ESCAPE_GPU_INFO
  */
 
@@ -815,6 +818,9 @@ static struct {
           Lock, Unlock, Render, Escape, EnumAdapters2, WaitForIdle;
    /* WDDM 2.x residency; optional, used only when the KMD asks for it */
    KMT_FN CreatePagingQueue, MakeResident;
+   /* Completion events on the D3DKMT path; optional, waits fall back to
+    * WaitForIdle without it */
+   KMT_FN SignalSynchronizationObject2;
 } kmt;
 
 struct wbo {
@@ -935,12 +941,25 @@ static struct {
    D3DKMT_HANDLE present;
    void *present_cpu;
    unsigned present_w, present_h;
-   HANDLE last_event;          /* signalled when the last submission is done */
-   /* The newest submission has no event (the signal callback failed), so
+   /* Signalled when the last submission is done. Kept on the D3DKMT path
+    * too (with ddi.on 0), where D3DKMTSignalSynchronizationObject2 sets it;
+    * NULL there while no submission has had one. */
+   HANDLE last_event;
+   /* The newest submission has no event (the signal call failed), so
     * last_event is older than it and waiting on it alone would return
-    * early. wddm_idle() polls the KMD's fences instead while this is set. */
+    * early. wddm_idle() polls the KMD's fences (runtime path) or calls
+    * WaitForIdle (D3DKMT path) instead while this is set. */
    int last_unsignalled;
 } ddi;
+
+/* The current device's submissions get completion events: always through
+ * the runtime's callbacks, on the D3DKMT path once one submission has had
+ * one. Without them every wait is for the whole queue. */
+static int
+wevents(void)
+{
+   return ddi.on || ddi.last_event;
+}
 
 static HANDLE
 ddi_device_for_notes(void)
@@ -1203,9 +1222,17 @@ wselect_rt(void *hRTDevice)
    return 0;
 }
 
+#ifdef MALIKM_KMT_TEST
+/* tests/kmt-events builds this file with its own D3DKMT functions. */
+KMT_FN malikm_kmt_test_resolve(const char *name);
+#endif
+
 static KMT_FN
 kmt_resolve(const char *name)
 {
+#ifdef MALIKM_KMT_TEST
+   return malikm_kmt_test_resolve(name);
+#endif
    char nt[96];
    HMODULE w = LoadLibraryA("win32u.dll"), g = LoadLibraryA("gdi32.dll");
    FARPROC f = NULL;
@@ -1254,6 +1281,7 @@ wddm_init(void)
    R(CreateDevice); R(DestroyDevice); R(CreateContext); R(CreateAllocation); R(DestroyAllocation);
    R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
    R(CreatePagingQueue); R(MakeResident);
+   R(SignalSynchronizationObject2);
 #undef R
    if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
        !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
@@ -1667,6 +1695,35 @@ w_render_inner(UINT commandLength, UINT allocations)
    walloc_size = r.NewAllocationListSize;
    wpatch = r.pNewPatchLocationList;
    wpatch_size = r.NewPatchLocationListSize;
+
+   /* As above, through D3DKMT (an OpenGL or Vulkan process): without the
+    * event every "is this BO busy" and every fence wait became a
+    * WaitForIdle of the whole queue, so the CPU waited for the GPU several
+    * times a frame. */
+   if (kmt.SignalSynchronizationObject2) {
+      HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+      if (ev) {
+         D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 sig = {0};
+         sig.hContext = wcontext;
+         sig.Flags.EnqueueCpuEvent = 1;
+         sig.CpuEventHandle = ev;
+         if (kmt.SignalSynchronizationObject2(&sig) >= 0) {
+            if (ddi.last_event)
+               CloseHandle(ddi.last_event);
+            ddi.last_event = ev;
+            ddi.last_unsignalled = 0;
+            return 0;
+         }
+         CloseHandle(ev);
+      }
+   }
+   /* No event: an older one must not stand for this submission. */
+   if (ddi.last_event) {
+      if (!ddi.last_unsignalled || trace_on())
+         fprintf(stderr, "malikm-wddm: no completion event for this submission;"
+                 " waits are for the whole queue until one has one again\n");
+      ddi.last_unsignalled = 1;
+   }
    return 0;
 }
 
@@ -1935,7 +1992,7 @@ wsubmit(const struct wchain *c, unsigned chains)
             bo->used = wseq;
       }
    }
-   if (ddi.on && !ddi.last_unsignalled)
+   if (ddi.last_event && !ddi.last_unsignalled)
       wring_push(wseq, ddi.last_event);
    return 0;
 }
@@ -1981,6 +2038,8 @@ wddm_idle(const char *why)
          ret = -MK_ETIMEDOUT;
       else if (ddi.last_unsignalled)
          ret = wddm_poll_idle();
+   } else if (ddi.last_event && !ddi.last_unsignalled) {
+      ret = WaitForSingleObject(ddi.last_event, 10000) == WAIT_OBJECT_0 ? 0 : -MK_ETIMEDOUT;
    } else {
       D3DKMT_WAITFORIDLE w = {0};
       w.hDevice = wdevice;
@@ -1990,7 +2049,8 @@ wddm_idle(const char *why)
    mali_count_add(MALI_COUNT_GPU_WAIT, 0, t0);
    MALI_SLOW(slow_t0, "gpu-idle", "for %s, %s, %s", why,
              ddi.on ? (ddi.last_unsignalled ? "polled the KMD" : "on the last event")
-                    : "WaitForIdle", ret ? "timed out" : "idle");
+                    : (ddi.last_event && !ddi.last_unsignalled ? "on the last event" : "WaitForIdle"),
+             ret ? "timed out" : "idle");
    if (ret == 0) {
       uint64_t dead_t0 = mali_slow_now();
       wdead_flush();
@@ -2047,7 +2107,7 @@ wddm_idle_within(int64_t timeout_ns, int busy, const char *why)
    uint64_t slow_t0 = mali_slow_now();
    int ret;
 
-   if (!wait_keeps_timeout() || !ddi.on || timeout_ns == MALIKM_TIMEOUT_INFINITE ||
+   if (!wait_keeps_timeout() || !wevents() || timeout_ns == MALIKM_TIMEOUT_INFINITE ||
        timeout_ns >= 10000000000ll) {
       ret = wddm_idle(why);
    } else if (!ddi.last_event && !ddi.last_unsignalled) {
@@ -3278,7 +3338,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       struct wbo *bo = wddm_bo(a->handle);
       if (!bo)
          return -MK_ENOENT;
-      if (wait_keeps_timeout() && ddi.on) {
+      if (wait_keeps_timeout() && wevents()) {
          /* Is the last submission that named this BO done? */
          uint64_t slow_t0 = mali_slow_now();
          HANDLE ev;
@@ -3847,7 +3907,7 @@ s_done(int w, uint64_t seq)
    unsigned d = s_dev(w);
    if (seq <= sdone[d])
       return 1;
-   if (ddi.on) {
+   if (wevents()) {
       wring_poll();
       if (wring.done > sdone[d])
          sdone[d] = wring.done;
@@ -3889,6 +3949,42 @@ s_idle(int w, unsigned dev)
    int r = wddm_idle("syncobj-wait");
    if (r == 0)
       sdone[dev] = wseq;
+   wselect(was);
+   return r;
+}
+
+/* Wait up to ms for submission seq of device dev, on its own completion
+ * event: 1 done, 0 not done in time, -1 there is no event for it (no
+ * events on that device, or the submission had none). */
+static int
+s_wait_event(int w, unsigned dev, uint64_t seq, DWORD ms)
+{
+   if (!w)
+      return -1;
+   struct wdev *was = wactive;
+   int r = -1;
+   wselect(&wdevs[dev]);
+   if (wevents()) {
+      HANDLE ev;
+      wring_poll();
+      if (wring.done > sdone[dev])
+         sdone[dev] = wring.done;
+      if (seq <= sdone[dev]) {
+         r = 1;
+      } else if ((ev = wring_event_for(seq))) {
+         unsigned long long t0 = malikm_perf_now();
+         DWORD wr = WaitForSingleObject(ev, ms);
+         malikm_perf_add(7 /* gpu-wait */, t0);
+         if (wr == WAIT_OBJECT_0) {
+            wring_poll();
+            if (wring.done > sdone[dev])
+               sdone[dev] = wring.done;
+            r = seq <= sdone[dev];
+         } else {
+            r = 0;
+         }
+      }
+   }
    wselect(was);
    return r;
 }
@@ -3942,16 +4038,50 @@ s_wait(int w, struct drm_syncobj_wait *a, const uint32_t *hs)
          return -MK_EINVAL;
       if (a->timeout_nsec == 0)
          return -MK_ETIME;
-      /* Pending ones: wait for their devices to go idle, then look again. */
-      int waited = 0;
+      /* Pending ones: wait for the completion event of the submission that
+       * signals them, within the timeout. For "any", the earliest pending
+       * submission of their one device (a device's submissions complete in
+       * order); pending ones on several devices, or a submission without
+       * an event, wait for their devices to go idle instead, then look
+       * again. */
+      const struct sobj *first_pend = NULL;
+      int one_dev = 1, waited = 0;
       for (uint32_t i = 0; i < a->count_handles; i++) {
          const struct sobj *o = sobj_get(hs[i]);
-         if (o && o->st == SO_PEND && !s_ready(w, o)) {
+         if (!o || o->st != SO_PEND || s_ready(w, o))
+            continue;
+         if (first_pend && o->dev != first_pend->dev)
+            one_dev = 0;
+         if (!first_pend || (o->dev == first_pend->dev && o->seq < first_pend->seq))
+            first_pend = o;
+      }
+      for (uint32_t i = 0; i < a->count_handles; i++) {
+         const struct sobj *o = sobj_get(hs[i]);
+         if (!o || o->st != SO_PEND || s_ready(w, o))
+            continue;
+         if (!all && !one_dev) {
             int r = s_idle(w, o->dev);
             if (r < 0)
                return r;
             waited = 1;
+            continue;
          }
+         if (!all && o != first_pend)
+            continue;
+         /* At most 10 s a wait, as wddm_idle: longer, without a limit, is
+          * a GPU that stopped. */
+         ULONGLONG now = GetTickCount64();
+         ULONGLONG left = infinite ? 10000 : now >= end ? 0 : end - now;
+         int r = s_wait_event(w, o->dev, o->seq, (DWORD)(left < 10000 ? left : 10000));
+         if (r == 0) {
+            if (infinite)
+               return -MK_ETIMEDOUT;
+            if (GetTickCount64() >= end)
+               return -MK_ETIME;
+         }
+         if (r < 0 && (r = s_idle(w, o->dev)) < 0)
+            return r;
+         waited = 1;
       }
       if (waited)
          continue;
