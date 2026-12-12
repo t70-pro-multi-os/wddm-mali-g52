@@ -242,9 +242,13 @@ jobs:
           for v in $vers; do
             targets="$targets src/panfrost/libpan/libpan_v$v.spv src/panfrost/libpan/libpan_v$v.cpp src/panfrost/libpan/libpan_v$v.h"
           done
+          # And libpoly, the geometry and tessellation kernels panvk shares
+          # with other drivers, which are built for no architecture.
+          targets="$targets src/poly/cl/libpoly.spv src/poly/cl/libpoly.cpp src/poly/cl/libpoly.h"
           echo "targets:$targets"
           ninja -C build $targets
           mkdir -p libpan && cp build/src/panfrost/libpan/libpan_v*.spv build/src/panfrost/libpan/libpan_v*.cpp build/src/panfrost/libpan/libpan_v*.h libpan/
+          cp build/src/poly/cl/libpoly.spv build/src/poly/cl/libpoly.cpp build/src/poly/cl/libpoly.h libpan/
           ls -la libpan
       - uses: actions/upload-artifact@v4
         with:

@@ -38,10 +38,26 @@ index 03ddf7529a1..891e8919041 100644
  }
  
 diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
-index 49b05ae5001..e3c9752dc32 100644
+index 49b05ae5001..c244205fb69 100644
 --- a/src/panfrost/compiler/bifrost/bifrost_nir.c
 +++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
-@@ -1473,6 +1473,9 @@ bifrost_dump_shader(nir_shader *nir, unsigned arch,
+@@ -11,6 +11,15 @@
+ #include "panfrost/compiler/pan_nir.h"
+ #include "util/perf/cpu_trace.h"
+ #include <sys/stat.h>
++#ifdef _WIN32
++/* The shader dump below: the UCRT has _mkdir() without a mode, and no
++ * S_ISDIR. */
++#include <direct.h>
++#define mkdir(path, mode) _mkdir(path)
++#ifndef S_ISDIR
++#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
++#endif
++#endif
+ 
+ #include "panfrost/model/pan_model.h"
+ #include "valhall/valhall.h"
+@@ -1473,6 +1482,9 @@ bifrost_dump_shader(nir_shader *nir, unsigned arch,
     _mesa_blake3_format(blake3_str, nir->info.source_blake3);
     id = &blake3_str[0];
  
