@@ -1,8 +1,9 @@
 ;
 ; mtkvcu.inf - the kernel side of /dev/vcu for the MediaTek MT6789's video
 ; codec (docs/MT6789-VIDEO.md). Binds ACPI\HANA67C8, VCU0 in the T70 Pro
-; DSDT, which depends on SPM0. Only SYSTEM may open the device, one handle
-; at a time: the codec service that runs the stock codec daemon.
+; DSDT, which depends on SPM0. Only SYSTEM may open the device: the codec
+; service that runs the stock codec daemon (one at a time, the driver
+; checks), and kernel-mode drivers asking for the display IOMMU lease.
 ;
 ; SPDX-License-Identifier: GPL-2.0
 ;
@@ -42,7 +43,6 @@ AddReg = VCU_Security
 
 [VCU_Security]
 HKR,,Security,,"D:P(A;;GA;;;SY)"
-HKR,,Exclusive,0x10001,1
 
 [VCU_Inst.NT.Services]
 AddService = mtkvcu,0x00000002,VCU_Service

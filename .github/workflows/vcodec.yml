@@ -4,11 +4,14 @@ name: vcodec
 # and vcuhost, the ELF loader that runs the stock codec daemon. CI has no
 # stock files; a made-up daemon (vcodec/tests/fakevpud) built with clang's
 # Android target stands in for it, on AArch64 Linux and Windows ARM64.
+# Also mtkvcu's multimedia IOMMU part against its model (tests/mtkvcu-host).
 on:
   push:
     paths:
       - 'vcodec/**'
       - 'drivers/mtkvcu/vcu_core.*'
+      - 'drivers/mtkvcu/mmu_core.*'
+      - 'tests/mtkvcu-host/**'
       - 'tools/stock-vcodec/**'
       - '.github/workflows/vcodec.yml'
   workflow_dispatch:
@@ -28,6 +31,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends erofs-utils android-sdk-libsparse-utils libarchive-tools
       - name: Fixture package through every step
         run: python3 tools/stock-vcodec/test-stock-vcodec.py
+
+  mmu:
+    name: mtkvcu IOMMU model
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+      - name: GCC, AddressSanitizer and UBSan
+        run: make -C tests/mtkvcu-host run
+      - name: Clang
+        run: |
+          make -C tests/mtkvcu-host clean
+          make -C tests/mtkvcu-host run CC=clang
 
   host-linux:
     name: vcuhost on AArch64 Linux
