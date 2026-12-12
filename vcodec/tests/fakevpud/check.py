@@ -3,32 +3,47 @@
 """Run vcuhost on the made-up daemon and check what it reports.
 
     check.py --host vcodec/host/vcuhost --root vcodec/tests/fakevpud/root \
-             [--plans DIR]
+             [--plans DIR] [--ffmpeg]
 
 Works with vcuhost on Linux and vcuhost.exe on Windows. Checks, in order:
 TPIDR_EL0 stays per thread; a root without the daemon fails cleanly; the
 daemon and its library load with every import provided and their
 constructors run; the daemon's hello carries the library's self-test
-result (no failures) and the QUERY_CAP answers come back from the shared
-memory as the library wrote them; LK's devinfo (--devinfo) reaches the
+result (no failures) and the decoder's and the encoder's QUERY_CAP
+answers come back from the shared memory as the library wrote them; LK's devinfo (--devinfo) reaches the
 daemon as /proc/device-tree/chosen/atag,devinfo, and none, an empty file
 or bytes that are not LK's devinfo leave no file; --devinfo-driver
 without mtkvcu fails cleanly.
+
+Then H.264 encodes through the encoder's AP side (vcuhost --encode) and
+the made-up encoder, synchronous and asynchronous (one key frame's
+picture in a bitstream buffer it asks for), with forced key frames and
+changes of bitrate, frame rate, period and QP between frames: each frame
+must come back once, in order, encoded from its own pixels with the
+configuration it was sent with, and both encoders must give the same
+stream; list entries for buffers the AP did not give are not taken; an
+unknown profile, a codec the encoder refuses and a bitstream buffer too
+small for a frame fail. With --ffmpeg, FFmpeg must decode each stream to
+the pictures the encoder was given and report its profile, level, size
+and colour description.
 
 With --plans (tests/mtkvdec-host `make plans`): every plan decodes
 through the decoder's AP side (vcuhost --decode) and the made-up
 decoder, each frame holding the picture and the bytes sent, and the
 frames the decoder holds the next picture's references (NAME.hevc.plan
 as HEVC: pictures whose surfaces the decoder still has go into spare
-frame buffers and are copied, every HEVC test stream has some); a file
+frame buffers and are copied, every HEVC test stream has some;
+NAME.vp9.plan as VP9: hidden frames decoded but not displayed); a file
 that is not a plan, a plan cut short, a picture with references the
 decoder does not hold, a picture into a surface the decoder holds (for
 HEVC, into one of its own references) and an instance opened for
-another codec (the decoder's codec check) all fail.
+another codec (the decoder's codec check, H.264 for HEVC and VP9 plans
+too) all fail.
 """
 import argparse
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -41,6 +56,10 @@ EXPECTED = [
     'format NV12 type 2 planes 2',
     'size H264 profile 100 level 41: 16x16 to 1920x1088, step 16/16',
     'size VP90 profile 0 level 0: 64x64 to 4096x2304, step 64/64',
+    'encoder format NM12 type 2 planes 2',
+    'encoder format NV12 type 2 planes 1',
+    'encoder format H264 type 1 planes 1',
+    'encoder size H264 profile 21 level 12: 2x2 to 1920x1088, step 2/2',
 ]
 NO_DEVINFO = 'devinfo: no file'
 
@@ -73,6 +92,13 @@ def plan_pictures(data):
     return pics
 
 
+def vp9_shown(frame):
+    """Whether a VP9 frame is shown: show_existing_frame or show_frame."""
+    profile = (frame[0] >> 5 & 1) | (frame[0] >> 4 & 1) << 1
+    pos = 4 + (profile == 3)
+    return bool(frame[0] >> (7 - pos) & 1 or frame[0] >> (5 - pos) & 1)
+
+
 def plan_bytes(pics):
     out = b'MTKVDEC1' + struct.pack('<I', len(pics))
     for surface, refs, au in pics:
@@ -86,6 +112,20 @@ def results(log):
     return lines, [l.split('RESULT ', 1)[1] for l in lines if 'RESULT ' in l]
 
 
+def ffprobe(path):
+    """FFmpeg's view of a stream's first video stream."""
+    out = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries',
+                          'stream=codec_name,profile,level,width,height,nb_read_frames,color_primaries,'
+                          'color_transfer,color_space,color_range', '-of', 'default=noprint_wrappers=1', path],
+                         capture_output=True, text=True, check=True).stdout
+    return dict(l.split('=', 1) for l in out.splitlines() if '=' in l)
+
+
+def ffmpeg_decode(path):
+    return subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'],
+                          capture_output=True, check=True).stdout
+
+
 def run(host, args, log, timeout=60):
     r = subprocess.run([host] + args + ['--log', log], timeout=timeout)
     return r.returncode
@@ -96,7 +136,11 @@ def main():
     ap.add_argument('--host', required=True)
     ap.add_argument('--root', required=True)
     ap.add_argument('--plans')
+    ap.add_argument('--ffmpeg', action='store_true', help='decode the encoded streams with FFmpeg')
     a = ap.parse_args()
+    if a.ffmpeg and not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
+        print('FAIL: --ffmpeg without ffmpeg and ffprobe')
+        return 1
     host = os.path.abspath(a.host)
     root = os.path.abspath(a.root)
     failed = []
@@ -150,6 +194,81 @@ def main():
         # its interface, the Linux build has none.
         step('devinfo-driver', query + ['--devinfo-driver'], 2, ['devinfo: cannot open mtkvcu (-19)'])
 
+        encode = ['--root', root, '--fake', '--strict', '--timeout-ms', '10000']
+        streams = {}
+
+        def enc(name, spec, want_rc, want, props=(), probe=None):
+            args = list(encode)
+            for p in props:
+                args += ['--prop', p]
+            if want_rc == 0:
+                out, expect = (os.path.join(tmp, name + x) for x in ('.264', '.yuv'))
+                spec += ',out=%s,expect=%s' % (out, expect)
+                streams[name] = (out, expect, probe)
+            step(name, args + ['--encode', spec], want_rc, want)
+
+        def requests(frames, puts=0, spares=0, pieces=0, refused=0, unused=0):
+            return ('encode requests: %d power on, %d off, %d interrupts, %d put buffer, %d spares taken, '
+                    '%d frames in pieces, %d codec checks refused, %d list entries not used' %
+                    (frames, frames, frames, puts, spares, pieces, refused, unused))
+
+        enc('encode-sync', 'frames=24', 0, [
+            'encode H.264: 24 frames, 3 key, header 32 bytes, 118740 bytes of frames, synchronous',
+            requests(24)], probe={'profile': 'High', 'level': '31', 'width': '176', 'height': '144'})
+        # One plane at an offset, rows and stride past the picture; key
+        # frames forced at 5 and 13; bitrate at 8, frame rate at 12 and
+        # the period at 20 (VENC_SET_PARAM_*) changed.
+        changes = ('frames=30,size=320x240,planes=1,offset=4096,stride=384,rows=256,force=5,force=13,'
+                   'change=8:2:500000,change=12:5:4,change=20:22:40')
+        enc('encode-changes', changes, 0, [
+            'encode H.264: 30 frames, 8 key, header 33 bytes, 931673 bytes of frames, synchronous',
+            requests(30)], probe={'width': '320', 'height': '240'})
+        enc('encode-changes-async', changes, 0, [
+            'encode H.264: 30 frames, 8 key, header 33 bytes, 931673 bytes of frames, asynchronous',
+            requests(30, puts=30, spares=8, pieces=8)], props=['vendor.fakeenc.async=1'])
+        enc('encode-small', 'size=8x8,frames=3,profile=0,level=0,color=1:1:1:0', 0, [
+            'encode H.264: 3 frames, 1 key, header 34 bytes, 923 bytes of frames, synchronous',
+            requests(3)], probe={'profile': 'Baseline', 'level': '10', 'width': '8', 'height': '8',
+                                 'color_primaries': 'bt709', 'color_transfer': 'bt709', 'color_space': 'bt709',
+                                 'color_range': 'tv'})
+        enc('encode-bad-entries', 'frames=6', 0, [
+            'encode H.264: 6 frames, 1 key, header 32 bytes, 39247 bytes of frames, synchronous',
+            requests(6, unused=2)], props=['vendor.fakeenc.bad=1'])
+        enc('encode-bad-profile', 'profile=9', 1, [
+            'encode failed: VENC_SET_PARAM_ENC gave -5 (codec checks refused 0)'])
+        enc('encode-hevc-refused', 'codec=14,frames=4', 1, [
+            'encode failed: VENC_SET_PARAM_ENC gave -5 (codec checks refused 1)'])
+        enc('encode-bitstream-too-small', 'bssize=2000,frames=3', 1, [
+            'encode: AP_IPIMSG_ENC_ENCODE failed (frame 0: -5, 1)'])
+
+        def same_stream(name, other):
+            with open(streams[name][0], 'rb') as f, open(streams[other][0], 'rb') as g:
+                ok = f.read() == g.read()
+            print('%s %s: the same stream as %s' % ('ok:  ' if ok else 'FAIL:', name, other))
+            if not ok:
+                failed.append(name + ' stream')
+
+        if 'encode-changes' not in failed and 'encode-changes-async' not in failed:
+            same_stream('encode-changes-async', 'encode-changes')
+        for name, (out, expect, probe) in streams.items():
+            if not a.ffmpeg or name in failed:
+                continue
+            with open(expect, 'rb') as f:
+                want = f.read()
+            try:
+                got = ffmpeg_decode(out)
+                info = ffprobe(out)
+            except subprocess.CalledProcessError as e:
+                got, info = b'', {'error': (e.stderr or b'').decode(errors='replace').strip()}
+            wrong = {k: (info.get(k), v) for k, v in dict(probe or {}, codec_name='h264').items()
+                     if info.get(k) != v}
+            ok = got == want and not wrong
+            print('%s %s: FFmpeg decodes %d bytes of pictures (%s), %s' % (
+                'ok:  ' if ok else 'FAIL:', name, len(got), 'as given' if got == want else
+                'not as given (%d expected)' % len(want), 'as described' if not wrong else wrong))
+            if not ok:
+                failed.append(name + ' ffmpeg')
+
         if a.plans:
             decode = ['--root', root, '--fake', '--strict', '--timeout-ms', '10000', '--decode']
             names = sorted(f for f in os.listdir(a.plans) if f.endswith('.plan'))
@@ -159,11 +278,15 @@ def main():
             for name in names:
                 path = os.path.join(a.plans, name)
                 with open(path, 'rb') as f:
-                    n = len(plan_pictures(f.read()))
+                    pics = plan_pictures(f.read())
+                n = len(pics)
                 hevc = name.endswith('.hevc.plan')
-                step('decode ' + name, decode + [path] + (['--codec', '2'] if hevc else []), 0, [
+                vp9 = name.endswith('.vp9.plan')
+                shown = sum(vp9_shown(p[2]) for p in pics) if vp9 else n
+                codec = ['--codec', '2'] if hevc else ['--codec', '5'] if vp9 else []
+                step('decode ' + name, decode + [path] + codec, 0, [
                     'decode: %d pictures, %d frames shown, %d made-up frames checked, held frames matched '
-                    'the references %d times, %d frames back on the free list' % (n, n, n, n - 1, n),
+                    'the references %d times, %d frames back on the free list' % (n, shown, n, n - 1, n),
                     'decode requests: %d core locks, %d interrupt waits, %d frame callbacks' % (n, n, n),
                     Pattern(r'decode spares: ([1-9][0-9]*) pictures into a spare frame buffer, \1 copied '
                             r'into their surfaces') if hevc else
@@ -195,10 +318,12 @@ def main():
             step('decode-other-codec', decode + [base, '--codec', '5'], 1, [
                 'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
 
-            # HEVC: an instance opened for H.264, and a picture into the
-            # surface of one of its own references.
+            # HEVC and VP9 on an instance opened for H.264, and an HEVC
+            # picture into the surface of one of its own references.
             hevc = os.path.join(a.plans, 'testsrc-176x144-main.hevc.plan')
             step('decode-hevc-as-h264', decode + [hevc], 1, [
+                'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
+            step('decode-vp9-as-h264', decode + [os.path.join(a.plans, 'testsrc-176x144-p0.vp9.plan')], 1, [
                 'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
             with open(hevc, 'rb') as f:
                 hpics = plan_pictures(f.read())

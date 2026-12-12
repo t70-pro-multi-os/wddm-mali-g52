@@ -11,9 +11,10 @@
 S(__android_log_print)
 #else
 S(open) S(close) S(ioctl) S(mmap) S(munmap) S(fopen) S(fgets) S(fread) S(fclose)
-S(snprintf) S(vsnprintf) S(sscanf) S(strstr) S(strcmp) S(strlen) S(memcpy) S(memset)
+S(snprintf) S(vsnprintf) S(sscanf) S(strstr) S(strcmp) S(strlen) S(memcpy) S(memcmp) S(memset)
 S(malloc) S(calloc) S(realloc) S(free) S(abort) S(usleep)
 S(pthread_create) S(pthread_join) S(pthread_mutex_init) S(pthread_mutex_lock)
 S(pthread_mutex_unlock) S(pthread_cond_init) S(pthread_cond_wait) S(pthread_cond_broadcast)
 S(pthread_once) S(sem_init) S(sem_wait) S(sem_post) S(__libc_init) S(__stack_chk_fail)
+S(property_get)
 #endif

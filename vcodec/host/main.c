@@ -9,11 +9,14 @@
  *   --root DIR        where tools/stock-vcodec put vendor/bin and vendor/lib64
  *   --fake            serve /dev/vcu from this process (no hardware)
  *   --query-cap       with --fake: after the daemon's hello, ask it for the
- *                     decoder's formats and frame sizes as the kernel does
+ *                     decoder's and the encoder's formats and frame sizes
+ *                     as the kernel does
  *   --decode PLAN     with --fake: after the hello, decode the access units
  *                     of PLAN through the decoder's AP side (vdec_drive.c)
  *   --codec N         the codec --decode opens (enum mtk_codec_type), H.264
  *                     when not given
+ *   --encode SPEC     with --fake: after the hello, encode made-up frames as
+ *                     SPEC says through the encoder's AP side (venc_drive.c)
  *   --load-only       load, relocate and run constructors, then stop
  *   --strict          an import nobody provides is an error at load
  *   --tpidr-test      check that TPIDR_EL0 keeps each thread's value
@@ -38,6 +41,7 @@
 
 int elf_unresolved_count(void);
 int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms);
+int venc_drive(const char *spec, int64_t timeout_ms);
 
 /* LK's devinfo for the stock files (drivers/mtkvcu/vcu_devinfo.h): the
  * bytes of VCU0's DVIN, served as the device tree property the decoder,
@@ -161,7 +165,7 @@ static void *daemon_thread(void *p)
 	enter_entry(daemon_entry, block);
 }
 
-/* What the kernel's decoder driver asks the daemon at probe. */
+/* What the kernel's decoder and encoder drivers ask the daemon at probe. */
 struct cap_query {
 	uint32_t id;
 	volatile uint32_t done;
@@ -201,6 +205,37 @@ static int vdec_handler(void *data, unsigned len, void *priv)
 	return 0;
 }
 
+/* The encoder's answer: venc_vcu_if.c's handle_query_cap_ack_msg. */
+static int venc_handler(void *data, unsigned len, void *priv)
+{
+	struct venc_msg_head *h = data;
+
+	(void)len, (void)priv;
+	if (h->msg_id == VCU_IPIMSG_ENC_QUERY_CAP_DONE && cur_query) {
+		struct venc_vcu_ipi_query_cap_ack *a = data;
+		size_t n = a->id == GET_PARAM_VENC_CAP_SUPPORTED_FORMATS
+				   ? MTK_MAX_ENC_CODECS_SUPPORT * sizeof(struct mtk_video_fmt)
+			   : a->id == GET_PARAM_VENC_CAP_FRAME_SIZES
+				   ? MTK_MAX_ENC_CODECS_SUPPORT * sizeof(struct mtk_codec_framesizes)
+				   : 0;
+		void *src = a->id == cur_query->id ? vcu_fake_dm_addr(a->vcu_data_addr, n) : 0;
+
+		cur_query->status = h->status;
+		if (src && n && h->status == 0) {
+			memcpy(cur_query->data, src, n);
+			cur_query->len = n;
+		} else if (h->status == 0) {
+			cur_query->status = -E_IO;
+			rt_logf("query-cap: the encoder's answer 0x%llx (id %u) is not in the shared memory",
+				(unsigned long long)a->vcu_data_addr, a->id);
+		}
+		__atomic_store_n(&cur_query->done, 1, __ATOMIC_RELEASE);
+		return 0;
+	}
+	rt_logf("venc: message 0x%x from the daemon (status %d)", h->msg_id, h->status);
+	return 0;
+}
+
 static void fourcc(uint32_t f, char out[5])
 {
 	for (int i = 0; i < 4; i++) {
@@ -211,32 +246,88 @@ static void fourcc(uint32_t f, char out[5])
 	out[4] = 0;
 }
 
-static int query(uint32_t id, struct cap_query *q, int64_t timeout_ms)
+static int query(int enc, uint32_t id, struct cap_query *q, int64_t timeout_ms)
 {
 	struct vdec_ap_ipi_query_cap msg;
+	struct venc_ap_ipi_query_cap emsg;
 	int r;
 
 	memset(&msg, 0, sizeof(msg));
+	memset(&emsg, 0, sizeof(emsg));
 	memset(q, 0, sizeof(*q));
 	msg.h.msg_id = AP_IPIMSG_DEC_QUERY_CAP;
 	msg.h.ctx_id = 1;
 	msg.h.ap_inst_addr = 1;
 	msg.id = id;
+	emsg.h.msg_id = AP_IPIMSG_ENC_QUERY_CAP;
+	emsg.h.ctx_id = 1;
+	emsg.h.ap_inst_addr = 1;
+	emsg.id = id;
 	q->id = id;
 	cur_query = q;
-	r = vcu_fake_send(IPI_VDEC_COMMON, &msg, sizeof(msg), timeout_ms);
+	r = enc ? vcu_fake_send(IPI_VENC_COMMON, &emsg, sizeof(emsg), timeout_ms)
+		: vcu_fake_send(IPI_VDEC_COMMON, &msg, sizeof(msg), timeout_ms);
 	cur_query = 0;
 	if (r)
 		return r;
 	return q->done ? q->status : -E_IO;
 }
 
+/* One side's formats and frame sizes, as RESULT lines with the prefix. */
+static int list_caps(int enc, const char *prefix, struct cap_query *q, int64_t timeout_ms)
+{
+	unsigned max = enc ? MTK_MAX_ENC_CODECS_SUPPORT : MTK_MAX_DEC_CODECS_SUPPORT;
+	char fc[5], line[256];
+	unsigned i, n;
+	int r;
+
+	r = query(enc, enc ? GET_PARAM_VENC_CAP_SUPPORTED_FORMATS : GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS, q,
+		  timeout_ms);
+	if (r) {
+		rt_logf("RESULT %sQUERY_CAP formats failed: %d", prefix, r);
+		return 1;
+	}
+	for (i = n = 0; i < max; i++) {
+		const struct mtk_video_fmt *f = (const struct mtk_video_fmt *)q->data + i;
+
+		if (!f->fourcc)
+			continue;
+		fourcc(f->fourcc, fc);
+		rt_snprintf(line, sizeof(line), "RESULT %sformat %s type %u planes %u", prefix, fc, f->type,
+			    f->num_planes);
+		rt_log_write(4, "vcuhost", line);
+		n++;
+	}
+	if (!n) {
+		rt_logf("RESULT %sQUERY_CAP formats: none", prefix);
+		return 1;
+	}
+	r = query(enc, enc ? GET_PARAM_VENC_CAP_FRAME_SIZES : GET_PARAM_VDEC_CAP_FRAME_SIZES, q, timeout_ms);
+	if (r) {
+		rt_logf("RESULT %sQUERY_CAP frame sizes failed: %d", prefix, r);
+		return 1;
+	}
+	for (i = 0; i < max; i++) {
+		const struct mtk_codec_framesizes *s = (const struct mtk_codec_framesizes *)q->data + i;
+
+		if (!s->fourcc)
+			continue;
+		fourcc(s->fourcc, fc);
+		rt_snprintf(line, sizeof(line),
+			    "RESULT %ssize %s profile %u level %u: %ux%u to %ux%u, step %u/%u", prefix, fc,
+			    s->profile, s->level, s->stepwise.min_width, s->stepwise.min_height,
+			    s->stepwise.max_width, s->stepwise.max_height, s->stepwise.step_width,
+			    s->stepwise.step_height);
+		rt_log_write(4, "vcuhost", line);
+	}
+	return 0;
+}
+
 static int run_query_cap(int64_t timeout_ms)
 {
 	static struct cap_query q;
 	struct vcu_run_msg run;
-	char fc[5], line[256];
-	int r, i, n;
+	int r;
 
 	r = vcu_fake_wait_run(timeout_ms, &run);
 	if (r) {
@@ -247,46 +338,10 @@ static int run_query_cap(int64_t timeout_ms)
 		run.fw_ver, run.dec_capability, run.enc_capability);
 	vcu_fake_register(IPI_VDEC_COMMON, vdec_handler, 0);
 	vcu_fake_register(IPI_VDEC_RESOURCE, vdec_handler, 0);
-
-	r = query(GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS, &q, timeout_ms);
-	if (r) {
-		rt_logf("RESULT QUERY_CAP formats failed: %d", r);
+	if (list_caps(0, "", &q, timeout_ms))
 		return 1;
-	}
-	for (i = n = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
-		const struct mtk_video_fmt *f = (const struct mtk_video_fmt *)q.data + i;
-
-		if (!f->fourcc)
-			continue;
-		fourcc(f->fourcc, fc);
-		rt_snprintf(line, sizeof(line), "RESULT format %s type %u planes %u", fc, f->type,
-			    f->num_planes);
-		rt_log_write(4, "vcuhost", line);
-		n++;
-	}
-	if (!n) {
-		rt_logf("RESULT QUERY_CAP formats: none");
-		return 1;
-	}
-	r = query(GET_PARAM_VDEC_CAP_FRAME_SIZES, &q, timeout_ms);
-	if (r) {
-		rt_logf("RESULT QUERY_CAP frame sizes failed: %d", r);
-		return 1;
-	}
-	for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
-		const struct mtk_codec_framesizes *s = (const struct mtk_codec_framesizes *)q.data + i;
-
-		if (!s->fourcc)
-			continue;
-		fourcc(s->fourcc, fc);
-		rt_snprintf(line, sizeof(line),
-			    "RESULT size %s profile %u level %u: %ux%u to %ux%u, step %u/%u", fc,
-			    s->profile, s->level, s->stepwise.min_width, s->stepwise.min_height,
-			    s->stepwise.max_width, s->stepwise.max_height, s->stepwise.step_width,
-			    s->stepwise.step_height);
-		rt_log_write(4, "vcuhost", line);
-	}
-	return 0;
+	vcu_fake_register(IPI_VENC_COMMON, venc_handler, 0);
+	return list_caps(1, "encoder ", &q, timeout_ms);
 }
 
 /* TPIDR_EL0 across switches: each thread keeps its own value through
@@ -348,7 +403,7 @@ static int parse_int(const char *s)
 
 int host_main(int argc, char **argv, char **envp)
 {
-	const char *root = 0, *log = 0, *devinfo_path = 0, *plan = 0;
+	const char *root = 0, *log = 0, *devinfo_path = 0, *plan = 0, *enc = 0;
 	int fake = 0, query_cap = 0, load_only = 0, tp_test = 0, from_driver = 0, i;
 	int64_t timeout_ms = 10000;
 	uint32_t codec = VDEC_H264;
@@ -365,6 +420,7 @@ int host_main(int argc, char **argv, char **envp)
 		else if (!strcmp(a, "--log") && v) log = v, i++;
 		else if (!strcmp(a, "--devinfo") && v) devinfo_path = v, i++;
 		else if (!strcmp(a, "--decode") && v) plan = v, i++;
+		else if (!strcmp(a, "--encode") && v) enc = v, i++;
 		else if (!strcmp(a, "--codec") && v) codec = (uint32_t)parse_int(v), i++;
 		else if (!strcmp(a, "--log-level") && v) rt_log_level = parse_int(v), i++;
 		else if (!strcmp(a, "--timeout-ms") && v) timeout_ms = parse_int(v), i++;
@@ -448,6 +504,8 @@ int host_main(int argc, char **argv, char **envp)
 	}
 	if (plan)
 		plat_exit(vdec_drive(plan, codec, timeout_ms));
+	if (enc)
+		plat_exit(venc_drive(enc, timeout_ms));
 	for (;;)
 		plat_sleep_ns(1000000000);
 }

@@ -6,9 +6,9 @@
  *
  * For each picture: the access unit (the parameter sets rebuilt from DXVA
  * when they changed, h264_ps.h and hevc_ps.h, then the slices: H.264's as
- * the application gave them, HEVC's with their headers written again),
- * the DXVA surface it goes into (CurrPic) and the surfaces of its
- * references. The decoder keeps its references as frames: a frame buffer
+ * the application gave them, HEVC's with their headers written again; a
+ * VP9 frame as it came, once checked against DXVA, vp9_frame.h), the DXVA
+ * surface it goes into (CurrPic) and the surfaces of its references. The decoder keeps its references as frames: a frame buffer
  * is the decoder's from its decode until it comes back on the VSI's free
  * list, and the backend never decodes into one the decoder still has; an
  * HEVC picture whose surface the decoder still has goes into a spare
@@ -26,6 +26,7 @@
 #include "h264_ps.h"
 #include "hevc_ps.h"
 #include "mtk_vdec_frames.h"
+#include "vp9_frame.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,7 +48,7 @@ typedef struct MtkVdecAu {
     uint32_t surface;           /* the frame buffer: CurrPic's surface */
     uint32_t refs;              /* bit s: surface s holds a reference (frames the stream skipped left out) */
     size_t len;                 /* the access unit's bytes, in the caller's buffer */
-    int sets;                   /* MTK_H264_PS_SEND_*, MTK_HEVC_PS_SEND_* sent before the slices */
+    int sets;                   /* MTK_H264_PS_SEND_*, MTK_HEVC_PS_SEND_* sent before the slices; 0 for VP9 */
 } MtkVdecAu;
 
 void mtk_vdec_init(MtkVdec *v);
@@ -74,6 +75,17 @@ int mtk_vdec_hevc_au(MtkVdec *v, const V383_DXVA_PicParams_HEVC *pp, const V383_
 
 /* The surfaces of an HEVC picture's references: RefPicList. */
 uint32_t mtk_vdec_hevc_refs(const V383_DXVA_PicParams_HEVC *pp);
+
+/* One VP9 frame: frame is the bitstream buffer's (len bytes, uncompressed
+ * header first), copied into buf as it came once mtk_vp9_frame_check finds
+ * it is the frame pp describes. Returns 0 and *au, or MTK_VP9_E_*,
+ * MTK_VDEC_E_*. */
+int mtk_vdec_vp9_au(const V383_DXVA_PicParams_VP9 *pp, const uint8_t *frame, size_t len, uint8_t *buf,
+                    size_t cap, MtkVdecAu *au);
+
+/* The surfaces of a VP9 frame's eight reference slots (ref_frame_map), as
+ * they are when it starts: the frames the decoder holds then. */
+uint32_t mtk_vdec_vp9_refs(const V383_DXVA_PicParams_VP9 *pp);
 
 #ifdef __cplusplus
 }

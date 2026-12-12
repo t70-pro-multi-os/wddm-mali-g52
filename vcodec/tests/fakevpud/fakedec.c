@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * The made-up daemon's H.264 and HEVC decoder: the decoder side of a
+ * The made-up daemon's H.264, HEVC and VP9 decoder: the decoder side of a
  * decoder instance (AP_IPIMSG_DEC_*), as the stock daemon speaks it, with
- * the repository's H.264 and HEVC parsers in place of the hardware. It
+ * the repository's parsers in place of the hardware. It
  * decodes headers only: what reaches the AP is a frame buffer that names
  * the picture and the bitstream it came from, and the DPB's frames on the
  * free list when the parser no longer needs them, so the AP side can check
@@ -10,12 +10,14 @@
  * arrives whole, every frame comes back, and the decoder holds the frames
  * DXVA refers to. An HEVC picture drops the frames its reference picture
  * set does not name when it starts, so those come back during the next
- * picture's START, as the spec's decoding process has it.
+ * picture's START, as the spec's decoding process has it. A VP9 frame
+ * keeps the frames its reference slots hold once it has refreshed them,
+ * and a hidden frame (show_frame 0) is decoded but not displayed.
  *
  * The stock AP does not tell the daemon an instance's codec; the daemon
  * names the codec it decodes in its codec check, and the AP refuses one
  * other than the instance's. This one takes the codec from the first
- * bitstream (an HEVC NAL unit header, or else H.264).
+ * bitstream: a VP9 frame marker, an HEVC NAL unit header, or else H.264.
  *
  * For each AP_IPIMSG_DEC_START the decoder does what the stock one asks of
  * the AP around a decode: the codec check (the first time), the core's
@@ -32,10 +34,12 @@
 #include "fakedec.h"
 #include "../../../tools/windows/vdectest/h264parse.h"
 #include "../../../tools/windows/vdectest/hevcparse.h"
+#include "../../../tools/windows/vdectest/vp9parse.h"
 
 #define LOG(...) __android_log_print(4, "fakedec", __VA_ARGS__)
 #define INSTS 2
-#define SLOTS (H264_MAX_SLOTS > HEVC_MAX_SLOTS ? H264_MAX_SLOTS : HEVC_MAX_SLOTS)
+#define MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define SLOTS MAX2(MAX2(H264_MAX_SLOTS, HEVC_MAX_SLOTS), VP9_MAX_SLOTS)
 #define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
 /* The instances' VSIs, in the writable data the shared memory covers. */
@@ -44,9 +48,10 @@ struct vdec_vsi fake_vsi[INSTS] = { { .ctx_id = 1 }, { .ctx_id = 2 } };
 struct inst {
 	int used;
 	struct vdec_vsi *vsi;
-	uint32_t codec;			/* VDEC_H264 or VDEC_H265, 0 before the first START */
+	uint32_t codec;			/* VDEC_H264, VDEC_H265 or VDEC_VP9, 0 before the first START */
 	H264Parser *p;
 	HevcParser *hp;
+	Vp9Parser *vp;
 	uint32_t fb_of_slot[SLOTS];	/* frame index + 1, 0 none */
 	int checked;
 	uint32_t decoded;
@@ -166,6 +171,13 @@ static int on_hevc_picture(void *ctx, const HevcPicture *pic)
 			 0);
 }
 
+/* A VP9 frame: its decode index in place of a picture order count. */
+static int on_vp9_picture(void *ctx, const Vp9Picture *pic)
+{
+	return frame_out(ctx, pic->pp.CurrPic.bPicEntry & 0x7F, (int)pic->decode_index, pic->width, pic->height, 1,
+			 0);
+}
+
 static void on_output(void *ctx, int slot, unsigned decode_index, int poc)
 {
 	struct inst *in = ctx;
@@ -175,8 +187,16 @@ static void on_output(void *ctx, int slot, unsigned decode_index, int poc)
 		push(&in->vsi->list_disp, in->fb_of_slot[slot]);
 }
 
+static void on_vp9_output(void *ctx, int slot, unsigned width, unsigned height, unsigned decode_index, int existing)
+{
+	(void)width, (void)height, (void)existing;
+	on_output(ctx, slot, decode_index, 0);
+}
+
 static int slot_busy(const struct inst *in, unsigned s)
 {
+	if (in->vp)
+		return s < VP9_MAX_SLOTS && in->vp->surface_busy[s];
 	if (in->hp)
 		return s < HEVC_MAX_SLOTS && in->hp->slot_busy[s];
 	return in->p && s < H264_MAX_SLOTS && in->p->slot_busy[s];
@@ -233,6 +253,18 @@ static int on_hevc_header(void *ctx, const HevcPicture *pic)
 	return 0;
 }
 
+static int on_vp9_header(void *ctx, const Vp9Picture *pic)
+{
+	struct header *h = ctx;
+
+	h->found = 1;
+	h->width = pic->width;
+	h->height = pic->height;
+	h->refs = 8;			/* the reference slots */
+	h->depth = pic->bit_depth;
+	return 0;
+}
+
 /* A START with no frame buffer: the sequence's size from the first picture. */
 static int read_header(struct inst *in, const uint8_t *bs, size_t len)
 {
@@ -241,7 +273,15 @@ static int read_header(struct inst *in, const uint8_t *bs, size_t len)
 	uint32_t w, hh;
 
 	memset(&h, 0, sizeof(h));
-	if (in->codec == VDEC_H265) {
+	if (in->codec == VDEC_VP9) {
+		Vp9Parser *t = calloc(1, sizeof(*t));
+
+		if (!t)
+			return -1;
+		vp9_init(t, NULL, NULL);
+		vp9_feed(t, bs, len, on_vp9_header, &h);
+		free(t);
+	} else if (in->codec == VDEC_H265) {
 		HevcParser *t = calloc(1, sizeof(*t));
 
 		if (!t)
@@ -289,8 +329,16 @@ static int read_header(struct inst *in, const uint8_t *bs, size_t len)
 /* The instance's codec, from its first bitstream, and its parser. */
 static int take_codec(struct inst *in, const uint8_t *bs, size_t len)
 {
-	in->codec = hevc_probe(bs, len) ? VDEC_H265 : VDEC_H264;
-	if (in->codec == VDEC_H265) {
+	if (len && (bs[0] & 0xC0) == 0x80)
+		in->codec = VDEC_VP9;	/* frame_marker; H.264 and HEVC start with a start code */
+	else
+		in->codec = hevc_probe(bs, len) ? VDEC_H265 : VDEC_H264;
+	if (in->codec == VDEC_VP9) {
+		in->vp = calloc(1, sizeof(*in->vp));
+		if (!in->vp)
+			return -1;
+		vp9_init(in->vp, on_vp9_output, in);
+	} else if (in->codec == VDEC_H265) {
 		in->hp = calloc(1, sizeof(*in->hp));
 		if (!in->hp)
 			return -1;
@@ -325,7 +373,8 @@ static int start(struct inst *in, const struct vdec_ap_ipi_dec_start *m)
 	}
 	if (!in->checked) {
 		if (ask(in, VCU_IPIMSG_DEC_CHECK_CODEC_ID, 0, (int32_t)in->codec, 0)) {
-			LOG("the AP says the codec is not %s", in->codec == VDEC_H265 ? "HEVC" : "H.264");
+			LOG("the AP says the codec is not %s",
+			    in->codec == VDEC_VP9 ? "VP9" : in->codec == VDEC_H265 ? "HEVC" : "H.264");
 			munmap(bs, len);
 			return -1;
 		}
@@ -351,18 +400,20 @@ static int start(struct inst *in, const struct vdec_ap_ipi_dec_start *m)
 	if (ask(in, VCU_IPIMSG_DEC_WAITISR, MTK_VDEC_CORE, 0, 0))
 		r = -1;
 	ask(in, VCU_IPIMSG_DEC_UNLOCK_CORE, 0, 0, 0);
-	if (!r && (in->hp ? hevc_feed(in->hp, bs, len, on_hevc_picture, in)
-			  : h264_feed(in->p, bs, len, on_picture, in))) {
-		LOG("parse: %s", in->hp ? in->hp->err : in->p->err);
+	if (!r && (in->vp   ? vp9_feed(in->vp, bs, len, on_vp9_picture, in)
+		   : in->hp ? hevc_feed(in->hp, bs, len, on_hevc_picture, in)
+			    : h264_feed(in->p, bs, len, on_picture, in))) {
+		LOG("parse: %s", in->vp ? in->vp->err : in->hp ? in->hp->err : in->p->err);
 		r = -1;
 	}
 	munmap(bs, len);
 	if (!r && in->failed)
 		r = -1;
-	/* No reordering: every frame waiting goes out now. */
+	/* No reordering: every frame waiting goes out now (a VP9 frame
+	 * already has). */
 	if (in->hp)
 		hevc_flush(in->hp);
-	else
+	else if (in->p)
 		h264_flush(in->p);
 	release(in, 0);
 	in->cur_fb = 0;
@@ -375,7 +426,11 @@ static void reset(struct inst *in, uint32_t drain)
 {
 	unsigned i;
 
-	if (in->hp) {
+	if (in->vp) {
+		for (i = 0; i < 8; i++)
+			in->vp->ref[i].surface = -1;
+		memset(in->vp->surface_busy, 0, sizeof(in->vp->surface_busy));
+	} else if (in->hp) {
 		if (drain != VDEC_FLUSH)
 			hevc_flush(in->hp);
 		memset(in->hp->dpb, 0, sizeof(in->hp->dpb));
@@ -458,6 +513,7 @@ int fakedec_message(int fd, const struct share_obj *msg, struct share_obj *out)
 				hevc_free(in->hp);
 			if (in->p)
 				h264_free(in->p);
+			free(in->vp);
 			free(in->hp);
 			free(in->p);
 			in->used = 0;

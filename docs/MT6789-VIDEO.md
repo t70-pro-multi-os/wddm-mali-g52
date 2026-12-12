@@ -13,8 +13,8 @@ what is done.
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode (H.264 first) | H.264 and HEVC access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; maliwddm's escape reaches mtkvcu's decode sessions, which refuse to open a decoder (`VCU_DECODE`) until SPM0 has the codec lease; the calls for buffers and pictures and the UMD's use of them come with the lease |
-| H.264/HEVC encoder MFT | designed below, not written |
+| DXVA decode (H.264 first) | H.264, HEVC and VP9 access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; maliwddm's escape reaches mtkvcu's decode sessions, which refuse to open a decoder (`VCU_DECODE`) until SPM0 has the codec lease; the calls for buffers and pictures and the UMD's use of them come with the lease |
+| H.264/HEVC encoder MFT | mtkvcu's encoder messages (`drivers/mtkvcu/venc_core.c`) written and tested on the host against a made-up H.264 encoder; the MFT designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
 
@@ -78,6 +78,11 @@ From `vcodec/host` running the stock daemon (section 4): firmware version
 and VC-1; output layouts MM21, MT21 (and their 10-bit and compressed
 forms), NV12 and YV12; limits H.264 1920x1088, HEVC 4096x2176, VP9
 1920x1088, VP8 2048x1088, MPEG-2 and MPEG-4 1920x1088, H.263 1408x1152.
+The encoder takes NV12, NV21, I420 and YV12 (in one plane or several),
+24-bit and 32-bit RGB, and writes H.264, HEVC, HEIF, MPEG-4 and H.263;
+it gives sizes only for H.264 (Baseline, Main and High up to level 5.0)
+and HEVC (Main up to 5.0), 128x128 to 2560x1440, and HEVC only when it
+has the eFuse words.
 The decoder and encoder read `/proc/device-tree/chosen/atag,devinfo`
 (eFuse words the bootloader copies there) for their limits; on the
 tablet the service gives them the same words (section 6, "The eFuse
@@ -134,10 +139,12 @@ DXVA hands over. The backend therefore:
 
 1. rebuilds the parameter sets from the picture parameters and
    quantisation matrices (H.264 SPS and PPS from `DXVA_PicParams_H264`
-   and `DXVA_Qmatrix_H264`; HEVC VPS, SPS, PPS; VP9 and VP8 uncompressed
-   headers; MPEG-2 sequence and picture headers; MPEG-4 VOL; H.263
-   picture header), sends them when they change, and then the slice data
-   as it came (`ConfigBitstreamRaw` 2 for H.264, start codes present);
+   and `DXVA_Qmatrix_H264`; HEVC VPS, SPS, PPS; VP8 uncompressed headers;
+   MPEG-2 sequence and picture headers; MPEG-4 VOL; H.263 picture
+   header), sends them when they change, and then the slice data as it
+   came (`ConfigBitstreamRaw` 2 for H.264, start codes present); a VP9
+   frame comes whole, uncompressed header first, and goes as it came
+   once checked against the picture parameters;
 2. gives the decoder the application's output texture for
    `CurrPic` as the frame buffer of `AP_IPIMSG_DEC_START`. The decoder
    keeps its references by address; DXVA keeps the same pictures alive as
@@ -163,7 +170,7 @@ the spare for that picture and DXVA to the surface, with the same
 pixels; the spare is free again when the decoder gives it back. Every
 HEVC test stream sends some of its pictures this way.
 
-`video/mtk/mtk_vdec.c` is that part for H.264 and HEVC: the access unit
+`video/mtk/mtk_vdec.c` is that part for H.264, HEVC and VP9: the access unit
 of a DXVA picture, its surface and its references' surfaces, and
 (`mtk_vdec_frames.h`) which frame buffers the decoder still has, the
 spare a picture goes into and the copies due.
@@ -207,6 +214,30 @@ For HEVC (`video/mtk/hevc_ps.h`, which lists every choice):
 - only 4:2:0 at 8 or 10 bits is taken;
 - the sets go to the decoder before a picture's slices only when they
   change, all three when the SPS does.
+
+For VP9 (`video/mtk/vp9_frame.h`, which lists every field):
+
+- DXVA's bitstream buffer holds the whole frame, uncompressed header
+  first, and the picture parameters are that header's values, so nothing
+  is rebuilt: the frame goes to the decoder as it came;
+- it is checked first: the frame marker and sync code; profile, frame
+  type, `show_frame` and error resilience; for key and intra-only frames
+  the bit depth, subsampling and size; for inter frames that
+  `frame_refs` are the slots the frame names (with their sign bias), the
+  size from the reference it names or as coded, high precision motion
+  vectors, the interpolation filter and the frame context; for every
+  frame the context refresh and parallel mode, and that both headers
+  lie inside the frame. The backend follows the decoder's frames by
+  DXVA's surfaces, so a frame whose reference slots are not the
+  surfaces DXVA names is refused;
+- the fields a key or intra-only frame does not code (or resets anyway)
+  are not compared, since hosts leave other values there;
+- `show_existing_frame` is refused (there is nothing to decode, and
+  DXVA hosts never send one), and so is a superframe of more than one
+  frame (DXVA hosts split superframes, so a hidden frame comes alone);
+- the decoder keeps a frame while a reference slot holds it, which DXVA's
+  `ref_frame_map` lists, so the next frame's references are exactly the
+  frames it holds, as for H.264.
 
 Profiles are offered only for codecs that pass on the tablet, in the
 order H.264, HEVC Main, VP9 profile 0, VP8, MPEG-2, MPEG-4 Part 2, H.263.
@@ -389,7 +420,7 @@ library for AArch64 Linux and Windows ARM64:
 | Test | Where | What it shows |
 |---|---|---|
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
-| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264 and HEVC decoder (the repository's parsers) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode, the frames the decoder holds are exactly the next picture's DXVA references (for HEVC they hold those and are among the current picture's and itself), HEVC pictures into a surface the decoder still has go into spare frame buffers and are copied into their surfaces during the same decode, a flush gives every frame back; references the decoder does not hold, a surface it holds (for HEVC, one of the picture's own references), an instance of another codec and broken plans fail |
+| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264, HEVC and VP9 decoder (the repository's parsers) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode but hidden VP9 frames, the frames the decoder holds are exactly the next picture's DXVA references (VP9's reference slots; for HEVC they hold those and are among the current picture's and itself), HEVC pictures into a surface the decoder still has go into spare frame buffers and are copied into their surfaces during the same decode, a flush gives every frame back; references the decoder does not hold, a surface it holds (for HEVC, one of the picture's own references), an instance of another codec (also HEVC and VP9 plans on an H.264 instance) and broken plans fail; mtkvcu's encoder messages (`venc_core.c`, driven by `vcuhost --encode`) drive a made-up H.264 encoder (key frames of PCM macroblocks, skipped P frames, an SEI with what it read), synchronous and asynchronous: every frame comes back once and in order, encoded from its own pixels with the configuration it was sent with through forced key frames and changes of bitrate, frame rate, period and QP, an asynchronous encoder's key frames come back in two bitstream buffers, one of them asked for, and both give the same stream; free list entries for buffers mtkvcu did not give are not taken; an unknown profile, a codec the encoder refuses and a bitstream buffer too small fail; on Linux FFmpeg decodes each stream to the pictures sent and reads its profile, level, size and colour description |
 | `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
 | `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; vcuhost's `IOCTL_MTKVCU_DEVINFO` client (`vcodec/host/vcu_driver.c`) against mtkvcu's keeping of `DVIN`'s answer and its answer to the ioctl, through `METHOD_BUFFERED`'s copies: LK's bytes and the most mtkvcu keeps arrive whole, none and bad answers give none, a handle that is not the service's and a buffer too small for the bytes are refused; the record's names in the decoder (section 5) |
 
@@ -401,7 +432,9 @@ constrained intra with deblocking and chroma offsets, MBAFF) and the
 HEVC ones (B pyramids, Main 10, the default scaling lists, three slices
 with weighted prediction, three temporal layers, open GOPs with CRA and
 RASL pictures, cropping with chroma offsets, transform skip, lossless
-CUs and constrained intra); their recipes are in `video/README.md`:
+CUs and constrained intra) and the VP9 ones (hidden alternate reference
+frames in superframes, error resilience, profile 2, segmentation,
+lossless at an odd size); their recipes are in `video/README.md`:
 
 - every picture, as the repository's H.264 and HEVC parsers give it to
   DXVA, has its sets (and for HEVC its slice headers) built from the
@@ -430,6 +463,16 @@ CUs and constrained intra); their recipes are in `video/README.md`:
   refuses one too big for its buffer without losing the sets it owes the
   decoder, and `make plans` writes them for every test stream, with
   their surfaces and references, for the decode test of section 4;
+- every VP9 frame, as the repository's VP9 parser gives it to DXVA (a
+  frame at a time, superframes split), is taken and sent as it came; the
+  frames sent, as an IVF stream, give the same DXVA, and FFmpeg decodes
+  them to the same pictures as the original; with every value the check
+  compares changed in turn, and the bytes it reads, each frame is
+  refused, and changes to the values it leaves alone are taken;
+- random VP9 headers of every kind of frame, with the kinds no test
+  stream has (intra-only frames, profiles 1 and 3, RGB, render sizes,
+  sizes from a reference, superframe indexes), are taken, and the same
+  changes refused or taken by kind of frame as `vp9_frame.h` has it;
 - maliwddm's check of the MT6789's escapes takes the decode calls with
   their sizes only, and none of the VDPU383's.
 
@@ -728,6 +771,39 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
 - it is listed only after decode works, and only the profiles that pass
   on the tablet are offered (H.264 Baseline, Main, High; HEVC Main).
 
+### The encoder's messages (`drivers/mtkvcu/venc_core.c`)
+
+mtkvcu speaks to the daemon as the stock kernel's `venc_vcu_if.c`,
+`venc_common_if.c` and `mtk_enc_put_buf` do, with the encoder's message
+and VSI layouts of the same GPL headers in `vcu_uapi.h` (sizes and
+offsets checked at compile time):
+
+- an instance is opened with `AP_IPIMSG_ENC_INIT`, its id (never 0) as
+  `ap_inst_addr`; the answer names the VSI. The configuration is written
+  into the VSI field by field and sent with `VENC_SET_PARAM_ENC`; the
+  answer gives each input plane's size and whether the encoder is
+  synchronous. Later changes (bitrate, frame rate, period, QP range,
+  forced key frame) are single `AP_IPIMSG_ENC_SET_PARAM` messages with
+  the value in the message, and take effect from the next frame sent;
+- `AP_IPIMSG_ENC_ENCODE` sends the sequence header (a bitstream buffer
+  alone), a frame (its planes and a bitstream buffer, by IO address in
+  the VSI), or the end of the stream; finished bitstreams are only ever
+  read off the VSI's free list, after the header, after each frame of a
+  synchronous encoder, and when an asynchronous one says so
+  (`VCU_IPIMSG_ENC_PUT_BUFFER`). An entry names its bitstream buffer and
+  frame by address; one that names a buffer mtkvcu did not give, or more
+  bytes than it holds, is not taken. A frame comes back with the entry
+  marked as its last; a frame in several bitstream buffers comes back
+  in that many entries;
+- an asynchronous encoder may ask for another bitstream buffer
+  (`VCU_IPIMSG_ENC_GET_BS_BUFFER`), at the end of the stream or for a
+  frame larger than one; mtkvcu keeps one ready for it;
+- while it encodes, the daemon asks for the core's power and the wait
+  for its interrupt (500 ms) by core number, and checks the instance's
+  codec; mtkvcu answers in the message;
+- `AP_IPIMSG_ENC_DEINIT` closes, after the daemon's requests still being
+  answered.
+
 ## 9. Only the tablet can show
 
 - The daemon's register programming against the real VDEC and VENC: the
@@ -744,7 +820,15 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
   GPL headers `vcu_uapi.h` follows, and that it keeps references and
   gives frames back as the made-up decoder does: an HEVC frame the next
   picture's reference picture set drops comes back while that picture
-  is decoded, so a spare's copy is never late.
+  is decoded, so a spare's copy is never late; a VP9 frame no reference
+  slot holds comes back after its decode (one kept longer for its
+  motion vectors would send the next picture to a spare, as for HEVC).
+  That it takes VP9 frames one at a time, a hidden frame alone, where
+  Android gives it whole packets.
+- That the stock encoder's messages and VSI have the layout of the same
+  headers, which of its modes (synchronous or not) the MT6789's encoder
+  runs in, which cores it asks for, and that it gives frames back on the
+  free list as the made-up encoder does.
 - Every profile's output against software decode, and the encoder's
   output in a player.
 

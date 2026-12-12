@@ -561,6 +561,16 @@ void vp9_init(Vp9Parser *p, Vp9OutputFn out, void *ctx)
     p->out_ctx = ctx;
 }
 
+int vp9_feed(Vp9Parser *p, const uint8_t *data, size_t len, Vp9DecodeFn dec, void *ctx)
+{
+    p->err[0] = 0;
+    p->max_pictures = 0;
+    if (do_packet(p, data, len, dec, ctx))
+        return -1;
+    p->packets++;
+    return 0;
+}
+
 int vp9_run(Vp9Parser *p, const uint8_t *data, size_t len, unsigned max_pictures, Vp9DecodeFn dec, void *ctx)
 {
     size_t pos, hdr;
