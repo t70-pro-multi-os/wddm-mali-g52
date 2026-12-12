@@ -520,9 +520,25 @@ sync_wait(uint32_t s, int64_t rel_ns)
    return drmSyncobjWait(fd, &s, 1, os_time_get_nano() + rel_ns, 0, NULL);
 }
 
+struct waiter {
+   uint32_t s;
+   int r;
+};
+
+static DWORD WINAPI
+waiter_thread(void *p)
+{
+   struct waiter *wt = p;
+   wt->r = sync_wait(wt->s, 1000000000ll);
+   return 0;
+}
+
 /* The Vulkan driver's syncobjs (malikm_syncobj_state(1)): a wait for one
  * comes back when the submission that signals it is done, and a short
- * timeout runs out while it runs. */
+ * timeout runs out while it runs, at its time rather than at the next tick
+ * of the system timer. A thread that waits does not hold up another
+ * thread's submission (a swap chain's present thread and the application
+ * that renders the next frame). */
 static void
 syncobj_state_phase(uint32_t a)
 {
@@ -547,13 +563,41 @@ syncobj_state_phase(uint32_t a)
       submit(a, s);
    CHECK(sync_wait(s, 5000000000ll) == 0, "the syncobj of the last of ten jobs did not signal");
 
+   /* Another thread waits for a job; this one submits the next. */
+   uint32_t s2 = 0;
+   double submit_ms;
+   struct waiter wt = {.s = s, .r = 1};
+   CHECK(drmSyncobjCreate(fd, 0, &s2) == 0 && s2, "no second syncobj");
+   submit(a, s);
+   HANDLE th = CreateThread(NULL, 0, waiter_thread, &wt, 0, NULL);
+   CHECK(th != NULL, "no waiter thread");
+   Sleep(10);
+   t0 = os_time_get_nano();
+   submit(a, s2);
+   submit_ms = (os_time_get_nano() - t0) / 1e6;
+   if (th) {
+      WaitForSingleObject(th, INFINITE);
+      CloseHandle(th);
+   }
+   CHECK(wt.r == 0, "the other thread's wait returned %d", wt.r);
+   CHECK(sync_wait(s2, 5000000000ll) == 0, "the second job's syncobj did not signal");
+   drmSyncobjDestroy(fd, s2);
+
    printf("%s, syncobjs with state: %ld WaitForIdle, %ld fence polls; a 1 ms wait took"
-          " %.1f ms, the wait for the job %.1f ms\n",
+          " %.1f ms, the wait for the job %.1f ms; a submission while another thread"
+          " waited took %.1f ms\n",
           with_events ? "completion events" : "no events", n_wait_for_idle - wfi0,
-          n_fence_polls - polls0, short_ms, long_ms);
+          n_fence_polls - polls0, short_ms, long_ms, submit_ms);
    if (with_events) {
       CHECK(n_wait_for_idle == wfi0, "%ld WaitForIdle calls with events", n_wait_for_idle - wfi0);
       CHECK(n_fence_polls == polls0, "%ld fence polls with events", n_fence_polls - polls0);
+      /* A system tick is 15.6 ms; a high-resolution timer ends the wait
+       * near 1 ms. */
+      CHECK(short_ms < 8.0, "a 1 ms wait took %.1f ms", short_ms);
+      /* The wait holding the shim's lock made the submission wait for the
+       * other thread's job, up to JOB_MS. */
+      CHECK(submit_ms < JOB_MS / 5.0, "a submission waited %.1f ms for another thread's wait",
+            submit_ms);
    } else {
       CHECK(n_wait_for_idle > wfi0, "no WaitForIdle without events");
    }

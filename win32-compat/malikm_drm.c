@@ -298,6 +298,55 @@ relative_timeout(int64_t abs_ns)
    return abs_ns > now ? abs_ns - now : 0;
 }
 
+/*
+ * Waits with deadlines finer than a millisecond. A wait given in
+ * milliseconds ends at a tick of the system timer, every 15.6 ms unless a
+ * program asks for more, so a 1 ms wait took about 15 ms. A
+ * high-resolution waitable timer (Windows 10 1803 on) ends it when asked.
+ * Without one, the millisecond wait stays.
+ */
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* ev signalled within timeout_ns (MALIKM_TIMEOUT_INFINITE: no limit), or
+ * if ev is NULL, a sleep of timeout_ns. WAIT_OBJECT_0 when ev was
+ * signalled, else WAIT_TIMEOUT. */
+static DWORD
+mk_wait_ns(HANDLE ev, int64_t timeout_ns)
+{
+   if (timeout_ns == MALIKM_TIMEOUT_INFINITE)
+      return ev ? WaitForSingleObject(ev, INFINITE) : WAIT_TIMEOUT;
+   if (timeout_ns <= 0)
+      return ev && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+
+   HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                     TIMER_ALL_ACCESS);
+   if (t) {
+      LARGE_INTEGER due;
+      due.QuadPart = -(LONGLONG)((timeout_ns + 99) / 100);   /* relative, in 100 ns */
+      if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) {
+         /* The event first: when both are signalled, the lower index is
+          * the one reported. */
+         HANDLE hs[2];
+         DWORD n = 0, r;
+         if (ev)
+            hs[n++] = ev;
+         hs[n++] = t;
+         r = WaitForMultipleObjects(n, hs, FALSE, INFINITE);
+         CloseHandle(t);
+         return ev && r == WAIT_OBJECT_0 ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+      }
+      CloseHandle(t);
+   }
+   DWORD ms = (DWORD)((timeout_ns + 999999) / 1000000);
+   if (!ev) {
+      Sleep(ms);
+      return WAIT_TIMEOUT;
+   }
+   return WaitForSingleObject(ev, ms) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+}
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
@@ -1797,7 +1846,10 @@ w_render(UINT commandLength, UINT allocations)
 static int
 wddm_poll_idle(void)
 {
-   for (int ms = 0; ms < 10000; ms++) {
+   /* Every millisecond for 10 s, by the clock: Sleep(1) lasts a tick of
+    * the system timer, 15.6 ms unless a program asks for less. */
+   const int64_t end = os_time_get_nano() + 10000000000ll;
+   for (;;) {
       /* The fences alone: the KMD then fills only those and writes no
        * registry trace for this reading. */
       MW_ESCAPE_STATS_DATA st = {0};
@@ -1806,9 +1858,10 @@ wddm_poll_idle(void)
          return -MK_EIO;
       if (st.LastCompletedFence == st.LastSubmittedFence && !st.Queued && !st.Running)
          return 0;
-      Sleep(1);
+      if (os_time_get_nano() >= end)
+         return -MK_ETIMEDOUT;
+      mk_wait_ns(NULL, 1000000);
    }
-   return -MK_ETIMEDOUT;
 }
 
 static void
@@ -2134,8 +2187,7 @@ wddm_idle_within(int64_t timeout_ns, int busy, const char *why)
       else
          ret = busy;
    } else {
-      DWORD ms = (DWORD)((timeout_ns + 999999) / 1000000);
-      ret = WaitForSingleObject(ddi.last_event, ms) == WAIT_OBJECT_0 ? wddm_idle(why) : busy;
+      ret = mk_wait_ns(ddi.last_event, timeout_ns) == WAIT_OBJECT_0 ? wddm_idle(why) : busy;
    }
    MALI_SLOW(slow_t0, why, "timeout %lld ns%s, %s", (long long)timeout_ns,
              wait_keeps_timeout() ? "" : " (not kept)", ret == busy ? "busy" : ret ? "error" : "ready");
@@ -3367,9 +3419,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             return -MK_ETIMEDOUT;
          ev = wring_event_for(bo->used);
          if (ev && a->timeout_ns != MALIKM_TIMEOUT_INFINITE && a->timeout_ns < 10000000000ll) {
-            DWORD ms = (DWORD)((a->timeout_ns + 999999) / 1000000);
             unsigned long long wait_t0 = malikm_perf_now();
-            DWORD w = WaitForSingleObject(ev, ms);
+            DWORD w = mk_wait_ns(ev, a->timeout_ns);
             malikm_perf_add(10 /* bo-wait */, wait_t0);
             MALI_SLOW(slow_t0, "wait-bo", "its own submission %llu, timeout %lld ns, %s",
                       (unsigned long long)bo->used, (long long)a->timeout_ns,
@@ -4081,11 +4132,17 @@ s_idle(int w, unsigned dev)
    return r;
 }
 
-/* Wait up to ms for submission seq of device dev, on its own completion
+/* Wait up to ns for submission seq of device dev, on its own completion
  * event: 1 done, 0 not done in time, -1 there is no event for it (no
- * events on that device, or the submission had none). */
+ * events on that device, or the submission had none).
+ *
+ * The wait is made without the shim's lock. With it held, every other
+ * thread of the process waited as long: a present thread waiting for a
+ * frame held up the application's next submission, and any thread's
+ * vkWaitForFences every other thread's work. The ring may close its
+ * handle meanwhile, so the wait is on a duplicate. */
 static int
-s_wait_event(int w, unsigned dev, uint64_t seq, DWORD ms)
+s_wait_event(int w, unsigned dev, uint64_t seq, int64_t ns)
 {
    if (!w)
       return -1;
@@ -4101,7 +4158,18 @@ s_wait_event(int w, unsigned dev, uint64_t seq, DWORD ms)
          r = 1;
       } else if ((ev = wring_event_for(seq))) {
          unsigned long long t0 = malikm_perf_now();
-         DWORD wr = WaitForSingleObject(ev, ms);
+         HANDLE dup = NULL;
+         DWORD wr;
+         if (DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &dup, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS)) {
+            wunlock();
+            wr = mk_wait_ns(dup, ns);
+            wlock("syncobj-wait");
+            CloseHandle(dup);
+            wselect(&wdevs[dev]);
+         } else {
+            wr = mk_wait_ns(ev, ns);
+         }
          malikm_perf_add(7 /* gpu-wait */, t0);
          if (wr == WAIT_OBJECT_0) {
             wring_poll();
@@ -4117,19 +4185,20 @@ s_wait_event(int w, unsigned dev, uint64_t seq, DWORD ms)
    return r;
 }
 
-/* Let another thread in for a millisecond. */
+/* Let another thread in for a millisecond (a timer's millisecond, not a
+ * tick of the system timer). */
 static void
 s_pause(int w)
 {
    if (w) {
       struct wdev *was = wactive;
       wunlock();
-      Sleep(1);
+      mk_wait_ns(NULL, 1000000);
       wlock("syncobj-wait");
       wselect(was);
    } else {
       ReleaseSRWLockExclusive(&fake_lock);
-      Sleep(1);
+      mk_wait_ns(NULL, 1000000);
       AcquireSRWLockExclusive(&fake_lock);
    }
 }
@@ -4139,8 +4208,9 @@ s_wait(int w, struct drm_syncobj_wait *a, const uint32_t *hs)
 {
    const int all = (a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
    const int infinite = a->timeout_nsec == MALIKM_TIMEOUT_INFINITE;
-   const ULONGLONG end = GetTickCount64() +
-      (infinite ? 0 : (ULONGLONG)((a->timeout_nsec + 999999) / 1000000));
+   /* The deadline on the clock Mesa's timeouts come from (os_time_get_nano,
+    * QueryPerformanceCounter), not GetTickCount64's 15.6 ms steps. */
+   const int64_t end = infinite ? 0 : os_time_get_nano() + a->timeout_nsec;
 
    if (a->count_handles == 0)
       return -MK_EINVAL;
@@ -4198,23 +4268,27 @@ s_wait(int w, struct drm_syncobj_wait *a, const uint32_t *hs)
             continue;
          /* At most 10 s a wait, as wddm_idle: longer, without a limit, is
           * a GPU that stopped. */
-         ULONGLONG now = GetTickCount64();
-         ULONGLONG left = infinite ? 10000 : now >= end ? 0 : end - now;
-         int r = s_wait_event(w, o->dev, o->seq, (DWORD)(left < 10000 ? left : 10000));
+         const int64_t limit = 10000000000ll;
+         int64_t now = os_time_get_nano();
+         int64_t left = infinite ? limit : now >= end ? 0 : end - now;
+         /* The wait lets other threads in, which may grow the syncobj
+          * table: o is not looked at after it. */
+         const unsigned dev = o->dev;
+         int r = s_wait_event(w, dev, o->seq, left < limit ? left : limit);
          if (r == 0) {
             if (infinite)
                return -MK_ETIMEDOUT;
-            if (GetTickCount64() >= end)
+            if (os_time_get_nano() >= end)
                return -MK_ETIME;
          }
-         if (r < 0 && (r = s_idle(w, o->dev)) < 0)
+         if (r < 0 && (r = s_idle(w, dev)) < 0)
             return r;
          waited = 1;
       }
       if (waited)
          continue;
       /* Only syncobjs nothing has submitted yet are left. */
-      if (!infinite && GetTickCount64() >= end)
+      if (!infinite && os_time_get_nano() >= end)
          return -MK_ETIME;
       s_pause(w);
    }

@@ -193,10 +193,12 @@ and `0035`), and DXGI composition swap chains on our UMD
   (`MESA_VK_WSI_DEBUG=nod3d11`). The frame rates of the last two, and the
   `wsi-win32` line in `vkprobe-max.err`, are the measure.
 
-The frame rate also depends on the shim's syncobj waits: a wait for a
-fence holds the shim's lock, so while the present thread waits, the
-application's next submission waits too. That and the timer resolution of
-those waits are the next change (high-resolution waits).
+The present thread and the application share the shim. A syncobj wait
+(the present thread's fence wait, any `vkWaitForFences`) waits on the
+submission's completion event without the shim's lock, so the
+application's next submission goes ahead meanwhile, and a timeout ends at
+its time on a high-resolution waitable timer, not at the next 15.6 ms tick
+of the system timer. `tests/kmt-events` checks both.
 
 ### 4.2 No copy at all: what it would need
 
@@ -302,6 +304,17 @@ today's behaviour bit for bit:
   one waits for idle, as today. An unsignalled syncobj with no submission
   behind it returns `ETIME` at once, and with `WAIT_FOR_SUBMIT` and a
   timeout it is polled until something submits it or the time runs out.
+
+How a wait is made now: each submission on the D3DKMT path gets a CPU
+event that the KMD sets when the submission is done
+(`D3DKMTSignalSynchronizationObject2`), and a wait for a pending syncobj
+waits on its submission's event rather than for the whole queue. The
+event is waited on without the shim's lock: other threads of the process
+(a swap chain's present thread, another queue's submitter) go on meanwhile.
+A timeout runs on the clock Mesa's timeouts come from
+(`os_time_get_nano`) and ends on a high-resolution waitable timer, so a
+1 ms timeout lasts about 1 ms, not a 15.6 ms tick of the system timer.
+Without events (the signal call failed), a wait still waits for idle.
 
 At WDDM 2.0 the KMD could give each submission a monitored fence that a
 process waits on with `D3DKMTWaitForSynchronizationObjectFromCpu`, which
