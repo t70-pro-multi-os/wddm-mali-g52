@@ -165,6 +165,14 @@ start goes on`. A start's summary says `REFUSED BY THE START GUARD: <step>
 at seq N` when it was refused, and `started on the override` when it was
 let through.
 
+Each round's `summary.txt` has the same `start guard:` lines under its
+first two, from the newest record the round read (`guard.ps1` works them
+out the decoder's way, since the tablet has no Python; CI checks the two
+agree), and a `guard values:` line with each driver's `Mt6789Guard`
+(`0` went on, else the status it refused with) and any
+`Mt6789GuardOverride` still set. Every "record" step in `round.log` gives
+the verdict of the record it saved.
+
 To let the next start try once anyway (after a change that should fix
 the hang, a new firmware say), set the override on the driver that is
 installed, `maliwddm` or `malikm`:

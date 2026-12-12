@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Rings for checking tools/device-round/guard.ps1 against the decoder.
+
+usage: guard-cases.py OUT RING [RING ...]
+
+For each ring the host model wrote (ring.bin, guard.bin), every earlier
+state of it: the ring as it was when its Next was n, for each n from 0 up
+to Next (the entries after n taken out, Next set to n). Those cover a
+clean ring, a BEGIN that did not come back, and GUARD entries that refused
+or let a start go on. A ring whose newest verdict is a refusal also goes
+on, from the newest state whose verdict is a refusal a GUARD entry
+carries, with D-state entries (DSTATE is none of the sequences') until
+the BEGIN the refusal carries has been overwritten, and each of those
+states is a case too: the refusal outliving its BEGIN.
+
+OUT.bin gets the rings one after the other (16384 bytes each) and
+OUT.json the lines tools/mt6789-record.py prints for each under its header
+("start guard: ..." and the lines under it). guard-check.ps1 reads both.
+
+SPDX-License-Identifier: GPL-2.0
+"""
+import importlib.util
+import json
+import os
+import struct
+import sys
+
+sys.dont_write_bytecode = True
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "..", "..", "tools", "mt6789-record.py")
+spec = importlib.util.spec_from_file_location("mt6789_record", TOOL)
+rec = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rec)
+
+
+def at(data, n):
+    """The ring as it was when Next was n."""
+    b = bytearray(data)
+    for i in range(rec.CAPACITY):
+        o = rec.HEADER + i * rec.ENTRY
+        if struct.unpack_from("<I", b, o)[0] > n:
+            b[o:o + rec.ENTRY] = bytes(rec.ENTRY)
+    struct.pack_into("<I", b, 12, n)
+    return bytes(b)
+
+
+DSTATE = 0x70
+
+
+def filled(data):
+    """The ring with D-state entries after its last refusal, until the BEGIN is gone; or None."""
+    r = rec.Ring(data)
+    hung, step, seq, who, by = r.guard()
+    if by is None:
+        return None
+    b = bytearray(data)
+    nxt = r.next
+    last = r.entries[-1]
+    while seq >= nxt - rec.CAPACITY + 1:
+        nxt += 1
+        struct.pack_into("<IBBHIIIIII", b, rec.HEADER + (nxt - 1) % rec.CAPACITY * rec.ENTRY,
+                         nxt, last["writer"], last["session"], DSTATE, 0, last["time"], 0, 0, 0, 0)
+    struct.pack_into("<I", b, 12, nxt)
+    return bytes(b), r.next + 1
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    out, rings = sys.argv[1], sys.argv[2:]
+    blobs, expected = [], []
+    kinds = {"refuses": 0, "carried": 0, "gone": 0, "goes on": 0, "empty": 0}
+    sources = []
+    for path in rings:
+        data = open(path, "rb").read()
+        sources.append((os.path.basename(path), data, 0))
+        nxt = struct.unpack_from("<I", data, 12)[0]
+        carried = [n for n in range(nxt + 1) if rec.Ring(at(data, n)).guard()[4] is not None]
+        f = filled(at(data, carried[-1])) if carried else None
+        if f:
+            sources.append((os.path.basename(path) + " with D-states after", f[0], f[1]))
+    for name, data, start in sources:
+        nxt = struct.unpack_from("<I", data, 12)[0]
+        for n in range(start, nxt + 1):
+            ring = at(data, n)
+            lines = rec.guard_lines(rec.Ring(ring))
+            blobs.append(ring)
+            expected.append({"ring": name, "next": n, "lines": lines})
+            first = lines[0]
+            if "REFUSES" in first:
+                kinds["refuses"] += 1
+                if len(lines) > 1 and "carried by" in lines[1]:
+                    kinds["carried"] += 1
+                    if "no longer in the ring" in lines[1]:
+                        kinds["gone"] += 1
+            elif "no step of the sequences" in first:
+                kinds["empty"] += 1
+            else:
+                kinds["goes on"] += 1
+    with open(out + ".bin", "wb") as f:
+        f.write(b"".join(blobs))
+    with open(out + ".json", "w") as f:
+        json.dump(expected, f, indent=0)
+    print("%d rings from %s: %s" % (len(blobs), ", ".join(n for n, _, _ in sources),
+                                    ", ".join("%s %d" % kv for kv in kinds.items())))
+    # Every kind of verdict has to be there for the check to mean something.
+    missing = [k for k, v in kinds.items() if not v]
+    if missing:
+        sys.exit("no ring gives: " + ", ".join(missing))
+
+
+if __name__ == "__main__":
+    main()

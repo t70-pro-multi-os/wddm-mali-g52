@@ -182,7 +182,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: mt6789-record-ring
-          path: tests/mt6789-host/ring.bin
+          path: |
+            tests/mt6789-host/ring.bin
+            tests/mt6789-host/guard.bin
+            tests/mt6789-host/guard-cases.bin
+            tests/mt6789-host/guard-cases.json
           if-no-files-found: error
       - name: maliwddm's rotation against the Basic Display Driver sample's
         run: make -C tests/rotate-host run
@@ -258,6 +262,16 @@ jobs:
           if ($h -notmatch 'ControlSet001\\Enum\\ACPI\\HANA678E\\0\\Device Parameters \(Select\\Current\)') { throw 'the hive key was not named' }
           if ($h -notmatch 'clean') { throw 'a hive from reg save is not clean' }
           if ($h -notmatch 'ENDS AT A BEGIN') { throw 'the hung start was not found in the hive' }
+      - name: The start guard's verdict in the device-round scripts, against the decoder
+        # tools/device-round/guard.ps1 prints the decoder's "start guard:"
+        # lines in each round's summary on the tablet, which has no Python.
+        # Every earlier state of the host model's rings (make record).
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tests\mt6789-host\guard-check.ps1 ring\guard-cases
+          if ($LASTEXITCODE) { throw 'guard.ps1 does not give the decoder''s verdict (PowerShell 7)' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\mt6789-host\guard-check.ps1 ring\guard-cases
+          if ($LASTEXITCODE) { throw 'guard.ps1 does not give the decoder''s verdict (Windows PowerShell 5.1)' }
 
   device-round:
     # tools/device-round on a runner with no GPU0: each script parses in
@@ -317,8 +331,11 @@ jobs:
             $err = @($steps | Where-Object { "$($_.Result)" -match '^error:' })
             if ($err) { $err | Format-Table | Out-Host; throw "${n}: a step ended in a PowerShell error" }
             if ($code -ne $want[$n]) { Get-Content "$($dir.FullName)\round.log" | Out-Host; throw "${n}: exit $code, expected $($want[$n])" }
-            $stop = @(Get-Content "$($dir.FullName)\summary.txt")[1]
+            $sum = @(Get-Content "$($dir.FullName)\summary.txt")
+            $stop = $sum[1]
             foreach ($r in $reasons[$n]) { if (-not $stop.Contains($r)) { throw "${n}: the summary does not give '$r'" } }
+            # No GPU0 here: the start guard line says the record was not read.
+            if (-not ($sum -contains 'start guard: not read (this round read no Mt6789Record)')) { throw "${n}: no start guard line in the summary" }
           }
           if (Test-Path C:\mali\keep) { throw 'b-prepare or b-recover changed C:\mali\keep on a runner with nothing to keep' }
           # b-check's expected exit 1 is still in LASTEXITCODE.
