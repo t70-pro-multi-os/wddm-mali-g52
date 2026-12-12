@@ -210,7 +210,7 @@ SCAN_WHY = {
     8: "DSI0 in command mode", 9: "OVL state machine", 10: "back buffers", 11: "framebuffer above 4 GB",
     12: "no memory", 13: "a flip waited 2 s", 14: "layer address readback", 15: "OVL underflow",
     16: "OVL or layer changed", 17: "no GSIV 333 or DSI0 range", 18: "FRAME_DONE never arrived",
-    19: "FRAME_DONE stopped", 20: "escape",
+    19: "FRAME_DONE stopped", 20: "escape", 21: "IOMMU fault", 22: "IO address not entered",
 }
 COLOR_WHY = {0: "usable", 1: "Gamma 0", 2: "ranges missing", 3: "not in the path", 4: "clocks gated"}
 OVL_FSM = [(0x1, "idle"), (0x2, "wait_SOF"), (0x20, "eng_act")]
@@ -240,6 +240,44 @@ def scan_irq(w, v):
           4: "FRAME_DONE stopped: 2a"}.get(v[0], "event %d" % v[0])
     last = "probe ticks %d" % v[3] if v[0] == 3 else "%d.%03d Hz" % (v[3] // 1000, v[3] % 1000)
     return [ev, "frame done %d" % v[1], "INTEN/INTSTA " + h(v[2]), last]
+
+
+IOMMU_WINDOW = {0: "ok", 1: "too small", 2: "past 4 GiB", 3: "over the framebuffer", 4: "not on 64 KiB"}
+IOMMU_PORTS = {1: "OVL not on the framebuffer or a frame waits", 2: "no blank", 3: "Ports failed"}
+
+
+def scan_iommu(w, v):
+    # iommu_mt6789.c MTD_IO_EV_*.
+    e = v[0]
+    if e == 0:
+        return ["ScanIommu 0"]
+    if e == 1:
+        return ["no lease: the IOMMU's owner has not published it"]
+    if e == 2:
+        return ["window refused: " + IOMMU_WINDOW.get(v[1], str(v[1])), "base " + h(v[2]), "size " + h(v[3])]
+    if e == 3:
+        return ["back buffer %d's entries failed" % v[1], "slot %d" % v[2]]
+    if e == 4:
+        return ["ports translate", "window " + h(v[1]), "size " + h(v[2]),
+                "%d slots, %d back buffers" % (v[3] & 0xFF, v[3] >> 8)]
+    if e == 5:
+        return ["ports not switched: " + IOMMU_PORTS.get(v[1], str(v[1])),
+                "to translation" if v[2] else "to bypass", "ports now " + ("translate" if v[3] else "bypass")]
+    if e == 6:
+        return ["fault on OVL's ports", "faults %d" % v[1], "last IO address " + h(v[2])]
+    if e == 7:
+        return ["ports bypass again", "why " + why(SCAN_WHY)(v[1]), "after a fault" if v[2] else "no fault",
+                "at the stop" if v[3] else "at a fallback"]
+    if e == 8:
+        return ["a primary's entries failed", "slot %d" % v[1], "failures %d" % v[2]]
+    if e == 9:
+        return ["lease given back", "slots taken %d" % v[1], "emptied %d, kept %d" % (v[2] & 0xFFFF, v[2] >> 16),
+                "no slot %d, flips refused %d" % (v[3] & 0xFFFF, v[3] >> 16)]
+    if e == 10:
+        return ["slot %d kept: OVL still read it" % v[1], "kept %d" % v[2]]
+    if e == 11:
+        return ["D0: ports not set again"]
+    return ["event %d" % e]
 
 
 def color_set(w, v):
@@ -495,6 +533,7 @@ STEPS = {
     0xAD: ("COLOR_STATE2", lambda w, v: ["COLOR0 CFG_MAIN " + h(v[0]), en_cfg("AAL0", v[1]),
                                          en_cfg("POSTMASK0", v[2]), "DITHER0 REG15 " + h(v[3])]),
     0xAE: ("COLOR_SET", color_set),
+    0xAF: ("SCAN_IOMMU", scan_iommu),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)

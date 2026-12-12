@@ -122,7 +122,15 @@ def main():
              ["CCORR0 EN 1 CFG 0x406", "GAMMA0 EN 0 CFG 0x1", "DITHER0 EN 1 CFG 0x2"]),
             (0xAD, [0x80, 0x1, 0x1, 0x20200001], ["COLOR0 CFG_MAIN 0x00000080", "DITHER0 REG15 0x20200001"]),
             (0xAE, [2 | 1 << 8 | 1 << 16 | 1 << 17, 2048 | 1700 << 16, 1270, 1],
-             ["RGB256x3x16, gains, in blank 1, DITHER set 1", "R 2048 G 1700 of 2048", "B 1270 of 2048"])):
+             ["RGB256x3x16, gains, in blank 1, DITHER set 1", "R 2048 G 1700 of 2048", "B 1270 of 2048"]),
+            (0xAF, [1, 0, 0, 0], ["no lease"]),
+            (0xAF, [2, 1, 0x40000000, 0x3000000], ["window refused: too small", "size 0x03000000"]),
+            (0xAF, [4, 0x40000000, 0x8000000, 10 | 3 << 8], ["ports translate", "10 slots, 3 back buffers"]),
+            (0xAF, [5, 3, 1, 0], ["Ports failed", "to translation", "ports now bypass"]),
+            (0xAF, [6, 2, 0x40C00000, 0], ["faults 2", "last IO address 0x40C00000"]),
+            (0xAF, [7, 21, 1, 0], ["why 21 (IOMMU fault)", "after a fault", "at a fallback"]),
+            (0xAF, [9, 12, 9 | 1 << 16, 2 | 5 << 16], ["emptied 9, kept 1", "no slot 2, flips refused 5"]),
+            (0xA7, [22, 2, 0, 0], ["why 22 (IO address not entered)"])):
         got = text(step, v)
         for w_ in want:
             check(w_ in got, "step 0x%02X: %r not in %r" % (step, w_, got))

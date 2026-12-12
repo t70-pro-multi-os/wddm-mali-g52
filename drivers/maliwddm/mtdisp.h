@@ -11,6 +11,7 @@
 #define MTS_COPY_ROW(Dst, Src, Bytes) RtlCopyMemory((Dst), (Src), (Bytes))
 #include "mtscan_calc.h"
 #include "mtcolor_calc.h"
+#include "mtiova_calc.h"
 
 /* ---- registers ---- */
 
@@ -94,6 +95,33 @@ typedef struct _MTD_COLOR_FOUND {
     ULONG ColorMain, AalEn, AalCfg, GammaEn, GammaCfg, PostmaskEn, PostmaskCfg;
 } MTD_COLOR_FOUND;
 
+/* The display IOMMU lease: the calls this driver makes of the multimedia
+ * IOMMU's owner (docs/MT6789-DISPLAY.md, "The IOMMU lease"), filled in
+ * from the interface it publishes (iommu_mt6789.c Bind), which has
+ * entered the framebuffer at its own physical address and reserved the
+ * window. Map and Unmap change entries inside the window only and
+ * invalidate nothing; Invalidate drops the IOMMU's cached entries for a
+ * range and returns when that is done. Map, Unmap and Invalidate at
+ * APC_LEVEL or below; Ports at any IRQL up to the display's interrupt
+ * (register writes only); Faults at DISPATCH_LEVEL or below; Release at
+ * PASSIVE_LEVEL. */
+typedef struct _MTD_IOMMU {
+    PVOID Context;
+    ULONGLONG Token;
+    ULONG WindowBase, WindowSize;
+    NTSTATUS (*Map)(PVOID Context, ULONGLONG Token, ULONG Iova, const PFN_NUMBER *Pfn, ULONG Pages);
+    VOID (*Unmap)(PVOID Context, ULONGLONG Token, ULONG Iova, ULONG Pages);
+    NTSTATUS (*Invalidate)(PVOID Context, ULONGLONG Token, ULONG Iova, ULONG Bytes);
+    NTSTATUS (*Ports)(PVOID Context, ULONGLONG Token, ULONG Ovl, BOOLEAN Translate);
+    ULONG (*Faults)(PVOID Context, ULONGLONG Token, PULONG LastIova);
+    VOID (*Release)(PVOID Context, ULONGLONG Token);
+} MTD_IOMMU;
+
+/* A back buffer's owner in the IO address slots: below any allocation's
+ * address. */
+#define MTD_IO_BACK_OWNER(i)    ((mts_u64)(i) + 1u)
+#define MTD_IO_BACK_OWNERS      ((mts_u64)MTS_BACK_MAX)
+
 typedef struct _MW_MTDISP {
     /* the mappings, and each block in them (NULL: not among GPU0's ranges) */
     PUCHAR MapVa[MTD_MAPS];
@@ -151,6 +179,15 @@ typedef struct _MW_MTDISP {
     ULONG64 CopyTicks, CopyMaxTicks;
     ULONG Fallbacks, LastRot, LastRotHow;
 
+    /* the display IOMMU (iommu_mt6789.c); slot states change under the
+     * interrupt's lock, entries under MmuLock */
+    MTI_SPACE Io;
+    MTD_IOMMU Lease;
+    BOOLEAN IoBound;                    /* the lease is held */
+    ULONG IoSetting;                    /* ScanIommu */
+    ULONG IoFaults, IoFaultAddr;        /* as the lease last reported them */
+    ULONG IoMapFails, IoRefused, IoUnsafe;  /* entries failed, flips refused, slots kept */
+
     /* colour (color_mt6789.c) */
     MTD_COLOR_FOUND Found;
     MTC_CCORR CcorrFound;
@@ -186,6 +223,8 @@ typedef struct _MW_MTDISP {
 #define MTD_WHY_IRQ_SILENT      18      /* 2b: FRAME_DONE enabled and never arrived */
 #define MTD_WHY_IRQ_STOPPED     19      /* 2b: FRAME_DONE stopped arriving */
 #define MTD_WHY_ESCAPE          20      /* the scan-out escape asked for copying */
+#define MTD_WHY_IOMMU_FAULT     21      /* fallback: the IOMMU reported a fault on OVL's ports */
+#define MTD_WHY_IOMMU_STATE     22      /* fallback: an IO address OVL was to read was not entered */
 
 #define MTD_COLOR_WHY_OK        0
 #define MTD_COLOR_WHY_SETTING   1       /* Gamma 0 */
@@ -198,6 +237,15 @@ BOOLEAN MtdSync(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context);
 BOOLEAN MtdWaitBlank(MW_ADAPTER *A, MW_MTDISP *D, ULONG MaxUs);
 
 /* color_mt6789.c */
+ULONG64 MtdNow(void);
+BOOLEAN MtdInBlank(MW_MTDISP *D);
+void MtdIoStart(MW_ADAPTER *A, MW_MTDISP *D);
+BOOLEAN MtdIoMap(MW_ADAPTER *A, MW_MTDISP *D, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Count);
+BOOLEAN MtdIoUnmap(MW_ADAPTER *A, MW_MTDISP *D, ULONG I);
+ULONG MtdIoCheck(MW_ADAPTER *A, MW_MTDISP *D);
+void MtdIoFallback(MW_ADAPTER *A, MW_MTDISP *D);
+ULONG MtdIoPower(MW_ADAPTER *A, MW_MTDISP *D);
+void MtdIoStop(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdColorStart(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdColorResume(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdColorStop(MW_ADAPTER *A, MW_MTDISP *D);

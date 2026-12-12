@@ -17,8 +17,10 @@
  *   about to read, turning it for a rotated path. The layer's address is
  *   switched to that buffer in the vertical blank. The emulated vsync's
  *   timer is aimed at the blank, from the phase learned from OVL's line
- *   counter (mtscan_calc.h). A primary that is itself contiguous, below
- *   4 GB and in the framebuffer's layout is read in place instead.
+ *   counter (mtscan_calc.h). A primary in the framebuffer's layout is read
+ *   in place instead: through the display IOMMU when its owner leases it
+ *   (iommu_mt6789.c), otherwise only if it is itself contiguous and below
+ *   4 GB.
  * - 2b, frame done. As 2a, but the address is switched, and the vsync
  *   reported, from DSI0's FRAME_DONE interrupt (GSIV 333) when GPU0 has
  *   that interrupt.
@@ -119,6 +121,11 @@ BOOLEAN MtdSync(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context)
     return ret;
 }
 
+ULONG64 MtdNow(void)
+{
+    return Now();
+}
+
 static PUCHAR OvlAny(MW_MTDISP *D)
 {
     return D->Ovl != NULL ? D->Ovl : D->Blk[MTD_OVL];
@@ -145,6 +152,13 @@ static BOOLEAN BlankAt(MW_MTDISP *D, ULONG Flow, ULONG64 T)
         return (mts_s64)T <= w.Close;
     }
     return TRUE;
+}
+
+/* Under the interrupt's lock: OVL is in the blank now. */
+BOOLEAN MtdInBlank(MW_MTDISP *D)
+{
+    PUCHAR ovl = OvlAny(D);
+    return ovl != NULL && BlankAt(D, MtdR(ovl, OVL_FLOW_CTRL_DBG), Now());
 }
 
 /* Polls for the blank, up to MaxUs. Any IRQL up to DISPATCH_LEVEL; below
@@ -222,6 +236,7 @@ static BOOLEAN SyncToFb(PVOID Context)
         ReportShown(c->A, &D->F.Pending);
     if (D->F.Shown.Buf != MTS_BUF_FB && D->Ovl != NULL && !D->Paused)
         MtdW(D->Ovl, OVL_L_ADDR(D->Layer), (ULONG)D->F.FbPa);
+    MtiShownMoved(&D->Io, D->F.Shown.Pa, D->F.FbPa, Now());
     MtsToFb(&D->F);
     c->A->ScanShowing = FALSE;
     c->A->ScanToFbs++;
@@ -680,6 +695,7 @@ void MwScanStart(MW_ADAPTER *A)
         StartPhase(A, D);
         MtsFlipsInit(&D->F, A->Fb.PhysicAddress.LowPart, pa, D->Backs, D->TakenSeq);
         D->Mode = MTD_MODE_BLANK;
+        MtdIoStart(A, D);
     }
     D->Why = why;
     MtdColorStart(A, D);
@@ -711,6 +727,8 @@ void MwScanStop(MW_ADAPTER *A)
         frames.QuadPart = -400000;      /* 40 ms: OVL has read its last frame from a back buffer */
         KeDelayExecutionThread(KernelMode, FALSE, &frames);
     }
+    if (!D->Bugcheck)
+        MtdIoStop(A, D);
     if (!D->Paused)
         (void)MtdSync(A, SyncIrqOff, D);
     D->Mode = MTD_MODE_COPY;
@@ -723,11 +741,19 @@ void MwScanStop(MW_ADAPTER *A)
 
 /* ---- the flips ---- */
 
+/* The primary read in place: c->Result 1 once queued, 0 if its address is
+ * not one OVL may read now (it is copied then). */
 static BOOLEAN SyncQueueDirect(PVOID Context)
 {
     MTD_CTX *c = (MTD_CTX *)Context;
     MW_MTDISP *D = c->D;
 
+    if (!MtiReadable(&D->Io, (mts_u64)(ULONG_PTR)c->P, c->P->ScanIova)) {
+        D->IoRefused++;
+        c->Result = 0;
+        return TRUE;
+    }
+    c->Result = 1;
     MtsQueueDirect(&D->F, c->P->ScanIova, c->Addr, c->Seq, (mts_u64)(ULONG_PTR)c->P, c->Tick);
     if (MtsOlder(D->TakenSeq, c->Seq))
         D->TakenSeq = c->Seq;
@@ -757,10 +783,14 @@ BOOLEAN MwScanQueue(MW_ADAPTER *A, MW_ALLOCATION *P, LONG Seq)
         c.Addr = (ULONG64)A->ScanAddr.QuadPart;
         c.Tick = A->FlipTick;
         (void)MtdSync(A, SyncQueueDirect, &c);
-        A->FlipsScanned++;
-        A->LastPath = 1;
-        A->CopyBytesAvoided += (ULONG64)(P->Pitch ? P->Pitch : P->Width * 4) * P->Height;
-    } else if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        if (c.Result) {
+            A->FlipsScanned++;
+            A->LastPath = 1;
+            A->CopyBytesAvoided += (ULONG64)(P->Pitch ? P->Pitch : P->Width * 4) * P->Height;
+            return TRUE;
+        }
+    }
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
         A->Dxgk.DxgkCbQueueDpc(A->Dxgk.DeviceHandle);
     } else {
         Wake(A, D);
@@ -799,8 +829,10 @@ static BOOLEAN SyncSnap(PVOID Context)
     }
     if (c->P->ScanIova != 0 && MwFlipDegrees(A, c->P) == 0) {
         (void)SyncQueueDirect(c);
-        c->Result = MTD_SNAP_DONE;
-        return TRUE;
+        if (c->Result) {
+            c->Result = MTD_SNAP_DONE;
+            return TRUE;
+        }
     }
     c->Idx = MtsPickBack(&D->F);
     c->Result = c->Idx == MTS_NO_BACK ? MTD_SNAP_NO_BACK : MTD_SNAP_COPY;
@@ -864,6 +896,7 @@ static void Fallback(MW_ADAPTER *A, MW_MTDISP *D)
     D->Why = (ULONG)why;
     D->Fallbacks++;
     A->ScanOn = 0;
+    MtdIoFallback(A, D);
     MwMt6789Rec(A, MT_STEP_SCAN_FALLBACK, STATUS_UNSUCCESSFUL, (ULONG)why, (ULONG)from, D->F.Latches,
                 D->F.Deferred);
     RecMode(A, D);
@@ -960,7 +993,7 @@ static BOOLEAN SyncLatch(PVOID Context)
 {
     MTD_CTX *c = (MTD_CTX *)Context;
     MW_MTDISP *D = c->D;
-    mts_u64 pa = 0;
+    mts_u64 pa = 0, old;
     ULONG flow;
 
     if (D->Bugcheck || D->Paused || D->Mode == MTD_MODE_COPY) {
@@ -968,9 +1001,11 @@ static BOOLEAN SyncLatch(PVOID Context)
         return TRUE;
     }
     flow = MtdR(D->Ovl, OVL_FLOW_CTRL_DBG);
+    old = D->F.Shown.Pa;
     c->Result = MtsLatch(&D->F, BlankAt(D, flow, Now()), &pa);
     if (c->Result == MTS_LATCH_WRITE) {
         MtdW(D->Ovl, OVL_L_ADDR(D->Layer), (ULONG)pa);
+        MtiShownMoved(&D->Io, old, pa, Now());
         /* OVL started the next frame meanwhile: that frame may be torn. */
         if (!FsmWaiting(MtdR(D->Ovl, OVL_FLOW_CTRL_DBG)))
             D->LateLatch++;
@@ -1139,10 +1174,11 @@ BOOLEAN MwScanIsr(MW_ADAPTER *A)
         D->LastFrameDone = now;
         D->FrameDones++;
         if (D->Mode == MTD_MODE_FRAMEDONE && !D->Bugcheck) {
-            mts_u64 pa = 0;
+            mts_u64 pa = 0, old = D->F.Shown.Pa;
             int r = MtsLatch(&D->F, FsmWaiting(MtdR(D->Ovl, OVL_FLOW_CTRL_DBG)), &pa);
             if (r == MTS_LATCH_WRITE) {
                 MtdW(D->Ovl, OVL_L_ADDR(D->Layer), (ULONG)pa);
+                MtiShownMoved(&D->Io, old, pa, now);
                 if (!FsmWaiting(MtdR(D->Ovl, OVL_FLOW_CTRL_DBG)))
                     D->LateLatch++;
             }
@@ -1215,6 +1251,8 @@ void MwScanCheck(MW_ADAPTER *A)
     c.A = A;
     c.D = D;
     (void)MtdSync(A, SyncCheck, &c);
+    if (c.Why == 0)
+        c.Why = MtdIoCheck(A, D);
     if (c.Why != 0)
         WantFallback(A, D, c.Why);
 }
@@ -1271,6 +1309,8 @@ void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
             (MtdR(ovl, OVL_EN) & keep) != (D->OvlEn & keep) || !(MtdR(ovl, OVL_SRC_CON) & (1u << D->Layer)))
             why = MTD_WHY_STATE;
     }
+    if (why == 0 && D->Mode != MTD_MODE_COPY)
+        why = MtdIoPower(A, D);
     if (why != 0) {
         LONG from = D->Mode;
         D->Mode = MTD_MODE_COPY;
@@ -1409,35 +1449,55 @@ void MwScanNativeWindow(MW_ADAPTER *A)
 }
 
 /* MAP_APERTURE_SEGMENT (memory.c, MmuLock held): a primary OVL can read
- * in place gets its address, which is the pages' own. */
+ * in place gets its address: a slot's in the display IOMMU while OVL's
+ * ports translate (any pages), otherwise the pages' own (one run below
+ * 4 GB). */
 void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
 {
     MW_MTDISP *D = A->Mt.Disp;
+    BOOLEAN cached;
     mts_u32 why;
 
     P->ScanIova = 0;
     if (D == NULL || D->Mode == MTD_MODE_COPY || !(P->Flags & MW_ALLOC_PRIMARY))
         return;
-    why = MtsDirectWhy((const mts_u64 *)Pfn, Pages, P->Width, P->Height, P->Pitch, (mts_u32)P->Format,
-                       A->Fb.Width, A->Fb.Height, A->Fb.Pitch, MTD_PA_LIMIT, (P->Flags & MW_ALLOC_CACHED) != 0);
+    cached = (P->Flags & MW_ALLOC_CACHED) != 0;
+    if (D->Io.Port == MTI_PORT_TRANSLATE) {
+        why = MtsShapeWhy(Pages, P->Width, P->Height, P->Pitch, (mts_u32)P->Format, A->Fb.Width, A->Fb.Height,
+                          A->Fb.Pitch, cached);
+        if (why == MTS_DIRECT_OK && !MtdIoMap(A, D, P, Pfn, Pages))
+            why = MTS_DIRECT_NO_SLOT;
+    } else {
+        why = MtsDirectWhy((const mts_u64 *)Pfn, Pages, P->Width, P->Height, P->Pitch, (mts_u32)P->Format,
+                           A->Fb.Width, A->Fb.Height, A->Fb.Pitch, MTD_PA_LIMIT, cached);
+        if (why == MTS_DIRECT_OK)
+            P->ScanIova = (ULONG)((ULONG64)Pfn[0] << PAGE_SHIFT);
+    }
     D->DirectWhy[why < MTS_DIRECT_REASONS ? why : 0]++;
     if (why == MTS_DIRECT_OK) {
-        P->ScanIova = (ULONG)((ULONG64)Pfn[0] << PAGE_SHIFT);
         D->DirectMaps++;
         A->ScanMaps++;
     }
 }
 
+/* The primary's pending frame dropped, whether OVL shows it, and its slot
+ * (if any) closed to new frames. */
 static BOOLEAN SyncForget(PVOID Context)
 {
     MTD_CTX *c = (MTD_CTX *)Context;
-    c->Shown = MtsForget(&c->D->F, (mts_u64)(ULONG_PTR)c->P) != 0;
+    MW_MTDISP *D = c->D;
+
+    c->Shown = MtsForget(&D->F, (mts_u64)(ULONG_PTR)c->P) != 0;
+    c->Idx = MtiFind(&D->Io, (mts_u64)(ULONG_PTR)c->P);
+    MtiLeave(&D->Io, c->Idx);
     return TRUE;
 }
 
 /* UNMAP_APERTURE_SEGMENT or the allocation's end (memory.c, MmuLock held,
  * APC_LEVEL): a primary OVL reads in place loses its pages after this
- * returns, so OVL goes to the framebuffer first, with the same picture. */
+ * returns, so OVL goes to the framebuffer first, with the same picture.
+ * Through the IOMMU its slot's entries come out only once OVL cannot be
+ * reading them any more. */
 void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     MW_MTDISP *D = A->Mt.Disp;
@@ -1452,20 +1512,22 @@ void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
     c.D = D;
     c.P = P;
     (void)MtdSync(A, SyncForget, &c);
-    if (!c.Shown)
-        return;
-    if (A->FbVa != NULL && P->Mdl != NULL) {
-        PUCHAR src = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
-        if (src != NULL)
-            RtlCopyMemory(A->FbVa, src + ((SIZE_T)P->MdlPage << PAGE_SHIFT), A->FbSize);
+    if (c.Shown) {
+        if (A->FbVa != NULL && P->Mdl != NULL) {
+            PUCHAR src = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
+            if (src != NULL)
+                RtlCopyMemory(A->FbVa, src + ((SIZE_T)P->MdlPage << PAGE_SHIFT), A->FbSize);
+        }
+        (void)MtdWaitBlank(A, D, 40000);
+        (void)MtdSync(A, SyncToFb, &c);
+        if (c.Idx == MTI_NONE) {
+            LARGE_INTEGER frame;
+            frame.QuadPart = -200000;   /* 20 ms: OVL is done with the pages */
+            KeDelayExecutionThread(KernelMode, FALSE, &frame);
+        }
     }
-    (void)MtdWaitBlank(A, D, 40000);
-    (void)MtdSync(A, SyncToFb, &c);
-    {
-        LARGE_INTEGER frame;
-        frame.QuadPart = -200000;       /* 20 ms: OVL is done with the pages */
-        KeDelayExecutionThread(KernelMode, FALSE, &frame);
-    }
+    if (c.Idx != MTI_NONE && !MtdIoUnmap(A, D, c.Idx))
+        WantFallback(A, D, MTD_WHY_IOMMU_STATE);
 }
 
 static BOOLEAN SyncShownState(PVOID Context)

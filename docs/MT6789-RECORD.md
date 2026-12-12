@@ -146,11 +146,13 @@ to 0xCF runtime power's, 0xD0 to 0xDF DVFS's and 0xE0 to 0xEF video's.
 | 0xAC | COLOR_STATE | CCORR0 `CFG` \| `EN` << 31 | CCORR0 `SIZE` | GAMMA0 `CFG` \| `EN` << 31 | DITHER0 `CFG` \| `EN` << 31 |
 | 0xAD | COLOR_STATE2 | COLOR0 `CFG_MAIN` | AAL0 `CFG` \| `EN` << 31 | POSTMASK0 `CFG` \| `EN` << 31 | DITHER0 `REG15` |
 | 0xAE | COLOR_SET | ramp type \| kind << 8 (0 identity, 1 gains, 2 other) \| in a blank << 16 \| DITHER0 set << 17 | red coefficient \| green << 16 (2048 = 1.0) | blue coefficient | sets so far |
+| 0xAF | SCAN_IOMMU | event: 0 `ScanIommu` 0, 1 no lease, 2 window refused, 3 a back buffer's entries failed, 4 ports translate, 5 ports not switched, 6 fault, 7 ports bypass again, 8 a primary's entries failed, 9 lease given back, 10 a slot kept, 11 ports not set again in D0 | 2: why (1 small, 2 past 4 GiB, 3 over the framebuffer, 4 alignment); 3: back buffer; 4: window base; 5: 1 OVL not on the framebuffer, 2 no blank, 3 `Ports` failed; 6: faults; 7: why; 8, 10: slot; 9: slots taken | 2: base; 3: slot; 4: size; 5: to translation; 6: last IO address; 7: after a fault; 8: failures; 9: emptied \| kept << 16; 10: kept | 2: size; 4: slots \| back buffers << 8; 5: ports translate now; 7: 1 at the stop; 9: no slot \| flips refused << 16 |
 
 SCAN_LOCK is written once per lock. COLOR_SET is written for the first
 eight sets and whenever CCORR0 turns on or off; a refused ramp
 (`STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED`, V[0] its type) for the first
-eight. SCAN_ROTATE is written when the turn changes.
+eight. SCAN_ROTATE is written when the turn changes. SCAN_IOMMU 8 is
+written for the first eight failures.
 
 ### Power on
 
@@ -233,10 +235,10 @@ W 0x01 START, 0x02 RESOURCES (V0 = 0x1F), 0x0A POST_DISPLAY, 0x0B POST_FB,
 ```
 
 and, from the display's start, in this order: 0xA0 SCAN_RESOURCES,
-0xA1 SCAN_FIND, 0xA2 SCAN_CHECK (V0 = 0), 0xA3 SCAN_BUFFERS, 0xAB
-COLOR_PATH, 0xAC and 0xAD the colour blocks, 0xA6 SCAN_IRQ (only with GSIV
-333), 0xA4 SCAN_MODE (V0 = 2); 0xA5 SCAN_LOCK within a second of the first
-vsync.
+0xA1 SCAN_FIND, 0xA2 SCAN_CHECK (V0 = 0), 0xA3 SCAN_BUFFERS, 0xAF
+SCAN_IOMMU (V0 = 1, the lease not published yet), 0xAB COLOR_PATH, 0xAC
+and 0xAD the colour blocks, 0xA6 SCAN_IRQ (only with GSIV 333), 0xA4
+SCAN_MODE (V0 = 2); 0xA5 SCAN_LOCK within a second of the first vsync.
 
 A record that stops at a BEGIN entry names the step that hung; one that
 stops elsewhere ran out of time before the next flush (an entry made at

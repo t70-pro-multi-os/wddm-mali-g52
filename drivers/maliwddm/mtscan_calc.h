@@ -504,7 +504,8 @@ MTS_INLINE int MtsFrameCopy(unsigned Deg, unsigned char *Dst, long DstPitch, uns
 #define MTS_DIRECT_SHAPE        3u      /* size, pitch or format not the framebuffer's */
 #define MTS_DIRECT_SHORT        4u      /* fewer pages than its rows need */
 #define MTS_DIRECT_CACHED       5u      /* written through the CPU's caches, which OVL does not see */
-#define MTS_DIRECT_REASONS      6u
+#define MTS_DIRECT_NO_SLOT      6u      /* through the IOMMU: no slot free, or its entries failed */
+#define MTS_DIRECT_REASONS      7u
 
 /* Pfn[0..Pages): one run? */
 MTS_INLINE int MtsContiguous(const mts_u64 *Pfn, mts_u32 Pages)
@@ -515,17 +516,14 @@ MTS_INLINE int MtsContiguous(const mts_u64 *Pfn, mts_u32 Pages)
     return Pages != 0;
 }
 
-/* Whether OVL may read a primary of W x H, Pitch, Format (D3DDDIFORMAT
- * value) at the pages Pfn[0..Pages) in place, with the framebuffer FbW x
- * FbH, FbPitch, and Limit the first physical address OVL cannot reach.
- * Cached: the CPU writes it through its caches (OVL is not coherent with
- * them, and nothing cleans them at a flip). */
-MTS_INLINE mts_u32 MtsDirectWhy(const mts_u64 *Pfn, mts_u32 Pages, mts_u32 W, mts_u32 H, mts_u32 Pitch,
-                                mts_u32 Format, mts_u32 FbW, mts_u32 FbH, mts_u32 FbPitch, mts_u64 Limit,
-                                int Cached)
+/* Whether a primary of W x H, Pitch, Format (D3DDDIFORMAT value) with
+ * Pages pages is the framebuffer's picture as OVL's layer reads it, with
+ * the framebuffer FbW x FbH, FbPitch: what OVL needs of a primary however
+ * its pages are reached. Cached: the CPU writes it through its caches (OVL
+ * is not coherent with them, and nothing cleans them at a flip). */
+MTS_INLINE mts_u32 MtsShapeWhy(mts_u32 Pages, mts_u32 W, mts_u32 H, mts_u32 Pitch, mts_u32 Format,
+                               mts_u32 FbW, mts_u32 FbH, mts_u32 FbPitch, int Cached)
 {
-    mts_u64 need, pa;
-
     if (Cached)
         return MTS_DIRECT_CACHED;
     if (Pitch == 0)
@@ -533,9 +531,26 @@ MTS_INLINE mts_u32 MtsDirectWhy(const mts_u64 *Pfn, mts_u32 Pages, mts_u32 W, mt
     /* A8R8G8B8 (21) or X8R8G8B8 (22): the framebuffer's byte order. */
     if (W != FbW || H != FbH || Pitch != FbPitch || (Format != 21u && Format != 22u))
         return MTS_DIRECT_SHAPE;
-    need = ((mts_u64)Pitch * H + 4095u) >> 12;
-    if ((mts_u64)Pages < need)
+    if ((mts_u64)Pages < (((mts_u64)Pitch * H + 4095u) >> 12))
         return MTS_DIRECT_SHORT;
+    return MTS_DIRECT_OK;
+}
+
+/* Whether OVL may read such a primary in place at its physical pages
+ * Pfn[0..Pages), with Limit the first physical address OVL cannot reach:
+ * the shape, then one run below the limit. */
+MTS_INLINE mts_u32 MtsDirectWhy(const mts_u64 *Pfn, mts_u32 Pages, mts_u32 W, mts_u32 H, mts_u32 Pitch,
+                                mts_u32 Format, mts_u32 FbW, mts_u32 FbH, mts_u32 FbPitch, mts_u64 Limit,
+                                int Cached)
+{
+    mts_u64 need, pa;
+    mts_u32 why = MtsShapeWhy(Pages, W, H, Pitch, Format, FbW, FbH, FbPitch, Cached);
+
+    if (why != MTS_DIRECT_OK)
+        return why;
+    if (Pitch == 0)
+        Pitch = W * 4;
+    need = ((mts_u64)Pitch * H + 4095u) >> 12;
     if (!MtsContiguous(Pfn, (mts_u32)need))
         return MTS_DIRECT_PAGES;
     pa = Pfn[0] << 12;

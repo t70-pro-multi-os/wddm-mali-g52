@@ -228,7 +228,8 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_DSTATE          0x70u           /* maliwddm SetPowerState / malikm D0 entry and exit */
 #define MT_STEP_STOP            0x71u
 
-/* 0xA0..0xBF: maliwddm's scan-out and colour (scanout_mt6789.c, color_mt6789.c) */
+/* 0xA0..0xBF: maliwddm's scan-out, colour and display IOMMU (scanout_mt6789.c,
+ * color_mt6789.c, iommu_mt6789.c) */
 #define MT_STEP_SCAN_RESOURCES  0xA0u
 #define MT_STEP_SCAN_FIND       0xA1u
 #define MT_STEP_SCAN_CHECK      0xA2u
@@ -244,6 +245,7 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_COLOR_STATE     0xACu
 #define MT_STEP_COLOR_STATE2    0xADu
 #define MT_STEP_COLOR_SET       0xAEu
+#define MT_STEP_SCAN_IOMMU      0xAFu
 
 /* ---- the power sequence ---- */
 

@@ -81,6 +81,7 @@
     <ClCompile Include="scanout.c" />
     <ClCompile Include="scanout_mt6789.c" />
     <ClCompile Include="color_mt6789.c" />
+    <ClCompile Include="iommu_mt6789.c" />
     <ClCompile Include="mt6789.c" />
     <ClCompile Include="backlight.c" />
     <ClCompile Include="hdmi.c" />

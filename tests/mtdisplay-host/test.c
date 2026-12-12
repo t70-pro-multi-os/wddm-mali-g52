@@ -16,6 +16,15 @@
  * - the copy into a back buffer at 0, 90, 180 and 270 degrees, against a
  *   per-pixel reference with the Basic Display Driver sample's angles;
  * - which primaries OVL may read in place;
+ * - the display IOMMU's slots (mtiova_calc.h): the window, fixed
+ *   scenarios, then random runs of maps, flips, copies, vsyncs, unmaps,
+ *   faults and port switches against a model of the IOMMU's entries and
+ *   of what OVL may still be reading, checking after every event that OVL
+ *   is never pointed at, and never still reading, an address with no
+ *   entry behind it, that a slot is never handed out with entries still
+ *   in, and that the ports switch only while OVL reads the framebuffer;
+ *   the same run without the hold after a slot leaves the screen must
+ *   fail, so the check has teeth;
  * - the ramp's classification and CCORR's and DITHER's register values.
  */
 #include <math.h>
@@ -23,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../drivers/maliwddm/mtscan_calc.h"
+#include "../../drivers/maliwddm/mtiova_calc.h"
 #include "../../drivers/maliwddm/mtcolor_calc.h"
 
 static int fails, checks;
@@ -519,6 +529,352 @@ static void TestDirect(void)
 #undef WHY
 }
 
+/* ---- the display IOMMU's slots ---- */
+
+#define IO_BASE         0x40000000u
+#define IO_SIZE         (128u << 20)
+#define IO_FB_BYTES     (8960u * 1400u)
+#define IO_HOLD         400000ull       /* the driver's: 40 ms */
+#define IO_FRAME        166667ull       /* 60 Hz, 100 ns */
+
+static void TestIovaWindow(void)
+{
+    MTI_SPACE s;
+
+    CHECK(MtiRound(IO_FB_BYTES) == 192u * 65536u, "a slot: %u", MtiRound(IO_FB_BYTES));
+    CHECK(MtiInit(&s, IO_BASE, IO_SIZE, FB, IO_FB_BYTES, 3) == MTI_WINDOW_OK && s.Count == 10 &&
+              s.SlotBytes == 192u * 65536u,
+          "128 MiB: %u slots", s.Count);
+    CHECK(MtiIova(&s, 0) == IO_BASE && MtiIova(&s, 9) == IO_BASE + 9 * s.SlotBytes, "slot addresses");
+    CHECK(MtiAt(&s, IO_BASE) == 0 && MtiAt(&s, IO_BASE + 2 * s.SlotBytes) == 2 && MtiAt(&s, IO_BASE + 4096) == MTI_NONE &&
+              MtiAt(&s, IO_BASE + 10 * s.SlotBytes) == MTI_NONE && MtiAt(&s, FB) == MTI_NONE,
+          "an address's slot");
+    CHECK(MtiInit(&s, 0, 0x40000000u, FB, IO_FB_BYTES, 3) == MTI_WINDOW_OK && s.Count == MTI_MAX_SLOTS,
+          "1 GiB: at most %u slots", MTI_MAX_SLOTS);
+    CHECK(MtiInit(&s, IO_BASE + 4096, IO_SIZE, FB, IO_FB_BYTES, 3) == MTI_WINDOW_ALIGN && s.Count == 0,
+          "not on 64 KiB");
+    CHECK(MtiInit(&s, 0xF8000000u, IO_SIZE + 0x1000000u, FB, IO_FB_BYTES, 3) == MTI_WINDOW_RANGE, "past 4 GiB");
+    CHECK(MtiInit(&s, IO_BASE, IO_SIZE, 0xFFFF0000ull, IO_FB_BYTES, 3) == MTI_WINDOW_RANGE, "framebuffer past 4 GiB");
+    CHECK(MtiInit(&s, 0x78000000u, IO_SIZE, FB, IO_FB_BYTES, 3) == MTI_WINDOW_FB, "over the framebuffer");
+    CHECK(MtiInit(&s, 0x7EBF0000u, IO_SIZE, FB, IO_FB_BYTES, 3) == MTI_WINDOW_FB, "over the framebuffer's end");
+    CHECK(MtiInit(&s, 0x7EC00000u, IO_SIZE, FB, IO_FB_BYTES, 3) == MTI_WINDOW_OK, "right after it");
+    CHECK(MtiInit(&s, IO_BASE, 4u * 192u * 65536u, FB, IO_FB_BYTES, 3) == MTI_WINDOW_SMALL,
+          "no room for two primaries next to three back buffers");
+    CHECK(MtiInit(&s, IO_BASE, 5u * 192u * 65536u, FB, IO_FB_BYTES, 3) == MTI_WINDOW_OK && s.Count == 5,
+          "exactly room");
+    CHECK(MtiInit(&s, IO_BASE, IO_SIZE, FB, 0, 3) == MTI_WINDOW_RANGE, "no framebuffer");
+    /* No window: the ports stay bypassed, any physical address but 0. */
+    (void)MtiInit(&s, IO_BASE + 1, IO_SIZE, FB, IO_FB_BYTES, 3);
+    CHECK(MtiReadable(&s, 0x1234, 0x90000000ull) && !MtiReadable(&s, 0x1234, 0) && MtiReadable(&s, 0, FB),
+          "bypassed without a window");
+    CHECK(MtiTake(&s, 0x1234) == MTI_NONE && MtiFind(&s, 0x1234) == MTI_NONE, "no slot without a window");
+}
+
+static void TestIovaScenarios(void)
+{
+    MTI_SPACE s;
+    MTS_FLIPS f;
+    mts_u64 iova[3], pa = 0, p = 0x10000, q = 0x20000;
+    mts_u32 i, j;
+
+    CHECK(MtiInit(&s, IO_BASE, IO_SIZE, FB, IO_FB_BYTES, 3) == MTI_WINDOW_OK, "window");
+    MtsFlipsInit(&f, FB, BackPa, 3, 0);
+    /* The back buffers before the switch. */
+    for (unsigned b = 0; b < 3; b++) {
+        i = MtiTake(&s, b + 1);
+        CHECK(i == b, "back buffer %u: slot %u", b, i);
+        CHECK(!MtiReadable(&s, b + 1, MtiIova(&s, i)), "the window, physical: not memory");
+        MtiMapped(&s, i, 1);
+        iova[b] = MtiIova(&s, i);
+    }
+    CHECK(MtiTake(&s, 2) == MTI_NONE, "one slot an owner");
+    CHECK(!MtiCanTranslate(&s, FB, &f), "not before the framebuffer's entry is in");
+    s.FbIn = 1;
+    CHECK(!MtiCanTranslate(&s, BackPa[0], &f), "not while OVL reads a back buffer");
+    (void)MtsFilled(&f, MtsPickBack(&f), 0x1000, 1, 0);
+    CHECK(!MtiCanTranslate(&s, FB, &f), "not with a frame waiting");
+    (void)MtsLatch(&f, 1, &pa);
+    CHECK(!MtiCanTranslate(&s, FB, &f), "not with a back buffer shown");
+    MtsToFb(&f);
+    CHECK(MtiCanTranslate(&s, FB, &f), "OVL on the framebuffer, nothing waiting");
+    s.Port = MTI_PORT_TRANSLATE;
+    for (unsigned b = 0; b < 3; b++)
+        f.BackPa[b] = iova[b];
+    CHECK(!MtiCanTranslate(&s, FB, &f), "already translating");
+
+    /* A primary: not readable while its entries go in, then only its own. */
+    i = MtiTake(&s, p);
+    CHECK(i == 3, "the first free slot: %u", i);
+    CHECK(!MtiReadable(&s, p, MtiIova(&s, i)), "mapping: not yet");
+    MtiMapped(&s, i, 1);
+    CHECK(MtiReadable(&s, p, MtiIova(&s, i)), "ready");
+    CHECK(!MtiReadable(&s, q, MtiIova(&s, i)), "not as another primary's picture");
+    CHECK(!MtiReadable(&s, p, 0x90000000ull), "a physical address while translating");
+    CHECK(!MtiReadable(&s, p, MtiIova(&s, i) + 4096), "inside a slot");
+    CHECK(MtiReadable(&s, 0, FB), "the framebuffer");
+    j = MtiTake(&s, q);
+    MtiMapped(&s, j, 0);
+    CHECK(s.Slot[j].State == MTI_FREE && MtiFind(&s, q) == MTI_NONE && !MtiReadable(&s, q, MtiIova(&s, j)),
+          "a failed map leaves nothing");
+
+    /* Shown, then its owner lets go. */
+    MtsQueueDirect(&f, MtiIova(&s, i), 0x2000, 2, p, 0);
+    CHECK(MtiUnmapWait(&s, i, &f, 1000, IO_HOLD) == MTI_BUSY, "pending: busy");
+    pa = 0;
+    CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE && pa == MtiIova(&s, i), "shown");
+    MtiShownMoved(&s, FB, pa, 1000);
+    CHECK(s.Slot[i].OffAt == 0, "not off the screen");
+    CHECK(MtiUnmapWait(&s, i, &f, 2000, IO_HOLD) == MTI_BUSY, "shown: busy");
+    CHECK(MtsForget(&f, p) == 1, "shown");
+    MtiLeave(&s, i);
+    CHECK(!MtiReadable(&s, p, MtiIova(&s, i)) && MtiTake(&s, p) == MTI_NONE, "leaving: closed");
+    MtiShownMoved(&s, f.Shown.Pa, FB, 5000);
+    MtsToFb(&f);
+    CHECK(MtiUnmapWait(&s, i, &f, 5000, IO_HOLD) == IO_HOLD, "the whole hold");
+    CHECK(MtiUnmapWait(&s, i, &f, 5000 + IO_HOLD - 1, IO_HOLD) == 1, "one unit left");
+    CHECK(MtiUnmapWait(&s, i, &f, 5000 + IO_HOLD, IO_HOLD) == 0, "then it may go");
+    j = MtiTake(&s, q);
+    CHECK(j != i, "not handed out before its entries are out: %u", j);
+    MtiMapped(&s, j, 1);
+    MtiLeft(&s, i);
+    CHECK(s.Slot[i].State == MTI_FREE && s.Left == 1, "free");
+    CHECK(MtiTake(&s, p) == i, "handed out again");
+    MtiMapped(&s, i, 1);
+
+    /* Never shown: no hold. */
+    MtiLeave(&s, j);
+    CHECK(MtiUnmapWait(&s, j, &f, 0, IO_HOLD) == 0, "never on the screen");
+    MtiLeft(&s, j);
+
+    /* A fault: nothing but the framebuffer, no slot handed out. */
+    MtsQueueDirect(&f, MtiIova(&s, i), 0x3000, 3, p, 0);
+    (void)MtsLatch(&f, 1, &pa);
+    MtiFault(&s);
+    CHECK(!MtiReadable(&s, p, MtiIova(&s, i)) && MtiReadable(&s, 0, FB), "only the framebuffer after a fault");
+    CHECK(MtiTake(&s, q) == MTI_NONE, "no slot after a fault");
+    CHECK(!MtiCanBypass(&s, MtiIova(&s, i), &f), "not while OVL reads a slot");
+    MtiShownMoved(&s, f.Shown.Pa, FB, 9000);
+    MtsToFb(&f);
+    MtsQueueDirect(&f, MtiIova(&s, i), 0x4000, 4, p, 0);
+    CHECK(!MtiCanBypass(&s, FB, &f), "not with a slot waiting");
+    (void)MtsForget(&f, p);
+    CHECK(MtiCanBypass(&s, FB, &f), "OVL on the framebuffer");
+    s.Port = MTI_PORT_BYPASS;
+    CHECK(!MtiCanBypass(&s, FB, &f) && !MtiCanTranslate(&s, FB, &f), "bypassed, failed: no way back");
+    CHECK(!MtiReadable(&s, p, MtiIova(&s, i)) && MtiReadable(&s, p, 0x90000000ull),
+          "bypassed: physical addresses, never the window");
+    CHECK(MtiUsed(&s) == 4, "three back buffers and one primary: %u", MtiUsed(&s));
+}
+
+typedef struct {
+    MTI_SPACE S;
+    MTS_FLIPS F;
+    mts_u64 Ent[MTI_MAX_SLOTS];     /* the IOMMU's entries: whose pages, 0 none */
+    mts_u64 Ovl, Prev, PrevUntil;   /* what OVL reads, and what it may still be reading until when */
+    mts_u64 Now;
+} IO_MODEL;
+
+/* Whether an address OVL reads now has something behind it. */
+static int IoBacked(const IO_MODEL *M, mts_u64 Addr)
+{
+    mts_u32 i;
+
+    if (M->S.Port == MTI_PORT_BYPASS)
+        return Addr != 0 && !MtiInWindow(&M->S, Addr);
+    if (Addr == FB)
+        return M->S.FbIn;
+    i = MtiAt(&M->S, Addr);
+    return i != MTI_NONE && M->Ent[i] != 0;
+}
+
+static void IoWrite(IO_MODEL *M, mts_u64 Pa)
+{
+    MtiShownMoved(&M->S, M->Ovl, Pa, M->Now);
+    if (Pa != M->Ovl) {
+        M->Prev = M->Ovl;
+        M->PrevUntil = M->Now + IO_FRAME;   /* a write late in the blank: one more frame */
+    }
+    M->Ovl = Pa;
+}
+
+#define IO_PRIMS 8
+
+static unsigned IoFaults;
+
+/* One run of N events with the given hold; returns the violations. */
+static unsigned IoRun(unsigned N, mts_u64 Hold, unsigned FaultPer100k, unsigned *Direct, unsigned *Removed)
+{
+    IO_MODEL m;
+    mts_u64 own[IO_PRIMS], scan[IO_PRIMS];
+    mts_u32 leaving[IO_PRIMS];
+    int mapped[IO_PRIMS];
+    mts_s32 seq = 0, wantCopy = 0, fillSeq = 0;
+    mts_u32 filling = MTS_NO_BACK;
+    unsigned bad = 0;
+
+    memset(&m, 0, sizeof(m));
+    (void)MtiInit(&m.S, IO_BASE, 7u * 192u * 65536u, FB, IO_FB_BYTES, 3);  /* 3 back buffers, 4 primaries */
+    MtsFlipsInit(&m.F, FB, BackPa, 3, 0);
+    m.Ovl = FB;
+    m.Now = 1;
+    for (unsigned k = 0; k < IO_PRIMS; k++) {
+        own[k] = 0x10000 + 0x100 * (mts_u64)k;
+        scan[k] = 0;
+        mapped[k] = 0;
+        leaving[k] = MTI_NONE;
+    }
+    for (unsigned b = 0; b < 3; b++) {
+        mts_u32 i = MtiTake(&m.S, b + 1);
+        m.Ent[i] = b + 1;
+        MtiMapped(&m.S, i, 1);
+    }
+    m.S.FbIn = 1;
+    for (unsigned n = 0; n < N; n++) {
+        unsigned e = Rand() % 1000, k = Rand() % IO_PRIMS;
+        mts_u64 pa = 0;
+
+        m.Now += Rand() % (unsigned)(IO_FRAME / 2);
+        if (e < 60) {
+            /* VidMm maps a primary (SyncTake's rule: only while translating). */
+            if (!mapped[k] && leaving[k] == MTI_NONE) {
+                mapped[k] = 1;
+                scan[k] = 0;
+                if (m.S.Port == MTI_PORT_TRANSLATE) {
+                    mts_u32 i = MtiTake(&m.S, own[k]);
+                    if (i != MTI_NONE) {
+                        int ok = Rand() % 20 != 0;
+                        if (m.Ent[i] != 0)
+                            bad++;      /* handed out with entries still in */
+                        if (ok)
+                            m.Ent[i] = own[k];
+                        MtiMapped(&m.S, i, ok);
+                        if (ok)
+                            scan[k] = MtiIova(&m.S, i);
+                    }
+                } else if (k % 2 == 0) {
+                    scan[k] = 0x90000000ull + ((mts_u64)k << 24);    /* contiguous below 4 GB */
+                }
+            }
+        } else if (e < 110) {
+            /* VidMm unmaps one: its frame dropped, OVL moved off, the slot closed. */
+            if (mapped[k]) {
+                mts_u32 i;
+                mapped[k] = 0;
+                scan[k] = 0;
+                if (MtsForget(&m.F, own[k])) {
+                    MtsToFb(&m.F);
+                    IoWrite(&m, FB);
+                }
+                i = MtiFind(&m.S, own[k]);
+                MtiLeave(&m.S, i);
+                leaving[k] = i;
+            }
+        } else if (e < 200) {
+            /* MwScanUnmap's wait, and the entries out. */
+            if (leaving[k] != MTI_NONE) {
+                mts_u32 i = leaving[k];
+                mts_u64 w = MtiUnmapWait(&m.S, i, &m.F, m.Now, Hold);
+                mts_u64 a = MtiIova(&m.S, i);
+                if (w == MTI_BUSY) {
+                    bad++;
+                } else if (w == 0) {
+                    if (m.Ovl == a || (m.Prev == a && m.Now < m.PrevUntil) ||
+                        (m.F.Pending.Buf != MTS_BUF_NONE && m.F.Pending.Pa == a))
+                        bad++;  /* OVL may still read it */
+                    m.Ent[i] = 0;
+                    MtiLeft(&m.S, i);
+                    leaving[k] = MTI_NONE;
+                    (*Removed)++;
+                }
+            }
+        } else if (e < 450) {
+            /* A flip: in place if its address is readable, else copied. */
+            seq++;
+            if (mapped[k] && scan[k] != 0 && Rand() % 8 != 0 && MtiReadable(&m.S, own[k], scan[k])) {
+                MtsQueueDirect(&m.F, scan[k], 0x100 + (mts_u64)seq, seq, own[k], 0);
+                (*Direct)++;
+            } else {
+                wantCopy = seq;
+            }
+        } else if (e < 550) {
+            if (filling == MTS_NO_BACK && wantCopy != 0) {
+                filling = MtsPickBack(&m.F);
+                fillSeq = wantCopy;
+                wantCopy = 0;
+            }
+        } else if (e < 650) {
+            if (filling != MTS_NO_BACK) {
+                (void)MtsFilled(&m.F, filling, 0x100 + (mts_u64)fillSeq, fillSeq, 0);
+                filling = MTS_NO_BACK;
+            }
+        } else if (e < 990) {
+            /* A vsync, in the blank or not. */
+            if (MtsLatch(&m.F, (int)(Rand() % 2), &pa) == MTS_LATCH_WRITE) {
+                if (!IoBacked(&m, pa))
+                    bad++;
+                IoWrite(&m, pa);
+            }
+        } else if (e < 995) {
+            /* The ports: to translation, or back after a fault, in a blank
+             * after OVL's last frame from the old address. */
+            if (m.Now >= m.PrevUntil) {
+                if (MtiCanTranslate(&m.S, m.Ovl, &m.F)) {
+                    m.S.Port = MTI_PORT_TRANSLATE;
+                    for (unsigned b = 0; b < 3; b++)
+                        m.F.BackPa[b] = MtiIova(&m.S, MtiFind(&m.S, b + 1));
+                } else if (m.S.Failed && MtiCanBypass(&m.S, m.Ovl, &m.F)) {
+                    m.S.Port = MTI_PORT_BYPASS;
+                    for (unsigned b = 0; b < 3; b++)
+                        m.F.BackPa[b] = BackPa[b];
+                }
+            }
+        } else if (Rand() % 100000 < FaultPer100k * 200) {
+            /* A fault, and the fallback's move to the framebuffer. */
+            if (m.S.Port == MTI_PORT_TRANSLATE && !m.S.Failed) {
+                IoFaults++;
+                MtiFault(&m.S);
+                MtsToFb(&m.F);
+                IoWrite(&m, FB);
+                filling = MTS_NO_BACK;
+                m.F.Filling = MTS_NO_BACK;
+                wantCopy = 0;
+            }
+        }
+        /* After every event: what OVL reads, may still read, and is to
+         * read next, has entries behind it. */
+        if (!IoBacked(&m, m.Ovl) || (m.Now < m.PrevUntil && m.Prev != 0 && !IoBacked(&m, m.Prev)))
+            bad++;
+        if (m.F.Pending.Buf != MTS_BUF_NONE && !IoBacked(&m, m.F.Pending.Pa))
+            bad++;
+        if (m.S.Failed && m.F.Pending.Buf == MTS_BUF_DIRECT)
+            bad++;
+        for (mts_u32 i = 0; i < m.S.Count; i++)
+            if (m.S.Slot[i].State == MTI_READY && m.Ent[i] != m.S.Slot[i].Owner)
+                bad++;
+        if (MtiAt(&m.S, FB) != MTI_NONE)
+            bad++;
+    }
+    return bad;
+}
+
+static void TestIovaRandom(void)
+{
+    unsigned direct = 0, removed = 0, bad = 0, faulty = 0, d2 = 0, r2 = 0;
+
+    for (unsigned run = 0; run < 20; run++)
+        bad += IoRun(40000, IO_HOLD, 0, &direct, &removed);
+    for (unsigned run = 0; run < 20; run++)
+        faulty += IoRun(40000, IO_HOLD, 2, &d2, &r2);
+    CHECK(bad == 0, "%u violations with the hold", bad);
+    CHECK(faulty == 0, "%u violations with faults", faulty);
+    CHECK(direct > 20000 && removed > 5000 && IoFaults >= 5, "the run covered little: %u in place, %u slots emptied, %u faults",
+          direct, removed, IoFaults);
+    bad = 0;
+    for (unsigned run = 0; run < 20; run++)
+        bad += IoRun(40000, 0, 0, &d2, &r2);
+    CHECK(bad > 0, "without the hold the run must find OVL still reading a slot emptied");
+}
+
 /* ---- colour ---- */
 
 static void Ramp(mtc_u16 *R, double Gain, double Gamma, double Offset, int Noise)
@@ -666,6 +1022,9 @@ int main(void)
     TestFlipRandom();
     TestCopy();
     TestDirect();
+    TestIovaWindow();
+    TestIovaScenarios();
+    TestIovaRandom();
     TestRamps();
     TestCcorr();
     TestDither();
