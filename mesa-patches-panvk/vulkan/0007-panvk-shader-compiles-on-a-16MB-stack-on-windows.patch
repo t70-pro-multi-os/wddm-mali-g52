@@ -1,0 +1,292 @@
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index a70fb0ddd64..29f96645a3f 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -299,6 +299,22 @@ VkResult panvk_queue_vm_bind(struct vk_queue *vk_queue,
+                              struct vk_queue_submit *vk_submit,
+                              uint32_t syncobj_handle);
+ 
++/* fn(arg) on a stack big enough for the shader compiler, waited for. On
++ * Windows, a thread's stack is what its program reserved for it (1 MiB in
++ * most executables, 512 KiB in some, less in job systems), and the
++ * compiler overran small ones (the Gallium driver's compiles in dwm.exe).
++ * There it runs on a thread with 16 MiB unless this thread has 8 MiB left
++ * (panvk_win32.c); elsewhere it is a call. */
++#ifdef _WIN32
++void panvk_on_big_stack(void (*fn)(void *), void *arg);
++#else
++static inline void
++panvk_on_big_stack(void (*fn)(void *), void *arg)
++{
++   fn(arg);
++}
++#endif
++
+ #if PAN_ARCH
+ VkResult
+ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 8a45d8ea345..e292cfacd30 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -3852,11 +3852,45 @@ static const struct vk_shader_ops panvk_internal_shader_ops = {
+    .destroy = panvk_internal_shader_destroy,
+ };
+ 
++static VkResult
++create_internal_shader_here(struct panvk_device *dev, nir_shader *nir,
++                            struct pan_compile_inputs *compiler_inputs,
++                            struct panvk_internal_shader **shader_out);
++
++struct create_internal_shader_args {
++   struct panvk_device *dev;
++   nir_shader *nir;
++   struct pan_compile_inputs *compiler_inputs;
++   struct panvk_internal_shader **shader_out;
++   VkResult result;
++};
++
++static void
++create_internal_shader_call(void *p)
++{
++   struct create_internal_shader_args *a = p;
++   a->result = create_internal_shader_here(a->dev, a->nir, a->compiler_inputs,
++                                           a->shader_out);
++}
++
++/* Blend and frame shaders, compiled while a command buffer is recorded, on
++ * the application's thread: on the big stack (panvk_on_big_stack). */
+ VkResult
+ panvk_per_arch(create_internal_shader)(
+    struct panvk_device *dev, nir_shader *nir,
+    struct pan_compile_inputs *compiler_inputs,
+    struct panvk_internal_shader **shader_out)
++{
++   struct create_internal_shader_args a = {dev, nir, compiler_inputs,
++                                           shader_out, VK_ERROR_UNKNOWN};
++   panvk_on_big_stack(create_internal_shader_call, &a);
++   return a.result;
++}
++
++static VkResult
++create_internal_shader_here(struct panvk_device *dev, nir_shader *nir,
++                            struct pan_compile_inputs *compiler_inputs,
++                            struct panvk_internal_shader **shader_out)
+ {
+    struct panvk_internal_shader *shader =
+       vk_shader_zalloc(&dev->vk, &panvk_internal_shader_ops, nir->info.stage,
+@@ -3991,10 +4025,38 @@ panvk_per_arch(cleanup_passthrough_gs_cache)(struct panvk_device *dev)
+    dev->jm.passthrough_gs.ht = NULL;
+ }
+ 
++static const struct panvk_shader *
++get_passthrough_gs_here(struct panvk_device *dev,
++                        const struct panvk_shader *last, enum mesa_prim prim);
++
++struct get_passthrough_gs_args {
++   struct panvk_device *dev;
++   const struct panvk_shader *last;
++   enum mesa_prim prim;
++   const struct panvk_shader *gs;
++};
++
++static void
++get_passthrough_gs_call(void *p)
++{
++   struct get_passthrough_gs_args *a = p;
++   a->gs = get_passthrough_gs_here(a->dev, a->last, a->prim);
++}
++
++/* Compiled at a draw: on the big stack (panvk_on_big_stack). */
+ const struct panvk_shader *
+ panvk_per_arch(get_passthrough_gs)(struct panvk_device *dev,
+                                    const struct panvk_shader *last,
+                                    enum mesa_prim prim)
++{
++   struct get_passthrough_gs_args a = {dev, last, prim, NULL};
++   panvk_on_big_stack(get_passthrough_gs_call, &a);
++   return a.gs;
++}
++
++static const struct panvk_shader *
++get_passthrough_gs_here(struct panvk_device *dev,
++                        const struct panvk_shader *last, enum mesa_prim prim)
+ {
+    assert(last->passthrough_gs_key);
+ 
+@@ -4059,9 +4121,36 @@ panvk_per_arch(get_passthrough_gs)(struct panvk_device *dev,
+    return gs;
+ }
+ 
++static VkResult
++create_clip_distance_fs_here(struct panvk_device *dev,
++                             struct panvk_shader **shader_out);
++
++struct create_clip_distance_fs_args {
++   struct panvk_device *dev;
++   struct panvk_shader **shader_out;
++   VkResult result;
++};
++
++static void
++create_clip_distance_fs_call(void *p)
++{
++   struct create_clip_distance_fs_args *a = p;
++   a->result = create_clip_distance_fs_here(a->dev, a->shader_out);
++}
++
++/* Compiled at a draw: on the big stack (panvk_on_big_stack). */
+ VkResult
+ panvk_per_arch(create_clip_distance_fs)(struct panvk_device *dev,
+                                         struct panvk_shader **shader_out)
++{
++   struct create_clip_distance_fs_args a = {dev, shader_out, VK_ERROR_UNKNOWN};
++   panvk_on_big_stack(create_clip_distance_fs_call, &a);
++   return a.result;
++}
++
++static VkResult
++create_clip_distance_fs_here(struct panvk_device *dev,
++                             struct panvk_shader **shader_out)
+ {
+    const struct vk_pipeline_robustness_state rs = {
+       .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+diff --git a/src/panfrost/vulkan/panvk_win32.c b/src/panfrost/vulkan/panvk_win32.c
+index 737d14080a1..8ce1b03e79b 100644
+--- a/src/panfrost/vulkan/panvk_win32.c
++++ b/src/panfrost/vulkan/panvk_win32.c
+@@ -15,6 +15,11 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ 
++#include "c11/threads.h"
++#include "vk_common_entrypoints.h"
++#include "panvk_device.h"
++#include "panvk_entrypoints.h"
++
+ static void
+ panvk_win32_log_append(const char *buf, int len)
+ {
+@@ -83,3 +88,122 @@ mali_slow_log(uint64_t ticks, const char *op, const char *fmt, ...)
+ {
+    (void)ticks; (void)op; (void)fmt;
+ }
++
++/*
++ * Shader compiles on a 16 MiB stack, as the Gallium driver's
++ * (mesa-patches/0900): SPIR-V to NIR, the NIR passes and the Bifrost and
++ * Valhall compilers recurse and keep large frames, and a Vulkan program
++ * creates pipelines on whatever threads it likes, with the stacks it gave
++ * them. thrd_create reserves 16 MiB (c11 threads_win32.c, 0900); the
++ * caller waits, so nothing else changes. A thread with 8 MiB left needs no
++ * other: one the program made big, or a compile inside another (vk_meta's
++ * pipelines from within a pipeline or a command).
++ */
++struct panvk_big_stack_call {
++   void (*fn)(void *);
++   void *arg;
++};
++
++static int
++panvk_big_stack_thunk(void *p)
++{
++   struct panvk_big_stack_call *c = p;
++   c->fn(c->arg);
++   return 0;
++}
++
++void
++panvk_on_big_stack(void (*fn)(void *), void *arg)
++{
++   ULONG_PTR lo, hi;
++   char here;
++
++   GetCurrentThreadStackLimits(&lo, &hi);
++   if ((ULONG_PTR)&here - lo >= (8u << 20)) {
++      fn(arg);
++      return;
++   }
++
++   struct panvk_big_stack_call c = {fn, arg};
++   thrd_t t;
++   if (thrd_create(&t, panvk_big_stack_thunk, &c) != thrd_success) {
++      fn(arg);
++      return;
++   }
++   thrd_join(t, NULL);
++}
++
++/* The entry points that compile: the runtime's own, on the big stack. */
++struct panvk_pipelines_call {
++   VkDevice device;
++   VkPipelineCache cache;
++   uint32_t count;
++   const void *infos;
++   const VkAllocationCallbacks *alloc;
++   VkPipeline *pipelines;
++   VkResult result;
++};
++
++static void
++panvk_graphics_pipelines_call(void *p)
++{
++   struct panvk_pipelines_call *c = p;
++   c->result = vk_common_CreateGraphicsPipelines(c->device, c->cache, c->count, c->infos,
++                                                 c->alloc, c->pipelines);
++}
++
++static void
++panvk_compute_pipelines_call(void *p)
++{
++   struct panvk_pipelines_call *c = p;
++   c->result = vk_common_CreateComputePipelines(c->device, c->cache, c->count, c->infos,
++                                                c->alloc, c->pipelines);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
++                              const VkGraphicsPipelineCreateInfo *infos,
++                              const VkAllocationCallbacks *alloc, VkPipeline *pipelines)
++{
++   struct panvk_pipelines_call c = {device, cache, count, infos, alloc, pipelines,
++                                    VK_ERROR_UNKNOWN};
++   panvk_on_big_stack(panvk_graphics_pipelines_call, &c);
++   return c.result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
++                             const VkComputePipelineCreateInfo *infos,
++                             const VkAllocationCallbacks *alloc, VkPipeline *pipelines)
++{
++   struct panvk_pipelines_call c = {device, cache, count, infos, alloc, pipelines,
++                                    VK_ERROR_UNKNOWN};
++   panvk_on_big_stack(panvk_compute_pipelines_call, &c);
++   return c.result;
++}
++
++/* A pipeline binary made from a pipeline's create info compiles it. */
++struct panvk_binaries_call {
++   VkDevice device;
++   const VkPipelineBinaryCreateInfoKHR *info;
++   const VkAllocationCallbacks *alloc;
++   VkPipelineBinaryHandlesInfoKHR *binaries;
++   VkResult result;
++};
++
++static void
++panvk_pipeline_binaries_call(void *p)
++{
++   struct panvk_binaries_call *c = p;
++   c->result = vk_common_CreatePipelineBinariesKHR(c->device, c->info, c->alloc, c->binaries);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_CreatePipelineBinariesKHR(VkDevice device, const VkPipelineBinaryCreateInfoKHR *info,
++                                const VkAllocationCallbacks *alloc,
++                                VkPipelineBinaryHandlesInfoKHR *binaries)
++{
++   struct panvk_binaries_call c = {device, info, alloc, binaries, VK_ERROR_UNKNOWN};
++   panvk_on_big_stack(panvk_pipeline_binaries_call, &c);
++   return c.result;
++}

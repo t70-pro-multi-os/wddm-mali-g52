@@ -37,6 +37,14 @@
 #include "xf86drm.h"
 #include "sys/mman.h"
 
+/* The uAPI minor the client this copy of the shim is built into asks for:
+ * the Vulkan driver's kmod builds it with 6 (labels from 1.4, cached
+ * mappings, BO syncs and BO queries from 1.6), the D3D UMD and the OpenGL
+ * ICD with the default, 1.1. The KMDF driver answers for itself. */
+#ifndef MALIKM_CLIENT_MINOR
+#define MALIKM_CLIENT_MINOR MALIKM_DRM_MINOR
+#endif
+
 /* The maliwddm backend, below. */
 static int wddm_on(void);
 static int wddm_init(void);
@@ -298,6 +306,55 @@ relative_timeout(int64_t abs_ns)
    return abs_ns > now ? abs_ns - now : 0;
 }
 
+/*
+ * Waits with deadlines finer than a millisecond. A wait given in
+ * milliseconds ends at a tick of the system timer, every 15.6 ms unless a
+ * program asks for more, so a 1 ms wait took about 15 ms. A
+ * high-resolution waitable timer (Windows 10 1803 on) ends it when asked.
+ * Without one, the millisecond wait stays.
+ */
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* ev signalled within timeout_ns (MALIKM_TIMEOUT_INFINITE: no limit), or
+ * if ev is NULL, a sleep of timeout_ns. WAIT_OBJECT_0 when ev was
+ * signalled, else WAIT_TIMEOUT. */
+static DWORD
+mk_wait_ns(HANDLE ev, int64_t timeout_ns)
+{
+   if (timeout_ns == MALIKM_TIMEOUT_INFINITE)
+      return ev ? WaitForSingleObject(ev, INFINITE) : WAIT_TIMEOUT;
+   if (timeout_ns <= 0)
+      return ev && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+
+   HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                     TIMER_ALL_ACCESS);
+   if (t) {
+      LARGE_INTEGER due;
+      due.QuadPart = -(LONGLONG)((timeout_ns + 99) / 100);   /* relative, in 100 ns */
+      if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) {
+         /* The event first: when both are signalled, the lower index is
+          * the one reported. */
+         HANDLE hs[2];
+         DWORD n = 0, r;
+         if (ev)
+            hs[n++] = ev;
+         hs[n++] = t;
+         r = WaitForMultipleObjects(n, hs, FALSE, INFINITE);
+         CloseHandle(t);
+         return ev && r == WAIT_OBJECT_0 ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+      }
+      CloseHandle(t);
+   }
+   DWORD ms = (DWORD)((timeout_ns + 999999) / 1000000);
+   if (!ev) {
+      Sleep(ms);
+      return WAIT_TIMEOUT;
+   }
+   return WaitForSingleObject(ev, ms) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+}
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
@@ -334,6 +391,22 @@ drmIoctl(int fd, unsigned long request, void *arg)
    case MALIKM_NR_SYNCOBJ_SIGNAL:
       extra = (size_t)((const struct drm_syncobj_array *)arg)->count_handles * 4;
       break;
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      uint32_t n = ((const struct drm_panfrost_sync_bo *)arg)->op_count;
+      if (n > 65536) {
+         errno = EINVAL;
+         return -1;
+      }
+      extra = (size_t)n * sizeof(struct drm_panfrost_bo_sync_op);
+      break;
+   }
+   case MALIKM_NR_PANFROST_SET_LABEL_BO: {
+      /* At most 4096 bytes with its NUL, as the kernel driver takes. */
+      const struct drm_panfrost_set_label_bo *l = arg;
+      if (l->label)
+         extra = strnlen((const char *)(uintptr_t)l->label, 4095) + 1;
+      break;
+   }
    }
 
    size_t len = sizeof(MALIKM_DRM_HEADER) + size + extra;
@@ -382,6 +455,22 @@ drmIoctl(int fd, unsigned long request, void *arg)
       memcpy(body + size, (void *)(uintptr_t)s->handles, extra);
       break;
    }
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      const struct drm_panfrost_sync_bo *s = arg;
+      ((struct drm_panfrost_sync_bo *)body)->ops = size;
+      if (extra)
+         memcpy(body + size, (void *)(uintptr_t)s->ops, extra);
+      break;
+   }
+   case MALIKM_NR_PANFROST_SET_LABEL_BO: {
+      /* 0 stays "no label"; the copy ends in the buffer's zeroed byte. */
+      const struct drm_panfrost_set_label_bo *s = arg;
+      if (s->label) {
+         ((struct drm_panfrost_set_label_bo *)body)->label = size;
+         memcpy(body + size, (void *)(uintptr_t)s->label, extra - 1);
+      }
+      break;
+   }
    }
 
    int ret = call(fd, IOCTL_MALIKM_DRM, buf, (DWORD)len);
@@ -391,6 +480,8 @@ drmIoctl(int fd, unsigned long request, void *arg)
       switch (nr) {
       case MALIKM_NR_PANFROST_SUBMIT:
       case MALIKM_NR_PANFROST_WAIT_BO:
+      case MALIKM_NR_PANFROST_SYNC_BO:
+      case MALIKM_NR_PANFROST_SET_LABEL_BO:
          break;   /* nothing comes back */
       case MALIKM_NR_SYNCOBJ_WAIT:
          ((struct drm_syncobj_wait *)arg)->first_signaled =
@@ -821,6 +912,8 @@ static struct {
    /* Completion events on the D3DKMT path; optional, waits fall back to
     * WaitForIdle without it */
    KMT_FN SignalSynchronizationObject2;
+   /* Opening a D3D shared resource (malikm_import_shared); optional */
+   KMT_FN QueryResourceInfo, OpenResource;
 } kmt;
 
 struct wbo {
@@ -852,9 +945,34 @@ struct wbo {
     * from (malikm_present_begin_create): exportable, like vdec, so that
     * Panfrost marks it shared and neither caches nor replaces its BO. */
    int present;
+   /* Opened on this D3DKMT device from a D3D shared resource
+    * (malikm_import_shared): the resource, closed at GEM_CLOSE. */
+   D3DKMT_HANDLE kmt_resource;
+   /* The PANFROST_BO_* flags it was created with (QUERY_BO_INFO). With
+    * PANFROST_BO_WB_MMAP it is an MW_ALLOC_CACHED allocation, mapped
+    * cached and kept coherent by SYNC_BO. */
+   uint32_t create_flags;
+   /* SET_LABEL_BO's label, cut to fit: the report of a failed job names
+    * the BO its fault address fell in. */
+   char label[32];
 };
 static struct wbo *wbo;
 static uint32_t wbo_cap;
+
+/* The BO whose GPU range holds va, or NULL. Under wddm_lock. */
+static const struct wbo *
+wbo_at(uint64_t va)
+{
+   for (uint32_t i = 0; i < wbo_cap; i++)
+      if (wbo[i].h && va >= wbo[i].va && va - wbo[i].va < wbo[i].size)
+         return &wbo[i];
+   return NULL;
+}
+
+/* Whether this KMD has MW_ESCAPE_SYNC_BO, as it answered the last
+ * VERSION (once per kmod device): 1.6's cached mappings need it. -1 not
+ * asked yet. */
+static int wsync_ok = -1;
 
 /*
  * The last submissions of each device, for the log when the runtime removes
@@ -1282,6 +1400,7 @@ wddm_init(void)
    R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
    R(CreatePagingQueue); R(MakeResident);
    R(SignalSynchronizationObject2);
+   R(QueryResourceInfo); R(OpenResource);
 #undef R
    if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
        !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
@@ -1791,7 +1910,10 @@ w_render(UINT commandLength, UINT allocations)
 static int
 wddm_poll_idle(void)
 {
-   for (int ms = 0; ms < 10000; ms++) {
+   /* Every millisecond for 10 s, by the clock: Sleep(1) lasts a tick of
+    * the system timer, 15.6 ms unless a program asks for less. */
+   const int64_t end = os_time_get_nano() + 10000000000ll;
+   for (;;) {
       /* The fences alone: the KMD then fills only those and writes no
        * registry trace for this reading. */
       MW_ESCAPE_STATS_DATA st = {0};
@@ -1800,9 +1922,10 @@ wddm_poll_idle(void)
          return -MK_EIO;
       if (st.LastCompletedFence == st.LastSubmittedFence && !st.Queued && !st.Running)
          return 0;
-      Sleep(1);
+      if (os_time_get_nano() >= end)
+         return -MK_ETIMEDOUT;
+      mk_wait_ns(NULL, 1000000);
    }
-   return -MK_ETIMEDOUT;
 }
 
 static void
@@ -1958,7 +2081,11 @@ wsubmit(const struct wchain *c, unsigned chains)
       bo->listed = mark;
       memset(&walloc[n], 0, sizeof(walloc[n]));
       walloc[n].hAllocation = bo->h;
-      walloc[n].WriteOperation = 1;
+      /* An opened shared resource that the jobs do not name is listed as
+       * read: the device that made it (the swap chain's D3D11 device) reads
+       * it while this one renders the next frame elsewhere, and a write
+       * reference would make each wait for the other. */
+      walloc[n].WriteOperation = !bo->kmt_resource;
       n++;
    }
    if (trace_on() && n != named)
@@ -2063,9 +2190,14 @@ wddm_idle(const char *why)
       MW_ESCAPE_STATS_DATA st = {0};
       st.Code = MW_ESCAPE_STATS;
       if (w_escape(&st, sizeof(st)) >= 0 && st.JobsFailed != failed_seen) {
-         fprintf(stderr, "malikm-wddm: %u job(s) failed by now: js 0x%x fault 0x%x @0x%llx\n",
+         const struct wbo *in = wbo_at(st.LastFaultAddress);
+         fprintf(stderr, "malikm-wddm: %u job(s) failed by now: js 0x%x fault 0x%x @0x%llx",
                  st.JobsFailed, st.LastJsStatus, st.LastFaultStatus,
                  (unsigned long long)st.LastFaultAddress);
+         if (in)
+            fprintf(stderr, ", in bo %u at +0x%llx \"%s\"", (unsigned)(in - wbo) + 1,
+                    (unsigned long long)(st.LastFaultAddress - in->va), in->label);
+         fprintf(stderr, "\n");
          failed_seen = st.JobsFailed;
       }
    }
@@ -2124,8 +2256,7 @@ wddm_idle_within(int64_t timeout_ns, int busy, const char *why)
       else
          ret = busy;
    } else {
-      DWORD ms = (DWORD)((timeout_ns + 999999) / 1000000);
-      ret = WaitForSingleObject(ddi.last_event, ms) == WAIT_OBJECT_0 ? wddm_idle(why) : busy;
+      ret = mk_wait_ns(ddi.last_event, timeout_ns) == WAIT_OBJECT_0 ? wddm_idle(why) : busy;
    }
    MALI_SLOW(slow_t0, why, "timeout %lld ns%s, %s", (long long)timeout_ns,
              wait_keeps_timeout() ? "" : " (not kept)", ret == busy ? "busy" : ret ? "error" : "ready");
@@ -3111,14 +3242,90 @@ wbo_live(void)
    return n;
 }
 
+/* A free BO handle, the table grown if need be; 0 when out of memory.
+ * Under wddm_lock. */
+static uint32_t
+wbo_slot(void)
+{
+   for (uint32_t i = 0; i < wbo_cap; i++)
+      if (!wbo[i].h)
+         return i + 1;
+   uint32_t cap = wbo_cap ? wbo_cap * 2 : 256;
+   struct wbo *n = realloc(wbo, cap * sizeof(*n));
+   if (!n)
+      return 0;
+   memset(n + wbo_cap, 0, (cap - wbo_cap) * sizeof(*n));
+   wbo = n;
+   uint32_t h = wbo_cap + 1;
+   wbo_cap = cap;
+   return h;
+}
+
+static int
+wsync_supported(void)
+{
+   MW_ESCAPE_SYNC_BO_DATA d;
+   d.Code = MW_ESCAPE_SYNC_BO;
+   d.Count = 0;
+   wsync_ok = w_escape(&d, (UINT)offsetof(MW_ESCAPE_SYNC_BO_DATA, Ops)) >= 0;
+   return wsync_ok;
+}
+
+/* SYNC_BO: every op checked first, as the kernel driver does; then those
+ * on cached BOs go to the KMD, MW_SYNC_BO_MAX to an escape. The others
+ * have nothing to do: an uncached mapping holds no lines. */
+static int
+w_sync_bo(const struct drm_panfrost_bo_sync_op *ops, uint32_t n)
+{
+   const UINT head = (UINT)offsetof(MW_ESCAPE_SYNC_BO_DATA, Ops);
+   MW_ESCAPE_SYNC_BO_DATA d;
+
+   for (uint32_t i = 0; i < n; i++) {
+      const struct wbo *bo = wddm_bo(ops[i].handle);
+      if (!bo)
+         return -MK_ENOENT;
+      if (ops[i].type > PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE ||
+          (uint64_t)ops[i].offset + ops[i].size > bo->size)
+         return -MK_EINVAL;
+   }
+   d.Code = MW_ESCAPE_SYNC_BO;
+   d.Count = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      const struct wbo *bo = wddm_bo(ops[i].handle);
+      if (!(bo->create_flags & PANFROST_BO_WB_MMAP) || !ops[i].size)
+         continue;
+      MW_SYNC_BO_OP *o = &d.Ops[d.Count++];
+      o->hAllocation = bo->h;
+      o->Type = ops[i].type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH ? MW_SYNC_BO_CLEAN
+                                                               : MW_SYNC_BO_CLEAN_INVAL;
+      o->Offset = ops[i].offset;
+      o->Size = ops[i].size;
+      if (d.Count == MW_SYNC_BO_MAX) {
+         if (w_escape(&d, head + d.Count * (UINT)sizeof(d.Ops[0])) < 0)
+            return -MK_EIO;
+         d.Count = 0;
+      }
+   }
+   if (d.Count && w_escape(&d, head + d.Count * (UINT)sizeof(d.Ops[0])) < 0)
+      return -MK_EIO;
+   return 0;
+}
+
 static int
 wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
 {
    switch (nr) {
    case MALIKM_NR_PANFROST_GET_PARAM: {
       struct drm_panfrost_get_param *a = (void *)b;
-      if (a->param >= MW_GPU_PARAMS || !(wgpu.Valid & (1ull << a->param)))
+      if (a->param >= MW_GPU_PARAMS || !(wgpu.Valid & (1ull << a->param))) {
+         /* 1.6 asks this; without the KMD's answer: not coherent, the
+          * CPU's caches are cleaned and invalidated by hand (SYNC_BO). */
+         if (a->param == DRM_PANFROST_PARAM_SELECTED_COHERENCY) {
+            a->value = DRM_PANFROST_GPU_COHERENCY_NONE;
+            return 0;
+         }
          return -MK_EINVAL;
+      }
       a->value = wgpu.Value[a->param];
       return 0;
    }
@@ -3147,6 +3354,13 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       priv.pi.Version = MW_ABI_VERSION;
       priv.pi.Flags = (a->flags & PANFROST_BO_NOEXEC) ? MW_ALLOC_NOEXEC : 0;
       priv.pi.Size = sz;
+      if (a->flags & PANFROST_BO_WB_MMAP) {
+         /* Mapped cached (1.6): a plain BO only, never the tiler heap, and
+          * only with a KMD that keeps it coherent (MW_ESCAPE_SYNC_BO). */
+         if (shared || (a->flags & PANFROST_BO_HEAP) || wsync_ok != 1)
+            return -MK_EINVAL;
+         priv.pi.Flags |= MW_ALLOC_CACHED;
+      }
       ai.pPrivateDriverData = &priv;
       ai.PrivateDriverDataSize = sizeof(priv.pi);
       where.Code = MW_ESCAPE_ALLOC_INFO;
@@ -3261,31 +3475,21 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       }
       /* WDDM 2.x: before any render can name it, whichever way it came. */
       w_make_resident(ai.hAllocation);
-      uint32_t h = 0;
-      for (uint32_t i = 0; i < wbo_cap && !h; i++)
-         if (!wbo[i].h)
-            h = i + 1;
+      uint32_t h = wbo_slot();
       if (!h) {
-         uint32_t cap = wbo_cap ? wbo_cap * 2 : 256;
-         struct wbo *n = realloc(wbo, cap * sizeof(*n));
-         if (!n) {
-            if (shared == SHARED_PRESENT) {
-               w_destroy(ai.hAllocation);
-            } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
-               D3DDDICB_DEALLOCATE d = {0};
-               d.hResource = shared_next.rt_resource;
-               ddi.cb.pfnDeallocateCb(shared_next.device, &d);
-            } else if (!shared) {
-               w_destroy(ai.hAllocation);
-            }
-            return -MK_ENOMEM;
+         if (shared == SHARED_PRESENT) {
+            w_destroy(ai.hAllocation);
+         } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
+            D3DDDICB_DEALLOCATE d = {0};
+            d.hResource = shared_next.rt_resource;
+            ddi.cb.pfnDeallocateCb(shared_next.device, &d);
+         } else if (!shared) {
+            w_destroy(ai.hAllocation);
          }
-         memset(n + wbo_cap, 0, (cap - wbo_cap) * sizeof(*n));
-         wbo = n;
-         h = wbo_cap + 1;
-         wbo_cap = cap;
+         return -MK_ENOMEM;
       }
       wbo[h - 1] = (struct wbo){ai.hAllocation, where.Size, where.GpuVa, NULL};
+      wbo[h - 1].create_flags = a->flags;
       if (shared == SHARED_PRESENT) {
          /* A BO of this device's own; only the handle goes back. */
          wbo[h - 1].present = 1;
@@ -3309,10 +3513,11 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       /* Where every BO lives, so a GPU fault address can be traced back to
        * the buffer it fell in (the 0x4002c3 faults at a fixed VA). */
       if (trace_on())
-         fprintf(stderr, "malikm-wddm: bo %u va 0x%llx-0x%llx flags 0x%x%s\n", h,
+         fprintf(stderr, "malikm-wddm: bo %u va 0x%llx-0x%llx flags 0x%x%s%s\n", h,
                  (unsigned long long)where.GpuVa,
                  (unsigned long long)(where.GpuVa + where.Size),
-                 (unsigned)a->flags, (a->flags & PANFROST_BO_HEAP) ? " HEAP" : "");
+                 (unsigned)a->flags, (a->flags & PANFROST_BO_HEAP) ? " HEAP" : "",
+                 (a->flags & PANFROST_BO_WB_MMAP) ? " cached" : "");
       return 0;
    }
    case MALIKM_NR_PANFROST_MMAP_BO: {
@@ -3333,6 +3538,30 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
    case MALIKM_NR_PANFROST_MADVISE:
       ((struct drm_panfrost_madvise *)b)->retained = 1;
       return 0;
+   case MALIKM_NR_PANFROST_SET_LABEL_BO: {
+      struct drm_panfrost_set_label_bo *a = (void *)b;
+      struct wbo *bo = wddm_bo(a->handle);
+      if (!bo)
+         return -MK_ENOENT;
+      if (a->pad)
+         return -MK_EINVAL;
+      snprintf(bo->label, sizeof(bo->label), "%s", a->label ? (const char *)b + a->label : "");
+      return 0;
+   }
+   case MALIKM_NR_PANFROST_QUERY_BO_INFO: {
+      struct drm_panfrost_query_bo_info *a = (void *)b;
+      const struct wbo *bo = wddm_bo(a->handle);
+      if (!bo)
+         return -MK_ENOENT;
+      a->create_flags = bo->create_flags;
+      a->extra_flags = bo->kmt_resource || bo->opened ? DRM_PANFROST_BO_IS_IMPORTED : 0;
+      a->pad = 0;
+      return 0;
+   }
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      const struct drm_panfrost_sync_bo *a = (const void *)b;
+      return w_sync_bo((const struct drm_panfrost_bo_sync_op *)(b + a->ops), a->op_count);
+   }
    case MALIKM_NR_PANFROST_WAIT_BO: {
       struct drm_panfrost_wait_bo *a = (void *)b;
       struct wbo *bo = wddm_bo(a->handle);
@@ -3349,9 +3578,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             return -MK_ETIMEDOUT;
          ev = wring_event_for(bo->used);
          if (ev && a->timeout_ns != MALIKM_TIMEOUT_INFINITE && a->timeout_ns < 10000000000ll) {
-            DWORD ms = (DWORD)((a->timeout_ns + 999999) / 1000000);
             unsigned long long wait_t0 = malikm_perf_now();
-            DWORD w = WaitForSingleObject(ev, ms);
+            DWORD w = mk_wait_ns(ev, a->timeout_ns);
             malikm_perf_add(10 /* bo-wait */, wait_t0);
             MALI_SLOW(slow_t0, "wait-bo", "its own submission %llu, timeout %lld ns, %s",
                       (unsigned long long)bo->used, (long long)a->timeout_ns,
@@ -3445,6 +3673,18 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          memset(bo, 0, sizeof(*bo));
          return 0;
       }
+      if (bo->kmt_resource) {
+         /* Opened from a D3D shared resource: closed with the resource, once
+          * no job submitted can still use it. A swap chain's images, so
+          * rare: a wait for idle rather than a place in wdead. */
+         D3DKMT_DESTROYALLOCATION da = {0};
+         wddm_idle("close an opened shared resource");
+         da.hDevice = wdevice;
+         da.hResource = bo->kmt_resource;
+         kmt.DestroyAllocation(&da);
+         memset(bo, 0, sizeof(*bo));
+         return 0;
+      }
       /* Not destroyed yet: see wdead. The handle number is free at once. */
       if (wdead_n == wdead_cap) {
          uint32_t cap = wdead_cap ? wdead_cap * 2 : WDEAD_FLUSH;
@@ -3518,6 +3758,12 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
       memset(v, 0, sizeof(*v));
       v->Major = MALIKM_DRM_MAJOR;
       v->Minor = MALIKM_DRM_MINOR;
+      /* A client built for more gets it on the D3DKMT path, where the shim
+       * answers the later calls itself; 1.6's cached mappings only with a
+       * KMD that keeps them coherent, else 1.5. Not under a D3D runtime
+       * device, whose allocations are the runtime's. */
+      if (!ddi.on && MALIKM_CLIENT_MINOR > MALIKM_DRM_MINOR)
+         v->Minor = MALIKM_CLIENT_MINOR >= 6 && !wsync_supported() ? 5 : MALIKM_CLIENT_MINOR;
       strcpy(v->Name, "panfrost");
       break;
    }
@@ -3572,7 +3818,7 @@ struct fake_bo {
 };
 static struct fake_bo *fbo;
 static uint32_t fbo_cap, fsync_next = 1;
-static uint64_t fva = 0x2000000, fseq, fsubmits;
+static uint64_t fva = 0x2000000, fseq, fsubmits, fcached, fsync_ops;
 static SRWLOCK fake_lock = SRWLOCK_INIT;
 static int fake = -1;
 
@@ -3671,6 +3917,8 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
    case MALIKM_NR_PANFROST_CREATE_BO: {
       struct drm_panfrost_create_bo *a = (void *)b;
       uint64_t sz = ((uint64_t)a->size + 4095) & ~4095ull;
+      if ((a->flags & PANFROST_BO_WB_MMAP) && (a->flags & PANFROST_BO_HEAP))
+         return -MK_EINVAL;
       if (a->flags & PANFROST_BO_HEAP)
          sz = (sz + 0x1fffff) & ~0x1fffffull;
       void *cpu = VirtualAlloc(NULL, (SIZE_T)sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -3696,6 +3944,9 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
       if (!(a->flags & PANFROST_BO_NOEXEC) && (fva >> 24) != ((fva + sz - 1) >> 24))
          fva = (fva + 0xffffff) & ~0xffffffull;
       fbo[h - 1] = (struct fake_bo){cpu, sz, fva, a->flags};
+      if ((a->flags & PANFROST_BO_WB_MMAP) && !fcached++)
+         fprintf(stderr, "malikm-fake: first cached BO (PANFROST_BO_WB_MMAP), %llu bytes\n",
+                 (unsigned long long)sz);
       fva += sz;
       a->handle = h;
       a->offset = fbo[h - 1].va;
@@ -3721,6 +3972,36 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
       return 0;
    case MALIKM_NR_PANFROST_WAIT_BO:
       return fake_bo(((struct drm_panfrost_wait_bo *)b)->handle) ? 0 : -MK_ENOENT;
+   case MALIKM_NR_PANFROST_SET_LABEL_BO:
+      return fake_bo(((struct drm_panfrost_set_label_bo *)b)->handle) ? 0 : -MK_ENOENT;
+   case MALIKM_NR_PANFROST_QUERY_BO_INFO: {
+      struct drm_panfrost_query_bo_info *a = (void *)b;
+      struct fake_bo *bo = fake_bo(a->handle);
+      if (!bo)
+         return -MK_ENOENT;
+      a->create_flags = bo->flags;
+      a->extra_flags = 0;
+      a->pad = 0;
+      return 0;
+   }
+   case MALIKM_NR_PANFROST_SYNC_BO: {
+      /* The emulated GPU sees what the CPU wrote: nothing to write back.
+       * The ops are checked as on the WDDM path. */
+      const struct drm_panfrost_sync_bo *a = (const void *)b;
+      const struct drm_panfrost_bo_sync_op *ops = (const void *)(b + a->ops);
+      for (uint32_t i = 0; i < a->op_count; i++) {
+         struct fake_bo *bo = fake_bo(ops[i].handle);
+         if (!bo)
+            return -MK_ENOENT;
+         if (ops[i].type > PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE ||
+             (uint64_t)ops[i].offset + ops[i].size > bo->size)
+            return -MK_EINVAL;
+      }
+      if (a->op_count && !fsync_ops)
+         fprintf(stderr, "malikm-fake: first BO sync, %u op(s)\n", a->op_count);
+      fsync_ops += a->op_count;
+      return 0;
+   }
    case MALIKM_NR_PANFROST_SUBMIT: {
       struct drm_panfrost_submit *a = (void *)b;
       const uint32_t *bos = (const uint32_t *)(b + a->bo_handles);
@@ -3777,10 +4058,11 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
               code == IOCTL_MALIKM_DRM ? h->Nr : 0, code == IOCTL_MALIKM_DRM ? h->Size : 0);
    switch (code) {
    case IOCTL_MALIKM_VERSION: {
+      /* The emulated kernel driver answers every later call itself. */
       MALIKM_VERSION *v = buf;
       memset(v, 0, sizeof(*v));
       v->Major = MALIKM_DRM_MAJOR;
-      v->Minor = MALIKM_DRM_MINOR;
+      v->Minor = MALIKM_CLIENT_MINOR;
       strcpy(v->Name, "panfrost");
       break;
    }
@@ -3856,6 +4138,104 @@ malikm_adapter_luid(void *luid)
       return 0;
    memcpy(luid, &wluid, sizeof(wluid));
    return 1;
+}
+
+/*
+ * A D3D shared resource as a BO of this process's D3DKMT device. The Vulkan
+ * driver's swap chain renders into D3D11 textures made with
+ * D3D11_RESOURCE_MISC_SHARED and presents them through DXGI
+ * (mesa-patches-panvk/vulkan/0005, 0006); share is such a texture's
+ * IDXGIResource::GetSharedHandle.
+ *
+ * D3DKMTQueryResourceInfo and D3DKMTOpenResource open the resource on this
+ * device, MW_ESCAPE_ALLOC_INFO gives its one allocation's fixed GPU address
+ * and size, and at WDDM 2.x the allocation is made resident here, as every
+ * BO is. GEM_CLOSE closes the resource. Only on the D3DKMT path: inside the
+ * Direct3D UMD the runtime opens shared resources (malikm_shared_begin_open).
+ *
+ * 0 and the BO's handle and size, or -1 and errno.
+ */
+int
+malikm_import_shared(int fd, void *share, uint32_t *handle, uint64_t *size)
+{
+   D3DKMT_QUERYRESOURCEINFO q = {0};
+   D3DKMT_OPENRESOURCE o = {0};
+   D3DDDI_OPENALLOCATIONINFO oa = {0};
+   MW_ESCAPE_ALLOC_INFO_DATA where = {0};
+   void *runtime = NULL, *resource = NULL, *total = NULL;
+   int err = EINVAL;
+   uint32_t h = 0;
+
+   if (!wddm_on() || !kmt.QueryResourceInfo || !kmt.OpenResource) {
+      errno = ENOSYS;
+      return -1;
+   }
+   wlock(__func__);
+   wselect_fd(fd);
+   if (ddi.on) {
+      err = ENOSYS;
+      goto out;
+   }
+   q.hDevice = wdevice;
+   q.hGlobalShare = (D3DKMT_HANDLE)(uintptr_t)share;
+   if (kmt.QueryResourceInfo(&q) < 0 || q.NumAllocations != 1) {
+      DebugPrintf("import: shared resource 0x%x: QueryResourceInfo failed or %u allocations\n",
+                  (unsigned)q.hGlobalShare, q.NumAllocations);
+      goto out;
+   }
+   /* calloc(1, 0) may give NULL: one byte at least. */
+   runtime = calloc(1, q.PrivateRuntimeDataSize + 1);
+   resource = calloc(1, q.ResourcePrivateDriverDataSize + 1);
+   total = calloc(1, q.TotalPrivateDriverDataSize + 1);
+   if (!runtime || !resource || !total) {
+      err = ENOMEM;
+      goto out;
+   }
+   o.hDevice = wdevice;
+   o.hGlobalShare = q.hGlobalShare;
+   o.NumAllocations = 1;
+   o.pOpenAllocationInfo = &oa;
+   o.pPrivateRuntimeData = runtime;
+   o.PrivateRuntimeDataSize = q.PrivateRuntimeDataSize;
+   o.pResourcePrivateDriverData = resource;
+   o.ResourcePrivateDriverDataSize = q.ResourcePrivateDriverDataSize;
+   o.pTotalPrivateDriverDataBuffer = total;
+   o.TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize;
+   if (kmt.OpenResource(&o) < 0 || !oa.hAllocation) {
+      DebugPrintf("import: shared resource 0x%x: OpenResource failed\n", (unsigned)q.hGlobalShare);
+      goto out;
+   }
+   where.Code = MW_ESCAPE_ALLOC_INFO;
+   where.hAllocation = oa.hAllocation;
+   if (w_escape(&where, sizeof(where)) < 0 || !where.GpuVa || !where.Size ||
+       !(h = wbo_slot())) {
+      D3DKMT_DESTROYALLOCATION da = {0};
+      DebugPrintf("import: shared resource 0x%x, allocation 0x%x: no GPU address or no slot\n",
+                  (unsigned)q.hGlobalShare, (unsigned)oa.hAllocation);
+      da.hDevice = wdevice;
+      da.hResource = o.hResource;
+      kmt.DestroyAllocation(&da);
+      err = h ? EINVAL : ENOMEM;
+      h = 0;
+      goto out;
+   }
+   w_make_resident(oa.hAllocation);
+   wbo[h - 1] = (struct wbo){oa.hAllocation, where.Size, where.GpuVa, NULL};
+   wbo[h - 1].kmt_resource = o.hResource;
+   *handle = h;
+   *size = where.Size;
+   if (trace_on())
+      fprintf(stderr, "malikm-wddm: bo %u va 0x%llx-0x%llx opened from shared resource 0x%x\n", h,
+              (unsigned long long)where.GpuVa, (unsigned long long)(where.GpuVa + where.Size),
+              (unsigned)q.hGlobalShare);
+out:
+   wunlock();
+   free(runtime);
+   free(resource);
+   free(total);
+   if (!h)
+      errno = err;
+   return h ? 0 : -1;
 }
 
 static struct sobj *
@@ -3953,11 +4333,17 @@ s_idle(int w, unsigned dev)
    return r;
 }
 
-/* Wait up to ms for submission seq of device dev, on its own completion
+/* Wait up to ns for submission seq of device dev, on its own completion
  * event: 1 done, 0 not done in time, -1 there is no event for it (no
- * events on that device, or the submission had none). */
+ * events on that device, or the submission had none).
+ *
+ * The wait is made without the shim's lock. With it held, every other
+ * thread of the process waited as long: a present thread waiting for a
+ * frame held up the application's next submission, and any thread's
+ * vkWaitForFences every other thread's work. The ring may close its
+ * handle meanwhile, so the wait is on a duplicate. */
 static int
-s_wait_event(int w, unsigned dev, uint64_t seq, DWORD ms)
+s_wait_event(int w, unsigned dev, uint64_t seq, int64_t ns)
 {
    if (!w)
       return -1;
@@ -3973,7 +4359,18 @@ s_wait_event(int w, unsigned dev, uint64_t seq, DWORD ms)
          r = 1;
       } else if ((ev = wring_event_for(seq))) {
          unsigned long long t0 = malikm_perf_now();
-         DWORD wr = WaitForSingleObject(ev, ms);
+         HANDLE dup = NULL;
+         DWORD wr;
+         if (DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &dup, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS)) {
+            wunlock();
+            wr = mk_wait_ns(dup, ns);
+            wlock("syncobj-wait");
+            CloseHandle(dup);
+            wselect(&wdevs[dev]);
+         } else {
+            wr = mk_wait_ns(ev, ns);
+         }
          malikm_perf_add(7 /* gpu-wait */, t0);
          if (wr == WAIT_OBJECT_0) {
             wring_poll();
@@ -3989,19 +4386,20 @@ s_wait_event(int w, unsigned dev, uint64_t seq, DWORD ms)
    return r;
 }
 
-/* Let another thread in for a millisecond. */
+/* Let another thread in for a millisecond (a timer's millisecond, not a
+ * tick of the system timer). */
 static void
 s_pause(int w)
 {
    if (w) {
       struct wdev *was = wactive;
       wunlock();
-      Sleep(1);
+      mk_wait_ns(NULL, 1000000);
       wlock("syncobj-wait");
       wselect(was);
    } else {
       ReleaseSRWLockExclusive(&fake_lock);
-      Sleep(1);
+      mk_wait_ns(NULL, 1000000);
       AcquireSRWLockExclusive(&fake_lock);
    }
 }
@@ -4011,8 +4409,9 @@ s_wait(int w, struct drm_syncobj_wait *a, const uint32_t *hs)
 {
    const int all = (a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
    const int infinite = a->timeout_nsec == MALIKM_TIMEOUT_INFINITE;
-   const ULONGLONG end = GetTickCount64() +
-      (infinite ? 0 : (ULONGLONG)((a->timeout_nsec + 999999) / 1000000));
+   /* The deadline on the clock Mesa's timeouts come from (os_time_get_nano,
+    * QueryPerformanceCounter), not GetTickCount64's 15.6 ms steps. */
+   const int64_t end = infinite ? 0 : os_time_get_nano() + a->timeout_nsec;
 
    if (a->count_handles == 0)
       return -MK_EINVAL;
@@ -4070,23 +4469,27 @@ s_wait(int w, struct drm_syncobj_wait *a, const uint32_t *hs)
             continue;
          /* At most 10 s a wait, as wddm_idle: longer, without a limit, is
           * a GPU that stopped. */
-         ULONGLONG now = GetTickCount64();
-         ULONGLONG left = infinite ? 10000 : now >= end ? 0 : end - now;
-         int r = s_wait_event(w, o->dev, o->seq, (DWORD)(left < 10000 ? left : 10000));
+         const int64_t limit = 10000000000ll;
+         int64_t now = os_time_get_nano();
+         int64_t left = infinite ? limit : now >= end ? 0 : end - now;
+         /* The wait lets other threads in, which may grow the syncobj
+          * table: o is not looked at after it. */
+         const unsigned dev = o->dev;
+         int r = s_wait_event(w, dev, o->seq, left < limit ? left : limit);
          if (r == 0) {
             if (infinite)
                return -MK_ETIMEDOUT;
-            if (GetTickCount64() >= end)
+            if (os_time_get_nano() >= end)
                return -MK_ETIME;
          }
-         if (r < 0 && (r = s_idle(w, o->dev)) < 0)
+         if (r < 0 && (r = s_idle(w, dev)) < 0)
             return r;
          waited = 1;
       }
       if (waited)
          continue;
       /* Only syncobjs nothing has submitted yet are left. */
-      if (!infinite && GetTickCount64() >= end)
+      if (!infinite && os_time_get_nano() >= end)
          return -MK_ETIME;
       s_pause(w);
    }

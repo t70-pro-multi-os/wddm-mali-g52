@@ -671,3 +671,52 @@ NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_A
     D->Size = alloc->Size;
     return STATUS_SUCCESS;
 }
+
+/* ---- the UMD's cached mappings: write back, or write back and drop ---- */
+
+/* MW_ESCAPE_SYNC_BO (maliwddm_abi.h). On the pages' system mapping, the
+ * one MAP_APERTURE_SEGMENT cleans through, under MmuLock so that the pages
+ * stay the allocation's meanwhile. Every op is checked before any is
+ * carried out. */
+NTSTATUS MwEscapeSyncBo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
+{
+    const MW_ESCAPE_SYNC_BO_DATA *D = (const MW_ESCAPE_SYNC_BO_DATA *)Esc->pPrivateDriverData;
+    const UINT head = (UINT)FIELD_OFFSET(MW_ESCAPE_SYNC_BO_DATA, Ops);
+    MW_ALLOCATION *allocs[MW_SYNC_BO_MAX];
+    ULONG i;
+
+    if (Esc->hDevice == NULL || Esc->PrivateDriverDataSize < head || D->Count > MW_SYNC_BO_MAX ||
+        Esc->PrivateDriverDataSize < head + D->Count * (UINT)sizeof(MW_SYNC_BO_OP))
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < D->Count; i++) {
+        const MW_SYNC_BO_OP *op = &D->Ops[i];
+        allocs[i] = MwAllocFromHandle(A, (D3DKMT_HANDLE)op->hAllocation);
+        if (allocs[i] == NULL)
+            return STATUS_INVALID_HANDLE;
+        if (op->Type > MW_SYNC_BO_CLEAN_INVAL || op->Offset > allocs[i]->Size ||
+            op->Size > allocs[i]->Size - op->Offset)
+            return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < D->Count; i++) {
+        const MW_SYNC_BO_OP *op = &D->Ops[i];
+        MW_ALLOCATION *alloc = allocs[i];
+        PUCHAR va;
+
+        if ((alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) != MW_ALLOC_CACHED || op->Size == 0)
+            continue;
+        ExAcquireFastMutex(&A->MmuLock);
+        if (alloc->Mapped && alloc->Mdl != NULL &&
+            op->Offset + op->Size <= ((ULONG64)alloc->MdlPages << PAGE_SHIFT)) {
+            va = (PUCHAR)MmGetSystemAddressForMdlSafe(alloc->Mdl, NormalPagePriority | MdlMappingNoExecute);
+            if (va != NULL) {
+                va += (SIZE_T)alloc->MdlPage * PAGE_SIZE + (SIZE_T)op->Offset;
+                if (op->Type == MW_SYNC_BO_CLEAN)
+                    MwDcClean(va, (SIZE_T)op->Size);
+                else
+                    MwDcCleanInvalidate(va, (SIZE_T)op->Size);
+            }
+        }
+        ExReleaseFastMutex(&A->MmuLock);
+    }
+    return STATUS_SUCCESS;
+}

@@ -157,7 +157,13 @@ if ($script:m5ok -or $Force) {
       }
     }
     Write-Log "  VulkanDriverName $icd"
-    Result 'vkprobe' (Run-Tool 'vkprobe' (Join-Path $arm 'vkprobe.exe') $arg -Timeout 180) -Info
+    # As a program sees it (no PAN_I_WANT_A_BROKEN_VULKAN_DRIVER), with five
+    # seconds of frames through the swap chain.
+    Result 'vkprobe' (Run-Tool 'vkprobe' (Join-Path $arm 'vkprobe.exe') "$arg --as-app --window 5" -Timeout 180) -Info
+    # The frame rate at the screen's size: through the D3D11 swap chain (its
+    # .err names the swap chain it got), then through the CPU one.
+    Result 'vkprobe-max' (Run-Tool 'vkprobe-max' (Join-Path $arm 'vkprobe.exe') "$arg --as-app --window 5 --maximized" -Timeout 180) -Info
+    Result 'vkprobe-max-cpu' (Run-Tool 'vkprobe-max-cpu' (Join-Path $arm 'vkprobe.exe') "$arg --as-app --window 5 --maximized" -Vars @{ MESA_VK_WSI_DEBUG = 'nod3d11' } -Timeout 180) -Info
   }
   Step 'record after the drawing tests' { Save-Record 'tests' }
 } else {

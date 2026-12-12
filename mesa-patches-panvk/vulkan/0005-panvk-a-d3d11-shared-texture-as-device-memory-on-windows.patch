@@ -1,0 +1,151 @@
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 141bb49d8c0..c20aff2f517 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -11,6 +11,9 @@
+ #include "util/macros.h"
+ #include "pan_kmod.h"
+ #include "pan_kmod_backend.h"
++#ifdef _WIN32
++#include "panfrost_kmod.h"
++#endif
+ 
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
+ extern const struct pan_kmod_ops panthor_kmod_ops;
+@@ -159,6 +162,23 @@ pan_kmod_bo_put(struct pan_kmod_bo *bo)
+    simple_mtx_unlock(&dev->handle_to_bo.lock);
+ }
+ 
++#ifdef _WIN32
++struct pan_kmod_bo *
++pan_kmod_bo_import_d3d(struct pan_kmod_dev *dev, void *share)
++{
++   struct pan_kmod_bo *bo;
++
++   if (dev->ops != &panfrost_kmod_ops)
++      return NULL;
++
++   simple_mtx_lock(&dev->handle_to_bo.lock);
++   bo = panfrost_kmod_bo_import_d3d(dev, share);
++   simple_mtx_unlock(&dev->handle_to_bo.lock);
++
++   return bo;
++}
++#endif
++
+ struct pan_kmod_bo *
+ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+ {
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 31ddc3269be..ff31453090c 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -701,6 +701,14 @@ pan_kmod_bo_get_user_priv(const struct pan_kmod_bo *bo)
+ 
+ struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
+ 
++#ifdef _WIN32
++/* A D3D shared resource (a D3D11 texture made shared, by its
++ * IDXGIResource::GetSharedHandle) as an imported BO, opened by the libdrm
++ * shim over maliwddm. Panfrost only; NULL on failure. */
++struct pan_kmod_bo *pan_kmod_bo_import_d3d(struct pan_kmod_dev *dev,
++                                           void *share);
++#endif
++
+ static inline int
+ pan_kmod_bo_export(struct pan_kmod_bo *bo)
+ {
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 680aaaa346e..57cc85a5662 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -522,6 +522,38 @@ err_close_handle:
+     return NULL;
+ }
+ 
++#ifdef _WIN32
++/* The shim opens the shared resource on its device and gives a GEM handle
++ * of its own for it, new for each import, and the allocation size; the rest
++ * is a dma-buf import. */
++struct pan_kmod_bo *
++panfrost_kmod_bo_import_d3d(struct pan_kmod_dev *dev, void *share)
++{
++   struct panfrost_kmod_dev *panfrost_dev =
++      container_of(dev, struct panfrost_kmod_dev, base);
++   struct pan_kmod_bo *bo = NULL;
++   struct pan_kmod_bo **slot;
++   uint32_t handle;
++   uint64_t size;
++
++   if (malikm_import_shared(dev->fd, share, &handle, &size)) {
++      mesa_loge("malikm_import_shared() failed (err=%d)", errno);
++      return NULL;
++   }
++
++   slot = util_sparse_array_get(&dev->handle_to_bo.array, handle);
++   if (slot && !*slot)
++      bo = panfrost_dev->ops.bo_import(dev, handle, size);
++   if (!bo) {
++      drmCloseBufferHandle(dev->fd, handle);
++      return NULL;
++   }
++
++   *slot = bo;
++   return bo;
++}
++#endif
++
+ static inline int
+ panfrost_kmod_bo_export(struct pan_kmod_bo *bo)
+ {
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.h b/src/panfrost/lib/kmod/panfrost_kmod.h
+index 18bc490f1f7..a5eb744b779 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.h
++++ b/src/panfrost/lib/kmod/panfrost_kmod.h
+@@ -15,4 +15,10 @@ int
+ panfrost_kmod_submit(struct pan_kmod_dev *pan_kdev,
+                      struct drm_panfrost_submit *submit);
+ 
++#ifdef _WIN32
++/* pan_kmod_bo_import_d3d, with handle_to_bo.lock held. */
++struct pan_kmod_bo *
++panfrost_kmod_bo_import_d3d(struct pan_kmod_dev *dev, void *share);
++#endif
++
+ #endif /* PANFROST_KMOD_H_ */
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 42bc966033b..59872d41efc 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -116,6 +116,31 @@ panvk_AllocateMemory(VkDevice _device,
+    if (fd_info && !fd_info->handleType)
+       fd_info = NULL;
+ 
++#ifdef _WIN32
++   /* The Win32 WSI's D3D11 swap chain (wsi_common_win32.cpp): its images
++    * are D3D11 textures of the same adapter, made shared. Only that WSI asks
++    * for it; VK_KHR_external_memory_win32 is not advertised. */
++   const VkImportMemoryWin32HandleInfoKHR *d3d_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
++
++   if (d3d_info && d3d_info->handleType !=
++                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT)
++      d3d_info = NULL;
++
++   if (d3d_info) {
++      mem->bo = pan_kmod_bo_import_d3d(device->kmod.dev, d3d_info->handle);
++      if (!mem->bo) {
++         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto err_destroy_mem;
++      }
++      if (pan_kmod_bo_size(mem->bo) < pAllocateInfo->allocationSize)
++         vk_logw(VK_LOG_OBJS(_device),
++                 "D3D11 texture of %" PRIu64 " bytes for an image of %" PRIu64,
++                 (uint64_t)pan_kmod_bo_size(mem->bo),
++                 (uint64_t)pAllocateInfo->allocationSize);
++   } else
++#endif
+    if (fd_info) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||

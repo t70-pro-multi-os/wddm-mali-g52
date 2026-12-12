@@ -1,0 +1,196 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: mark cached BOs purgeable only after a second in the cache
+
+A BO entering the BO cache was marked purgeable with a MADVISE ioctl and
+marked unpurgeable with another when it was taken back. The memory pool
+of every batch goes through the cache, so a frame paid two ioctls per
+batch for memory the kernel never had a chance to reclaim.
+
+Mark a cached BO purgeable once it has been unused for more than a
+second, the granularity at which the cache already evicts BOs, or as soon
+as the unmarked cached BOs add up to more than 1 MiB, oldest first.
+A BO taken back before it was marked costs no ioctl. The memory the
+kernel cannot reclaim from the cache is bounded by that 1 MiB.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+Commit 39ee955c9f13de02016bfb5ac09c5558d6232fcc
+of https://github.com/t70-pro-multi-os/mesa, backported to 26.2, where
+the stale-BO eviction also counts what it frees for the log of slow
+operations (0051).
+---
+ src/gallium/drivers/panfrost/pan_bo.c     | 72 ++++++++++++++++++++---
+ src/gallium/drivers/panfrost/pan_bo.h     |  5 ++
+ src/gallium/drivers/panfrost/pan_device.c |  1 +
+ src/gallium/drivers/panfrost/pan_device.h |  6 ++
+ 4 files changed, 75 insertions(+), 9 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 819a2b27b23..b19b24ddcf5 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -201,6 +201,41 @@ pan_bucket(struct panfrost_device *dev, unsigned size)
+    return &dev->bo_cache.buckets[pan_bucket_index(size)];
+ }
+ 
++/* Telling the kernel that a cached BO may be purged, and that it may not when
++ * the BO is taken back, costs two MADVISE ioctls per trip through the cache,
++ * a trip the memory pool of every batch makes. So a BO entering the cache is
++ * only marked purgeable once it has sat there unused for more than a second,
++ * or as soon as the unmarked cached BOs add up to more than
++ * PAN_BO_CACHE_MAX_UNMARKED_SIZE, which bounds the cached memory the kernel
++ * cannot reclaim. A BO reused within a second costs no MADVISE at all.
++ */
++#define PAN_BO_CACHE_MAX_UNMARKED_SIZE (1024 * 1024)
++
++static void
++panfrost_bo_cache_mark_purgeable(struct panfrost_device *dev,
++                                 struct panfrost_bo *bo)
++{
++   list_del(&bo->unmarked_link);
++   dev->bo_cache.unmarked_size -= panfrost_bo_size(bo);
++   pan_kmod_bo_make_evictable(bo->kmod_bo);
++}
++
++/* Take a BO out of the cache. Returns whether the kernel had been told it may
++ * purge the BO. */
++static bool
++panfrost_bo_cache_remove(struct panfrost_device *dev, struct panfrost_bo *bo)
++{
++   list_del(&bo->bucket_link);
++   list_del(&bo->lru_link);
++
++   if (!list_is_linked(&bo->unmarked_link))
++      return true;
++
++   list_del(&bo->unmarked_link);
++   dev->bo_cache.unmarked_size -= panfrost_bo_size(bo);
++   return false;
++}
++
+ /* Tries to fetch a BO of sufficient size with the appropriate flags from the
+  * BO cache. If it succeeds, it returns that BO and removes the BO from the
+  * cache. If it fails, it returns NULL signaling the caller to allocate a new
+@@ -225,10 +260,9 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+          break;
+ 
+       /* This one works, splice it out of the cache */
+-      list_del(&entry->bucket_link);
+-      list_del(&entry->lru_link);
++      bool purgeable = panfrost_bo_cache_remove(dev, entry);
+ 
+-      if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
++      if (purgeable && !pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
+          panfrost_bo_free(entry);
+          continue;
+       }
+@@ -263,13 +297,23 @@ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+       if (time.tv_sec - entry->last_used <= 2)
+          break;
+ 
+-      list_del(&entry->bucket_link);
+-      list_del(&entry->lru_link);
++      panfrost_bo_cache_remove(dev, entry);
+       slow_freed++;
+       slow_bytes += panfrost_bo_size(entry);
+       panfrost_bo_free(entry);
+    }
+    MALI_SLOW(slow_t0, "bo-cache-evict", "%u stale BOs, %zu bytes", slow_freed, slow_bytes);
++
++   /* Mark the BOs that have been unused for more than a second, i.e. whose
++    * tv_sec differs by 2 or more.
++    */
++   list_for_each_entry_safe(struct panfrost_bo, entry,
++                            &dev->bo_cache.unmarked, unmarked_link) {
++      if (time.tv_sec - entry->last_used < 2)
++         break;
++
++      panfrost_bo_cache_mark_purgeable(dev, entry);
++   }
+ }
+ 
+ /* Tries to add a BO to the cache. Returns if it was
+@@ -297,8 +341,6 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    struct list_head *bucket = pan_bucket(dev, MAX2(panfrost_bo_size(bo), 4096));
+    struct timespec time;
+ 
+-   pan_kmod_bo_make_evictable(bo->kmod_bo);
+-
+    /* Add us to the bucket */
+    list_addtail(&bo->bucket_link, bucket);
+ 
+@@ -307,6 +349,19 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    bo->last_used = time.tv_sec;
+ 
++   /* The kernel is told later that it may purge the BO, see
++    * PAN_BO_CACHE_MAX_UNMARKED_SIZE. Over that size, the BOs that have been
++    * in the cache the longest are marked now.
++    */
++   list_addtail(&bo->unmarked_link, &dev->bo_cache.unmarked);
++   dev->bo_cache.unmarked_size += panfrost_bo_size(bo);
++
++   while (dev->bo_cache.unmarked_size > PAN_BO_CACHE_MAX_UNMARKED_SIZE) {
++      panfrost_bo_cache_mark_purgeable(
++         dev, list_first_entry(&dev->bo_cache.unmarked, struct panfrost_bo,
++                               unmarked_link));
++   }
++
+    /* Let's do some cleanup in the BO cache while we hold the
+     * lock.
+     */
+@@ -334,8 +389,7 @@ panfrost_bo_cache_evict_all(struct panfrost_device *dev)
+       struct list_head *bucket = &dev->bo_cache.buckets[i];
+ 
+       list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+-         list_del(&entry->bucket_link);
+-         list_del(&entry->lru_link);
++         panfrost_bo_cache_remove(dev, entry);
+          panfrost_bo_free(entry);
+       }
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_bo.h b/src/gallium/drivers/panfrost/pan_bo.h
+index 0372c05cbc3..b5b4c9ca1ee 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.h
++++ b/src/gallium/drivers/panfrost/pan_bo.h
+@@ -67,6 +67,11 @@ struct panfrost_bo {
+    /* Used to link the BO to the BO cache LRU list. */
+    struct list_head lru_link;
+ 
++   /* Links a cached BO the kernel has not been told it may purge to the BO
++    * cache's list of such BOs. Not linked otherwise.
++    */
++   struct list_head unmarked_link;
++
+    /* Store the time this BO was use last, so the BO cache logic can evict
+     * stale BOs.
+     */
+diff --git a/src/gallium/drivers/panfrost/pan_device.c b/src/gallium/drivers/panfrost/pan_device.c
+index 6a425d042b4..cbce67d8f36 100644
+--- a/src/gallium/drivers/panfrost/pan_device.c
++++ b/src/gallium/drivers/panfrost/pan_device.c
+@@ -80,6 +80,7 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
+ 
+    pthread_mutex_init(&dev->bo_cache.lock, NULL);
+    list_inithead(&dev->bo_cache.lru);
++   list_inithead(&dev->bo_cache.unmarked);
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
+       list_inithead(&dev->bo_cache.buckets[i]);
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index 34c239cea39..25edd623ade 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -126,6 +126,12 @@ struct panfrost_device {
+        */
+       struct list_head lru;
+ 
++      /* Cached BOs the kernel has not been told it may purge, in the order
++       * they entered the cache, and their total size.
++       */
++      struct list_head unmarked;
++      size_t unmarked_size;
++
+       /* The BO cache is a set of buckets with power-of-two sizes
+        * ranging from 2^12 (4096, the page size) to
+        * 2^(12 + MAX_BO_CACHE_BUCKETS).

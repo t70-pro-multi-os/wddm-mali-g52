@@ -353,7 +353,9 @@ jobs:
           # MALIKM_KMT_TEST, which hands it the test's mock KMD in place of
           # win32u's D3DKMT calls. Run with completion events and without:
           # the line each prints counts WaitForIdle calls, fence polls and
-          # the time "is it busy" questions blocked.
+          # the time "is it busy" questions blocked. Both also open a D3D
+          # shared resource as a BO, as panvk's D3D11 swap chain does, and
+          # check uAPI 1.6: cached BOs, BO syncs and labels.
           $db = Get-Content build\compile_commands.json -Raw | ConvertFrom-Json
           $e = $db | Where-Object { $_.file -match 'malikm_drm\.c$' } | Select-Object -First 1
           if (-not $e) { throw 'no compile command for malikm_drm.c' }
@@ -364,7 +366,8 @@ jobs:
                            '\s"?[^"\s]*malikm_drm\.c"?\s*$') {
             $flags = $flags -replace $pat, ''
           }
-          Set-Content -Encoding ascii build\kmt-flags.rsp "$flags -DMALIKM_KMT_TEST"
+          # MALIKM_CLIENT_MINOR=6: uAPI 1.6, as the Vulkan driver's kmod has it.
+          Set-Content -Encoding ascii build\kmt-flags.rsp "$flags -DMALIKM_KMT_TEST -DMALIKM_CLIENT_MINOR=6"
           $libs = @(Get-ChildItem build\src\util, build\src\c11\impl -File | Where-Object { $_.Name -match '^(lib)?mesa_util(_c11)?\.(a|lib)$' } | ForEach-Object { $_.FullName })
           New-Item -ItemType Directory -Force kmt | Out-Null
           Push-Location build
@@ -1532,8 +1535,9 @@ jobs:
           path: out/
 
   vulkan:
-    # Vulkan: Mesa's panvk, behind PAN_I_WANT_A_BROKEN_VULKAN_DRIVER on the
-    # G52 (Bifrost v7) and the G57 (Valhall v9), on the same libdrm shim as
+    # Vulkan: Mesa's panvk, on the G52 (Bifrost v7) behind
+    # PAN_I_WANT_A_BROKEN_VULKAN_DRIVER and on the G57 (Valhall v9)
+    # without it (vulkan/0004), on the same libdrm shim as
     # the Direct3D UMD and the OpenGL ICD (docs/VULKAN.md). Built from
     # PANVK_MESA_COMMIT with mesa-patches-panvk/ (the Windows patches of
     # mesa-patches/ that panvk needs and panvk's own, for that tree), and
@@ -1680,15 +1684,23 @@ jobs:
           # judged (--emulated); the fence and event answers are.
           # As the G52 (Bifrost v7), then as the MT6789's G57 (Valhall v9,
           # MALIKM_FAKE_GPU=g57): panvk's job-manager v9 backend, which is
-          # what this tree adds.
+          # what this tree adds. The G57 run is a program's view
+          # (--as-app): no PAN_I_WANT_A_BROKEN_VULKAN_DRIVER. The G52 keeps
+          # that gate, so as a program it must see no device.
           $env:MALIKM_FAKE = '1'
           $env:PANVK_DEBUG = 'startup'
           $k = Run-Vk 'fake' '--emulated --window 3'
+          $k52app = Run-Vk 'fake-g52-app' '--emulated --as-app'
           $env:MALIKM_FAKE_GPU = 'g57'
-          $k57 = Run-Vk 'fake-g57' '--emulated --window 3'
+          $k57 = Run-Vk 'fake-g57' '--emulated --window 3 --as-app'
           Remove-Item Env:MALIKM_FAKE, Env:MALIKM_FAKE_GPU, Env:PANVK_DEBUG
 
           if ($n -ne 2) { throw "vkprobe with no Mali: exit $n, expected 2 (no device)" }
+          if ($k52app -ne 2) { throw "vkprobe as a program on the emulated G52: exit $k52app, expected 2 (v7 stays behind the variable)" }
+          $o52 = (Get-Content 'fake-g52-app.out' -ErrorAction SilentlyContinue) -join "`n"
+          if ($o52 -notmatch '0 physical device') { throw 'as a program, the emulated G52 was not left out of the physical devices' }
+          $o57 = (Get-Content 'fake-g57.out' -ErrorAction SilentlyContinue) -join "`n"
+          if ($o57 -notmatch 'PAN_I_WANT_A_BROKEN_VULKAN_DRIVER not set') { throw 'the G57 run was not a program''s view' }
           foreach ($r in @(@('fake', $k, 'Mali-G52'), @('fake-g57', $k57, 'Mali-G57'))) {
             $tag, $code, $gpu = $r
             $o = (Get-Content "$tag.out" -ErrorAction SilentlyContinue) -join "`n"
@@ -1698,6 +1710,13 @@ jobs:
             if ($o -notmatch $gpu) { throw "the device is not the $gpu" }
             if ($e -notmatch 'malikm-fake: submit') { throw "panvk submitted no job on the $gpu" }
             if ($o -notmatch 'window: \d+ frames') { throw "no frames were presented on the $gpu" }
+            # The compile ran on the driver's own big stack: the program's
+            # thread had 64 KiB (vulkan/0007).
+            if ($o -notmatch 'compute pipeline: made on a thread with a 64 KiB stack') { throw "no compute pipeline on the $gpu" }
+            # uAPI 1.6 on the shim (vulkan/0008): host-cached memory, and
+            # its flush and invalidate reach the kernel driver as BO syncs.
+            if ($o -notmatch 'host-cached readback:') { throw "no host-cached memory on the $gpu" }
+            if ($e -notmatch 'malikm-fake: first BO sync') { throw "no BO sync reached the emulated kernel driver on the $gpu" }
           }
 
       - uses: actions/upload-artifact@v4

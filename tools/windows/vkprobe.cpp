@@ -4,6 +4,7 @@
 // GPU work through it, with no Vulkan loader in between.
 //
 //   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--window <seconds>]
+//               [--maximized] [--as-app]
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
 // vulkan_panfrost.dll in CI). The tool asks it for vk_icdGetInstanceProcAddr
@@ -15,7 +16,9 @@
 //
 // panvk turns the G52 (Bifrost v7) down unless
 // PAN_I_WANT_A_BROKEN_VULKAN_DRIVER is set; the tool sets it in its own
-// environment before the driver is loaded.
+// environment before the driver is loaded. With --as-app it does not, and
+// sees what a program sees: on Windows the G57 (Valhall v9) needs no
+// variable.
 //
 // It prints, in order:
 //   - the instance version, the physical devices, and for the first one its
@@ -29,9 +32,17 @@
 //   - a fill and a copy of a buffer, checked on the CPU;
 //   - a render pass that clears a 256x256 image, copied to a buffer and
 //     checked;
+//   - a compute pipeline, created on a thread with a 64 KiB stack (the
+//     driver compiles on a big stack of its own), that writes a buffer,
+//     checked;
+//   - if the driver has host-cached memory: the same shader writing 4 MiB
+//     there, read back after vkInvalidateMappedMemoryRanges and checked,
+//     and the CPU's read rate of those 4 MiB, cached and uncached;
 //   - with --window <s>: a window, a Win32 surface, a swap chain, and
 //     frames cleared to a cycling colour and presented for that long, with
-//     the rate.
+//     the rate. --maximized makes the window as large as the screen allows.
+//     The WSI says on stderr which swap chain it made (the D3D11 one, or
+//     the CPU one and why).
 //
 // --emulated: the GPU executes nothing (MALIKM_FAKE): the buffer and image
 // contents are printed but not judged. Everything else still is.
@@ -121,6 +132,18 @@ DFN(vkQueuePresentKHR);
 DFN(vkDeviceWaitIdle);
 DFN(vkDestroySwapchainKHR);
 DFN(vkDestroyDevice);
+DFN(vkCreateShaderModule);
+DFN(vkCreateDescriptorSetLayout);
+DFN(vkCreatePipelineLayout);
+DFN(vkCreateComputePipelines);
+DFN(vkCreateDescriptorPool);
+DFN(vkAllocateDescriptorSets);
+DFN(vkUpdateDescriptorSets);
+DFN(vkCmdBindPipeline);
+DFN(vkCmdBindDescriptorSets);
+DFN(vkCmdDispatch);
+DFN(vkFlushMappedMemoryRanges);
+DFN(vkInvalidateMappedMemoryRanges);
 
 static void
 load_instance_fns(VkInstance i)
@@ -193,6 +216,18 @@ load_device_fns(VkDevice d)
    L(vkCreateSemaphore);
    L(vkDeviceWaitIdle);
    L(vkDestroyDevice);
+   L(vkCreateShaderModule);
+   L(vkCreateDescriptorSetLayout);
+   L(vkCreatePipelineLayout);
+   L(vkCreateComputePipelines);
+   L(vkCreateDescriptorPool);
+   L(vkAllocateDescriptorSets);
+   L(vkUpdateDescriptorSets);
+   L(vkCmdBindPipeline);
+   L(vkCmdBindDescriptorSets);
+   L(vkCmdDispatch);
+   L(vkFlushMappedMemoryRanges);
+   L(vkInvalidateMappedMemoryRanges);
 #undef L
    return missing;
 }
@@ -276,6 +311,65 @@ host_buffer(VkDeviceSize size, VkBufferUsageFlags usage)
 
 static VkQueue queue;
 static VkCommandPool pool;
+
+// layout(local_size_x = 64) in;
+// layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+// void main() { uint i = gl_GlobalInvocationID.x; v[i] = i * 3u + 1u; }
+// (glslangValidator -V, spirv-opt --strip-debug)
+static const uint32_t fill_cs[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x00000020, 0x00000000, 0x00020011,
+   0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+   0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005,
+   0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
+   0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x0000000b,
+   0x0000000b, 0x0000001c, 0x00040047, 0x00000010, 0x00000006, 0x00000004,
+   0x00030047, 0x00000011, 0x00000003, 0x00050048, 0x00000011, 0x00000000,
+   0x00000023, 0x00000000, 0x00040047, 0x00000013, 0x00000021, 0x00000000,
+   0x00040047, 0x00000013, 0x00000022, 0x00000000, 0x00040047, 0x0000001f,
+   0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+   0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040020,
+   0x00000007, 0x00000007, 0x00000006, 0x00040017, 0x00000009, 0x00000006,
+   0x00000003, 0x00040020, 0x0000000a, 0x00000001, 0x00000009, 0x0004003b,
+   0x0000000a, 0x0000000b, 0x00000001, 0x0004002b, 0x00000006, 0x0000000c,
+   0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006, 0x0003001d,
+   0x00000010, 0x00000006, 0x0003001e, 0x00000011, 0x00000010, 0x00040020,
+   0x00000012, 0x00000002, 0x00000011, 0x0004003b, 0x00000012, 0x00000013,
+   0x00000002, 0x00040015, 0x00000014, 0x00000020, 0x00000001, 0x0004002b,
+   0x00000014, 0x00000015, 0x00000000, 0x0004002b, 0x00000006, 0x00000018,
+   0x00000003, 0x0004002b, 0x00000006, 0x0000001a, 0x00000001, 0x00040020,
+   0x0000001c, 0x00000002, 0x00000006, 0x0004002b, 0x00000006, 0x0000001e,
+   0x00000040, 0x0006002c, 0x00000009, 0x0000001f, 0x0000001e, 0x0000001a,
+   0x0000001a, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+   0x000200f8, 0x00000005, 0x0004003b, 0x00000007, 0x00000008, 0x00000007,
+   0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c, 0x0004003d,
+   0x00000006, 0x0000000f, 0x0000000e, 0x0003003e, 0x00000008, 0x0000000f,
+   0x0004003d, 0x00000006, 0x00000016, 0x00000008, 0x0004003d, 0x00000006,
+   0x00000017, 0x00000008, 0x00050084, 0x00000006, 0x00000019, 0x00000017,
+   0x00000018, 0x00050080, 0x00000006, 0x0000001b, 0x00000019, 0x0000001a,
+   0x00060041, 0x0000001c, 0x0000001d, 0x00000013, 0x00000015, 0x00000016,
+   0x0003003e, 0x0000001d, 0x0000001b, 0x000100fd, 0x00010038,
+};
+
+struct pipeline_job {
+   VkPipelineLayout layout;
+   VkShaderModule module;
+   VkPipeline pipeline;
+   VkResult result;
+};
+
+static DWORD WINAPI
+pipeline_thread(void *p)
+{
+   pipeline_job *j = (pipeline_job *)p;
+   VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+   ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+   ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+   ci.stage.module = j->module;
+   ci.stage.pName = "main";
+   ci.layout = j->layout;
+   j->result = pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &j->pipeline);
+   return 0;
+}
 
 static VkCommandBuffer
 begin_cmd(void)
@@ -490,6 +584,8 @@ wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
    return DefWindowProcA(h, m, w, l);
 }
 
+static int window_maximized;
+
 static int
 window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
 {
@@ -500,8 +596,9 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
    RegisterClassA(&wc);
    HWND hwnd = CreateWindowA("vkprobe", "vkprobe (panvk on the Mali)",
-                             WS_OVERLAPPEDWINDOW | WS_VISIBLE, 64, 64, 656, 519, NULL, NULL,
-                             wc.hInstance, NULL);
+                             WS_OVERLAPPEDWINDOW | WS_VISIBLE |
+                                (window_maximized ? WS_MAXIMIZE : 0),
+                             64, 64, 656, 519, NULL, NULL, wc.hInstance, NULL);
    if (!hwnd) {
       printf("window: CreateWindow failed (%lu)\n", GetLastError());
       return 5;
@@ -699,16 +796,24 @@ main(int argc, char **argv)
    SetUnhandledExceptionFilter(crash_filter);
    const char *icd = NULL;
    double window_s = 0;
+   int as_app = 0;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--emulated"))
          emulated = 1;
       else if (!strcmp(argv[i], "--window") && i + 1 < argc)
          window_s = atof(argv[++i]);
+      else if (!strcmp(argv[i], "--as-app"))
+         as_app = 1;
+      else if (!strcmp(argv[i], "--maximized"))
+         window_maximized = 1;
       else
          icd = argv[i];
    }
    setvbuf(stdout, NULL, _IONBF, 0);
-   if (!getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"))
+   if (as_app)
+      printf("as a program: PAN_I_WANT_A_BROKEN_VULKAN_DRIVER %s\n",
+             getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER") ? "set by the caller" : "not set");
+   else if (!getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"))
       _putenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1");
 
    char self[MAX_PATH], path[MAX_PATH];
@@ -977,6 +1082,183 @@ main(int argc, char **argv)
              emulated && bad ? ", not judged: emulated" : "");
       if (bad && !emulated)
          gpu_bad = 1;
+   }
+
+   // A compute pipeline, made on a thread with a 64 KiB stack, as a program's
+   // worker thread may be: the driver must compile on a stack of its own.
+   {
+      const uint32_t count = 256;
+      hbuf sb = host_buffer(count * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      memset(sb.map, 0, count * 4);
+      VkDescriptorSetLayoutBinding lb = {};
+      lb.binding = 0;
+      lb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      lb.descriptorCount = 1;
+      lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+      VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+      dli.bindingCount = 1;
+      dli.pBindings = &lb;
+      VkDescriptorSetLayout dsl;
+      CHECK(pvkCreateDescriptorSetLayout(dev, &dli, NULL, &dsl));
+      VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      pli.setLayoutCount = 1;
+      pli.pSetLayouts = &dsl;
+      pipeline_job job = {};
+      CHECK(pvkCreatePipelineLayout(dev, &pli, NULL, &job.layout));
+      VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+      smi.codeSize = sizeof(fill_cs);
+      smi.pCode = fill_cs;
+      CHECK(pvkCreateShaderModule(dev, &smi, NULL, &job.module));
+      job.result = VK_ERROR_UNKNOWN;
+      HANDLE th = CreateThread(NULL, 64 * 1024, pipeline_thread, &job,
+                               STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+      if (!th) {
+         printf("FAILED: no thread for the compute pipeline (%lu)\n", GetLastError());
+         exit(4);
+      }
+      WaitForSingleObject(th, INFINITE);
+      CloseHandle(th);
+      CHECK(job.result);
+      printf("compute pipeline: made on a thread with a 64 KiB stack\n");
+
+      VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+      VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+      dpi.maxSets = 3;
+      dpi.poolSizeCount = 1;
+      dpi.pPoolSizes = &ps;
+      VkDescriptorPool dp;
+      CHECK(pvkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+      VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      dai.descriptorPool = dp;
+      dai.descriptorSetCount = 1;
+      dai.pSetLayouts = &dsl;
+      VkDescriptorSet set;
+      CHECK(pvkAllocateDescriptorSets(dev, &dai, &set));
+      VkDescriptorBufferInfo dbi = {sb.buf, 0, VK_WHOLE_SIZE};
+      VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      wd.dstSet = set;
+      wd.descriptorCount = 1;
+      wd.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      wd.pBufferInfo = &dbi;
+      pvkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
+
+      cb = begin_cmd();
+      pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, job.pipeline);
+      pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, job.layout, 0, 1, &set, 0,
+                               NULL);
+      pvkCmdDispatch(cb, count / 64, 1, 1);
+      VkMemoryBarrier cmb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      cmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      cmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+      pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                            0, 1, &cmb, 0, NULL, 0, NULL);
+      submit_wait(cb, fence);
+      CHECK(pvkResetFences(dev, 1, &fence));
+      const uint32_t *v = (const uint32_t *)sb.map;
+      uint32_t bad = 0;
+      for (uint32_t i = 0; i < count; i++)
+         if (v[i] != i * 3u + 1u)
+            bad++;
+      printf("compute: %s (%u of %u words wrong; word 1 = %u, want 4)%s\n", bad ? "WRONG" : "ok",
+             bad, count, v[1], emulated && bad ? ", not judged: emulated" : "");
+      if (bad && !emulated)
+         gpu_bad = 1;
+
+      // Host-cached memory: what the GPU writes reaches a cached mapping
+      // only through vkInvalidateMappedMemoryRanges, and the CPU reads it
+      // at memory speed; uncached, it reads it a word at a time.
+      uint32_t ct = UINT32_MAX;
+      for (uint32_t i = 0; i < memprops.memoryTypeCount && ct == UINT32_MAX; i++) {
+         VkMemoryPropertyFlags f = memprops.memoryTypes[i].propertyFlags;
+         if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+             !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            ct = i;
+      }
+      if (ct == UINT32_MAX) {
+         printf("host-cached memory: none\n");
+      } else {
+         const uint32_t big = 1u << 20;   // words: 4 MiB
+         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+         bi.size = big * 4;
+         bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+         VkBuffer cbuf;
+         CHECK(pvkCreateBuffer(dev, &bi, NULL, &cbuf));
+         VkMemoryRequirements req;
+         pvkGetBufferMemoryRequirements(dev, cbuf, &req);
+         if (!(req.memoryTypeBits & (1u << ct))) {
+            printf("FAILED: a storage buffer cannot live in the host-cached memory type %u\n", ct);
+            exit(4);
+         }
+         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+         ai.allocationSize = req.size;
+         ai.memoryTypeIndex = ct;
+         VkDeviceMemory cmem;
+         CHECK(pvkAllocateMemory(dev, &ai, NULL, &cmem));
+         CHECK(pvkBindBufferMemory(dev, cbuf, cmem, 0));
+         void *cmap;
+         CHECK(pvkMapMemory(dev, cmem, 0, VK_WHOLE_SIZE, 0, &cmap));
+         memset(cmap, 0xff, (size_t)big * 4);
+         VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+         mr.memory = cmem;
+         mr.size = VK_WHOLE_SIZE;
+         CHECK(pvkFlushMappedMemoryRanges(dev, 1, &mr));
+         hbuf ub = host_buffer((VkDeviceSize)big * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+         memset(ub.map, 0, (size_t)big * 4);
+
+         VkDescriptorSet sets[2];
+         VkDescriptorSetLayout dsls[2] = {dsl, dsl};
+         dai.descriptorSetCount = 2;
+         dai.pSetLayouts = dsls;
+         CHECK(pvkAllocateDescriptorSets(dev, &dai, sets));
+         VkDescriptorBufferInfo dbis[2] = {{cbuf, 0, VK_WHOLE_SIZE}, {ub.buf, 0, VK_WHOLE_SIZE}};
+         VkWriteDescriptorSet wds[2] = {wd, wd};
+         wds[0].dstSet = sets[0];
+         wds[0].pBufferInfo = &dbis[0];
+         wds[1].dstSet = sets[1];
+         wds[1].pBufferInfo = &dbis[1];
+         pvkUpdateDescriptorSets(dev, 2, wds, 0, NULL);
+
+         cb = begin_cmd();
+         pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, job.pipeline);
+         for (int k = 0; k < 2; k++) {
+            pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, job.layout, 0, 1,
+                                     &sets[k], 0, NULL);
+            pvkCmdDispatch(cb, big / 64, 1, 1);
+         }
+         pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &cmb, 0, NULL, 0, NULL);
+         submit_wait(cb, fence);
+         CHECK(pvkResetFences(dev, 1, &fence));
+         CHECK(pvkInvalidateMappedMemoryRanges(dev, 1, &mr));
+
+         LARGE_INTEGER hz, t0, t1, t2;
+         QueryPerformanceFrequency(&hz);
+         const uint32_t *cv = (const uint32_t *)cmap, *uv = (const uint32_t *)ub.map;
+         uint64_t csum = 0, usum = 0;
+         QueryPerformanceCounter(&t0);
+         for (uint32_t i = 0; i < big; i++)
+            csum += cv[i];
+         QueryPerformanceCounter(&t1);
+         for (uint32_t i = 0; i < big; i++)
+            usum += uv[i];
+         QueryPerformanceCounter(&t2);
+         uint32_t cbad = 0;
+         for (uint32_t i = 0; i < big; i++)
+            if (cv[i] != i * 3u + 1u)
+               cbad++;
+         const double mb = big * 4 / 1048576.0;
+         const double cs = (double)(t1.QuadPart - t0.QuadPart) / hz.QuadPart;
+         const double us = (double)(t2.QuadPart - t1.QuadPart) / hz.QuadPart;
+         printf("host-cached readback: %s (%u of %u words wrong; word 1 = %u, want 4)%s\n",
+                cbad ? "WRONG" : "ok", cbad, big, cv[1],
+                emulated && cbad ? ", not judged: emulated" : "");
+         printf("CPU read of %.0f MiB the GPU wrote: cached %.0f MiB/s, uncached %.0f MiB/s"
+                " (sums %s)\n",
+                mb, cs > 0 ? mb / cs : 0.0, us > 0 ? mb / us : 0.0,
+                csum == usum ? "agree" : "differ");
+         if (cbad && !emulated)
+            gpu_bad = 1;
+      }
    }
 
    int win = 0;

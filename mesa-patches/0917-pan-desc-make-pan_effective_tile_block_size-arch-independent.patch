@@ -1,0 +1,60 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] pan/desc: make pan_effective_tile_block_size() arch-independent
+
+The shape of an effective tile follows from its size alone, the same on
+every architecture. Move the helper out of the PAN_ARCH-only part of
+pan_desc.h so that code built once for all architectures can tell whether
+a tile size forces clean tile writes on an AFBC image.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+Commit bb9ad6d08a5a2d52b7465ebcd1b62523f16a27cb
+of https://github.com/t70-pro-multi-os/mesa, backported to 26.2, where
+the helper sits after pan_sample_pattern() rather than before the CRC
+clear-colour helpers, which 26.2 does not have.
+---
+ src/panfrost/lib/pan_desc.h | 24 ++++++++++++------------
+ 1 file changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/src/panfrost/lib/pan_desc.h b/src/panfrost/lib/pan_desc.h
+index 9b870a4b730..17c0b150695 100644
+--- a/src/panfrost/lib/pan_desc.h
++++ b/src/panfrost/lib/pan_desc.h
+@@ -346,6 +346,18 @@ pan_calc_total_wls_size(unsigned wls_size, unsigned wls_instances,
+    return size * wls_instances * max_core_id_plus_one;
+ }
+ 
++static inline struct pan_image_block_size
++pan_effective_tile_block_size(unsigned tile_size)
++{
++   /* Tile is either a square or a rect whose width is twice the height. */
++   unsigned shift_h = util_logbase2(tile_size);
++   unsigned shift_w = shift_h + 1;
++   unsigned h = 1 << (shift_h >> 1);
++   unsigned w = 1 << (shift_w >> 1);
++
++   return (struct pan_image_block_size){w, h};
++}
++
+ #ifdef PAN_ARCH
+ 
+ static inline enum mali_sample_pattern
+@@ -371,18 +383,6 @@ pan_sample_pattern(unsigned samples)
+    }
+ }
+ 
+-static inline struct pan_image_block_size
+-pan_effective_tile_block_size(unsigned tile_size)
+-{
+-   /* Tile is either a square or a rect whose width is twice the height. */
+-   unsigned shift_h = util_logbase2(tile_size);
+-   unsigned shift_w = shift_h + 1;
+-   unsigned h = 1 << (shift_h >> 1);
+-   unsigned w = 1 << (shift_w >> 1);
+-
+-   return (struct pan_image_block_size){w, h};
+-}
+-
+ #if PAN_ARCH >= 6
+ /* All GPUs starting from Bifrost are affected by issue TSIX-2033:
+  *

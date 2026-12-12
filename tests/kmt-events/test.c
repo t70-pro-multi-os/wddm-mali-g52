@@ -14,7 +14,12 @@
  * whether another buffer, one the job does not use, is busy (the BO cache
  * and WRITE_DISCARD maps ask with a timeout of 0), and wait for a syncobj.
  * Then the same waits on syncobjs with a state of their own, as the Vulkan
- * driver has them.
+ * driver has them. Last, a D3D shared resource opened as a BO
+ * (malikm_import_shared), as the Vulkan driver's swap chain opens its D3D11
+ * textures: its GPU address, how submissions list it, and its close.
+ * Built with MALIKM_CLIENT_MINOR=6, as the Vulkan driver's kmod builds the
+ * shim: the version it reports with and without the KMD's sync escape, a
+ * cached BO, its flags, its syncs and its label.
  *
  *   test.exe            with completion events; the checks must hold
  *   test.exe noevents   the D3DKMT functions without the signal call, as
@@ -93,7 +98,15 @@ static struct {
    D3DKMT_HANDLE h;
    void *cpu;
    uint64_t va, size;
+   uint32_t flags;      /* MW_ALLOC_* */
 } allocs[MAX_ALLOCS];
+static D3DKMT_HANDLE last_alloc;
+
+/* MW_ESCAPE_SYNC_BO: answered unless a KMD without it is played; the ops
+ * of every escape, in order. */
+static int mock_sync_escape = 1;
+static MW_SYNC_BO_OP sync_ops[256];
+static uint32_t n_sync_ops, n_sync_escapes;
 static uint64_t next_va = 0x10000000;
 
 static SRWLOCK q_lock = SRWLOCK_INIT;
@@ -106,6 +119,17 @@ static struct {
 static uint32_t nevents;
 
 static volatile LONG n_renders, n_wait_for_idle, n_fence_polls, n_signals;
+
+/* The allocation list of the last Render. */
+static D3DDDI_ALLOCATIONLIST last_list[256];
+static UINT last_list_n;
+
+/* One D3D shared resource, opened as the resource RESOURCE with one
+ * allocation of SHARED_SIZE bytes. */
+#define SHARE 0x40000002
+#define RESOURCE 0x500
+#define SHARED_SIZE (1u << 20)
+static int shared_opened, shared_closed_idle = -1;
 
 /* The queue: one job at a time, JOB_MS each, in order. */
 static DWORD WINAPI
@@ -189,6 +213,28 @@ m_escape(void *p)
       ReleaseSRWLockShared(&q_lock);
       return 0;
    }
+   case MW_ESCAPE_SYNC_BO: {
+      MW_ESCAPE_SYNC_BO_DATA *d = e->pPrivateDriverData;
+      const UINT head = (UINT)offsetof(MW_ESCAPE_SYNC_BO_DATA, Ops);
+      if (!mock_sync_escape)
+         return M_NOT_SUPPORTED;
+      if (e->PrivateDriverDataSize < head || d->Count > MW_SYNC_BO_MAX ||
+          e->PrivateDriverDataSize < head + d->Count * (UINT)sizeof(d->Ops[0]))
+         return M_INVALID;
+      for (uint32_t k = 0; k < d->Count; k++) {
+         int known = 0;
+         for (int i = 0; i < MAX_ALLOCS; i++)
+            known |= allocs[i].h && allocs[i].h == d->Ops[k].hAllocation;
+         if (!known)
+            return M_INVALID;
+         if (n_sync_ops < sizeof(sync_ops) / sizeof(sync_ops[0]))
+            sync_ops[n_sync_ops] = d->Ops[k];
+         n_sync_ops++;
+      }
+      if (d->Count)
+         n_sync_escapes++;
+      return 0;
+   }
    default:
       /* MW_ESCAPE_WDDM refused: a WDDM 1.3 KMD, no residency calls. */
       return M_NOT_SUPPORTED;
@@ -243,6 +289,8 @@ m_create_allocation(void *p)
          return M_NO_MEMORY;
       allocs[i].h = 0x1000 + i;
       allocs[i].size = pi.Size;
+      allocs[i].flags = pi.Flags;
+      last_alloc = allocs[i].h;
       allocs[i].va = next_va;
       next_va += (pi.Size + 0xffff) & ~0xffffull;
       ai->hAllocation = allocs[i].h;
@@ -250,10 +298,34 @@ m_create_allocation(void *p)
    return 0;
 }
 
+static void
+free_alloc(D3DKMT_HANDLE h)
+{
+   for (int i = 0; i < MAX_ALLOCS; i++) {
+      if (allocs[i].h && allocs[i].h == h) {
+         VirtualFree(allocs[i].cpu, 0, MEM_RELEASE);
+         memset(&allocs[i], 0, sizeof(allocs[i]));
+      }
+   }
+}
+
+static D3DKMT_HANDLE shared_alloc;
+
 static NTSTATUS APIENTRY
 m_destroy_allocation(void *p)
 {
    D3DKMT_DESTROYALLOCATION *d = p;
+   if (d->hResource) {
+      /* Closing the opened resource: its allocation goes with it. */
+      if (d->hResource != RESOURCE || !shared_opened)
+         return M_INVALID;
+      AcquireSRWLockShared(&q_lock);
+      shared_closed_idle = completed == submitted;
+      ReleaseSRWLockShared(&q_lock);
+      free_alloc(shared_alloc);
+      shared_opened = 0;
+      return 0;
+   }
    for (UINT k = 0; k < d->AllocationCount; k++) {
       for (int i = 0; i < MAX_ALLOCS; i++) {
          if (allocs[i].h && allocs[i].h == d->phAllocationList[k]) {
@@ -292,6 +364,8 @@ m_render(void *p)
    if (r->hContext != CONTEXT || r->CommandLength == 0)
       return M_INVALID;
    InterlockedIncrement(&n_renders);
+   last_list_n = r->AllocationCount;
+   memcpy(last_list, alist, r->AllocationCount * sizeof(alist[0]));
    AcquireSRWLockExclusive(&q_lock);
    submitted++;
    WakeAllConditionVariable(&q_cv);
@@ -347,6 +421,48 @@ m_signal2(void *p)
    return 0;
 }
 
+static NTSTATUS APIENTRY
+m_query_resource_info(void *p)
+{
+   D3DKMT_QUERYRESOURCEINFO *q = p;
+   if (q->hDevice != DEVICE || q->hGlobalShare != SHARE)
+      return M_INVALID;
+   q->PrivateRuntimeDataSize = 16;
+   q->ResourcePrivateDriverDataSize = 0;
+   q->TotalPrivateDriverDataSize = sizeof(MW_ALLOCATION_INFO);
+   q->NumAllocations = 1;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_open_resource(void *p)
+{
+   D3DKMT_OPENRESOURCE *o = p;
+   int i;
+   if (o->hDevice != DEVICE || o->hGlobalShare != SHARE || o->NumAllocations != 1 ||
+       !o->pOpenAllocationInfo || o->TotalPrivateDriverDataBufferSize < sizeof(MW_ALLOCATION_INFO) ||
+       shared_opened)
+      return M_INVALID;
+   for (i = 0; i < MAX_ALLOCS && allocs[i].h; i++)
+      ;
+   if (i == MAX_ALLOCS)
+      return M_NO_MEMORY;
+   allocs[i].cpu = VirtualAlloc(NULL, SHARED_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+   if (!allocs[i].cpu)
+      return M_NO_MEMORY;
+   allocs[i].h = 0x1000 + i;
+   allocs[i].size = SHARED_SIZE;
+   allocs[i].va = next_va;
+   next_va += SHARED_SIZE;
+   shared_alloc = allocs[i].h;
+   o->pOpenAllocationInfo[0].hAllocation = allocs[i].h;
+   o->pOpenAllocationInfo[0].pPrivateDriverData = o->pTotalPrivateDriverDataBuffer;
+   o->pOpenAllocationInfo[0].PrivateDriverDataSize = sizeof(MW_ALLOCATION_INFO);
+   o->hResource = RESOURCE;
+   shared_opened = 1;
+   return 0;
+}
+
 static int with_events = 1;
 
 KMT_FN
@@ -368,6 +484,8 @@ malikm_kmt_test_resolve(const char *name)
       {"Render", m_render},
       {"WaitForIdle", m_wait_for_idle},
       {"SignalSynchronizationObject2", m_signal2},
+      {"QueryResourceInfo", m_query_resource_info},
+      {"OpenResource", m_open_resource},
    };
    if (!with_events && !strcmp(name, "SignalSynchronizationObject2"))
       return NULL;
@@ -437,9 +555,25 @@ sync_wait(uint32_t s, int64_t rel_ns)
    return drmSyncobjWait(fd, &s, 1, os_time_get_nano() + rel_ns, 0, NULL);
 }
 
+struct waiter {
+   uint32_t s;
+   int r;
+};
+
+static DWORD WINAPI
+waiter_thread(void *p)
+{
+   struct waiter *wt = p;
+   wt->r = sync_wait(wt->s, 1000000000ll);
+   return 0;
+}
+
 /* The Vulkan driver's syncobjs (malikm_syncobj_state(1)): a wait for one
  * comes back when the submission that signals it is done, and a short
- * timeout runs out while it runs. */
+ * timeout runs out while it runs, at its time rather than at the next tick
+ * of the system timer. A thread that waits does not hold up another
+ * thread's submission (a swap chain's present thread and the application
+ * that renders the next frame). */
 static void
 syncobj_state_phase(uint32_t a)
 {
@@ -464,17 +598,231 @@ syncobj_state_phase(uint32_t a)
       submit(a, s);
    CHECK(sync_wait(s, 5000000000ll) == 0, "the syncobj of the last of ten jobs did not signal");
 
+   /* Another thread waits for a job; this one submits the next. */
+   uint32_t s2 = 0;
+   double submit_ms;
+   struct waiter wt = {.s = s, .r = 1};
+   CHECK(drmSyncobjCreate(fd, 0, &s2) == 0 && s2, "no second syncobj");
+   submit(a, s);
+   HANDLE th = CreateThread(NULL, 0, waiter_thread, &wt, 0, NULL);
+   CHECK(th != NULL, "no waiter thread");
+   Sleep(10);
+   t0 = os_time_get_nano();
+   submit(a, s2);
+   submit_ms = (os_time_get_nano() - t0) / 1e6;
+   if (th) {
+      WaitForSingleObject(th, INFINITE);
+      CloseHandle(th);
+   }
+   CHECK(wt.r == 0, "the other thread's wait returned %d", wt.r);
+   CHECK(sync_wait(s2, 5000000000ll) == 0, "the second job's syncobj did not signal");
+   drmSyncobjDestroy(fd, s2);
+
    printf("%s, syncobjs with state: %ld WaitForIdle, %ld fence polls; a 1 ms wait took"
-          " %.1f ms, the wait for the job %.1f ms\n",
+          " %.1f ms, the wait for the job %.1f ms; a submission while another thread"
+          " waited took %.1f ms\n",
           with_events ? "completion events" : "no events", n_wait_for_idle - wfi0,
-          n_fence_polls - polls0, short_ms, long_ms);
+          n_fence_polls - polls0, short_ms, long_ms, submit_ms);
    if (with_events) {
       CHECK(n_wait_for_idle == wfi0, "%ld WaitForIdle calls with events", n_wait_for_idle - wfi0);
       CHECK(n_fence_polls == polls0, "%ld fence polls with events", n_fence_polls - polls0);
+      /* A system tick is 15.6 ms; a high-resolution timer ends the wait
+       * near 1 ms. */
+      CHECK(short_ms < 8.0, "a 1 ms wait took %.1f ms", short_ms);
+      /* The wait holding the shim's lock made the submission wait for the
+       * other thread's job, up to JOB_MS. */
+      CHECK(submit_ms < JOB_MS / 5.0, "a submission waited %.1f ms for another thread's wait",
+            submit_ms);
    } else {
       CHECK(n_wait_for_idle > wfi0, "no WaitForIdle without events");
    }
    malikm_syncobj_state(0);
+}
+
+/* The write flag the last Render gave an allocation; -1 if not listed. */
+static int
+listed_write(D3DKMT_HANDLE h)
+{
+   for (UINT i = 0; i < last_list_n; i++)
+      if (last_list[i].hAllocation == h)
+         return last_list[i].WriteOperation;
+   return -1;
+}
+
+/* A D3D shared resource opened as a BO: its GPU address is its allocation's,
+ * a job that names it lists it as written, other jobs list it as read, and
+ * GEM_CLOSE closes the resource once the queue is idle. */
+static void
+import_phase(uint32_t a)
+{
+   uint32_t h = 0;
+   uint64_t size = 0;
+
+   CHECK(malikm_import_shared(fd, (void *)(uintptr_t)0x1234, &h, &size) == -1,
+         "a handle that is no shared resource was opened");
+   CHECK(malikm_import_shared(fd, (void *)(uintptr_t)SHARE, &h, &size) == 0 && h,
+         "the shared resource was not opened: errno %d", errno);
+   if (!h)
+      return;
+   CHECK(size == SHARED_SIZE, "the opened BO has %llu bytes, not %u", (unsigned long long)size,
+         SHARED_SIZE);
+
+   struct drm_panfrost_get_bo_offset off = {.handle = h};
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_GET_BO_OFFSET, &off) == 0, "no GPU address for the BO");
+   uint64_t va = 0;
+   for (int i = 0; i < MAX_ALLOCS; i++)
+      if (allocs[i].h && allocs[i].h == shared_alloc)
+         va = allocs[i].va;
+   CHECK(off.offset == va && va, "the BO's GPU address 0x%llx is not its allocation's 0x%llx",
+         (unsigned long long)off.offset, (unsigned long long)va);
+
+   submit(h, 0);
+   CHECK(listed_write(shared_alloc) == 1, "a job naming the opened BO listed it with write %d",
+         listed_write(shared_alloc));
+   submit(a, 0);
+   CHECK(listed_write(shared_alloc) == 0, "a job not naming the opened BO listed it with write %d",
+         listed_write(shared_alloc));
+
+   struct drm_gem_close c = {.handle = h};
+   CHECK(drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c) == 0, "GEM_CLOSE of the opened BO failed");
+   CHECK(!shared_opened, "GEM_CLOSE did not close the opened resource");
+   CHECK(shared_closed_idle == 1, "the opened resource was closed while a job could still use it");
+   printf("shared resource opened as a BO: %llu bytes at 0x%llx, listed as written when named"
+          " and as read when not, closed %s\n",
+          (unsigned long long)size, (unsigned long long)off.offset,
+          shared_closed_idle == 1 ? "after the queue went idle" : "too early");
+}
+
+static uint32_t
+alloc_flags(D3DKMT_HANDLE h)
+{
+   for (int i = 0; i < MAX_ALLOCS; i++)
+      if (allocs[i].h && allocs[i].h == h)
+         return allocs[i].flags;
+   return 0;
+}
+
+static int
+sync_bo(const struct drm_panfrost_bo_sync_op *ops, uint32_t n)
+{
+   struct drm_panfrost_sync_bo s = {.ops = (uint64_t)(uintptr_t)ops, .op_count = n};
+   return drmIoctl(fd, DRM_IOCTL_PANFROST_SYNC_BO, &s) ? -errno : 0;
+}
+
+/* uAPI 1.6, as the Vulkan driver's kmod has the shim: 1.5 from a KMD
+ * without MW_ESCAPE_SYNC_BO, and no cached BO then; 1.6 with it. A cached
+ * BO is an MW_ALLOC_CACHED allocation, QUERY_BO_INFO gives its flags back,
+ * SYNC_BO sends the ops on cached BOs to the KMD (64 to an escape) and
+ * leaves out the others, checks every op before it sends one, and labels
+ * are taken. */
+static void
+cached_phase(uint32_t plain)
+{
+#if defined(MALIKM_CLIENT_MINOR) && MALIKM_CLIENT_MINOR >= 6
+   drmVersionPtr v;
+   int old_minor = -1, minor = -1;
+   const uint32_t cflags = PANFROST_BO_NOEXEC | PANFROST_BO_WB_MMAP;
+   struct drm_panfrost_create_bo cb = {.size = 65536, .flags = cflags};
+
+   mock_sync_escape = 0;
+   if ((v = drmGetVersion(fd))) {
+      old_minor = v->version_minor;
+      drmFreeVersion(v);
+   }
+   CHECK(old_minor == 5, "without the KMD's sync escape the version is 1.%d, not 1.5", old_minor);
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &cb) == -1 && errno == EINVAL,
+         "a cached BO was made without the KMD's sync escape");
+
+   mock_sync_escape = 1;
+   if ((v = drmGetVersion(fd))) {
+      minor = v->version_minor;
+      drmFreeVersion(v);
+   }
+   CHECK(minor == 6, "with the KMD's sync escape the version is 1.%d, not 1.6", minor);
+
+   memset(&cb, 0, sizeof(cb));
+   cb.size = 65536;
+   cb.flags = cflags | PANFROST_BO_HEAP;
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &cb) == -1 && errno == EINVAL,
+         "a cached tiler heap was made");
+   memset(&cb, 0, sizeof(cb));
+   cb.size = 65536;
+   cb.flags = cflags;
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &cb) == 0 && cb.handle,
+         "no cached BO: errno %d", errno);
+   if (!cb.handle)
+      return;
+   const uint32_t c = cb.handle;
+   const D3DKMT_HANDLE ch = last_alloc;
+   CHECK(alloc_flags(ch) & MW_ALLOC_CACHED, "the cached BO's allocation is not MW_ALLOC_CACHED");
+
+   struct drm_panfrost_query_bo_info qi = {.handle = c};
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_QUERY_BO_INFO, &qi) == 0 && qi.create_flags == cflags &&
+            qi.extra_flags == 0,
+         "QUERY_BO_INFO of the cached BO: flags 0x%x, extra 0x%x", qi.create_flags,
+         qi.extra_flags);
+   qi = (struct drm_panfrost_query_bo_info){.handle = plain};
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_QUERY_BO_INFO, &qi) == 0 &&
+            !(qi.create_flags & PANFROST_BO_WB_MMAP),
+         "QUERY_BO_INFO of a plain BO: flags 0x%x", qi.create_flags);
+
+   const uint32_t ops0 = n_sync_ops, esc0 = n_sync_escapes;
+   struct drm_panfrost_bo_sync_op ops[70] = {
+      {c, PANFROST_BO_SYNC_CPU_CACHE_FLUSH, 0, 4096},
+      {plain, PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE, 0, 4096},
+      {c, PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE, 8192, 100},
+   };
+   CHECK(sync_bo(ops, 3) == 0, "SYNC_BO of three ops failed");
+   CHECK(n_sync_escapes == esc0 + 1 && n_sync_ops == ops0 + 2,
+         "three ops, one on a plain BO, made %u escape(s) with %u op(s), not 1 with 2",
+         n_sync_escapes - esc0, n_sync_ops - ops0);
+   if (n_sync_ops == ops0 + 2) {
+      const MW_SYNC_BO_OP *o = &sync_ops[ops0];
+      CHECK(o[0].hAllocation == ch && o[0].Type == MW_SYNC_BO_CLEAN && o[0].Offset == 0 &&
+               o[0].Size == 4096,
+            "the first op reached the KMD as 0x%x type %u +%llu %llu bytes", o[0].hAllocation,
+            o[0].Type, (unsigned long long)o[0].Offset, (unsigned long long)o[0].Size);
+      CHECK(o[1].hAllocation == ch && o[1].Type == MW_SYNC_BO_CLEAN_INVAL &&
+               o[1].Offset == 8192 && o[1].Size == 100,
+            "the third op reached the KMD as 0x%x type %u +%llu %llu bytes", o[1].hAllocation,
+            o[1].Type, (unsigned long long)o[1].Offset, (unsigned long long)o[1].Size);
+   }
+
+   struct drm_panfrost_bo_sync_op bad[2] = {
+      {c, PANFROST_BO_SYNC_CPU_CACHE_FLUSH, 0, 64},
+      {0x7777, PANFROST_BO_SYNC_CPU_CACHE_FLUSH, 0, 64},
+   };
+   const uint32_t esc1 = n_sync_escapes;
+   CHECK(sync_bo(bad, 2) == -ENOENT, "SYNC_BO with an unknown handle did not fail with ENOENT");
+   bad[1] = (struct drm_panfrost_bo_sync_op){c, PANFROST_BO_SYNC_CPU_CACHE_FLUSH, 65536 - 10, 100};
+   CHECK(sync_bo(bad, 2) == -EINVAL, "SYNC_BO past the BO's end did not fail with EINVAL");
+   CHECK(n_sync_escapes == esc1, "a refused SYNC_BO still sent %u escape(s)", n_sync_escapes - esc1);
+
+   for (int i = 0; i < 70; i++)
+      ops[i] = (struct drm_panfrost_bo_sync_op){c, PANFROST_BO_SYNC_CPU_CACHE_FLUSH, i * 64, 64};
+   const uint32_t esc2 = n_sync_escapes;
+   CHECK(sync_bo(ops, 70) == 0 && n_sync_escapes == esc2 + 2,
+         "70 ops made %u escape(s), not 2", n_sync_escapes - esc2);
+
+   struct drm_panfrost_set_label_bo l = {.handle = c,
+                                         .label = (uint64_t)(uintptr_t)"a label longer than the"
+                                                                       " shim keeps, cut to fit"};
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_SET_LABEL_BO, &l) == 0, "SET_LABEL_BO failed");
+   l.label = 0;
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_SET_LABEL_BO, &l) == 0, "clearing a label failed");
+   l.handle = 0x7777;
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_SET_LABEL_BO, &l) == -1 && errno == ENOENT,
+         "a label on an unknown handle was taken");
+
+   struct drm_gem_close gc = {.handle = c};
+   CHECK(drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gc) == 0, "GEM_CLOSE of the cached BO failed");
+   printf("uAPI 1.%d without the KMD's sync escape, 1.%d with it; a cached BO is an"
+          " MW_ALLOC_CACHED allocation, %u sync escape(s) for %u op(s) on it\n",
+          old_minor, minor, n_sync_escapes - esc0, n_sync_ops - ops0);
+#else
+   (void)plain;
+   printf("uAPI 1.6 not checked: built without MALIKM_CLIENT_MINOR=6\n");
+#endif
 }
 
 int
@@ -542,6 +890,8 @@ main(int argc, char **argv)
    }
 
    syncobj_state_phase(a);
+   import_phase(a);
+   cached_phase(b);
 
    if (failures)
       printf("%d check(s) failed\n", failures);

@@ -101,6 +101,10 @@ void malikm_syncobj_state(int on);
 /* Not libdrm: the LUID of the maliwddm adapter the shim opened, 8 bytes.
  * 0 if it has none (MALIKM_FAKE, or malikm). */
 int malikm_adapter_luid(void *luid);
+/* Not libdrm: a D3D shared resource (a D3D11 texture's
+ * IDXGIResource::GetSharedHandle) opened as a BO of the device fd names,
+ * on the D3DKMT path. 0 and the BO's handle and size, or -1 and errno. */
+int malikm_import_shared(int fd, void *share, uint32_t *handle, uint64_t *size);
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd);
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle);

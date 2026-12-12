@@ -1,0 +1,895 @@
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+index 7f14ff5aa3c..b1595db8445 100644
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -240,12 +240,15 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+     * master at once and takes it again while a display swapchain exists, so
+     * that other clients can become master in between.
+     */
+-   /* Windows: no D3D12 queue, so the Win32 WSI takes its CPU swap chain:
+-    * each image is copied by the GPU into a host-visible buffer, which is
+-    * blitted to the window with GDI. sw_device makes the present wait for
+-    * that copy's fence before reading the buffer, keeps the WSI from asking
+-    * for dma-buf exports, and skips creating a DXGI factory and a
+-    * DirectComposition device that would go unused. */
++   /* Windows: no D3D12 queue. On the maliwddm adapter (it has a LUID) the
++    * Win32 WSI's swap chains render into shared textures of the adapter's
++    * D3D11 driver and present them through DXGI, a GPU copy a frame. Where
++    * that cannot be had (the emulated GPU, or the D3D11 swap chain fails)
++    * they are its CPU swap chain: each image is copied by the GPU into a
++    * host-visible buffer, which is blitted to the window with GDI.
++    * sw_device makes the CPU swap chain's present wait for that copy's
++    * fence before reading the buffer, and keeps the WSI from asking for
++    * dma-buf exports. */
+ #ifdef _WIN32
+    const bool sw_device = true;
+ #else
+@@ -256,7 +259,20 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+                             panvk_wsi_proc_addr, &instance->vk.alloc,
+                             physical_device->wsi_display.fd,
+                             &instance->drirc.options,
+-                            &(struct wsi_device_options){.sw_device = sw_device});
++                            &(struct wsi_device_options){
++                               .sw_device = sw_device,
++#ifdef _WIN32
++                               /* The swap chains' images are textures of
++                                * the adapter's D3D11 driver, the Gallium
++                                * Panfrost of the same package; its shared
++                                * textures are linear with 64-byte rows. */
++                               .d3d11_luid =
++                                  physical_device->vk.properties.deviceLUIDValid
++                                     ? physical_device->vk.properties.deviceLUID
++                                     : NULL,
++                               .d3d11_row_align = 64,
++#endif
++                            });
+    if (result != VK_SUCCESS) {
+       if (physical_device->wsi_display.fd >= 0)
+          close(physical_device->wsi_display.fd);
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 0a261f2a87d..20a5b664b78 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -59,6 +59,7 @@ static const struct debug_control debug_control[] = {
+    { "linear",       WSI_DEBUG_LINEAR },
+    { "dxgi",         WSI_DEBUG_DXGI },
+    { "nowlts",       WSI_DEBUG_NOWLTS },
++   { "nod3d11",      WSI_DEBUG_NOD3D11 },
+    { NULL, },
+ };
+ 
+@@ -92,6 +93,14 @@ wsi_device_init(struct wsi_device *wsi,
+    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
+    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
+    wsi->emulate_24as32 = device_options->emulate_24as32;
++#ifdef _WIN32
++   if (device_options->d3d11_luid && device_options->d3d11_row_align &&
++       !(WSI_DEBUG & WSI_DEBUG_NOD3D11)) {
++      wsi->win32.d3d11 = true;
++      memcpy(wsi->win32.d3d11_luid, device_options->d3d11_luid, VK_LUID_SIZE);
++      wsi->win32.d3d11_row_align = device_options->d3d11_row_align;
++   }
++#endif
+ #define WSI_GET_CB(func) \
+    PFN_vk##func func = (PFN_vk##func)proc_addr(pdevice, "vk" #func)
+    WSI_GET_CB(GetPhysicalDeviceExternalSemaphoreProperties);
+@@ -2911,7 +2920,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      if (wsi->sw && !swapchain->present_waits_itself) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index fef8aeef8bf..08372f3628b 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -149,6 +149,14 @@ struct wsi_device {
+       VkResult (*create_image_memory)(VkDevice device, void *resource,
+                                       const VkAllocationCallbacks *alloc,
+                                       VkDeviceMemory *out);
++
++      /* The D3D11 swap chain, for a driver with no D3D12 queue whose
++       * adapter also has a D3D11 driver (wsi_device_options::d3d11_luid):
++       * the adapter's LUID, and the row alignment in bytes of the linear
++       * layout its D3D11 driver gives a shared texture. */
++      bool d3d11;
++      uint8_t d3d11_luid[VK_LUID_SIZE];
++      uint32_t d3d11_row_align;
+    } win32;
+ 
+    struct {
+@@ -271,6 +279,17 @@ struct wsi_device_options {
+    bool sw_device;
+    bool extra_xwayland_image;
+    bool emulate_24as32;
++
++   /* Windows, a driver with no D3D12 queue: the LUID of its adapter, if
++    * that adapter has a D3D11 driver which opens shared textures as memory
++    * the Vulkan driver can import (VkImportMemoryWin32HandleInfoKHR,
++    * VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT). Swap chains
++    * then render into such textures and present them through DXGI, with a
++    * GPU copy and no CPU one. NULL: the CPU swap chain. */
++   const uint8_t *d3d11_luid;
++   /* With d3d11_luid: the row alignment in bytes of the linear layout that
++    * D3D11 driver gives a shared texture. */
++   uint32_t d3d11_row_align;
+ };
+ 
+ VkResult
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 58b592a481c..5533bc7e956 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -41,6 +41,7 @@ struct wsi_swapchain;
+ #define WSI_DEBUG_LINEAR      (1ull << 3)
+ #define WSI_DEBUG_DXGI        (1ull << 4)
+ #define WSI_DEBUG_NOWLTS      (1ull << 5)
++#define WSI_DEBUG_NOD3D11     (1ull << 6)
+ 
+ extern uint64_t WSI_DEBUG;
+ 
+@@ -76,6 +77,8 @@ struct wsi_drm_image_params {
+ struct wsi_dxgi_image_params {
+    struct wsi_base_image_params base;
+    bool storage_image;
++   /* The D3D11 swap chain: images in D3D11 textures (wsi_common_win32.cpp) */
++   bool d3d11;
+ };
+ 
+ typedef uint32_t (*wsi_memory_type_select_cb)(const struct wsi_device *wsi,
+@@ -88,6 +91,9 @@ struct wsi_image_info {
+    VkExternalMemoryImageCreateInfo ext_mem;
+    VkImageFormatListCreateInfo format_list;
+    VkImageDrmFormatModifierListCreateInfoEXT drm_mod_list;
++   /* An explicit linear layout with one plane (the D3D11 swap chain) */
++   VkImageDrmFormatModifierExplicitCreateInfoEXT drm_mod_explicit;
++   VkSubresourceLayout drm_mod_plane;
+    VkImageCompressionControlEXT img_compr_ctrl;
+    VkColorSpaceKHR color_space;
+ 
+@@ -239,6 +245,11 @@ struct wsi_swapchain {
+    VkSemaphore present_id_timeline;
+    bool present_wait_enabled;
+ 
++   /* The backend waits for each presented image's fence itself, on a
++    * thread of its own (the Win32 D3D11 swap chain): vkQueuePresentKHR does
++    * not wait for it, even on a sw device. */
++   bool present_waits_itself;
++
+    int signal_dma_buf_from_semaphore;
+    /**
+     * Optional semaphore for implicit-sync swapchains.  It will be signaled by
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index e4a26dc98b8..d3d5c8751e4 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include <dxgi1_4.h>
+ #include <directx/d3d12.h>
++#include <d3d11.h>
+ #include <dxguids/dxguids.h>
+ 
+ #include <dcomp.h>
+@@ -59,6 +60,14 @@ struct wsi_win32 {
+       IDXGIFactory4 *factory;
+       IDCompositionDevice *dcomp;
+    } dxgi;
++
++   /* The D3D11 swap chain (wsi_device::win32.d3d11) */
++   struct {
++      PFN_D3D11_CREATE_DEVICE create_device;
++      /* The DirectComposition device and the surfaces' targets and
++       * visuals, which the swap chains' present threads also use. */
++      mtx_t lock;
++   } d3d11;
+ };
+ 
+ enum wsi_win32_image_state {
+@@ -74,6 +83,9 @@ struct wsi_win32_image {
+    struct {
+       ID3D12Resource *swapchain_res;
+    } dxgi;
++   struct {
++      ID3D11Texture2D *tex;
++   } d3d11;
+    struct {
+       HDC dc;
+       HBITMAP bmp;
+@@ -109,6 +121,36 @@ struct wsi_win32_swapchain {
+    VkExtent2D                 extent;
+    HWND wnd;
+    HDC chain_dc;
++
++   /*
++    * The D3D11 swap chain, for a driver with no D3D12 queue
++    * (wsi_device::win32.d3d11). Each image is a shared texture of a D3D11
++    * device on the same adapter, which the Vulkan driver imports as the
++    * image's memory, linear. A thread of the swap chain takes the images in
++    * the order they were presented: it waits for the image's fence, copies
++    * the texture into the back buffer of a DXGI composition swap chain of
++    * that device and presents it; the image is free again once the copy is
++    * done. One GPU copy a frame, no CPU one; DWM composes the swap chain.
++    */
++   struct {
++      ID3D11Device *dev;
++      ID3D11DeviceContext *ctx;
++      IDXGIDevice2 *dxgi_dev;
++      IDXGISwapChain1 *swapchain;
++      ID3D11Query *query;
++      HANDLE copied;
++      DXGI_FORMAT format;
++      UINT sync_interval;
++      thrd_t thread;
++      bool thread_started;
++      bool stop;
++      bool shown;
++      /* Under acquire_mutex: the images presented, oldest first */
++      struct u_cnd_monotonic queued_cond;
++      uint32_t *queue;
++      uint32_t head, count;
++   } d3d11;
++
+    struct wsi_win32_image     images[0];
+ };
+ 
+@@ -191,6 +233,10 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+        * expose more than two image per swapchain.
+        */
+       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
++   } else if (wsi_device->win32.d3d11) {
++      /* The D3D11 swap chain: one image drawn while another is copied. */
++      caps->surfaceCapabilities.minImageCount = 2;
++      caps->surfaceCapabilities.maxImageCount = 0;
+    } else {
+       caps->surfaceCapabilities.minImageCount = 1;
+       /* Software callbacke, there is no real maximum */
+@@ -417,7 +463,8 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
+ {
+    const VkPresentModeKHR *array;
+    size_t array_size;
+-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
++   if (!wsi_device->win32.d3d11 &&
++       (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue)) {
+       array = present_modes_gdi;
+       array_size = ARRAY_SIZE(present_modes_gdi);
+    } else {
+@@ -546,11 +593,103 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
+                               &chain->base.alloc, &image->memory);
+ }
+ 
++/* The D3D11 swap chain: a shared D3D11 texture as the image's memory. */
++static VkResult
++wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
++                           const struct wsi_image_info *info,
++                           struct wsi_image *image)
++{
++   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
++   const struct wsi_device *wsi = chain->base.wsi;
++   struct wsi_win32_image *win32_image =
++      container_of(image, struct wsi_win32_image, base);
++
++   D3D11_TEXTURE2D_DESC desc = {};
++   desc.Width = info->create.extent.width;
++   desc.Height = info->create.extent.height;
++   desc.MipLevels = 1;
++   desc.ArraySize = 1;
++   desc.Format = chain->d3d11.format;
++   desc.SampleDesc.Count = 1;
++   desc.Usage = D3D11_USAGE_DEFAULT;
++   desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++   desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++
++   IDXGIResource *res;
++   HANDLE share = NULL;
++   if (FAILED(chain->d3d11.dev->CreateTexture2D(&desc, NULL, &win32_image->d3d11.tex)) ||
++       FAILED(win32_image->d3d11.tex->QueryInterface(IID_PPV_ARGS(&res))))
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   HRESULT hr = res->GetSharedHandle(&share);
++   res->Release();
++   if (FAILED(hr) || !share)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(chain->base.device, image->image, &reqs);
++
++   const VkImportMemoryWin32HandleInfoKHR import_info = {
++      VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
++      nullptr,
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT,
++      share,
++      nullptr,
++   };
++   const VkMemoryDedicatedAllocateInfo dedicated_info = {
++      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      &import_info,
++      image->image,
++      VK_NULL_HANDLE,
++   };
++   const VkMemoryAllocateInfo memory_info = {
++      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      &dedicated_info,
++      reqs.size,
++      info->select_image_memory_type(wsi, reqs.memoryTypeBits),
++   };
++
++   return wsi->AllocateMemory(chain->base.device, &memory_info,
++                              &chain->base.alloc, &image->memory);
++}
++
++/* The D3D11 swap chain: linear images, with the rows of the shared
++ * textures of the adapter's D3D11 driver. */
++static VkResult
++wsi_d3d11_configure_image(const struct wsi_swapchain *chain,
++                          const VkSwapchainCreateInfoKHR *pCreateInfo,
++                          struct wsi_image_info *info)
++{
++   VkResult result = wsi_configure_image(chain, pCreateInfo, 0, info);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const uint32_t align = chain->wsi->win32.d3d11_row_align;
++   const uint32_t row =
++      pCreateInfo->imageExtent.width * vk_format_get_blocksize(pCreateInfo->imageFormat);
++
++   info->drm_mod_plane = {};
++   info->drm_mod_plane.rowPitch = (row + align - 1) / align * align;
++   info->drm_mod_explicit = {};
++   info->drm_mod_explicit.sType =
++      VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
++   info->drm_mod_explicit.drmFormatModifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++   info->drm_mod_explicit.drmFormatModifierPlaneCount = 1;
++   info->drm_mod_explicit.pPlaneLayouts = &info->drm_mod_plane;
++   __vk_append_struct(&info->create, &info->drm_mod_explicit);
++   info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++
++   info->create_mem = wsi_create_d3d11_image_mem;
++   info->select_image_memory_type = wsi_select_device_memory_type;
++   return VK_SUCCESS;
++}
++
+ enum wsi_swapchain_blit_type
+ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
+                           const struct wsi_dxgi_image_params *params,
+                           VkDevice device)
+ {
++   if (params->d3d11)
++      return WSI_SWAPCHAIN_NO_BLIT;
+    if (wsi->win32.requires_blits && wsi->win32.requires_blits(device))
+       return WSI_SWAPCHAIN_IMAGE_BLIT;
+    else if (params->storage_image)
+@@ -564,6 +703,9 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
+                          const struct wsi_dxgi_image_params *params,
+                          struct wsi_image_info *info)
+ {
++   if (params->d3d11)
++      return wsi_d3d11_configure_image(chain, pCreateInfo, info);
++
+    VkResult result =
+       wsi_configure_image(chain, pCreateInfo, 0, info);
+    if (result != VK_SUCCESS)
+@@ -596,7 +738,7 @@ wsi_win32_image_init(VkDevice device_h,
+    chain->wnd = win32_surface->hwnd;
+    image->chain = chain;
+ 
+-   if (chain->dxgi)
++   if (chain->dxgi || chain->d3d11.swapchain)
+       return VK_SUCCESS;
+ 
+    chain->chain_dc = GetDC(chain->wnd);
+@@ -638,6 +780,33 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
+    if(image->sw.bmp)
+       DeleteObject(image->sw.bmp);
+    wsi_destroy_image(&chain->base, &image->base);
++   /* After the image's memory: the driver closes its view of the texture
++    * first. */
++   if (image->d3d11.tex)
++      image->d3d11.tex->Release();
++}
++
++static void
++wsi_win32_d3d11_close(struct wsi_win32_swapchain *chain)
++{
++   if (chain->d3d11.swapchain)
++      chain->d3d11.swapchain->Release();
++   if (chain->d3d11.query)
++      chain->d3d11.query->Release();
++   if (chain->d3d11.dxgi_dev)
++      chain->d3d11.dxgi_dev->Release();
++   if (chain->d3d11.ctx)
++      chain->d3d11.ctx->Release();
++   if (chain->d3d11.dev)
++      chain->d3d11.dev->Release();
++   if (chain->d3d11.copied)
++      CloseHandle(chain->d3d11.copied);
++   chain->d3d11.swapchain = NULL;
++   chain->d3d11.query = NULL;
++   chain->d3d11.dxgi_dev = NULL;
++   chain->d3d11.ctx = NULL;
++   chain->d3d11.dev = NULL;
++   chain->d3d11.copied = NULL;
+ }
+ 
+ static VkResult
+@@ -647,19 +816,33 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *) drv_chain;
+ 
++   /* The present thread finishes what was presented, then stops. */
++   if (chain->d3d11.thread_started) {
++      mtx_lock(&chain->acquire_mutex);
++      chain->d3d11.stop = true;
++      u_cnd_monotonic_signal(&chain->d3d11.queued_cond);
++      mtx_unlock(&chain->acquire_mutex);
++      thrd_join(chain->d3d11.thread, NULL);
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+    DeleteDC(chain->chain_dc);
+ 
++   mtx_lock(&chain->wsi->d3d11.lock);
+    if (chain->surface->current_swapchain == chain)
+       chain->surface->current_swapchain = NULL;
++   mtx_unlock(&chain->wsi->d3d11.lock);
+ 
+    if (chain->dxgi)
+       chain->dxgi->Release();
++   wsi_win32_d3d11_close(chain);
++   vk_free(&chain->base.alloc, chain->d3d11.queue);
+ 
+    wsi_swapchain_finish(&chain->base);
+ 
++   u_cnd_monotonic_destroy(&chain->d3d11.queued_cond);
+    u_cnd_monotonic_destroy(&chain->acquire_cond);
+    mtx_destroy(&chain->acquire_mutex);
+ 
+@@ -845,6 +1028,140 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
++/* The present thread: the image's rendering is done, its texture is
++ * copied into the DXGI swap chain's back buffer and presented, and the
++ * thread returns once the copy is done. */
++static VkResult
++wsi_win32_d3d11_show(struct wsi_win32_swapchain *chain, uint32_t index)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   struct wsi_win32 *win32 = chain->wsi;
++
++   VkResult result = wsi->WaitForFences(chain->base.device, 1,
++                                        &chain->base.fences[index],
++                                        VK_TRUE, UINT64_MAX);
++   if (result != VK_SUCCESS)
++      return result;
++
++   ID3D11Texture2D *back;
++   if (FAILED(chain->d3d11.swapchain->GetBuffer(0, IID_PPV_ARGS(&back))))
++      return VK_ERROR_SURFACE_LOST_KHR;
++   chain->d3d11.ctx->CopyResource(back, chain->images[index].d3d11.tex);
++   back->Release();
++
++   bool event = SUCCEEDED(chain->d3d11.dxgi_dev->EnqueueSetEvent(chain->d3d11.copied));
++   if (!event)
++      chain->d3d11.ctx->End(chain->d3d11.query);
++
++   DXGI_PRESENT_PARAMETERS params = {};
++   HRESULT hr = chain->d3d11.swapchain->Present1(chain->d3d11.sync_interval, 0, &params);
++
++   /* Shown in the window from its first frame on, not before: a swap
++    * chain with nothing presented would show white. */
++   if (SUCCEEDED(hr) && !chain->d3d11.shown) {
++      wsi_win32_surface *surface = chain->surface;
++      mtx_lock(&win32->d3d11.lock);
++      if (!surface->target &&
++          FAILED(win32->dxgi.dcomp->CreateTargetForHwnd(surface->base.hwnd, false,
++                                                         &surface->target)))
++         hr = E_FAIL;
++      if (SUCCEEDED(hr) && !surface->visual &&
++          (FAILED(win32->dxgi.dcomp->CreateVisual(&surface->visual)) ||
++           FAILED(surface->target->SetRoot(surface->visual))))
++         hr = E_FAIL;
++      if (SUCCEEDED(hr) &&
++          (FAILED(surface->visual->SetContent(chain->d3d11.swapchain)) ||
++           FAILED(win32->dxgi.dcomp->Commit())))
++         hr = E_FAIL;
++      if (SUCCEEDED(hr)) {
++         surface->current_swapchain = chain;
++         chain->d3d11.shown = true;
++      }
++      mtx_unlock(&win32->d3d11.lock);
++   }
++
++   /* The image goes back to the application once its copy is done. */
++   if (event) {
++      if (WaitForSingleObject(chain->d3d11.copied, 10000) != WAIT_OBJECT_0)
++         return VK_ERROR_DEVICE_LOST;
++   } else {
++      BOOL done = FALSE;
++      const ULONGLONG end = GetTickCount64() + 10000;
++      while (chain->d3d11.ctx->GetData(chain->d3d11.query, &done, sizeof(done), 0) != S_OK) {
++         if (GetTickCount64() > end)
++            return VK_ERROR_DEVICE_LOST;
++         Sleep(1);
++      }
++   }
++
++   switch (hr) {
++   case DXGI_ERROR_DEVICE_REMOVED:
++   case DXGI_ERROR_DEVICE_RESET:
++      return VK_ERROR_DEVICE_LOST;
++   case E_OUTOFMEMORY:
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   default:
++      return FAILED(hr) ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++   }
++}
++
++static int
++wsi_win32_d3d11_thread(void *data)
++{
++   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)data;
++
++   mtx_lock(&chain->acquire_mutex);
++   for (;;) {
++      while (!chain->d3d11.count && !chain->d3d11.stop)
++         u_cnd_monotonic_wait(&chain->d3d11.queued_cond, &chain->acquire_mutex);
++      if (!chain->d3d11.count)
++         break;
++      const uint32_t index = chain->d3d11.queue[chain->d3d11.head];
++      chain->d3d11.head = (chain->d3d11.head + 1) % chain->base.image_count;
++      chain->d3d11.count--;
++      const VkResult status = chain->status;
++      mtx_unlock(&chain->acquire_mutex);
++
++      VkResult result = VK_SUCCESS;
++      if (status == VK_SUCCESS)
++         result = wsi_win32_d3d11_show(chain, index);
++
++      mtx_lock(&chain->acquire_mutex);
++      if (result != VK_SUCCESS && chain->status == VK_SUCCESS)
++         chain->status = result;
++      chain->images[index].state = WSI_IMAGE_IDLE;
++      u_cnd_monotonic_broadcast(&chain->acquire_cond);
++   }
++   mtx_unlock(&chain->acquire_mutex);
++   return 0;
++}
++
++static VkResult
++wsi_win32_queue_present_d3d11(struct wsi_win32_swapchain *chain,
++                              uint32_t image_index)
++{
++   mtx_lock(&chain->acquire_mutex);
++   VkResult status = chain->status;
++   chain->images[image_index].state = WSI_IMAGE_QUEUED;
++   chain->d3d11.queue[(chain->d3d11.head + chain->d3d11.count) % chain->base.image_count] =
++      image_index;
++   chain->d3d11.count++;
++   u_cnd_monotonic_signal(&chain->d3d11.queued_cond);
++   mtx_unlock(&chain->acquire_mutex);
++
++   if (status != VK_SUCCESS)
++      return status;
++
++   /* The swap chain keeps its size: a window that changed size wants a new
++    * one. A minimized window has no size and keeps this one. */
++   RECT rect;
++   if (GetClientRect(chain->wnd, &rect) && rect.right > rect.left && rect.bottom > rect.top &&
++       ((uint32_t)(rect.right - rect.left) != chain->extent.width ||
++        (uint32_t)(rect.bottom - rect.top) != chain->extent.height))
++      return VK_SUBOPTIMAL_KHR;
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -859,6 +1176,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+ 
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
++   if (chain->d3d11.swapchain)
++      return wsi_win32_queue_present_d3d11(chain, image_index);
+ 
+    char *ptr = (char *)image->base.cpu_map;
+    char *dptr = (char *)image->sw.ppvBits;
+@@ -950,13 +1269,92 @@ wsi_win32_surface_create_swapchain_dxgi(
+    return VK_SUCCESS;
+ }
+ 
++/* The D3D11 device and DXGI swap chain of a D3D11 swap chain. NULL on
++ * success, else why not. */
++static const char *
++wsi_win32_d3d11_open(struct wsi_win32 *wsi,
++                     const VkSwapchainCreateInfoKHR *create_info,
++                     struct wsi_win32_swapchain *chain)
++{
++   switch (create_info->imageFormat) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      /* The copy is of the bytes; the swap chain is not sRGB-typed. */
++      chain->d3d11.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++      break;
++   case VK_FORMAT_R8G8B8A8_UNORM:
++      chain->d3d11.format = DXGI_FORMAT_R8G8B8A8_UNORM;
++      break;
++   default:
++      return "a format the D3D11 swap chain does not have";
++   }
++   if (create_info->imageArrayLayers > 1)
++      return "stereo";
++   if (!wsi->d3d11.create_device)
++      return "no D3D11, DXGI or DirectComposition";
++
++   LUID luid;
++   memcpy(&luid, wsi->wsi->win32.d3d11_luid, sizeof(luid));
++   IDXGIAdapter *adapter;
++   if (FAILED(wsi->dxgi.factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))))
++      return "no DXGI adapter has the device's LUID";
++
++   static const D3D_FEATURE_LEVEL levels[] = {
++      D3D_FEATURE_LEVEL_11_0,
++      D3D_FEATURE_LEVEL_10_1,
++      D3D_FEATURE_LEVEL_10_0,
++   };
++   HRESULT hr = wsi->d3d11.create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
++                                         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++                                         levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION,
++                                         &chain->d3d11.dev, NULL, &chain->d3d11.ctx);
++   adapter->Release();
++   if (FAILED(hr))
++      return "D3D11CreateDevice failed on the adapter";
++   if (FAILED(chain->d3d11.dev->QueryInterface(IID_PPV_ARGS(&chain->d3d11.dxgi_dev))))
++      return "the D3D11 device has no IDXGIDevice2";
++
++   D3D11_QUERY_DESC query = {};
++   query.Query = D3D11_QUERY_EVENT;
++   if (FAILED(chain->d3d11.dev->CreateQuery(&query, &chain->d3d11.query)))
++      return "no D3D11 event query";
++   chain->d3d11.copied = CreateEventW(NULL, FALSE, FALSE, NULL);
++   if (!chain->d3d11.copied)
++      return "no event";
++
++   DXGI_SWAP_CHAIN_DESC1 desc = {};
++   desc.Width = create_info->imageExtent.width;
++   desc.Height = create_info->imageExtent.height;
++   desc.Format = chain->d3d11.format;
++   desc.SampleDesc.Count = 1;
++   desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++   desc.BufferCount = 2;
++   desc.Scaling = DXGI_SCALING_STRETCH;
++   desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
++   desc.AlphaMode = create_info->compositeAlpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR ?
++                    DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
++   if (FAILED(wsi->dxgi.factory->CreateSwapChainForComposition(chain->d3d11.dev, &desc, NULL,
++                                                               &chain->d3d11.swapchain)))
++      return "CreateSwapChainForComposition failed";
++
++   chain->d3d11.sync_interval = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;
++   chain->d3d11.queue = (uint32_t *)vk_zalloc(&chain->base.alloc,
++                                              sizeof(uint32_t) * create_info->minImageCount,
++                                              8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!chain->d3d11.queue)
++      return "out of memory";
++   return NULL;
++}
++
+ static VkResult
+-wsi_win32_surface_create_swapchain(
++wsi_win32_surface_create_swapchain_as(
+    VkIcdSurfaceBase *icd_surface,
+    VkDevice device,
+    struct wsi_device *wsi_device,
+    const VkSwapchainCreateInfoKHR *create_info,
+    const VkAllocationCallbacks *allocator,
++   bool d3d11,
++   const char **why,
+    struct wsi_swapchain **swapchain_out)
+ {
+    wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
+@@ -988,20 +1386,30 @@ wsi_win32_surface_create_swapchain(
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+ 
++   ret = u_cnd_monotonic_init(&chain->d3d11.queued_cond);
++   if (ret != thrd_success) {
++      u_cnd_monotonic_destroy(&chain->acquire_cond);
++      mtx_destroy(&chain->acquire_mutex);
++      vk_free(allocator, chain);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
+    const VkImageUsageFlags2KHR image_usage = vk_swapchain_usage_flags(create_info);
+ 
+    struct wsi_dxgi_image_params dxgi_image_params = {
+       { WSI_IMAGE_TYPE_DXGI },
+    };
+    dxgi_image_params.storage_image = (image_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
++   dxgi_image_params.d3d11 = d3d11;
+ 
+    struct wsi_cpu_image_params cpu_image_params = {
+       { WSI_IMAGE_TYPE_CPU },
+    };
+ 
+-   bool supports_dxgi = wsi->dxgi.factory &&
+-                        wsi->dxgi.dcomp &&
+-                        wsi->wsi->win32.get_d3d12_command_queue;
++   bool supports_dxgi = d3d11 ||
++                        (wsi->dxgi.factory &&
++                         wsi->dxgi.dcomp &&
++                         wsi->wsi->win32.get_d3d12_command_queue);
+    struct wsi_base_image_params *image_params = supports_dxgi ?
+       &dxgi_image_params.base : &cpu_image_params.base;
+ 
+@@ -1009,9 +1417,12 @@ wsi_win32_surface_create_swapchain(
+                                         create_info, image_params,
+                                         allocator);
+    if (result != VK_SUCCESS) {
++      u_cnd_monotonic_destroy(&chain->d3d11.queued_cond);
+       u_cnd_monotonic_destroy(&chain->acquire_cond);
+       mtx_destroy(&chain->acquire_mutex);
+       vk_free(allocator, chain);
++      if (d3d11)
++         *why = "the swap chain's images could not be set up";
+       return result;
+    }
+ 
+@@ -1028,7 +1439,14 @@ wsi_win32_surface_create_swapchain(
+ 
+    chain->surface = surface;
+ 
+-   if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
++   if (d3d11) {
++      *why = wsi_win32_d3d11_open(wsi, create_info, chain);
++      if (*why) {
++         result = VK_ERROR_INITIALIZATION_FAILED;
++         goto fail;
++      }
++      chain->base.present_waits_itself = true;
++   } else if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
+       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
+       if (result != VK_SUCCESS)
+          goto fail;
+@@ -1038,18 +1456,34 @@ wsi_win32_surface_create_swapchain(
+       result = wsi_win32_image_init(device, chain,
+                                     create_info, allocator,
+                                     &chain->images[image]);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         /* Not counted in image_count, so not finished with the others. */
++         if (chain->images[image].d3d11.tex)
++            chain->images[image].d3d11.tex->Release();
++         if (d3d11)
++            *why = "a D3D11 texture could not be made or imported as an image";
+          goto fail;
++      }
+ 
+       chain->base.image_count++;
+    }
+ 
++   if (d3d11) {
++      if (thrd_create(&chain->d3d11.thread, wsi_win32_d3d11_thread, chain) != thrd_success) {
++         *why = "no present thread";
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto fail;
++      }
++      chain->d3d11.thread_started = true;
++   }
++
+    *swapchain_out = &chain->base;
+ 
+    return VK_SUCCESS;
+ 
+ fail:
+-   if (surface->visual) {
++   /* A D3D11 swap chain is shown from its first present only. */
++   if (!d3d11 && surface->visual) {
+       surface->visual->SetContent(NULL);
+       surface->current_swapchain = NULL;
+       wsi->dxgi.dcomp->Commit();
+@@ -1058,6 +1492,47 @@ fail:
+    return result;
+ }
+ 
++static VkResult
++wsi_win32_surface_create_swapchain(
++   VkIcdSurfaceBase *icd_surface,
++   VkDevice device,
++   struct wsi_device *wsi_device,
++   const VkSwapchainCreateInfoKHR *create_info,
++   const VkAllocationCallbacks *allocator,
++   struct wsi_swapchain **swapchain_out)
++{
++   const char *why = NULL;
++
++   if (wsi_device->win32.d3d11) {
++      VkResult result =
++         wsi_win32_surface_create_swapchain_as(icd_surface, device, wsi_device, create_info,
++                                               allocator, true, &why, swapchain_out);
++      if (result == VK_SUCCESS) {
++         fprintf(stderr, "wsi-win32: %ux%u swap chain through a D3D11 device of the adapter"
++                 " (GPU copy, no CPU copy)\n",
++                 create_info->imageExtent.width, create_info->imageExtent.height);
++         return VK_SUCCESS;
++      }
++      fprintf(stderr, "wsi-win32: the D3D11 swap chain failed (%s, %d); CPU swap chain\n",
++              why ? why : "?", (int)result);
++
++      /* A D3D11 swap chain may show in the window still; GDI draws
++       * under it. */
++      wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
++      struct wsi_win32 *wsi = (struct wsi_win32 *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_WIN32];
++      mtx_lock(&wsi->d3d11.lock);
++      if (surface->visual) {
++         surface->visual->SetContent(NULL);
++         wsi->dxgi.dcomp->Commit();
++         surface->current_swapchain = NULL;
++      }
++      mtx_unlock(&wsi->d3d11.lock);
++   }
++
++   return wsi_win32_surface_create_swapchain_as(icd_surface, device, wsi_device, create_info,
++                                                allocator, false, &why, swapchain_out);
++}
++
+ static IDXGIFactory4 *
+ dxgi_get_factory(bool debug)
+ {
+@@ -1131,9 +1606,36 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+    wsi->alloc = alloc;
+    wsi->wsi = wsi_device;
+ 
++   if (mtx_init(&wsi->d3d11.lock, mtx_plain) != thrd_success) {
++      vk_free(alloc, wsi);
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail;
++   }
++
++   /* The D3D11 swap chain wants D3D11, DXGI and DirectComposition; without
++    * them the swap chains are the CPU ones. */
++   if (wsi_device->sw && wsi_device->win32.d3d11) {
++      HMODULE d3d11_mod = LoadLibraryA("D3D11.DLL");
++      if (d3d11_mod)
++         wsi->d3d11.create_device =
++            (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11_mod, "D3D11CreateDevice");
++      if (wsi->d3d11.create_device)
++         wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
++      if (wsi->dxgi.factory)
++         wsi->dxgi.dcomp = dcomp_get_device();
++      if (!wsi->dxgi.dcomp) {
++         if (wsi->dxgi.factory)
++            wsi->dxgi.factory->Release();
++         wsi->dxgi.factory = NULL;
++         wsi->d3d11.create_device = NULL;
++         wsi_device->win32.d3d11 = false;
++      }
++   }
++
+    if (!wsi_device->sw) {
+       wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
+       if (!wsi->dxgi.factory) {
++         mtx_destroy(&wsi->d3d11.lock);
+          vk_free(alloc, wsi);
+          result = VK_ERROR_INITIALIZATION_FAILED;
+          goto fail;
+@@ -1141,6 +1643,7 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+       wsi->dxgi.dcomp = dcomp_get_device();
+       if (!wsi->dxgi.dcomp) {
+          wsi->dxgi.factory->Release();
++         mtx_destroy(&wsi->d3d11.lock);
+          vk_free(alloc, wsi);
+          result = VK_ERROR_INITIALIZATION_FAILED;
+          goto fail;
+@@ -1178,6 +1681,7 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+       wsi->dxgi.factory->Release();
+    if (wsi->dxgi.dcomp)
+       wsi->dxgi.dcomp->Release();
++   mtx_destroy(&wsi->d3d11.lock);
+ 
+    vk_free(alloc, wsi);
+ }

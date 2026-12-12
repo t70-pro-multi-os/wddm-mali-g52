@@ -1,0 +1,23 @@
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 687736dc969..bd73b14d116 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -458,9 +458,18 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    }
+ 
+    switch (arch) {
++#ifdef _WIN32
++   /* The Windows driver is built for one Valhall job-manager GPU, the
++    * Mali-G57 of the MT6789, and is tested on it: programs must see it
++    * without the variable. */
++   case 9:
++      break;
++#endif
+    case 6:
+    case 7:
++#ifndef _WIN32
+    case 9:
++#endif
+    case 11:
+    case 14:
+       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {

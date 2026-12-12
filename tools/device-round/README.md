@@ -96,7 +96,7 @@ to it, so `b-prepare.ps1`:
 | record, UMD logs | the record of the boot's start, and the UMD's log of every process since the boot (`dwm.exe`, `LogonUI.exe`) |
 | m5test | one job through the D3DKMT calls alone (the m5-wddm-check); `m5test wddm`: the WDDM version the driver chose |
 | d3dprobe | what DXGI and D3D11 give on each adapter |
-| drawing | emucheck (ARM64, x64; x86 for information), triangle, copytest, gsso on the Mali adapter; fl11test, indirecttest, gltri (OpenGL), vkprobe (Vulkan) for information |
+| drawing | emucheck (ARM64, x64; x86 for information), triangle, copytest, gsso on the Mali adapter; fl11test, indirecttest, gltri (OpenGL), vkprobe (Vulkan, as a program sees it: without `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`, five seconds of frames, a compute shader's result read back from host-cached memory and the CPU's read rate there and uncached; then maximized through the D3D11 swap chain and through the CPU one) for information |
 
 The drawing tests are skipped when `m5test` failed (`-Force` runs them).
 `dwm.exe` keeps writing its UMD log until the next boot; after that,

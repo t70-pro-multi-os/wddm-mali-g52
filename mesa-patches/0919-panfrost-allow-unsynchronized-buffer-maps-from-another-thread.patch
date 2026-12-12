@@ -1,0 +1,153 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: allow unsynchronized buffer maps from another thread
+
+glthread only starts when the driver claims
+pipe_caps::map_unsynchronized_thread_safe: its upload buffers are mapped
+from the application thread while the context runs in the glthread
+worker. panfrost did not claim it, so mesa_glthread=true and the
+mesa_glthread_app_profile driconf option had no effect: GL always ran
+single-threaded.
+
+An unsynchronized buffer map touches the context in one place: the
+transfer was allocated from it with ralloc. Allocate the transfer of a
+PIPE_MAP_THREAD_SAFE map with malloc instead, and install the CPU mapping
+of a BO with a compare-and-swap so that two threads mapping a BO at once
+keep a single mapping. Claim the cap.
+
+With force_gl_map_buffer_synchronized, the maps of the upload buffers come
+without PIPE_MAP_UNSYNCHRONIZED. They write a new buffer, all of it
+uninitialized, and become unsynchronized like any write map of an
+uninitialized range.
+
+Nothing changes while glthread is off, which stays the default for
+panfrost.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+(cherry picked from commit 8188d095d6c779e1315d6af48021a26cff50abff
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/gallium/drivers/panfrost/pan_bo.c       | 15 +++++---
+ src/gallium/drivers/panfrost/pan_resource.c | 42 +++++++++++++++++++--
+ src/gallium/drivers/panfrost/pan_screen.c   |  3 ++
+ 3 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index d4c470ee89c..58fab605e7a 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -424,15 +424,20 @@ panfrost_bo_mmap(struct panfrost_bo *bo)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+ 
+-   if (bo->ptr.cpu)
++   if (p_atomic_read(&bo->ptr.cpu))
+       return 0;
+ 
+-   bo->ptr.cpu =
++   void *cpu =
+       pan_kmod_bo_mmap(bo->kmod_bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+-   if (bo->ptr.cpu == MAP_FAILED) {
+-      bo->ptr.cpu = NULL;
++   if (cpu == MAP_FAILED)
+       return -1;
+-   }
++
++   /* Unsynchronized buffer maps may come from another thread than the
++    * context's (pipe_caps::map_unsynchronized_thread_safe): if a mapping
++    * was installed meanwhile, keep that one.
++    */
++   if (p_atomic_cmpxchg_ptr(&bo->ptr.cpu, NULL, cpu) != NULL)
++      os_munmap(cpu, panfrost_bo_size(bo));
+ 
+    return 0;
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 63870611ca0..80c7697adfb 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1822,7 +1822,28 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+        rsrc->modifier != DRM_FORMAT_MOD_LINEAR)
+       return NULL;
+ 
+-   struct panfrost_transfer *transfer = rzalloc(pctx, struct panfrost_transfer);
++   /* With PIPE_MAP_THREAD_SAFE, a buffer map may come from another thread
++    * than the context's (pipe_caps::map_unsynchronized_thread_safe). Such a
++    * map is unsynchronized, at the latest once writes to uninitialized
++    * ranges are upgraded below, so it only touches the resource and its BO,
++    * and its transfer is not allocated from the context. It assumes the
++    * buffer has no min/max index cache and was not created for persistent
++    * mapping, which would make the map update state the context also uses:
++    * the only such maps are the upload buffers of glthread, which are
++    * neither.
++    */
++   bool thread_safe = usage & PIPE_MAP_THREAD_SAFE;
++   assert(!thread_safe ||
++          (resource->target == PIPE_BUFFER &&
++           !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
++           !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) && !rsrc->index_cache));
++
++   struct panfrost_transfer *transfer =
++      thread_safe ? CALLOC_STRUCT(panfrost_transfer)
++                  : rzalloc(pctx, struct panfrost_transfer);
++   if (!transfer)
++      return NULL;
++
+    transfer->base.level = level;
+    transfer->base.usage = usage;
+    transfer->base.box = *box;
+@@ -1875,8 +1896,14 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+    }
+ 
+    /* If we haven't already mmaped, now's the time */
+-   if (panfrost_bo_mmap(bo))
++   if (panfrost_bo_mmap(bo)) {
++      if (thread_safe) {
++         pipe_resource_reference(&transfer->base.resource, NULL);
++         FREE(transfer);
++         *out_transfer = NULL;
++      }
+       return NULL;
++   }
+ 
+    if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC)) {
+       pandecode_inject_mmap(dev->decode_ctx, bo->ptr.gpu, bo->ptr.cpu,
+@@ -1891,6 +1918,8 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       usage |= PIPE_MAP_UNSYNCHRONIZED;
+    }
+ 
++   assert(!thread_safe || (usage & PIPE_MAP_UNSYNCHRONIZED));
++
+    /* Upgrade DISCARD_RANGE to WHOLE_RESOURCE if the whole resource is
+     * being mapped.
+     */
+@@ -2694,8 +2723,13 @@ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfe
+    /* Derefence the resource */
+    pipe_resource_reference(&transfer->resource, NULL);
+ 
+-   /* Transfer itself is RALLOCed at the moment */
+-   ralloc_free(transfer);
++   /* The transfer of a thread-safe map is not allocated from the context,
++    * see panfrost_ptr_map().
++    */
++   if (transfer->usage & PIPE_MAP_THREAD_SAFE)
++      FREE(transfer);
++   else
++      ralloc_free(transfer);
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index 23659aefd57..c2aee54b485 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -828,6 +828,9 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ 
+    caps->texture_transfer_modes = 0;
+ 
++   /* See panfrost_ptr_map(). glthread needs it. */
++   caps->map_unsynchronized_thread_safe = true;
++
+    caps->endianness = PIPE_ENDIAN_NATIVE;
+ 
+    caps->max_texture_gather_components = 4;

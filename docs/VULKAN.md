@@ -27,8 +27,10 @@ What it will be, and what it will not:
   "G31, G52, G76, Bifrost (v7), Vulkan 1.0". Mesa's `docs/features.txt` has panvk
   under Vulkan 1.0 and only `panvk/v10+` under 1.1.
 - **Enough for vulkaninfo, vkcube-class programs and simple compute.** A
-  window gets its frames by the WSI's CPU path (section 4): a GPU copy into a
-  host-visible buffer, then GDI. The same cost the OpenGL ICD pays today.
+  window first got its frames by the WSI's CPU path: a GPU copy into a
+  host-visible buffer, then GDI, the same cost the OpenGL ICD pays. On
+  maliwddm it now gets them through a D3D11 swap chain, one GPU copy and no
+  CPU one (section 4).
 - **Not enough for DXVK, VKD3D-Proton or modern Vulkan games** (section 7).
   Minecraft's Vulkan renderer and the like want 1.2 or newer.
 
@@ -113,62 +115,197 @@ windows-11-arm image has no Vulkan runtime).
 
 ## 4. WSI: getting a frame into a window
 
-Mesa's Windows WSI (`wsi_common_win32.cpp`) has two swap chains:
+Mesa's Windows WSI (`wsi_common_win32.cpp`) has, with
+`mesa-patches-panvk/vulkan/0006`, three swap chains:
 
-- **DXGI**: images are D3D12 resources of a DXGI composition swap chain.
-  Chosen only when the driver supplies `win32.get_d3d12_command_queue`
-  (`supports_dxgi`, line 963). Only dozen does. Not for us: there is no
+- **DXGI with D3D12**: images are D3D12 resources of a DXGI composition
+  swap chain. Only for a driver that supplies
+  `win32.get_d3d12_command_queue`, which only dozen does. There is no
   D3D12 on this adapter.
-- **CPU ("sw")**: each swap chain image is rendered as usual, then the WSI
-  records a copy to a host-visible linear buffer (`WSI_SWAPCHAIN_BUFFER_BLIT`,
-  `wsi_configure_cpu_image`, chosen because `wants_linear` is false), maps
-  it, copies the rows into a DIB section and `StretchBlt`s it into the
-  window's DC (`wsi_win32_queue_present`, line 810). DWM composes the window
-  like any GDI window.
+- **D3D11** (`0006`, ours): for a driver with no D3D12 queue whose adapter
+  has a D3D11 driver, which is maliwddm's own UMD. Section 4.1.
+- **CPU ("sw")**: each image is rendered as usual, then the WSI records a
+  copy into a host-visible linear buffer (`WSI_SWAPCHAIN_BUFFER_BLIT`,
+  `wsi_configure_cpu_image`), waits for it, copies the rows into a DIB
+  section and `StretchBlt`s them into the window's DC. One GPU copy, one
+  CPU read of the frame from uncached memory, one GDI blit: about 6 frames
+  a second on the boards (section 10). It is the fallback now.
 
-The CPU path works for any driver with a host-visible memory type and a
-graphics or compute queue, so panvk gets `VK_KHR_win32_surface` and
-`VK_KHR_swapchain` for free. Its cost is what the OpenGL ICD pays today
-(`0060`, `wgl_panfrost_present`): one GPU copy out of the tiled/AFBC image,
-one CPU read of the frame from uncached memory, one GDI blit. At 1024x640
-that is fine; at 2560x1440 it is the same wall the GL ICD hits.
+panvk passes `sw_device = true` on Windows: the CPU swap chain must wait for
+its copy's fence before the CPU reads the buffer (`wsi_common.c`, in
+`wsi_common_queue_present`), and the WSI must not ask for
+`vkGetMemoryFdKHR`. The D3D11 swap chain waits on its own thread instead
+(`present_waits_itself`).
 
-panvk passes `sw_device = false` on Linux. On Windows the patch passes
-`true`, and it has to: only a "sw" WSI device waits for the copy's fence
-before the present reads the buffer (`wsi_common.c:2882`); without it the
-CPU would copy a frame the GPU has not finished writing. The same flag keeps
-the WSI from asking for `vkGetMemoryFdKHR` and skips the DXGI factory and
-DirectComposition device the CPU path never uses.
+### 4.1 The D3D11 swap chain
 
-A faster present later: render into a shared resource the D3D UMD can open
-and present (the path DWM's own buffers take, `0034`, `0035`), which is
-what Mesa's DXGI swap chain does with D3D12. That needs a Vulkan
-external-memory type backed by a runtime resource, and it is not small.
+What it uses is already there and already proven by other programs:
+shared D3D11 textures of our UMD, which DWM and Edge open
+(`mesa-patches/0034-d3d10umd-shared-resources-on-runtime-allocations.patch`
+and `0035`), and DXGI composition swap chains on our UMD
+([EDGE-PRESENT.md](EDGE-PRESENT.md)). The KMD needs no change.
+
+- **Images.** For each swap chain image the WSI makes a D3D11 texture
+  with `D3D11_RESOURCE_MISC_SHARED` on a D3D11 device of the Vulkan
+  device's adapter (`EnumAdapterByLuid` with the LUID the shim gives).
+  Our UMD makes shared textures linear. The texture's
+  `GetSharedHandle` goes to panvk as a
+  `VkImportMemoryWin32HandleInfoKHR` with
+  `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT` (`0005`). panvk
+  does not advertise `VK_KHR_external_memory_win32`; only the WSI asks.
+  The VkImage is linear with an explicit row pitch: the width in bytes
+  rounded up to 64, the rule Gallium Panfrost uses for a linear texture it
+  lays out itself (`pan_mod_linear_init_slice_layout`, the same in 26.2.8
+  and in panvk's tree). panvk passes that alignment with the LUID
+  (`wsi_device_options::d3d11_row_align`).
+- **Import.** `pan_kmod_bo_import_d3d` calls the shim's
+  `malikm_import_shared`, which opens the resource on its own D3DKMT
+  device (`D3DKMTQueryResourceInfo`, `D3DKMTOpenResource`), takes the
+  allocation's fixed GPU address from `MW_ESCAPE_ALLOC_INFO` and, at WDDM
+  2.x, makes it resident there. The rest is a dma-buf import. Freeing the
+  memory closes the resource once the GPU is idle. A submission that does
+  not name the texture lists it as read, so the D3D11 device's copy and the
+  next frame's rendering do not wait for each other. `tests/kmt-events`
+  checks all of it on a mock KMD.
+- **Present.** `vkQueuePresentKHR` queues the image for the swap chain's
+  thread and returns. The thread waits for the image's fence, copies the
+  texture into the back buffer of a DXGI composition swap chain
+  (`CopyResource`, on the GPU), presents it with a sync interval of 1 for
+  FIFO and 0 for MAILBOX and IMMEDIATE, and hands the image back to
+  `vkAcquireNextImageKHR` when the copy is done
+  (`IDXGIDevice2::EnqueueSetEvent`, or an event query if that fails). The
+  swap chain is shown through a DirectComposition visual from its first
+  frame on, so a new swap chain on the same window does not flash white.
+  A window that changed size gets `VK_SUBOPTIMAL_KHR`.
+- **Cost.** One GPU copy of the frame (at 2240x1400 about 12.5 MB read and
+  12.5 MB written), then DWM's composition, as for any flip-model window.
+  No CPU copy and no GDI. DWM's own frames reach the panel without a copy
+  once the display side has its zero-copy scan-out (MT6789-DISPLAY.md on
+  the `mt6789-display` branch).
+- **Fallback.** On a device without a LUID (the emulated GPU in CI), with
+  `MESA_VK_WSI_DEBUG=nod3d11`, or if anything of the above fails, swap
+  chains are the CPU ones. Each swap chain says on stderr which one it got
+  and, for the CPU one after a failed D3D11 attempt, why:
+  `wsi-win32: 2240x1400 swap chain through a D3D11 device of the adapter`
+  or `wsi-win32: the D3D11 swap chain failed (...); CPU swap chain`.
+- **Device round.** `b-check.ps1` runs vkprobe in a small window, then
+  maximized with the D3D11 swap chain and maximized with the CPU one
+  (`MESA_VK_WSI_DEBUG=nod3d11`). The frame rates of the last two, and the
+  `wsi-win32` line in `vkprobe-max.err`, are the measure.
+
+The present thread and the application share the shim. A syncobj wait
+(the present thread's fence wait, any `vkWaitForFences`) waits on the
+submission's completion event without the shim's lock, so the
+application's next submission goes ahead meanwhile, and a timeout ends at
+its time on a high-resolution waitable timer, not at the next 15.6 ms tick
+of the system timer. `tests/kmt-events` checks both.
+
+### 4.2 No copy at all: what it would need
+
+Two copies remain between the application's frame and the panel in a
+window (ours, and DWM's composition), and one in a full-screen window.
+Taking ours out means presenting the Vulkan image itself:
+
+- **Windowed, through the composition swap chain API**
+  (`IPresentationManager`): it presents an application's own textures, but
+  only textures made with `D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE`. Our UMD
+  would have to report displayable support and make such textures, and the
+  KMD accept them. Not tried.
+- **Rendering into the DXGI swap chain's buffers**: a D3D11 flip-model
+  swap chain gives out only its current back buffer, and its buffers are
+  not shared resources the shim can open. Not possible as it is.
+- **Full screen, independent flip**: DWM flips an application's swap chain
+  buffer to the screen instead of composing it, if the driver says it can.
+  KMD: `SupportDirectFlip` in its caps, and a flip
+  (`SetVidPnSourceAddress`) to an allocation that is not one of DWM's own
+  primaries; the display side already scans out any primary of the
+  panel's shape without a copy (2240x1400, pitch 8960, its format, not
+  CPU-cached). UMD: `CheckDirectFlipSupport` saying yes for swap chain
+  buffers of that shape. That removes DWM's composition, not our copy.
+- **AFBC instead of linear**: shared textures are linear, so the GPU
+  writes and reads them uncompressed. An AFBC layout would need its
+  modifier in the shared resource's description (`SharedResourceDesc`)
+  and the other side to read it.
+
+None of these is needed for the first measure, and each touches the KMD,
+so they wait for the device round's numbers.
 
 ## 5. Memory types
 
 maliwddm has one aperture segment (1 GB, `MW_SEGMENT_SIZE`), every
-allocation `CpuVisible`, `Cached` not set, `CacheCoherent` FALSE
-(`memory.c`). VidMm therefore maps a `Lock` write-combined, and the shim
-keeps that lock for the BO's life (`IOCTL_MALIKM_MAP`). The Mali on the
-RK3576 is not IO-coherent.
+allocation `CpuVisible`, `CacheCoherent` FALSE (`memory.c`). VidMm maps a
+`Lock` write-combined unless the allocation is `MW_ALLOC_CACHED`, which
+sets `Cached`; the shim keeps that lock for the BO's life
+(`IOCTL_MALIKM_MAP`). Neither the RK3576's Mali nor the MT6789's is
+IO-coherent.
 
 panvk derives its memory types from the kmod properties
 (`get_device_heaps`): `is_io_coherent` and `PAN_KMOD_BO_FLAG_WB_MMAP` need
-panfrost uAPI 1.6, and the shim says 1.1. So panvk exposes exactly:
+panfrost uAPI 1.6. The shim answers the driver version for its client:
+1.1 for the Direct3D UMD and the OpenGL ICD, and 1.6 for panvk's kmod,
+which
+`mesa-patches-panvk/vulkan/0008-pan-kmod-driver-interface-1.6-on-windows.patch`
+builds it for (`MALIKM_CLIENT_MINOR=6`). On the WDDM path 1.6 needs a KMD that keeps
+cached mappings coherent; the shim asks maliwddm for `MW_ESCAPE_SYNC_BO`
+with no ops when the version is asked, and reports 1.5 if the KMD refuses
+it. With 1.6 panvk exposes:
 
 | Type | Flags | Backing |
 |---|---|---|
 | 0 | DEVICE_LOCAL | an allocation never mapped (imported buffers are meant to land here) |
 | 1 | DEVICE_LOCAL, HOST_VISIBLE, HOST_COHERENT | an allocation, write-combined CPU mapping |
+| 2 | DEVICE_LOCAL, HOST_VISIBLE, HOST_CACHED | an `MW_ALLOC_CACHED` allocation, cached CPU mapping |
 
-One heap, `DEVICE_LOCAL`. On Linux it is sized by `os_get_gpu_heap_size`
-from system memory (12280 MiB on the CI runner); the Windows patch caps it
-at 1 GB, the size of maliwddm's one aperture segment, which DWM shares.
-The memory types are honest for this KMD: no HOST_CACHED type, so CPU reads of
-GPU results (the WSI's readback included) are uncached reads. A cached type
-would need cached CPU mappings plus cache maintenance the KMD does not
-offer.
+With 1.5 (or `PANVK_DEBUG=no_wb_mmap`) type 2 is not there. The order is
+panvk's: the first HOST_VISIBLE type needs no cache maintenance, so a
+program that takes the first one it finds gets what it got before. One
+heap, `DEVICE_LOCAL`. On Linux it is sized by `os_get_gpu_heap_size` from
+system memory (12280 MiB on the CI runner); the Windows patch caps it at
+1 GB, the size of maliwddm's one aperture segment, which DWM shares.
+
+How type 2 stays coherent:
+
+- `vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges` queue
+  their ranges in the kmod, which sends them as `DRM_IOCTL_PANFROST_SYNC_BO`
+  before the next submission, and at once for an invalidate. Mesa cleans
+  caches from user mode on Linux, but `util_has_cache_ops()` is false in a
+  clang-cl or MSVC build, so on Windows every range goes to the kernel
+  driver.
+- The shim checks every op (handle, type, range) before it sends any, as
+  the Linux driver does, leaves out the ops on BOs that are not cached
+  (nothing to do on a write-combined mapping) and sends the rest to
+  maliwddm as `MW_ESCAPE_SYNC_BO` (`maliwddm_abi.h`), 64 ops to an escape.
+- maliwddm cleans (`dc cvac`) or cleans and invalidates (`dc civac`) each
+  range on the allocation's system mapping, under `MmuLock` so the pages
+  stay the allocation's meanwhile: the same mapping and the same
+  instructions `MAP_APERTURE_SEGMENT` uses for a cached allocation when
+  VidMm pages it in. The CPU's lines are by physical address, so cleaning
+  through that mapping covers the program's view of the same pages.
+- Exported memory and the tiler heap are never cached: panvk does not ask
+  for `WB_MMAP` on memory that can be exported, and the shim refuses it on
+  a shared allocation or a heap.
+
+What it buys: a GPU result read on the CPU (a readback, a query copy, a
+compute result) is read from cached memory, not a word at a time through
+a write-combined mapping. `vkprobe` writes 4 MiB with a compute shader into
+host-cached memory, reads it back after `vkInvalidateMappedMemoryRanges`,
+checks it, and prints the CPU's read rate there and on the same data in
+uncached memory. The device round judges both; CI, on the emulated kernel
+driver, checks that the memory type exists and that its syncs reach the
+kernel driver. The WSI's own CPU path keeps HOST_COHERENT memory: Mesa's
+WSI asks for it.
+
+The shim also takes the other calls of the later uAPI: `SET_LABEL_BO`
+keeps the first 31 characters of the label in the shim's BO table, and
+the report of a failed job names the BO and label its fault address fell
+in; `QUERY_BO_INFO` gives a BO's creation flags, and "imported" for a D3D
+shared resource opened as a BO.
+
+Timestamps stay off. The kmod (1.3 and later) would take the GPU's
+timestamps as working and advertise them; `vulkan/0008` makes it ask for
+`DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY` instead and turn them on
+only with a frequency. maliwddm gives none yet, so `timestampValidBits`
+is 0, as before.
 
 Two limits panvk does not know about:
 
@@ -219,6 +356,17 @@ today's behaviour bit for bit:
   one waits for idle, as today. An unsignalled syncobj with no submission
   behind it returns `ETIME` at once, and with `WAIT_FOR_SUBMIT` and a
   timeout it is polled until something submits it or the time runs out.
+
+How a wait is made now: each submission on the D3DKMT path gets a CPU
+event that the KMD sets when the submission is done
+(`D3DKMTSignalSynchronizationObject2`), and a wait for a pending syncobj
+waits on its submission's event rather than for the whole queue. The
+event is waited on without the shim's lock: other threads of the process
+(a swap chain's present thread, another queue's submitter) go on meanwhile.
+A timeout runs on the clock Mesa's timeouts come from
+(`os_time_get_nano`) and ends on a high-resolution waitable timer, so a
+1 ms timeout lasts about 1 ms, not a 15.6 ms tick of the system timer.
+Without events (the signal call failed), a wait still waits for idle.
 
 At WDDM 2.0 the KMD could give each submission a monitored fence that a
 process waits on with `D3DKMTWaitForSynchronizationObjectFromCpu`, which
@@ -290,8 +438,8 @@ USER32, GDI32 and an api-ms-win-core set, and exports the three
 - With `MALIKM_FAKE=1`: one device, "Mali-G52 r1 MC3", apiVersion 1.0.354,
   driver "panvk, Mesa 26.2.0", conformance 0.0.0.0; 130 device extensions;
   `geometryShader` 0, `tessellationShader` 0, BC/ETC2/ASTC 0 (the emulated
-  GPU reports none; the board's answer may differ); two memory types as
-  in section 5; one queue family (graphics, compute, transfer), no
+  GPU reports none; the board's answer may differ); the first two memory
+  types of section 5; one queue family (graphics, compute, transfer), no
   timestamps.
 - Every fence and event answer right: a new fence is not ready and a wait
   of 0 or 20 ms times out, a signalled one is ready and not after a reset,
@@ -408,9 +556,12 @@ The fixes of
 `mesa-patches/0902-pan-compiler-fix-missing-discard-after-atest-on-v9-first-gen.patch`
 to 0908 are in the tree already; of those, panvk uses the two compiler
 ones, 0902 and 0903, and the rest are Gallium's. Its panfrost UAPI header
-is 26.2's, and with the shim's driver version (1.1) its kmod makes none of
-the newer calls (BO labels from 1.4, cached mappings and BO syncs from
-1.6); a JM context it cannot create falls back to the default one.
+is 26.2's. The shim reports 1.6 to this tree's kmod (section 5), so it
+labels its BOs (1.4), maps host-cached memory cached and syncs it (1.6),
+and asks `QUERY_BO_INFO` of what it imports. Whatever the version, it asks
+which JM context priorities it may use; the shim does not know that
+parameter, so it takes medium only. The GPU's timestamps, which the kmod
+takes from 1.3 on, wait for the kernel driver (section 5 and below).
 
 CI: the job "libpan SPIR-V for panvk's tree" makes that tree's libpan
 kernels (v6 to v14) and libpoly (the geometry and tessellation kernels,
@@ -418,4 +569,87 @@ built for no architecture), and runs the Bifrost packing check on it; the
 Valhall encoding jobs check both trees; the Vulkan job runs `vkprobe` on
 the emulated kernel driver as the G52 and, with `MALIKM_FAKE_GPU=g57`, as
 the G57.
+
+### The G57 without `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER`
+
+Upstream panvk asks for the variable on v6, v7, v9, v11 and v14. On
+Windows, `vulkan/0004` takes v9 out of that list: this ICD is built for the
+one Valhall job-manager GPU of the MT6789, and the device round judges it
+there, so programs see the G57 the way they see any installed GPU. The
+Bifrost G52 (v7) and the other architectures keep the gate; Linux builds
+are unchanged.
+
+`vkprobe --as-app` leaves the variable as the caller set it, which is how a
+program runs. CI runs it so on the emulated kernel driver: as the G57 it
+must find the device and pass every check; as the G52 it must find no
+device and exit 2. The device round's `b-check.ps1` runs `vkprobe
+--as-app --window 5` on the tablet.
+
+What CI can check of the API on the emulated GPU, which runs no job: the
+device, its properties, features, formats and memory types (vkprobe
+prints them, 174 extensions on the G57); object creation and destruction;
+fences, semaphores and events whose waits end on the shim's completion
+events. Work that has to run on the GPU (a fill, a copy, a clear read back)
+is checked only on the tablet. Further steps that fit the emulated GPU:
+vkprobe under the Khronos validation layer, if the runner can install the
+ARM64 Vulkan SDK; dEQP-VK's `api.info.*`, `api.device_init.*`,
+`api.object_management.*` and `api.version_check.*` groups, which need a
+Windows ARM64 build of the Vulkan CTS (large, so a separate, cached job).
+
+Not on the G57 yet: tessellation and geometry shaders. They come with the
+fork's `integration-4` line, which is not published yet; until it is, the
+PanVK pin stays on `integration-3`.
+
+### Shader compiles on a 16 MiB stack
+
+A program creates pipelines on whatever thread it likes, with the stack it
+gave that thread: 1 MiB in most executables, less in some, and job-system
+threads often less again. SPIR-V to NIR, the NIR passes and the Bifrost
+and Valhall compilers recurse and keep large frames; the Gallium driver
+overran dwm.exe's 512 KiB stacks, which
+`mesa-patches/0900-mesa-shader-compiles-on-a-16MB-stack-on-windows.patch`
+fixed by compiling on a thread with 16 MiB. `vulkan/0007` does the same
+for panvk:
+`vkCreateGraphicsPipelines`, `vkCreateComputePipelines` and
+`vkCreatePipelineBinariesKHR` run the runtime's own entry points on such a
+thread and wait for it, and so do the shaders panvk compiles while a
+command buffer is recorded (blend and frame shaders, the transform
+feedback geometry shader and the clip-distance fragment shader of the v9
+job manager). A thread with 8 MiB of stack left keeps the work, so a
+compile inside another makes no second thread. Linux builds are
+unchanged.
+
+`vkprobe` creates its compute pipeline on a thread with a 64 KiB stack, in
+CI and on the tablet; there it also checks what the shader wrote.
+
+### What the kernel driver gives panvk, and what it still needs
+
+Given, on this branch: `MW_ESCAPE_SYNC_BO` (escape code 11,
+`maliwddm_abi.h`), the kernel side of panvk's host-cached memory
+(section 5). It is one function in `memory.c` (`MwEscapeSyncBo`), its
+prototype in `maliwddm.h` and one case in `MwEscape` (`adapter.c`), and it
+uses only what the paging path has: `MwAllocFromHandle`, the allocation's
+MDL and `MwDcClean`/`MwDcCleanInvalidate`. A maliwddm without it refuses
+the code, and panvk then gets 1.5 and no cached type.
+
+Still needed, for the GPU's timestamps (`vkCmdWriteTimestamp`, timestamp
+queries, `VK_KHR_calibrated_timestamps`, `VK_KHR_shader_clock`):
+
+- a running counter while a job that reads it is on the GPU: panvk sets
+  `PANFROST_JD_REQ_CYCLE_COUNT` on such a job chain, and Linux's panfrost
+  sends `GPU_COMMAND` `CYCLE_COUNT_START` before it and `CYCLE_COUNT_STOP`
+  after the last such job (counted). The shim would pass the flag in the
+  chain's `MW_COMMAND`; maliwddm would do the counting;
+- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY` in `MW_ESCAPE_GPU_INFO`:
+  the GPU's `TIMESTAMP` runs on the system counter, so the value is
+  `CNTFRQ_EL0`;
+- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP`, read when asked (counter started,
+  `TIMESTAMP_LO`/`HI` read, counter stopped): the GPU side of a calibrated
+  timestamp. It is a read at the time of the call, so it needs its own
+  escape rather than the one-time `MW_ESCAPE_GPU_INFO` table.
+
+With the frequency given, `vulkan/0008` turns timestamps on by itself.
+
+Wanted, not needed: an escape that hands maliwddm a BO's label, so that
+its own fault report names the BO as the shim's does.
 

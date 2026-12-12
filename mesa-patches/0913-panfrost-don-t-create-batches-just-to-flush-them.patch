@@ -1,0 +1,48 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: don't create batches just to flush them
+
+panfrost_flush_all_batches() asked for the current compute batch and the
+current render batch before submitting them. When a context has no such
+batch, asking for it creates one: a 64 KiB memory pool BO from the BO
+cache, the framebuffer and local storage descriptors, and all state marked
+dirty. The empty batch is then submitted, which does nothing, and
+released. Every flush of a context without compute work did this for the
+compute batch.
+
+Submit the current compute and render batches only when they exist.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+Commit 7a65e173fef00b82be69748ae178b6811c5eb70c
+of https://github.com/t70-pro-multi-os/mesa, backported to 26.2, which
+has one current batch (ctx->batch, made by panfrost_get_batch_for_fbo())
+rather than a compute and a render one.
+---
+ src/gallium/drivers/panfrost/pan_job.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 7e7ff70c76a..89a8e5e9f07 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -772,12 +772,15 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+ 
+    uint64_t slow_t0 = mali_slow_now();
+    unsigned slow_batches = 0;
+-   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+-   if (!batch)
+-      return;
+ 
+-   panfrost_batch_submit(ctx, batch);
+-   slow_batches++;
++   /* Submit the current batch if there is one. Asking for it would create an
++    * empty one, with a memory pool and descriptors, only to throw it away
++    * again.
++    */
++   if (ctx->batch) {
++      panfrost_batch_submit(ctx, ctx->batch);
++      slow_batches++;
++   }
+ 
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum) {

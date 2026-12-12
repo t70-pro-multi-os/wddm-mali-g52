@@ -1,0 +1,39 @@
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 62ca5a67544..5e394ef579a 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -26,6 +26,11 @@ if host_machine.system() == 'windows'
+   libpankmod_lib_files += files('../../../../include/win32-compat/malikm_drm.c',
+                                 '../../../util/u_sync_provider.c')
+   libpankmod_lib_args += '-DHAVE_LIBDRM'
++  # The shim reports uAPI 1.6 to this tree's kmod (1.5 from a KMD without
++  # its BO sync escape): BO labels, cached mappings kept coherent by
++  # SYNC_BO, and QUERY_BO_INFO. The Direct3D UMD and the OpenGL ICD build
++  # it with 1.1.
++  libpankmod_lib_args += '-DMALIKM_CLIENT_MINOR=6'
+ endif
+ 
+ libpankmod_lib = static_library(
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 57cc85a5662..9ed969cd19d 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -294,9 +294,18 @@ panfrost_dev_query_props(struct pan_kmod_dev *dev)
+    panfrost_dev_query_thread_props(dev, props);
+ 
+    if (pan_kmod_driver_version_at_least(&dev->driver, 1, 3)) {
++#ifdef _WIN32
++      /* wddm-mali-g52's shim reports a later uAPI for labels and cached
++       * mappings; the GPU's timestamps need the kernel driver to run its
++       * counter, which it says by giving the counter's frequency. */
++      props->timestamp_frequency = panfrost_query_raw(
++         dev, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY, false, 0);
++      props->gpu_can_query_timestamp = props->timestamp_frequency != 0;
++#else
+       props->gpu_can_query_timestamp = true;
+       props->timestamp_frequency = panfrost_query_raw(
+          dev, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY, true, 0);
++#endif
+ 
+       if (props->timestamp_frequency) {
+          props->timestamp_cycles_to_ns_factor =

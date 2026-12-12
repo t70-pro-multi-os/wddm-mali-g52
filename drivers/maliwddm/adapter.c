@@ -2028,6 +2028,8 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_ALLOC_INFO_DATA))
             return STATUS_INVALID_PARAMETER;
         return MwEscapeAllocInfo(a, Esc, (MW_ESCAPE_ALLOC_INFO_DATA *)Esc->pPrivateDriverData);
+    case MW_ESCAPE_SYNC_BO:
+        return MwEscapeSyncBo(a, Esc);
     case MW_ESCAPE_VDEC_EXPORT:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_VDEC_EXPORT_DATA))
             return STATUS_INVALID_PARAMETER;
