@@ -360,6 +360,19 @@ int plat_close(intptr_t h)
 	return (int)sys1(SYS_close, h);
 }
 
+/* mtkvcu.sys is Windows's. */
+intptr_t plat_vcu_open(void)
+{
+	return -19;	/* ENODEV */
+}
+
+int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, void *out, uint32_t out_len,
+		   uint32_t *got)
+{
+	*got = 0;
+	return -38;	/* ENOSYS */
+}
+
 int64_t plat_file_size(intptr_t h)
 {
 	int64_t cur = plat_seek(h, 0, 1), end;

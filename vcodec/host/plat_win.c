@@ -9,12 +9,18 @@
  * at start that the kernel keeps it across switches (vcuhost --tpidr-test).
  */
 #include "plat.h"
+#include "mtkvcu_ioctl.h"
 
 typedef int BOOL;
 typedef unsigned long DWORD;
 typedef void *HANDLE;
 typedef unsigned short WCHAR;
 typedef long long LARGE_INTEGER;
+typedef struct {
+	unsigned long d1;
+	unsigned short d2, d3;
+	unsigned char d4[8];
+} GUID;
 
 #define IMP __declspec(dllimport)
 
@@ -55,6 +61,9 @@ IMP WCHAR *GetCommandLineW(void);
 IMP int WideCharToMultiByte(unsigned, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
 IMP WCHAR **CommandLineToArgvW(const WCHAR *, int *);
 IMP void *LocalFree(void *);
+IMP BOOL DeviceIoControl(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *);
+IMP DWORD CM_Get_Device_Interface_List_SizeW(unsigned long *, GUID *, WCHAR *, unsigned long);
+IMP DWORD CM_Get_Device_Interface_ListW(GUID *, WCHAR *, WCHAR *, unsigned long, unsigned long);
 IMP BOOL WaitOnAddress(volatile void *, void *, size_t, DWORD);
 IMP void WakeByAddressSingle(void *);
 IMP void WakeByAddressAll(void *);
@@ -381,6 +390,50 @@ int64_t plat_seek(intptr_t h, int64_t off, int whence)
 int plat_close(intptr_t h)
 {
 	return CloseHandle((HANDLE)h) ? 0 : -9;
+}
+
+/* mtkvcu's answers as errno: its NTSTATUS comes back as the Win32 error. */
+static int vcu_errno(DWORD e)
+{
+	switch (e) {
+	case 2: case 3: return -19;	/* no device: ENODEV */
+	case 5: return -13;		/* STATUS_ACCESS_DENIED: EACCES */
+	case 32: case 170: return -16;	/* STATUS_SHARING_VIOLATION: EBUSY */
+	case 21: return -11;		/* STATUS_DEVICE_NOT_READY: EAGAIN */
+	case 122: return -28;		/* STATUS_BUFFER_TOO_SMALL: ENOSPC */
+	case 1: case 87: return -22;	/* not a request it takes: EINVAL */
+	default: return -5;
+	}
+}
+
+intptr_t plat_vcu_open(void)
+{
+	static WCHAR list[1024];
+	GUID g = MTKVCU_INTERFACE_GUID_INIT;
+	unsigned long n = 0;
+	HANDLE h;
+
+	/* CM_GET_DEVICE_INTERFACE_LIST_PRESENT (0): started devices only. */
+	if (CM_Get_Device_Interface_List_SizeW(&n, &g, 0, 0) || n > sizeof(list) / sizeof(list[0]) ||
+	    CM_Get_Device_Interface_ListW(&g, 0, list, sizeof(list) / sizeof(list[0]), 0) || !list[0])
+		return -19;
+	/* GENERIC_READ | GENERIC_WRITE, not shared: the one service handle. */
+	h = CreateFileW(list, 0xC0000000u, 0, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+	if (h == (HANDLE)-1)
+		return vcu_errno(GetLastError());
+	return (intptr_t)h;
+}
+
+int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, void *out, uint32_t out_len,
+		   uint32_t *got)
+{
+	DWORD n = 0;
+
+	*got = 0;
+	if (!DeviceIoControl((HANDLE)h, code, (void *)in, in_len, out, out_len, &n, 0))
+		return vcu_errno(GetLastError());
+	*got = (uint32_t)n;
+	return 0;
 }
 
 int64_t plat_file_size(intptr_t h)

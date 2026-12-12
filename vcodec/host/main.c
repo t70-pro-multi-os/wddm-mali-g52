@@ -21,6 +21,9 @@
  *   --devinfo FILE    serve FILE, LK's devinfo bytes, as the device tree's
  *                     /chosen atag,devinfo, as the service serves what
  *                     mtkvcu read from VCU0's DVIN
+ *   --devinfo-driver  serve what mtkvcu read from VCU0's DVIN
+ *                     (IOCTL_MTKVCU_DEVINFO), as the service will: run as
+ *                     SYSTEM while no other service holds mtkvcu
  *   --log FILE        log to FILE instead of standard error
  *   --log-level N     2 verbose .. 7 fatal (default 4)
  *   --timeout-ms N    how long to wait for the daemon (default 10000)
@@ -28,8 +31,10 @@
  * Exit status 0 when everything asked for happened.
  */
 #include "rt.h"
+#include "vcu_driver.h"
 #include "vcu_fake.h"
 #include "vcu_devinfo.h"
+#include "mtkvcu_ioctl.h"
 
 int elf_unresolved_count(void);
 int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms);
@@ -78,6 +83,28 @@ static int devinfo_file(const char *path)
 		return -1;
 	}
 	serve_devinfo(buf, (uint32_t)got, path);
+	return 0;
+}
+
+/* --devinfo-driver: the bytes mtkvcu kept, from the service's handle,
+ * which is closed again so that the service can have it. */
+static int devinfo_driver(void)
+{
+	static uint8_t buf[MTKVCU_DEVINFO_MAX];
+	intptr_t h = plat_vcu_open();
+	int32_t n;
+
+	if (h < 0) {
+		rt_logf("RESULT devinfo: cannot open mtkvcu (%d)", (int)h);
+		return -1;
+	}
+	n = vcu_driver_devinfo(plat_vcu_ioctl, h, buf);
+	plat_close(h);
+	if (n < 0) {
+		rt_logf("RESULT devinfo: IOCTL_MTKVCU_DEVINFO failed (%d)", (int)n);
+		return -1;
+	}
+	serve_devinfo(buf, (uint32_t)n, "mtkvcu");
 	return 0;
 }
 
@@ -322,7 +349,7 @@ static int parse_int(const char *s)
 int host_main(int argc, char **argv, char **envp)
 {
 	const char *root = 0, *log = 0, *devinfo_path = 0, *plan = 0;
-	int fake = 0, query_cap = 0, load_only = 0, tp_test = 0, i;
+	int fake = 0, query_cap = 0, load_only = 0, tp_test = 0, from_driver = 0, i;
 	int64_t timeout_ms = 10000;
 	uint32_t codec = VDEC_H264;
 	struct elfobj *exe;
@@ -350,6 +377,7 @@ int host_main(int argc, char **argv, char **envp)
 			}
 			i++;
 		} else if (!strcmp(a, "--fake")) fake = 1;
+		else if (!strcmp(a, "--devinfo-driver")) from_driver = 1;
 		else if (!strcmp(a, "--query-cap")) query_cap = 1;
 		else if (!strcmp(a, "--load-only")) load_only = 1;
 		else if (!strcmp(a, "--strict")) elf_strict = 1;
@@ -377,7 +405,11 @@ int host_main(int argc, char **argv, char **envp)
 	vfs_add_gen_file("/proc/self/maps", elf_maps_text);
 	/* The stock device tree's root model (drv_getchipname reads it). */
 	vfs_add_file("/proc/device-tree/model", "MT6789", 7);
-	if (devinfo_path && devinfo_file(devinfo_path))
+	if (devinfo_path && from_driver) {
+		rt_logf("--devinfo and --devinfo-driver: one or the other");
+		return 2;
+	}
+	if ((devinfo_path && devinfo_file(devinfo_path)) || (from_driver && devinfo_driver()))
 		return 2;
 	if (fake) {
 		vcu_fake_init();
