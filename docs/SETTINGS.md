@@ -105,6 +105,8 @@ Read at adapter start. Details in [PERF.md](PERF.md) and
 | `PollMs` | 1 | Job status poll period while work is in flight, 1 to 50. |
 | `VsyncTimer` | 1 | The emulated vsync keeps the mode's own refresh period on a high-resolution timer. 0: a 16 ms timer, as before 2026-11-28. |
 | `PreemptAnswer` | 1 | 0: ignore node-0 preemption requests at `TimeSlice` 0. For A/B tests only; it causes TDRs. |
+| `RuntimePower` | 1 | MT6789: the GPU off whenever it is idle (WDDM runtime power management). 0: off only outside D0. [MT6789-RUNTIME-POWER.md](MT6789-RUNTIME-POWER.md). |
+| `RuntimePowerTrace` | 0 | MT6789: 1 records every runtime power transition in full. |
 
 ## Parameters (service key)
 

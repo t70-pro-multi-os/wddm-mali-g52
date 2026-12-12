@@ -285,6 +285,41 @@ typedef struct _MT_GUARD_IO {
  * and also when nothing hung, so none is left set for a later hang. */
 NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4]);
 
+/* 0x80..0x9F: the panel, from maliwddm (panel_calc.h, docs/MT6789-PANEL.md) */
+#define MT_STEP_PANEL_OPEN      0x80u           /* GPU0's connections and PNLG */
+#define MT_STEP_PANEL_PWM       0x81u           /* DISP_PWM0 as the firmware left it */
+#define MT_STEP_PANEL_DSI       0x82u           /* DSI0 as the firmware left it */
+#define MT_STEP_PANEL_BRIDGE    0x83u           /* the bridge's chip number and firmware version */
+#define MT_STEP_PANEL_LEVEL     0x84u           /* a brightness level */
+#define MT_STEP_PANEL_CAP       0x85u           /* the thermal cap */
+#define MT_STEP_PANEL_GPIO_OPEN 0x86u
+#define MT_STEP_PANEL_GPIO      0x87u           /* a pin write that failed */
+#define MT_STEP_PANEL_OFF_BL    0x88u
+#define MT_STEP_PANEL_OFF_DSI   0x89u
+#define MT_STEP_PANEL_OFF_RAILS 0x8Au
+#define MT_STEP_PANEL_OFF       0x8Bu
+#define MT_STEP_PANEL_ON_RAILS  0x8Cu
+#define MT_STEP_PANEL_ON_DSI    0x8Du
+#define MT_STEP_PANEL_ON_BL     0x8Eu
+#define MT_STEP_PANEL_ON        0x8Fu
+#define MT_STEP_PANEL_UNWIND    0x90u           /* a sequence failed and went back */
+#define MT_STEP_PANEL_FOUND     0x91u           /* the adapter back in D0: the panel as found */
+#define MT_STEP_PANEL_STOP      0x92u
+
+/* 0xC0..0xCF: the GPU's runtime power, from maliwddm (fstate_calc.h,
+ * docs/MT6789-RUNTIME-POWER.md) */
+#define MT_STEP_RPM_DECLARE     0xC0u           /* what dxgkrnl was told */
+#define MT_STEP_RPM_F           0xC1u           /* an F-state request done */
+#define MT_STEP_RPM_OFF         0xC2u           /* the GPU off: F1 and the hold-off over, or D3 */
+#define MT_STEP_RPM_ON          0xC3u           /* the GPU on: F0, D0, or a submission */
+#define MT_STEP_RPM_BUSY        0xC4u           /* an off put back: work in flight */
+#define MT_STEP_RPM_WAKE        0xC5u           /* a submission found the GPU off */
+#define MT_STEP_RPM_SLOW        0xC6u           /* an F0 took longer than declared */
+#define MT_STEP_RPM_TDR         0xC7u           /* a reset with the GPU held: no bringup */
+#define MT_STEP_RPM_CONTROL     0xC8u           /* DxgkDdiPowerRuntimeControlRequest */
+#define MT_STEP_RPM_REFUSED     0xC9u           /* an F-state request no component has */
+#define MT_STEP_RPM_STOP        0xCAu
+
 /* ---- the power sequence ---- */
 
 /* The four regions of the MFG power lease (MTK_MFG_POWER_REGION), and
@@ -349,6 +384,13 @@ typedef struct _MT_REC {
     volatile LONG Flushed;      /* Next at the last write to the registry */
     UCHAR Writer;
     MT_GUARD Guard;             /* MtGuardScan of the ring as read back */
+    /* While set, this thread's entries that succeeded, made at
+     * PASSIVE_LEVEL, are left out (and counted): maliwddm's runtime power
+     * after the first transitions of a start, which would otherwise fill
+     * the ring and flush the hive at every one
+     * (docs/MT6789-RUNTIME-POWER.md). */
+    PKTHREAD Quiet;
+    volatile LONG Quieted;
 } MT_REC;
 
 /* PASSIVE_LEVEL. Reads the ring back from the registry and begins this

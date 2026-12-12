@@ -335,6 +335,73 @@ def which_core(names):
     return f
 
 
+# The panel (drivers/maliwddm/panel_calc.h, docs/MT6789-PANEL.md).
+PANEL_ROLES = ["edp_en", "edp_rst", "bl_power", "avdd", "vdd18", "vdd33", "avee", "vdd12"]
+PANEL_STATES = {0: "lit", 1: "dark", 2: "off", 3: "broken"}
+PANEL_DEPTHS = {0: "PWM", 1: "backlight", 2: "panel"}
+PWM_SRC = {0: "unread", 1: "26 MHz", 2: "104 MHz", 3: "130 MHz", 4: "65 MHz", 5: "16.25 MHz",
+           6: "no known clock (by ratio)", 7: "unset (26 MHz pair written)"}
+
+
+def role(r):
+    return PANEL_ROLES[r] if r < len(PANEL_ROLES) else "role %d" % r
+
+
+def roles(v):
+    on = [PANEL_ROLES[i] for i in range(len(PANEL_ROLES)) if v & (1 << i)]
+    return " ".join(on) if on else "none"
+
+
+def pins(a, b):
+    p = [(x >> (8 * i)) & 0xFF for x in (a, b) for i in range(4)]
+    while p and p[-1] == 0:
+        p.pop()
+    return " ".join(str(x) for x in p) if p else "none"
+
+
+def depth(v):
+    return "depth %d (%s)" % (v, PANEL_DEPTHS.get(v, "?"))
+
+
+def panel_state(v):
+    return "%d (%s)" % (v, PANEL_STATES.get(v, "?"))
+
+
+def lanes(v):
+    lc, ld = v & 0xFF, (v >> 8) & 0xFF
+    return "LCCON %s%s, LD0CON %s%s" % ("HS " if lc & 1 else "", "ULPM" if lc & 2 else "LP",
+                                         "HS " if ld & 1 else "", "ULPM" if ld & 2 else "LP")
+
+
+def dsi_regs(w, v):
+    return ["MODE_CTRL %s (mode %d)" % (h(v[0]), v[0] & 3), "START " + h(v[1]), lanes(v[2]),
+            "INTSTA " + h(v[3])]
+
+
+def panel_summary(w, v):
+    return [depth(v[0]), panel_state(v[1]), "%d ms" % v[2], "count %d" % v[3]]
+
+
+# The GPU's runtime power (drivers/maliwddm/fstate_calc.h, docs/MT6789-RUNTIME-POWER.md).
+RPM_WHY = {1: "F1, the hold-off over", 2: "D3", 3: "F0", 4: "D0", 5: "a submission"}
+RPM_FAILED = {0: "", 1: ", the power-on failed", 2: ", MkGpuInit failed"}
+RPM_CONTROL = {0xCBA549D4: "PREPARE_TO_START", 0x6C929C1D: "STARTED", 0x0A9D9621: "STOPPED"}
+
+
+def rpm_why(v):
+    return "%d (%s)" % (v & 0xFF, RPM_WHY.get(v & 0xFF, "?"))
+
+
+def rpm_f(w, v):
+    return ["component %d F%d to F%d" % (v[0] & 0xFF, (v[0] >> 8) & 0xFF, (v[0] >> 16) & 0xFF),
+            "GPU on %d then %d" % (v[1] & 1, (v[1] >> 1) & 1), "request %d" % v[2], "%d us since asked" % v[3]]
+
+
+def rpm_on(w, v):
+    return [rpm_why(v[0]) + RPM_FAILED.get(v[0] >> 8, ", failed step %d" % (v[0] >> 8)), "on number %d" % v[1],
+            "%d us" % v[2], "%d us since asked" % v[3]]
+
+
 STEPS = {
     0x01: ("START", start),
     0x02: ("RESOURCES", lambda w, v: ["found %s (%s)" % (h(v[0]), bits(v[0], HAVE)), "memory ranges %d" % v[1],
@@ -435,6 +502,59 @@ STEPS = {
     0x70: ("DSTATE", dstate),
     0x71: ("STOP", stop),
     0x72: ("GUARD", guard),
+    0x80: ("PANEL_OPEN", lambda w, v: ["roles %s (%s)" % (h(v[0]), roles(v[0])),
+                                       "GpioIo %d, I2C %d, other connections %d" % (
+                                           v[1] & 0xFF, (v[1] >> 8) & 0xFF, v[1] >> 16),
+                                       "PNLG " + pins(v[2], v[3])]),
+    0x81: ("PANEL_PWM", lambda w, v: ["EN " + onoff(v[0]), "CON0 %s (div %d)" % (h(v[1]), (v[1] >> 16) & 0x3FF),
+                                      "CON1 %s (period %d, high %d)" % (h(v[2]), v[2] & 0xFFF,
+                                                                       (v[2] >> 16) & 0x1FFF),
+                                      "source %s, period in use %d, firmware level %d%%" % (
+                                          PWM_SRC.get(v[3] & 0xFF, "?"), v[3] >> 16, (v[3] >> 8) & 0xFF)]),
+    0x82: ("PANEL_DSI", dsi_regs),
+    0x83: ("PANEL_BRIDGE", lambda w, v: ["chip 0x%04X" % v[0], "firmware 0x%04X" % v[1], "tries %d" % v[2],
+                                         "after an on" if v[3] else "at the start"]),
+    0x84: ("PANEL_LEVEL", lambda w, v: ["level %d%%" % v[0], "cap %d%%" % v[1], "high %d" % v[2],
+                                        "dark %d" % v[3] if v[3] <= 1 else "CON1 read back " + h(v[3])]),
+    0x85: ("PANEL_CAP", lambda w, v: ["cap %d%%" % v[0], "was %d%%" % v[1], "level %d%%" % v[2],
+                                      "high %d" % v[3]]),
+    0x86: ("PANEL_GPIO_OPEN", lambda w, v: ["asked %s" % roles(v[0]), "open %s" % roles(v[1]),
+                                            "open before %s" % roles(v[2])]),
+    0x87: ("PANEL_GPIO", lambda w, v: ["%s (GPIO%d)" % (role(v[0]), v[1]), "to %d" % v[2], "write %d" % v[3]]),
+    0x88: ("PANEL_OFF_BL", lambda w, v: [depth(v[0]), "pins done %s" % roles(v[1]), "%d ms" % v[2]]),
+    0x89: ("PANEL_OFF_DSI", lambda w, v: ["MODE_CTRL before " + h(v[0]), "busy polls %d" % v[1],
+                                          "INTSTA " + h(v[2]), lanes(v[3])]),
+    0x8A: ("PANEL_OFF_RAILS", lambda w, v: ["pins done %s" % roles(v[0]), "%d ms" % v[2]]),
+    0x8B: ("PANEL_OFF", panel_summary),
+    0x8C: ("PANEL_ON_RAILS", lambda w, v: ["pins done %s" % roles(v[0]), "waited %d ms" % v[1],
+                                           "%d ms" % v[2]]),
+    0x8D: ("PANEL_ON_DSI", dsi_regs),
+    0x8E: ("PANEL_ON_BL", lambda w, v: [depth(v[0]), "pins done %s" % roles(v[1]), "%d ms" % v[2]]),
+    0x8F: ("PANEL_ON", panel_summary),
+    0x90: ("PANEL_UNWIND", lambda w, v: ["after " + named_step(v[0]), "now " + panel_state(v[1]),
+                                         "pins done %s" % roles(v[2]), "waited %d ms" % v[3]]),
+    0x91: ("PANEL_FOUND", lambda w, v: ["was " + panel_state(v[0]), "now " + panel_state(v[1]),
+                                        "MODE_CTRL " + h(v[2]), "START %s, open %s" % (
+                                            h(v[3] & 0xFF), roles(v[3] >> 8))]),
+    0x92: ("PANEL_STOP", lambda w, v: [panel_state(v[0]), "offs %d" % v[1], "ons %d" % v[2],
+                                       "unwinds %d" % v[3]]),
+    0xC0: ("RPM_DECLARE", lambda w, v: ["runtime power %d" % v[0], "components %d" % v[1],
+                                        "F1 latency %d us" % v[2], "F1 residency %d ms" % v[3]]),
+    0xC1: ("RPM_F", rpm_f),
+    0xC2: ("RPM_OFF", lambda w, v: [rpm_why(v[0]), "off number %d" % v[1], "%d us" % v[2], "longest %d us" % v[3]]),
+    0xC3: ("RPM_ON", rpm_on),
+    0xC4: ("RPM_BUSY", lambda w, v: ["running %d" % v[0], "queued %d" % v[1], "put back %d times" % v[2],
+                                     rpm_why(v[3])]),
+    0xC5: ("RPM_WAKE", lambda w, v: ["in F%d" % v[0], "wake %d" % v[1], "requests %d" % v[2]]),
+    0xC6: ("RPM_SLOW", lambda w, v: ["%d us" % v[0], "declared %d us" % v[1], "slow %d times" % v[2],
+                                     "on number %d" % v[3]]),
+    0xC7: ("RPM_TDR", lambda w, v: ["resets while held %d" % v[0], "node %s" % (
+        "all" if v[1] == 0xFFFFFFFF else "%d" % v[1]), "GPU powered %d" % v[2]]),
+    0xC8: ("RPM_CONTROL", lambda w, v: ["%s {%08X-...}" % (RPM_CONTROL.get(v[0], "unknown"), v[0]),
+                                        "in %d bytes" % v[1], "out %d bytes" % v[2], "call %d" % v[3]]),
+    0xC9: ("RPM_REFUSED", lambda w, v: ["component %d" % v[0], "F%d" % v[1]]),
+    0xCA: ("RPM_STOP", lambda w, v: ["offs %d" % v[0], "ons %d" % v[1], "longest F0 %d us" % v[2],
+                                     "entries left out %d" % v[3]]),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)
@@ -476,6 +596,8 @@ def fields(e):
             return ["expected 0x%04X" % e["v"][1]]
         if s == 0x40:
             return ["failed step " + named_step(e["v"][0])]
+        if s in (0xC2, 0xC3):
+            return [rpm_why(e["v"][0]), "number %d" % e["v"][1]]
         return [] if not any(e["v"]) else ["V %s" % " ".join(h(x) for x in e["v"])]
     if fn is spm_enter:
         return spm_enter(e["writer"], e["v"], e["status"])

@@ -108,6 +108,12 @@ void MtRecPut(MT_REC *R, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C,
 
     if (R == NULL || R->Buf == NULL)
         return;
+    /* At PASSIVE_LEVEL only: a DPC or an interrupt that runs on top of the
+     * quiet thread is not its work. */
+    if (R->Quiet != NULL && irql == PASSIVE_LEVEL && NT_SUCCESS(Status) && R->Quiet == KeGetCurrentThread()) {
+        InterlockedIncrement(&R->Quieted);
+        return;
+    }
     (void)MtRecAppend(R->Buf, R->Writer, Step, Status, (ULONG)(KeQueryInterruptTime() / 10000), A, B, C, D);
     if (irql == PASSIVE_LEVEL)
         RecFlush(R, MtRecHard(Step, Status));

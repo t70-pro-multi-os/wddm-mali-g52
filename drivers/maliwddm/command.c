@@ -674,6 +674,14 @@ static void Kick(MW_ADAPTER *A)
     while (!A->Running && A->QCount != 0) {
         MW_SUBMISSION *s = &A->Queue[A->QHead];
 
+        /* The GPU off between uses (fstate_calc.h): work waits for the
+         * power-on, which the DPC asks for; what has no work completes. A
+         * preemption is answered below without it: nothing held has run. */
+        if (A->GpuHeld && A->GpuUp && s->Next < s->Count) {
+            InterlockedExchange(&A->GpuWake, 1);
+            A->NeedDpc = TRUE;
+            break;
+        }
         if (!A->GpuUp || !A->Gpu.Ready || s->Next >= s->Count) {
             if (s->Count != 0 && s->SubmitTick != 0)
                 Sample(A, MwTick() - s->SubmitTick, &A->FenceCount, &A->FenceTicks, &A->FenceMaxTicks,
@@ -1389,6 +1397,68 @@ void MwCommandGpuStop(MW_ADAPTER *A)
     ExReleaseFastMutex(&A->MmuLock);
 }
 
+typedef struct {
+    MW_ADAPTER *A;
+    BOOLEAN Force, Done;
+    ULONG Running, Queued;
+} MW_QUIESCE;
+
+static BOOLEAN SyncQuiesce(PVOID Context)
+{
+    MW_QUIESCE *q = (MW_QUIESCE *)Context;
+    MW_ADAPTER *a = q->A;
+
+    q->Running = a->Running;
+    q->Queued = a->QCount;
+    if (!q->Force && (a->Running || a->QCount != 0))
+        return TRUE;
+    MkGpuStop(&a->Gpu);
+    a->GpuHeld = TRUE;
+    q->Done = TRUE;
+    return TRUE;
+}
+
+/* Before the GPU's power goes between uses or outside D0 (fstate_calc.h):
+ * as MwCommandGpuStop, and from here until MwCommandGpuRelease work waits
+ * for the power-on and a reset leaves the GPU alone. Without Force nothing
+ * is changed while a chain runs or anything is queued. */
+BOOLEAN MwCommandGpuQuiesce(MW_ADAPTER *A, BOOLEAN Force, PULONG Running, PULONG Queued)
+{
+    MW_QUIESCE q;
+
+    RtlZeroMemory(&q, sizeof(q));
+    q.A = A;
+    q.Force = Force;
+    ExAcquireFastMutex(&A->MmuLock);
+    if (!Synchronize(A, SyncQuiesce, &q))
+        (void)SyncQuiesce(&q);
+    ExReleaseFastMutex(&A->MmuLock);
+    *Running = q.Running;
+    *Queued = q.Queued;
+    return q.Done;
+}
+
+static BOOLEAN SyncRelease(PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+
+    a->GpuHeld = FALSE;
+    Kick(a);
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/* After the power-on (or after it failed, GpuUp FALSE): what waits runs,
+ * or completes without running. */
+void MwCommandGpuRelease(MW_ADAPTER *A)
+{
+    if (!Synchronize(A, SyncRelease, A))
+        A->GpuHeld = FALSE;
+}
+
 void MwCommandStop(MW_ADAPTER *A)
 {
     A->Stopping = TRUE;
@@ -1657,7 +1727,14 @@ static BOOLEAN SyncReset(PVOID Context)
     a->PreemptPending = FALSE;
     a->StopAsked = FALSE;
     a->ResetGen++;
-    if (a->Gpu.Regs != NULL) {
+    if (a->GpuHeld) {
+        /* Off, or on its way off or on (fstate_calc.h): not touched; the
+         * power-on starts it from reset anyway. */
+        a->HeldResets++;
+#ifdef MALI_SOC_MT6789
+        MwMt6789Rec(a, MT_STEP_RPM_TDR, STATUS_SUCCESS, a->HeldResets, a->TdrNode, a->Gpu.Powered, 0);
+#endif
+    } else if (a->Gpu.Regs != NULL) {
         a->Gpu.Resets++;
         a->GpuUp = MkGpuBringup(&a->Gpu);
     }

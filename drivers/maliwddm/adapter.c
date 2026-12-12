@@ -53,6 +53,10 @@ void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "maliwddm: %ws = 0x%08x\n", Name, Value);
     if (A == NULL || A->Pdo == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
+    /* The GPU's runtime power after its first transitions (fstate_mt6789.c):
+     * a hive flush per value at every power-on would cost more than it. */
+    if (A->LogQuiet != NULL && A->LogQuiet == KeGetCurrentThread())
+        return;
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key)))
         return;
     /* A subkey of Device Parameters of its own, so a test run can delete
@@ -140,6 +144,9 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
     a->Gpu.Log = MwLogHook;
     a->Gpu.LogOwner = a;
     MwCommandInit(a);
+#ifdef MALI_SOC_MT6789
+    MwFsInit(a);
+#endif
     /* The probe's watchdog, from here so a hang in StartDevice is seen. */
     MwProbeStart(a);
     MwBc("AddDevice: adapter context %p", a);
@@ -945,10 +952,18 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 #endif
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
+#ifdef MALI_SOC_MT6789
+    /* The GPU off between uses and outside D0 from here (fstate_mt6789.c). */
+    MwFsStart(a);
+#endif
 #if !MW_RENDER_ONLY
     /* Before the children are asked for: the backlight decides whether the
      * one child is an internal panel or HDMI (display.c). */
     MwBacklightStart(a);
+#ifdef MALI_SOC_MT6789
+    /* The MT6789's panel: brightness, its cap, off and on (panel_mt6789.c). */
+    MwPanelStart(a);
+#endif
     /* HDMI hot-plug (hpd.c): after the backlight, which says whether the
      * screen is the panel. Nothing at HdmiHpd 0. */
     MwHpdStart(a);
@@ -1062,6 +1077,10 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwVdecStop(A);
     /* Before StopGpu unmaps the TSADC and the CRU page (pcw.c). */
     MwPcwDetach(A);
+#ifdef MALI_SOC_MT6789
+    /* The runtime power's worker ended while the interrupt still works. */
+    MwFsStop(A);
+#endif
     MwCommandStop(A);
     MwLog(A, L"Renders", A->Renders);
     MwLog(A, L"Submits", A->Submits);
@@ -1074,6 +1093,9 @@ void MwAdapterStop(MW_ADAPTER *A)
     StopGpu(A);
     MwHpdStop(A);
     MwBacklightStop(A);
+#ifdef MALI_SOC_MT6789
+    MwPanelStop(A);
+#endif
     MwDisplayStop(A);
 #ifdef MALI_SOC_MT6789
     /* The lease given back and the record's last write. */
@@ -1102,9 +1124,15 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
     MwBc("RemoveDevice: %hs", a->Stopped ? "already stopped" : "not stopped, stopping the threads and timers first");
     if (!a->Stopped) {
         MwVdecStop(a);
+#ifdef MALI_SOC_MT6789
+        MwFsStop(a);
+#endif
         MwCommandStop(a);
         MwHpdStop(a);
         MwBacklightStop(a);
+#ifdef MALI_SOC_MT6789
+        MwPanelStop(a);
+#endif
     }
     KeFlushQueuedDpcs();
 #ifdef MALI_SOC_MT6789
@@ -1136,14 +1164,22 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
                                          IN_DEVICE_POWER_STATE State, IN_POWER_ACTION Action)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
+#ifndef MALI_SOC_MT6789
     UNREFERENCED_PARAMETER(Action);
-    if (Uid != DISPLAY_ADAPTER_HW_ID)
+#endif
+    if (Uid != DISPLAY_ADAPTER_HW_ID) {
         MwBacklightPower(a, State == PowerDeviceD0);
-    else if (a != NULL) {
+#ifdef MALI_SOC_MT6789
+        /* The panel off and on (panel_mt6789.c). */
+        MwPanelPower(a, State);
+#endif
+    } else if (a != NULL) {
         MwScanPower(a, State == PowerDeviceD0);
 #ifdef MALI_SOC_MT6789
-        /* The GPU off outside D0 and on again in it (mt6789.c). */
+        /* The GPU off outside D0 and on again in it (mt6789.c); the panel
+         * as the firmware left it after hibernation (panel_mt6789.c). */
         MwMt6789Power(a, State);
+        MwPanelAdapterPower(a, State, Action);
 #endif
         MwLog(a, L"AdapterPowerState", (ULONG)State);
     }
@@ -1161,10 +1197,15 @@ static VOID APIENTRY MwUnload(VOID)
     MwBcClose();
 }
 
-/* The brightness interface, for an internal panel only (backlight.c). */
+/* The brightness interface, for an internal panel only (backlight.c; on
+ * the MT6789 panel_mt6789.c, with its thermal cooling interface). */
 static NTSTATUS APIENTRY MwQueryInterface(IN_CONST_PVOID Context, IN_PQUERY_INTERFACE Qi)
 {
+#ifdef MALI_SOC_MT6789
+    NTSTATUS st = MwPanelQueryInterface((MW_ADAPTER *)Context, Qi);
+#else
     NTSTATUS st = MwBacklightQueryInterface((MW_ADAPTER *)Context, Qi);
+#endif
     /* Which interface was asked for and refused (P1: a 2.0 boot logged
      * Fail_QueryInterface 0xc00000bb, of an unknown interface). */
     if (!NT_SUCCESS(st) && Qi != NULL && Qi->InterfaceType != NULL) {
@@ -1219,6 +1260,9 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
 #ifdef MALI_SOC_MT6789
     /* Record entries made at interrupt level (a job's result, a reset). */
     MtRecKick(&a->Mt.Rec);
+    /* Work found the GPU off between uses: the power-on (fstate_mt6789.c). */
+    if (InterlockedExchange(&a->GpuWake, 0) != 0)
+        MwFsWake(a);
 #endif
     InterlockedExchange64(&a->LastDpcTick, (LONG64)MwTick());
     MwProfEnd(&a->Prof[MW_DDI_DPC], t0);
@@ -1293,6 +1337,11 @@ static NTSTATUS DriverCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
 #endif
     if (FITS(size, DXGK_DRIVERCAPS, SupportNonVGA))
         caps->SupportNonVGA = TRUE;
+#ifdef MALI_SOC_MT6789
+    /* The GPU off between uses (fstate_mt6789.c); RuntimePower 0 says no. */
+    if (FITS(size, DXGK_DRIVERCAPS, SupportRuntimePowerManagement))
+        caps->SupportRuntimePowerManagement = MwFsWanted(A);
+#endif
     if (FITS(size, DXGK_DRIVERCAPS, SupportSmoothRotation))
         caps->SupportSmoothRotation = TRUE;
     /* WddmProbe only: the copy node, and GpuMmu in shape 1 (wddm2x.c). */
@@ -1615,6 +1664,14 @@ static NTSTATUS APIENTRY MwQueryAdapterInfo(IN_CONST_HANDLE hAdapter, const DXGK
         break;
     case DXGKQAITYPE_UMDRIVERPRIVATE:
         st = UmdAdapterInfo(a, Info);
+        break;
+    case DXGKQAITYPE_NUMPOWERCOMPONENTS:
+    case DXGKQAITYPE_POWERCOMPONENTINFO:
+#ifdef MALI_SOC_MT6789
+        st = MwFsQuery(a, Info);    /* fstate_mt6789.c */
+#else
+        st = STATUS_NOT_SUPPORTED;
+#endif
         break;
     case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         RtlZeroMemory(Info->pOutputData, Info->OutputDataSize);
@@ -2369,6 +2426,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = T_StopDeviceAndReleasePostDisplayOwnership;
     init.DxgkDdiSystemDisplayEnable = MwSystemDisplayEnable;
     init.DxgkDdiSystemDisplayWrite = MwSystemDisplayWrite;
+#ifdef MALI_SOC_MT6789
+    /* Runtime power (fstate_mt6789.c): both, as SupportRuntimePowerManagement
+     * requires; called at DISPATCH_LEVEL or below, so not traced. */
+    init.DxgkDdiSetPowerComponentFState = MwSetPowerComponentFState;
+    init.DxgkDdiPowerRuntimeControlRequest = MwPowerRuntimeControlRequest;
+#endif
     /* Mandatory from WDDM 2.6; left out below it so that a 1.3 driver is
      * the same as before. */
     if (MwDdiInterface >= DXGKDDI_INTERFACE_VERSION_WDDM2_6)
