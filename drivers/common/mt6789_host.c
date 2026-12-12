@@ -331,16 +331,14 @@ static NTSTATUS QueryInterface(PDEVICE_OBJECT Top, MT_HOST *H)
                   (PINTERFACE)&v2);
     if (NT_SUCCESS(st)) {
         if (v2.V1.Header.Size >= sizeof(v2) && v2.V1.Header.Version == MTK_MFG_POWER_INTERFACE_VERSION_2 &&
-            V1Complete(&v2.V1) && v2.MfgPllHop != NULL && v2.EfuseRead32 != NULL) {
+            V1Complete(&v2.V1) && v2.MfgPllHop != NULL) {
             *v1 = v2.V1;
             H->SpmHop = v2.MfgPllHop;
-            H->SpmEfuse = v2.EfuseRead32;
             return STATUS_SUCCESS;
         }
         Drop(&v2.V1.Header);
     }
     H->SpmHop = NULL;
-    H->SpmEfuse = NULL;
     st = QueryOne(Top, &GUID_MTK_MFG_POWER_INTERFACE_V1, MTK_MFG_POWER_INTERFACE_VERSION, sizeof(*v1),
                   (PINTERFACE)v1);
     if (!NT_SUCCESS(st))
@@ -445,7 +443,6 @@ void MtHostDetach(MT_HOST *H)
     H->Token = 0;
     H->Power.Io.Hop = NULL;
     H->SpmHop = NULL;
-    H->SpmEfuse = NULL;
     if (H->SpmHave) {
         H->Spm.Header.InterfaceDereference(H->Spm.Header.Context);
         H->SpmHave = FALSE;
@@ -700,30 +697,19 @@ static VOID DvfsWorker(PVOID Context)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-void MtHostDvfsStart(MT_HOST *H, ULONG Asked, ULONG TopSetting)
+void MtHostDvfsStart(MT_HOST *H, ULONG Asked, ULONG TopSetting, NTSTATUS St, const UCHAR *Buf, ULONG Len)
 {
-    ULONG kind = MT_TOP_NO_EFUSE, efuse = 0, top;
-    NTSTATUS est = STATUS_SUCCESS;
+    ULONG source, top;
+    NTSTATUS why;
     LARGE_INTEGER hz;
 
     if (H->DvfsStarted || !H->Leased)
         return;
     GateTake(H);
-    /* The chip's segment (the stock module's efuse_segment_cell). */
-    if (H->SpmEfuse != NULL) {
-        est = H->Poisoned ? STATUS_DEVICE_NOT_READY : H->Spm.Enter(H->Spm.Header.Context, H->Token);
-        if (NT_SUCCESS(est)) {
-            est = H->SpmEfuse(H->Spm.Header.Context, H->Token, MT_EFUSE_SEGMENT, &efuse);
-            H->Spm.Leave(H->Spm.Header.Context, H->Token, FALSE);
-        }
-        kind = NT_SUCCESS(est) ? MT_TOP_SEGMENT : MT_TOP_EFUSE_FAILED;
-        if (!NT_SUCCESS(est))
-            efuse = 0;
-    }
-    top = MtOppTopFor(kind == MT_TOP_SEGMENT, efuse);
-    if (TopSetting < MT_OPP_COUNT && TopSetting > top)
-        top = TopSetting;
-    MtDvfsStart(&H->Dvfs, &H->Power, Asked, top, MT_TOP_SOURCE(kind, efuse, TopSetting), est);
+    /* The chip's segment, from LK's devinfo (the stock module's
+     * efuse_segment_cell). */
+    top = MtDvfsTopFrom(St, Buf, Len, TopSetting, &source, &why);
+    MtDvfsStart(&H->Dvfs, &H->Power, Asked, top, source, why);
     H->DvfsStarted = TRUE;
     (void)KeQueryPerformanceCounter(&hz);
     H->QpcHz = hz.QuadPart > 0 ? (ULONG64)hz.QuadPart : 1;

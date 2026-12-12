@@ -78,9 +78,9 @@ typedef struct _MT_OPP {
 extern const MT_OPP MtOpp[MT_OPP_COUNT];
 
 /* The fastest row a chip may use: the stock module keeps rows 0..44 for
- * the MT6789T segment (efuse segment id 2) and 7..44 for the MT6789 one
- * (id 1, and any other id); MtOppTopFor below. Without the efuse (the
- * lease's version 1 has no reader) the driver takes MT_OPP_TOP. */
+ * the MT6789T segment (segment id 2) and 7..44 for the MT6789 one (id 1,
+ * and any other id); MtOppTopFor below. Without the segment (no devinfo
+ * from the firmware) the driver takes MT_OPP_TOP. */
 #define MT_OPP_TOP_T            0u              /* 1100 MHz */
 #define MT_OPP_TOP              7u              /* 1003 MHz */
 
@@ -196,21 +196,42 @@ BOOLEAN MtLoadBusy(MT_LOAD *L, ULONG64 Now, ULONG64 *Busy);
  * the chip's segment allows (MtOppTopFor); not set, the segment's. */
 #define MT_DVFS_TOP_VALUE       L"Mt6789DvfsTop"
 
-/* The chip's segment, the low byte of efuse 0x11C10000 + 0x78 (the stock
- * module's efuse_segment_cell): 2 is MT6789T, whose table starts at row
- * 0; any other value is MT6789, from row MT_OPP_TOP. Without the efuse
- * (no reader, or the read failed) MT_OPP_TOP: stock takes its engineering
- * segment then, row 0, which this chip may not run. */
-#define MT_EFUSE_SEGMENT        0x78u
+/* LK's devinfo: the efuse words LK copies at boot into /chosen
+ * atag,devinfo, a count (220) and then the words, little endian, 884
+ * bytes. The firmware republishes it unchanged, and GPU0's DVIN method
+ * returns it (an empty buffer when there is none). The stock nvmem
+ * provider (mtk-devinfo.c) reads cell offset R as word R / 4 of it, at
+ * most 400 words.
+ *
+ * The chip's segment is the stock module's efuse_segment_cell, offset
+ * 0x78: word 30, which LK fills with the low byte of efuse 0x11C10050.
+ * 2 is MT6789T, whose table starts at row 0; any other value is MT6789,
+ * from row MT_OPP_TOP. Without it MT_OPP_TOP: stock takes its engineering
+ * segment then, row 0, which this chip may not run.
+ *
+ * Words 66, 67 and 68 are efuse 0x11C105C0, 0x5C4 and 0x5C8, the GPU's
+ * PTPOD16 to 18 that the stock module's AVS reads (not applied here). */
+#define MT_DEVINFO_MAX          400u    /* words, as the stock provider allows */
+#define MT_DEVINFO_SEGMENT      30u     /* efuse_segment_cell, offset 0x78 */
+#define MT_DEVINFO_PTPOD16      66u     /* 0x11C105C0; 67 and 68 follow */
 #define MT_SEGMENT_MT6789T      2u
-ULONG MtOppTopFor(BOOLEAN Read, ULONG Efuse);
+ULONG MtOppTopFor(BOOLEAN Read, ULONG Segment);
+/* Word Index of a devinfo buffer: STATUS_SUCCESS, or STATUS_NOT_FOUND for
+ * an empty buffer, or STATUS_INVALID_PARAMETER when the count, the length
+ * or Index do not fit. */
+NTSTATUS MtDevinfoWord(const UCHAR *Buf, ULONG Len, ULONG Index, ULONG *Value);
 
 /* MT_STEP_DVFS_START's V2: where the fastest row came from. */
-#define MT_TOP_NO_EFUSE         0u      /* no efuse reader: MT_OPP_TOP */
-#define MT_TOP_SEGMENT          1u      /* the segment, bits 15..8 the efuse's low byte */
-#define MT_TOP_EFUSE_FAILED     2u      /* the read failed: MT_OPP_TOP */
-#define MT_TOP_SOURCE(Kind, Efuse, Setting)                                                         \
-    ((Kind) | ((Efuse) & 0xFFu) << 8 | ((Setting) > 0xFFu ? 0xFFu : (Setting)) << 24)
+#define MT_TOP_NO_DEVINFO       0u      /* no DVIN, or an empty buffer: MT_OPP_TOP */
+#define MT_TOP_SEGMENT          1u      /* the segment, bits 15..8 the word's low byte */
+#define MT_TOP_DEVINFO_BAD      2u      /* DVIN failed or its buffer is malformed: MT_OPP_TOP */
+#define MT_TOP_SOURCE(Kind, Segment, Setting)                                                       \
+    ((Kind) | ((Segment) & 0xFFu) << 8 | ((Setting) > 0xFFu ? 0xFFu : (Setting)) << 24)
+/* The fastest row from GPU0's DVIN answer (St, and the buffer Buf, Len
+ * when St is a success) and the Mt6789DvfsTop setting (MT_OPP_COUNT or
+ * more: not set), which can only lower it. *Source: MT_TOP_SOURCE;
+ * *Why: the status DVFS_START records. */
+ULONG MtDvfsTopFrom(NTSTATUS St, const UCHAR *Buf, ULONG Len, ULONG Setting, ULONG *Source, NTSTATUS *Why);
 
 /* ---- the firmware framebuffer ---- */
 
@@ -600,9 +621,9 @@ typedef struct _MT_DVFS {
 /* The switch, the fastest row and whether Io.Hop exists: the mode in
  * effect (MT_DVFS_ON without a hop runs as MT_DVFS_SHADOW), recorded
  * (MT_STEP_DVFS_START, with the caller's Source, MT_TOP_SOURCE: where Top
- * came from, and the efuse read's status). A table that fails
+ * came from, and Why, MtDvfsTopFrom's status). A table that fails
  * MtOppTableValid turns DVFS off. */
-void MtDvfsStart(MT_DVFS *D, MT_POWER *P, ULONG Asked, ULONG Top, ULONG Source, NTSTATUS Efuse);
+void MtDvfsStart(MT_DVFS *D, MT_POWER *P, ULONG Asked, ULONG Top, ULONG Source, NTSTATUS Why);
 /* set_opp: row Level, kept within the cap (MT_DVFS_ON: MtPowerSetOpp, so
  * with the lease entered if the GPU is on; MT_DVFS_SHADOW: only noted).
  * Refused outside Top..MT_OPP_FIXED, with DVFS off, or after a failed
@@ -627,7 +648,7 @@ void MtDvfsStop(MT_DVFS *D, MT_POWER *P);
 
 #include "MfgPowerInterface.h"
 
-/* SPM0's MFG power interface, version 2: version 1 and the two operations
+/* SPM0's MFG power interface, version 2: version 1 and the one operation
  * DVFS needs that the lease's register access cannot do safely
  * (docs/MT6789-POWER.md, "What SPM0 has to add"). Defined here, with the
  * GUID and layout asked of MtkSpm, until MfgPowerInterface.h carries it.
@@ -636,11 +657,7 @@ void MtDvfsStop(MT_DVFS *D, MT_POWER *P);
  * by frequency hopping (no relock, no mux change, the post-divider and
  * MFGPLL_CON0 left alone), returning once MFGPLL_CON1's PCW reads Pcw.
  * STATUS_INVALID_PARAMETER for a Pcw whose VCO, at the post-divider in
- * MFGPLL_CON1, is outside 1.5 to 3.8 GHz.
- *
- * EfuseRead32: inside Enter and Leave. One read of the efuse block at
- * 0x11C10000: offset 0x78 (the segment) and 0x5C0, 0x5C4, 0x5C8 (the
- * GPU's PTP values) only. */
+ * MFGPLL_CON1, is outside 1.5 to 3.8 GHz. */
 #ifndef MTK_MFG_POWER_INTERFACE_VERSION_2
 static const GUID GUID_MTK_MFG_POWER_INTERFACE_V2 =
     {0x1feeb8e3,0x7008,0x4350,{0x9f,0x81,0x7d,0xbe,0x63,0xe1,0xd9,0xa9}};
@@ -648,7 +665,6 @@ static const GUID GUID_MTK_MFG_POWER_INTERFACE_V2 =
 typedef struct {
     MTK_MFG_POWER_INTERFACE V1;
     NTSTATUS (NTAPI *MfgPllHop)(PVOID Context,ULONGLONG Token,ULONG Pcw);
-    NTSTATUS (NTAPI *EfuseRead32)(PVOID Context,ULONGLONG Token,ULONG Offset,PULONG Value);
 } MTK_MFG_POWER_INTERFACE_V2;
 #endif
 
@@ -699,9 +715,8 @@ typedef struct _MT_HOST {
     MT_REC *Rec;
     PFILE_OBJECT SpmFile;       /* SPM0, open while the lease is held */
     MTK_MFG_POWER_INTERFACE Spm;
-    /* Version 2's (NULL with version 1): the hop and the efuse */
+    /* Version 2's (NULL with version 1): the hop */
     NTSTATUS (NTAPI *SpmHop)(PVOID Context, ULONGLONG Token, ULONG Pcw);
-    NTSTATUS (NTAPI *SpmEfuse)(PVOID Context, ULONGLONG Token, ULONG Offset, PULONG Value);
     BOOLEAN SpmHave;            /* the interface is referenced */
     BOOLEAN Leased;             /* Token is ours */
     BOOLEAN Poisoned;           /* left with Quarantine: not released */
@@ -744,11 +759,12 @@ NTSTATUS MtHostPowerOn(MT_HOST *H);
 NTSTATUS MtHostPowerOff(MT_HOST *H);
 
 /* PASSIVE_LEVEL, after MtHostAttach, once: DVFS as Asked (MT_DVFS_*, the
- * Mt6789Dvfs setting), from the fastest row the chip's segment allows
- * (read through version 2's efuse), or TopSetting if that is slower
- * (MT_OPP_COUNT or more: not set). Recorded (MT_STEP_DVFS_START). The
- * timer and the worker exist only while DVFS or its shadow runs. */
-void MtHostDvfsStart(MT_HOST *H, ULONG Asked, ULONG TopSetting);
+ * Mt6789Dvfs setting), from the fastest row the chip's segment allows,
+ * read from the devinfo GPU0's DVIN gave (MtDvfsTopFrom: its status St,
+ * and Buf, Len), or TopSetting if that is slower (MT_OPP_COUNT or more:
+ * not set). Recorded (MT_STEP_DVFS_START). The timer and the worker exist
+ * only while DVFS or its shadow runs. */
+void MtHostDvfsStart(MT_HOST *H, ULONG Asked, ULONG TopSetting, NTSTATUS St, const UCHAR *Buf, ULONG Len);
 /* The operating point's entry points for the rest of the driver (thermal,
  * runtime power), all usable from a PASSIVE_LEVEL worker that may itself
  * be inside MtHostPowerOn or MtHostPowerOff on the same thread:

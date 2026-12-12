@@ -110,7 +110,7 @@ its step is the one that did not come back.
 | 0x02 | RESOURCES | both | found (1 Mali, 2 MFG_TOP, 4 OVL, 8 DSI, 0x10 DISP_PWM, 0x20 RDMA0, 0x40 MMSYS, 0x80 COLOR0 to DITHER0) | memory ranges | ranges at no known address | known ranges shorter than the block |
 | 0x09 | MFGTOP_MAP | both | MFG_TOP address, low | high | | |
 | 0x03 | SPM_FIND | both | SPM0 interfaces found (must be 1) | | | |
-| 0x04 | SPM_QUERY | both | interface size | interface version (2 with the hop and the efuse, 1 without) | | |
+| 0x04 | SPM_QUERY | both | interface size | interface version (2 with the hop, 1 without) | | |
 | 0x05 | SPM_ACQUIRE | both | | | | |
 | 0x06 | SPM_ENTER | both | 1 power on, 0 power off | | | |
 | 0x06 | SPM_ENTER, status `STATUS_DEVICE_NOT_READY` | both | lease held | lease poisoned | | |
@@ -335,7 +335,7 @@ selector write or its readback), 3 post-divider, 4 the hop, 5 rate
 
 | Step | Name | V[0] | V[1] | V[2] | V[3] |
 |---|---|---|---|---|---|
-| 0xD0 | DVFS_START | asked \| mode << 8 \| hop << 16 \| table valid << 17 | fastest row | where it came from: 0 no efuse reader, 1 the segment, 2 the read failed \| efuse byte << 8 \| `Mt6789DvfsTop` << 24 (0xFF not set) | the efuse read's status |
+| 0xD0 | DVFS_START | asked \| mode << 8 \| hop << 16 \| table valid << 17 | fastest row | where it came from: 0 no devinfo (GPU0 has no `DVIN`, or it gave an empty buffer), 1 the segment, 2 devinfo unreadable (`DVIN` failed, or its buffer is malformed) \| the segment byte << 8 \| `Mt6789DvfsTop` << 24 (0xFF not set) | the status behind V[2]: `DVIN`'s, `STATUS_NOT_FOUND` for an empty buffer, `STATUS_INVALID_PARAMETER` for a malformed one |
 | 0xD1 | OPP | from \| to << 8 \| rail steps << 16 \| part << 24 | `MFGPLL_CON1` after | `vgpu` selector read back \| `vsram_gpu` selector read back << 8 \| row the rails hold << 16 \| row the clock runs at << 24 | us waited for the rails |
 | 0xD1 | OPP, shadow | from \| to << 8 \| 1 << 23 | | | |
 | 0xD2 | OPP_REFUSED | at \| asked << 8 | fastest row \| ceiling << 8 \| mode << 16 | GPU on \| uncertain << 1 \| an earlier change failed << 2 \| hop << 3 | refusals so far (0: refused by `MtPowerSetOpp` itself) |

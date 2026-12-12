@@ -71,9 +71,54 @@ const MT_OPP MtOpp[MT_OPP_COUNT] = {
     {  441000, 681250, 750000, 2 }, {  415000, 681250, 750000, 2 }, {  390000, 675000, 750000, 2 },
 };
 
-ULONG MtOppTopFor(BOOLEAN Read, ULONG Efuse)
+ULONG MtOppTopFor(BOOLEAN Read, ULONG Segment)
 {
-    return Read && (Efuse & 0xFFu) == MT_SEGMENT_MT6789T ? MT_OPP_TOP_T : MT_OPP_TOP;
+    return Read && (Segment & 0xFFu) == MT_SEGMENT_MT6789T ? MT_OPP_TOP_T : MT_OPP_TOP;
+}
+
+static ULONG Le32(const UCHAR *B)
+{
+    return (ULONG)B[0] | (ULONG)B[1] << 8 | (ULONG)B[2] << 16 | (ULONG)B[3] << 24;
+}
+
+NTSTATUS MtDevinfoWord(const UCHAR *Buf, ULONG Len, ULONG Index, ULONG *Value)
+{
+    ULONG count;
+
+    *Value = 0;
+    if (Buf == NULL || Len == 0)
+        return STATUS_NOT_FOUND;
+    if (Len < 4u)
+        return STATUS_INVALID_PARAMETER;
+    count = Le32(Buf);
+    /* The count first: words beyond the buffer, or more than the stock
+     * provider takes, mean it is not LK's devinfo. */
+    if (count > MT_DEVINFO_MAX || count > (Len - 4u) / 4u || Index >= count)
+        return STATUS_INVALID_PARAMETER;
+    *Value = Le32(Buf + 4u + 4u * Index);
+    return STATUS_SUCCESS;
+}
+
+ULONG MtDvfsTopFrom(NTSTATUS St, const UCHAR *Buf, ULONG Len, ULONG Setting, ULONG *Source, NTSTATUS *Why)
+{
+    ULONG kind, word = 0, top;
+
+    if (St == STATUS_OBJECT_NAME_NOT_FOUND) {
+        kind = MT_TOP_NO_DEVINFO;               /* no DVIN on GPU0 */
+    } else if (!NT_SUCCESS(St)) {
+        kind = MT_TOP_DEVINFO_BAD;
+    } else {
+        St = MtDevinfoWord(Buf, Len, MT_DEVINFO_SEGMENT, &word);
+        kind = St == STATUS_NOT_FOUND ? MT_TOP_NO_DEVINFO : NT_SUCCESS(St) ? MT_TOP_SEGMENT : MT_TOP_DEVINFO_BAD;
+    }
+    if (kind != MT_TOP_SEGMENT)
+        word = 0;
+    top = MtOppTopFor(kind == MT_TOP_SEGMENT, word);
+    if (Setting < MT_OPP_COUNT && Setting > top)
+        top = Setting;
+    *Source = MT_TOP_SOURCE(kind, word, Setting);
+    *Why = St;
+    return top;
 }
 
 /* The stock module's PCW (__gpufreq_calculate_pcw): the rate in 0.1 MHz

@@ -106,6 +106,8 @@ NTSTATUS MwMt6789MapGpu(MW_ADAPTER *A)
     return STATUS_SUCCESS;
 }
 
+static void DvfsStart(MW_ADAPTER *A);
+
 /* PASSIVE_LEVEL. The lease (once), then the power sequence. */
 NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
 {
@@ -118,8 +120,7 @@ NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
         st = MtHostAttach(&m->Host, &m->Rec, m->MfgTopPa);
         m->Attached = NT_SUCCESS(st);
         if (m->Attached) {
-            MtHostDvfsStart(&m->Host, MwSetting(A, MT_DVFS_VALUE, MT_DVFS_OFF),
-                            MwSetting(A, MT_DVFS_TOP_VALUE, MT_OPP_COUNT));
+            DvfsStart(A);
             if (m->CapSet)
                 (void)MtHostSetCap(&m->Host, m->CapPercent);
         }
@@ -327,6 +328,60 @@ ULONG MwMt6789RailUv(MW_ADAPTER *A)
 }
 
 /* ---- DVFS (docs/MT6789-POWER.md) ---- */
+
+static NTSTATUS EvalDvin(MW_ADAPTER *A, ULONG Signature, PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize)
+{
+    ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
+
+    RtlZeroMemory(&in, sizeof(in));
+    in.Signature = Signature;
+    in.MethodNameAsUlong = (ULONG)'NIVD';       /* "DVIN" */
+    in.Size = 0;
+    in.ArgumentCount = 0;
+    RtlZeroMemory(Out, OutSize);
+    return A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID, &in, sizeof(in), Out,
+                                        OutSize);
+}
+
+/* PASSIVE_LEVEL, once a start, the lease just taken: DVFS from GPU0's
+ * DVIN, LK's devinfo as the firmware republishes it (mt6789.h,
+ * MT_DEVINFO_SEGMENT), read as DFBI is. Whatever DVIN does, DVFS starts:
+ * without a segment from the fastest row an MT6789 has. */
+static void DvfsStart(MW_ADAPTER *A)
+{
+    const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
+                       (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+    const ULONG outSize = head + 4u + 4u * MT_DEVINFO_MAX;
+    PACPI_EVAL_OUTPUT_BUFFER out;
+    const UCHAR *buf = NULL;
+    ULONG len = 0;
+    NTSTATUS st;
+
+    out = (PACPI_EVAL_OUTPUT_BUFFER)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
+    if (out == NULL) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+#ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
+        st = EvalDvin(A, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, out, outSize);
+        if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND)
+#endif
+            st = EvalDvin(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
+        if (NT_SUCCESS(st)) {
+            if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count < 1 || out->Length > outSize ||
+                out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
+                head + (ULONG)out->Argument[0].DataLength > outSize) {
+                st = STATUS_INVALID_PARAMETER;
+            } else {
+                buf = out->Argument[0].Data;
+                len = out->Argument[0].DataLength;
+            }
+        }
+    }
+    MtHostDvfsStart(&A->Mt.Host, MwSetting(A, MT_DVFS_VALUE, MT_DVFS_OFF),
+                    MwSetting(A, MT_DVFS_TOP_VALUE, MT_OPP_COUNT), st, buf, len);
+    if (out != NULL)
+        ExFreePoolWithTag(out, MW_TAG);
+}
 
 /* The job path, inside the interrupt's lock: a chain started (Run) or
  * ended, at Tick (MwTick). The governor's busy time. */

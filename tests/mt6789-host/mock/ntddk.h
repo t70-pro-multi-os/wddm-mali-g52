@@ -45,3 +45,5 @@ typedef int64_t LONG64;
 #define InterlockedExchangeAdd(p, v) __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
 #define YieldProcessor() ((void)0)
 #define STATUS_NOT_SUPPORTED            ((NTSTATUS)0xC00000BB)
+#define STATUS_OBJECT_NAME_NOT_FOUND    ((NTSTATUS)0xC0000034)
+#define STATUS_NOT_FOUND                ((NTSTATUS)0xC0000225)
