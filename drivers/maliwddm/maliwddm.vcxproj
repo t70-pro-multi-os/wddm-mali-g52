@@ -79,11 +79,19 @@
     <ClCompile Include="backlight.c" />
     <ClCompile Include="hdmi.c" />
     <ClCompile Include="hpd.c" />
+    <ClCompile Include="dp.c" />
     <ClCompile Include="version.c" />
     <ClCompile Include="probe.c" />
     <ClCompile Include="wddm2x.c" />
     <ClCompile Include="pcw.c" />
+    <ClCompile Include="vdecexport.c" />
+    <ClCompile Include="vdecproxy.c" />
     <ClCompile Include="..\common\maligpu.c" />
+  </ItemGroup>
+
+  <!-- DC CVAC / DC CIVAC, which have no compiler intrinsic (armasm64) -->
+  <ItemGroup>
+    <MASM Include="cache.asm" />
   </ItemGroup>
 
   <ItemGroup>

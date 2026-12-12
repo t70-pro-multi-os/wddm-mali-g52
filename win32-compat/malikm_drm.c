@@ -305,6 +305,22 @@ drmIoctl(int fd, unsigned long request, void *arg)
    unsigned size = (request >> 16) & 0x1fff;
    size_t extra = 0;
 
+   /* A syncobj to a sync file and back, asked as the ioctls (panvk's
+    * panvk_queue_transfer_sync) rather than through libdrm's helpers:
+    * the same sequence numbers as drmSyncobjExportSyncFile below. An
+    * opaque syncobj fd is not supported. */
+   if (nr == (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD & 0xff) || nr == (DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE & 0xff)) {
+      struct drm_syncobj_handle *a = arg;
+      if (nr == (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD & 0xff) &&
+          (a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
+         return drmSyncobjExportSyncFile(fd, a->handle, &a->fd);
+      if (nr == (DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE & 0xff) &&
+          (a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE))
+         return drmSyncobjImportSyncFile(fd, a->handle, a->fd);
+      errno = ENOSYS;
+      return -1;
+   }
+
    switch (nr) {
    case MALIKM_NR_PANFROST_SUBMIT: {
       const struct drm_panfrost_submit *s = arg;
@@ -564,6 +580,99 @@ drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
    return -1;
 }
 
+int
+drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint32_t handle_count)
+{
+   (void)fd; (void)handles; (void)points; (void)handle_count;
+   errno = ENOSYS;
+   return -1;
+}
+
+int
+drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count,
+                 uint32_t flags)
+{
+   (void)fd; (void)handles; (void)points; (void)handle_count; (void)flags;
+   errno = ENOSYS;
+   return -1;
+}
+
+/* What the Vulkan runtime asks (vk_drm_syncobj, u_sync_provider): syncobjs
+ * yes, timelines no, so it emulates timeline semaphores on binary ones as
+ * it does on Linux panfrost. */
+int
+drmGetCap(int fd, uint64_t capability, uint64_t *value)
+{
+   (void)fd;
+   switch (capability) {
+   case DRM_CAP_SYNCOBJ:
+      *value = 1;
+      return 0;
+   case DRM_CAP_SYNCOBJ_TIMELINE:
+      *value = 0;
+      return 0;
+   default:
+      errno = EINVAL;
+      return -1;
+   }
+}
+
+/* ---- the device, as libdrm describes one ----
+ * One platform device with a render node, the Mali. The node's name is only
+ * a label: nothing opens it (panvk opens the Mali with malikm_open). */
+
+static char drm_node_name[] = "maliwddm";
+
+static drmDevicePtr
+drm_device_new(void)
+{
+   drmDevicePtr d = calloc(1, sizeof(*d) + DRM_NODE_MAX * sizeof(char *) +
+                              sizeof(drmPlatformBusInfo));
+   if (!d)
+      return NULL;
+   d->nodes = (char **)(d + 1);
+   d->nodes[DRM_NODE_RENDER] = drm_node_name;
+   d->available_nodes = 1 << DRM_NODE_RENDER;
+   d->bustype = DRM_BUS_PLATFORM;
+   d->businfo.platform = (drmPlatformBusInfoPtr)(d->nodes + DRM_NODE_MAX);
+   strcpy(d->businfo.platform->fullname, "/rk3576/gpu@27800000");
+   return d;
+}
+
+int
+drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+{
+   (void)fd; (void)flags;
+   *device = drm_device_new();
+   return *device ? 0 : -ENOMEM;
+}
+
+int
+drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
+{
+   (void)flags;
+   if (!devices || max_devices < 1)
+      return 1;
+   devices[0] = drm_device_new();
+   return devices[0] ? 1 : -ENOMEM;
+}
+
+void
+drmFreeDevice(drmDevicePtr *device)
+{
+   if (device) {
+      free(*device);
+      *device = NULL;
+   }
+}
+
+void
+drmFreeDevices(drmDevicePtr devices[], int count)
+{
+   for (int i = 0; devices && i < count; i++)
+      drmFreeDevice(&devices[i]);
+}
+
 /* ---- sync files ----
  * Panfrost snapshots a syncobj's fence by exporting it to a sync file and
  * importing that into a new syncobj. Here the snapshot is the fence's
@@ -698,6 +807,9 @@ munmap(void *addr, size_t len)
  */
 
 typedef NTSTATUS (APIENTRY *KMT_FN)(void *);
+static KMT_FN kmt_resolve(const char *name);
+static void cb_begin(const char *name, unsigned a);
+static long cb_end(const char *name, long hr, unsigned a, unsigned b);
 static struct {
    KMT_FN CreateDevice, DestroyDevice, CreateContext, CreateAllocation, DestroyAllocation,
           Lock, Unlock, Render, Escape, EnumAdapters2, WaitForIdle;
@@ -725,6 +837,15 @@ struct wbo {
     * primary has no business holding a reference on one the display is
     * flipping to or from. */
    int primary;
+   /* The BO of a decoder output texture (malikm_vdec_mark): exportable, so
+    * that Panfrost keeps this BO for the texture and does not cache it. */
+   int vdec;
+   /* Opened from another process (a surface the compositor reads). */
+   int opened;
+   /* The surface a window's blt present is copied into and maliwddm blts
+    * from (malikm_present_begin_create): exportable, like vdec, so that
+    * Panfrost marks it shared and neither caches nor replaces its BO. */
+   int present;
 };
 static struct wbo *wbo;
 static uint32_t wbo_cap;
@@ -771,6 +892,7 @@ static UINT walloc_size;
 static D3DDDI_PATCHLOCATIONLIST *wpatch;
 static UINT wpatch_size;
 static MW_ESCAPE_GPU_INFO_DATA wgpu;
+static LUID wluid;              /* the adapter's, for Vulkan's deviceLUID */
 static uint64_t wseq;
 static int wddm = -1;
 static SRWLOCK wddm_lock = SRWLOCK_INIT;
@@ -1147,8 +1269,10 @@ wddm_init(void)
       MW_ESCAPE_GPU_INFO_DATA g = {0};
       g.Code = MW_ESCAPE_GPU_INFO;
       wadapter = info[i].hAdapter;
-      if (kmt_escape(0, &g, sizeof(g)) >= 0 && g.Count != 0 && g.Valid != 0)
+      if (kmt_escape(0, &g, sizeof(g)) >= 0 && g.Count != 0 && g.Valid != 0) {
          wgpu = g;
+         wluid = info[i].AdapterLuid;
+      }
       else
          wadapter = 0;
    }
@@ -1281,7 +1405,8 @@ w_make_resident(D3DKMT_HANDLE h)
    mr.AllocationList = &h;
    mr.PriorityList = &priority;
    if (ddi.on) {
-      HRESULT hr = ddi.cb.pfnMakeResidentCb(ddi.device, &mr);
+      cb_begin("MakeResident", (unsigned)h);
+      HRESULT hr = cb_end("MakeResident", ddi.cb.pfnMakeResidentCb(ddi.device, &mr), (unsigned)h, 0);
       st = hr == E_PENDING ? (NTSTATUS)0x00000103 : (hr >= 0 ? 0 : (NTSTATUS)hr);
    } else {
       st = kmt.MakeResident(&mr);
@@ -1309,7 +1434,8 @@ w_destroy(D3DKMT_HANDLE h)
       D3DDDICB_DEALLOCATE d = {0};
       d.NumAllocations = 1;
       d.HandleList = &h;
-      ddi.cb.pfnDeallocateCb(ddi.device, &d);
+      cb_begin("Deallocate", (unsigned)h);
+      cb_end("Deallocate", ddi.cb.pfnDeallocateCb(ddi.device, &d), (unsigned)h, 0);
       return;
    }
    D3DKMT_DESTROYALLOCATION da = {0};
@@ -1319,6 +1445,119 @@ w_destroy(D3DKMT_HANDLE h)
    kmt.DestroyAllocation(&da);
 }
 
+/* Several allocations in one call: what wdead_flush hands back after an
+ * idle, up to WDEAD_FLUSH of them. One pfnDeallocateCb for each cost dwm.exe
+ * 6.7 ms apiece in dxgkrnl at WDDM 2.0 on the TaishanPi 3M (2026-11-28,
+ * slow log: destroy-closed 429 ms for 64, inside a flush when Start
+ * closed), and the whole frame waited. A negative answer means none was
+ * destroyed, and the caller frees them one by one as before. */
+static long
+w_destroy_n(const D3DKMT_HANDLE *h, uint32_t n)
+{
+   if (ddi.on) {
+      D3DDDICB_DEALLOCATE d = {0};
+      d.NumAllocations = n;
+      d.HandleList = h;
+      cb_begin("Deallocate", n);
+      return cb_end("Deallocate", ddi.cb.pfnDeallocateCb(ddi.device, &d), n, 1);
+   }
+   D3DKMT_DESTROYALLOCATION da = {0};
+   da.hDevice = wdevice;
+   da.phAllocationList = h;
+   da.AllocationCount = n;
+   return kmt.DestroyAllocation(&da) >= 0 ? 0 : -1;
+}
+
+/* C:\\mali\\dealloc-one: free closed allocations one call each, as before
+ * 2026-11-28. Read once a process. */
+static int
+dead_batch(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      on = GetFileAttributesA("C:\\mali\\dealloc-one") == INVALID_FILE_ATTRIBUTES;
+      if (!on)
+         DebugPrintf("switch C:\\mali\\dealloc-one: present, closed allocations are freed one call each\n");
+   }
+   return on;
+}
+
+/*
+ * The runtime callbacks this shim made last, and the one in flight on each
+ * thread. A device the runtime removes (malikm_note_removed) says which
+ * callback it was removed in and what the ones before it answered: on
+ * 2026-11-27 dwm.exe's device was removed inside a present with no failed
+ * callback in the log, because only some of them were checked.
+ */
+#define CB_RING 48
+struct cb_note {
+   DWORD tick, tid;
+   const char *name;
+   long hr;
+   unsigned a, b;
+   void *device;
+};
+static struct cb_note cb_ring[CB_RING];
+static volatile LONG cb_ring_next;
+static __declspec(thread) const char *cb_flight;
+static __declspec(thread) unsigned cb_flight_a;
+static __declspec(thread) unsigned cb_flight_b;
+
+static void
+cb_begin(const char *name, unsigned a)
+{
+   cb_flight = name;
+   cb_flight_a = a;
+}
+
+static long
+cb_end(const char *name, long hr, unsigned a, unsigned b)
+{
+   struct cb_note *n = &cb_ring[(ULONG)InterlockedIncrement(&cb_ring_next) % CB_RING];
+   n->tick = GetTickCount();
+   n->tid = GetCurrentThreadId();
+   n->name = name;
+   n->hr = hr;
+   n->a = a;
+   n->b = b;
+   n->device = (void *)ddi.device;
+   cb_flight = NULL;
+   return hr;
+}
+
+/* The execution state dxgkrnl keeps for every device of this process, at a
+ * removal. The runtime has the kernel handle of its device and this shim
+ * does not, so every handle value is tried: D3DKMT handles are an index
+ * from bit 6 up and two bits on top, and a value that is no device is
+ * refused. 1 active, 2 reset, 3 hung, 4 stopped, 5 out of memory, 6 DMA
+ * fault, 7 DMA page fault (D3DKMT_DEVICEEXECUTION_STATE). */
+static void
+log_device_states(void)
+{
+   static KMT_FN get;
+   unsigned found = 0;
+
+   if (!get)
+      get = kmt_resolve("GetDeviceState");
+   if (!get)
+      return;
+   for (unsigned top = 0; top < 4; top++) {
+      for (unsigned idx = 1; idx < 4096 && found < 12; idx++) {
+         D3DKMT_GETDEVICESTATE st;
+         memset(&st, 0, sizeof(st));
+         st.hDevice = (D3DKMT_HANDLE)((top << 30) | (idx << 6));
+         st.StateType = D3DKMT_DEVICESTATE_EXECUTION;
+         if (get(&st) < 0)
+            continue;
+         found++;
+         DebugPrintf("removed:   kernel device 0x%x: execution state %d\n", (unsigned)st.hDevice,
+                     (int)st.ExecutionState);
+      }
+   }
+   if (!found)
+      DebugPrintf("removed:   no kernel device answered GetDeviceState\n");
+}
+
 static void *
 w_lock(D3DKMT_HANDLE h)
 {
@@ -1326,7 +1565,8 @@ w_lock(D3DKMT_HANDLE h)
       D3DDDICB_LOCK l = {0};
       l.hAllocation = h;
       l.Flags.IgnoreSync = 1;
-      HRESULT lhr = ddi.cb.pfnLockCb(ddi.device, &l);
+      cb_begin("Lock", (unsigned)h);
+      HRESULT lhr = cb_end("Lock", ddi.cb.pfnLockCb(ddi.device, &l), (unsigned)h, 0);
       if (lhr < 0) {
          static volatile LONG said = 0;
          if (InterlockedIncrement(&said) <= 64)
@@ -1350,7 +1590,8 @@ w_unlock(D3DKMT_HANDLE h)
       D3DDDICB_UNLOCK u = {0};
       u.NumAllocations = 1;
       u.phAllocations = &h;
-      ddi.cb.pfnUnlockCb(ddi.device, &u);
+      cb_begin("Unlock", (unsigned)h);
+      cb_end("Unlock", ddi.cb.pfnUnlockCb(ddi.device, &u), (unsigned)h, 0);
       return;
    }
    D3DKMT_UNLOCK u = {0};
@@ -1370,7 +1611,9 @@ w_render_inner(UINT commandLength, UINT allocations)
       r.hContext = ddi.context;
       r.CommandLength = commandLength;
       r.NumAllocations = allocations;
-      HRESULT rhr = ddi.cb.pfnRenderCb(ddi.device, &r);
+      cb_begin("Render", allocations);
+      cb_flight_b = commandLength;
+      HRESULT rhr = cb_end("Render", ddi.cb.pfnRenderCb(ddi.device, &r), allocations, commandLength);
       if (rhr < 0) {
          /* A failed submission is where a device the runtime removes would
           * show first (Edge's GPU process, 2026-11-22): always in the log. */
@@ -1394,7 +1637,9 @@ w_render_inner(UINT commandLength, UINT allocations)
          sig.hContext = ddi.context;
          sig.Flags.EnqueueCpuEvent = 1;
          sig.CpuEventHandle = ev;
-         if (ddi.cb.pfnSignalSynchronizationObject2Cb(ddi.device, &sig) >= 0) {
+         cb_begin("SignalSynchronizationObject2", 0);
+         if (cb_end("SignalSynchronizationObject2",
+                    ddi.cb.pfnSignalSynchronizationObject2Cb(ddi.device, &sig), 0, 0) >= 0) {
             if (ddi.last_event)
                CloseHandle(ddi.last_event);
             ddi.last_event = ev;
@@ -1506,6 +1751,8 @@ wddm_poll_idle(void)
 static void
 wdead_flush(void)
 {
+   if (wdead_n > 1 && dead_batch() && w_destroy_n(wdead, wdead_n) >= 0)
+      wdead_n = 0;              /* all of them in one call */
    for (uint32_t i = 0; i < wdead_n; i++)
       w_destroy(wdead[i]);
    if (wdead_n && trace_on())
@@ -1563,6 +1810,32 @@ struct wchain {
 
 static struct wbo *wddm_bo(uint32_t h);
 
+/*
+ * A surface opened from another process is listed as read. dxgkrnl gives
+ * the compositor read-only access to the buffers of a flip model swap
+ * chain, and at WDDM 1.2 and later VIDMM_GLOBAL::ReferenceDmaBuffer
+ * answers a write to such an allocation with STATUS_ACCESS_DENIED: the
+ * render fails, the runtime removes the device (its callback still says
+ * S_OK), and at WDDM 2.0 dwm.exe's teardown then hung the session
+ * (2026-11-25 and 2026-11-27, docs/EDGE-PRESENT.md). Every allocation was
+ * listed as written until then. The flag does nothing else here: at 2.x
+ * residency is asked for at creation, at 1.3 a read reference pages in
+ * as well. C:\\mali\\open-write brings the old list back, to compare.
+ * Read once a process.
+ */
+static int
+open_read(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      on = GetFileAttributesA("C:\\mali\\open-write") == INVALID_FILE_ATTRIBUTES;
+      if (!on)
+         DebugPrintf("switch C:\\mali\\open-write: present, opened surfaces are listed as"
+                     " written (dxgkrnl refuses that for flip model buffers)\n");
+   }
+   return on;
+}
+
 /* One render with these chains, in order: their BOs first, then every other
  * live BO. Under wddm_lock. */
 static int
@@ -1595,7 +1868,8 @@ wsubmit(const struct wchain *c, unsigned chains)
          }
          memset(&walloc[n], 0, sizeof(walloc[n]));
          walloc[n].hAllocation = bo->h;
-         walloc[n].WriteOperation = 1;
+         /* Written, except a surface opened from another process. */
+         walloc[n].WriteOperation = !(bo->opened && open_read());
          n++;
       }
    }
@@ -1978,7 +2252,9 @@ malikm_present_allocation(void *hRTDevice, unsigned src_allocation, unsigned dst
       p.hContext = ddi.context;
       unsigned long long t0 = malikm_perf_now();
       uint64_t slow_t0 = mali_slow_now();
-      hr = ddi.dxgi->pfnPresentCb(ddi.device, &p);
+      cb_begin("Present", (unsigned)p.hSrcAllocation);
+      hr = cb_end("Present", ddi.dxgi->pfnPresentCb(ddi.device, &p), (unsigned)p.hSrcAllocation,
+                  (unsigned)p.hDstAllocation);
       malikm_perf_add(4 /* present-cb */, t0);
       MALI_SLOW(slow_t0, "present-cb", "pfnPresentCb 0x%x -> 0x%x, 0x%08lx", src_allocation,
                 dst_allocation, (unsigned long)hr);
@@ -2022,7 +2298,10 @@ malikm_present_d3dddi_rows(const void *map, unsigned stride, unsigned w, unsigne
                            void *dxgi_context)
 {
    int ret = -1;
-   HRESULT hr = E_FAIL;
+   /* With no surface to present from (it could not be made or locked):
+    * out of memory, which the runtime takes from a DXGI DDI without
+    * removing the device. PresentImpl returns this. */
+   HRESULT hr = E_OUTOFMEMORY;
    D3DKMT_HANDLE src = 0, dst = 0;
 
    wlock(__func__);
@@ -2081,7 +2360,9 @@ malikm_present_d3dddi_rows(const void *map, unsigned stride, unsigned w, unsigne
       p.pDXGIContext = dxgi_context;
       p.hContext = ddi.context;
       unsigned long long t0 = malikm_perf_now();
-      hr = ddi.dxgi->pfnPresentCb(ddi.device, &p);
+      cb_begin("Present", (unsigned)p.hSrcAllocation);
+      hr = cb_end("Present", ddi.dxgi->pfnPresentCb(ddi.device, &p), (unsigned)p.hSrcAllocation,
+                  (unsigned)p.hDstAllocation);
       malikm_perf_add(4 /* present-cb */, t0);
    }
    present_result = hr;
@@ -2126,7 +2407,9 @@ malikm_present_d3dddi(const void *bgrx, unsigned w, unsigned h, void *dxgi_conte
          p.pDXGIContext = dxgi_context;
          p.hContext = ddi.context;
          t0 = malikm_perf_now();
-         hr = ddi.dxgi->pfnPresentCb(ddi.device, &p);
+         cb_begin("Present", (unsigned)p.hSrcAllocation);
+      hr = cb_end("Present", ddi.dxgi->pfnPresentCb(ddi.device, &p), (unsigned)p.hSrcAllocation,
+                  (unsigned)p.hDstAllocation);
          malikm_perf_add(4 /* present-cb */, t0);
       }
       present_result = hr;
@@ -2171,7 +2454,9 @@ malikm_present_d3dddi(const void *bgrx, unsigned w, unsigned h, void *dxgi_conte
    p.hSrcAllocation = ddi.present;
    p.pDXGIContext = dxgi_context;
    p.hContext = ddi.context;
-   HRESULT hr = ddi.dxgi->pfnPresentCb(ddi.device, &p);
+   cb_begin("Present", (unsigned)p.hSrcAllocation);
+   HRESULT hr = cb_end("Present", ddi.dxgi->pfnPresentCb(ddi.device, &p), (unsigned)p.hSrcAllocation,
+                  (unsigned)p.hDstAllocation);
    ret = hr >= 0 ? 0 : -1;
    if (InterlockedIncrement(&said) <= 20)
       DebugPrintf("present: %ux%u, pfnPresentCb 0x%08lx, DXGI context %p\n", w, h,
@@ -2334,7 +2619,65 @@ wddm_bo_is_resource(int fd, uint32_t handle)
    wlock(__func__);
    wselect_fd(fd);
    struct wbo *bo = wddm_bo(handle);
-   ret = bo && bo->rt_resource && !bo->released;
+   ret = bo && ((bo->rt_resource && !bo->released) || bo->vdec || bo->present);
+   wunlock();
+   return ret;
+}
+
+/*
+ * Zero-copy decode (Mesa patch 0082, Video.cpp; docs/VIDEO-DECODE.md, V3b):
+ * the VDPU383 writes the picture into the pages of the application's NV12
+ * texture, which vdpu383.sys gets from maliwddm (MW_ESCAPE_VDEC_EXPORT,
+ * video/vdpu383/vdpu383_import.h).
+ *
+ * malikm_vdec_mark: the BO of such a texture. Exporting it succeeds from
+ * now on (drmPrimeHandleToFD above), so Panfrost marks it shared: it is
+ * never swapped for a fresh BO when mapped for writing, which would leave
+ * the decoder writing the old pages, and it does not go back to the BO
+ * cache when freed, so its allocation is destroyed at once and the KMD
+ * makes the decoder let go of the pages. 0 on success.
+ *
+ * malikm_vdec_export: the export token and the size in pages of the BO's
+ * allocation; the same token while the export lasts. 0 on success; -1 if
+ * the KMD refuses (zero copy off, not resident) or the BO is not marked.
+ */
+int
+malikm_vdec_mark(void *hRTDevice, unsigned gem)
+{
+   int ret = -1;
+
+   wlock(__func__);
+   if (wddm_on() && wselect_rt(hRTDevice)) {
+      struct wbo *bo = wddm_bo(gem);
+      if (bo && !bo->released) {
+         bo->vdec = 1;
+         ret = 0;
+      }
+   }
+   wunlock();
+   return ret;
+}
+
+int
+malikm_vdec_export(void *hRTDevice, unsigned gem, unsigned long long *token, unsigned *pages)
+{
+   MW_ESCAPE_VDEC_EXPORT_DATA x;
+   int ret = -1;
+
+   memset(&x, 0, sizeof(x));
+   wlock(__func__);
+   if (wddm_on() && wselect_rt(hRTDevice)) {
+      struct wbo *bo = wddm_bo(gem);
+      if (bo && bo->vdec && !bo->released) {
+         x.Code = MW_ESCAPE_VDEC_EXPORT;
+         x.hAllocation = bo->h;
+         if (w_escape(&x, sizeof(x)) >= 0 && x.Token && x.Pages) {
+            *token = x.Token;
+            *pages = x.Pages;
+            ret = 0;
+         }
+      }
+   }
    wunlock();
    return ret;
 }
@@ -2359,6 +2702,7 @@ wddm_bo_is_resource(int fd, uint32_t handle)
 #define SHARED_CREATE 1
 #define SHARED_OPEN   2
 #define SHARED_PRIMARY 3        /* malikm_primary_begin_create, below */
+#define SHARED_PRESENT 4        /* malikm_present_begin_create, below */
 #define SHARED_PRIV_MAX 128
 
 static __declspec(thread) struct {
@@ -2432,19 +2776,126 @@ malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsi
    shared_next.vidpn_source = vidpn_source;
 }
 
-/* RotateResourceIdentities gave the primary on this allocation to another
- * runtime resource: it is that resource's deallocation that returns it. */
+/*
+ * The surface a window's blt model present is copied into on the GPU and
+ * blted from by maliwddm (d3d10umd PresentCopyEnsure). The buffer Panfrost
+ * creates between this call and malikm_shared_end is an allocation of this
+ * device's like any other BO, with two differences: maliwddm is told its
+ * size and pitch, as it is for the allocation the read-back path presents
+ * from, and MW_ALLOC_CACHED has VidMm back it with cached pages, which the
+ * kernel reads at memory speed. It belongs to no runtime resource and goes
+ * away at its GEM_CLOSE. Nothing may map it in user mode: the CPU's caches
+ * are not coherent with what the GPU writes, and only maliwddm invalidates
+ * them.
+ */
+void
+malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch)
+{
+   memset(&shared_next, 0, sizeof(shared_next));
+   shared_next.mode = SHARED_PRESENT;
+   shared_next.device = hRTDevice;
+   shared_next.w = w;
+   shared_next.h = h;
+   shared_next.pitch = pitch;
+}
+
+/* RotateResourceIdentities gave the primary, or the shared swap chain
+ * buffer, on this allocation to another runtime resource: it is that
+ * resource's deallocation that returns it. */
 void
 malikm_primary_rebind(void *hRTDevice, unsigned allocation, void *hRTResource)
 {
    wlock(__func__);
    if (wselect_rt(hRTDevice)) {
       for (uint32_t i = 0; i < wbo_cap; i++) {
-         if (wbo[i].h == allocation && wbo[i].primary && !wbo[i].released)
+         if (wbo[i].h == allocation && (wbo[i].primary || wbo[i].rt_resource) &&
+             !wbo[i].released)
             wbo[i].rt_resource = hRTResource;
       }
    }
    wunlock();
+}
+
+/*
+ * A device removed inside pfnRenderCb: the runtime does not say what
+ * D3DKMTRender answered, and its callback returns S_OK. Ask the kernel
+ * again, on the same context and buffers, with a command maliwddm refuses:
+ * STATUS_INVALID_PARAMETER (0xC000000D) then means dxgkrnl took the
+ * allocation list and reached the driver, anything else is dxgkrnl's own
+ * refusal. Then each allocation alone, as written and as read, to find the
+ * one it refuses. Nothing is queued: the refused command runs no job.
+ */
+static void
+render_probe(unsigned allocations, unsigned command_length)
+{
+   static KMT_FN render;
+   static volatile LONG done;
+   MW_COMMAND saved_cmd;
+   D3DDDI_ALLOCATIONLIST saved_first;
+   D3DDDI_ALLOCATIONLIST *list;
+   D3DKMT_RENDER r;
+   NTSTATUS st;
+   unsigned refused = 0;
+
+   if (!ddi.on || !wcmd || !walloc || !allocations || allocations > walloc_size ||
+       wcmd_size < sizeof(MW_COMMAND) || InterlockedIncrement(&done) > 2)
+      return;
+   if (!render)
+      render = kmt_resolve("Render");
+   if (!render)
+      return;
+   list = malloc(allocations * sizeof(*list));
+   if (!list)
+      return;
+   memcpy(list, walloc, allocations * sizeof(*list));
+   saved_cmd = *(MW_COMMAND *)wcmd;
+   saved_first = walloc[0];
+   memset(wcmd, 0xFF, sizeof(MW_COMMAND));       /* no MW_CMD_JOB: refused by MwRender */
+
+   memset(&r, 0, sizeof(r));
+   r.hContext = (D3DKMT_HANDLE)(uintptr_t)ddi.context;
+   r.CommandLength = sizeof(MW_COMMAND);
+   r.AllocationCount = allocations;
+   st = render(&r);
+   DebugPrintf("removed:   D3DKMTRender again, context 0x%x, %u allocations (%u command bytes"
+               " were sent), a refused command: 0x%08lx\n", (unsigned)r.hContext, allocations,
+               command_length, (unsigned long)st);
+   for (unsigned i = 0; i < allocations && refused < 12; i++) {
+      NTSTATUS w, rd;
+      struct wbo *bo = NULL;
+
+      for (uint32_t k = 0; k < wbo_cap && !bo; k++)
+         if (wbo[k].h == list[i].hAllocation)
+            bo = &wbo[k];
+      memset(&walloc[0], 0, sizeof(walloc[0]));
+      walloc[0].hAllocation = list[i].hAllocation;
+      walloc[0].WriteOperation = 1;
+      memset(&r, 0, sizeof(r));
+      r.hContext = (D3DKMT_HANDLE)(uintptr_t)ddi.context;
+      r.CommandLength = sizeof(MW_COMMAND);
+      r.AllocationCount = 1;
+      w = render(&r);
+      walloc[0].WriteOperation = 0;
+      memset(&r, 0, sizeof(r));
+      r.hContext = (D3DKMT_HANDLE)(uintptr_t)ddi.context;
+      r.CommandLength = sizeof(MW_COMMAND);
+      r.AllocationCount = 1;
+      rd = render(&r);
+      if (w == (NTSTATUS)0xC000000D && rd == (NTSTATUS)0xC000000D)
+         continue;
+      refused++;
+      DebugPrintf("removed:   allocation %u of %u, 0x%x (%s%s%s, %llu bytes): written 0x%08lx,"
+                  " read 0x%08lx\n", i, allocations, (unsigned)list[i].hAllocation,
+                  bo && bo->opened ? "opened" : bo && bo->rt_resource ? "runtime resource" : "own",
+                  bo && bo->primary ? ", primary" : "", bo && bo->released ? ", released" : "",
+                  bo ? (unsigned long long)bo->size : 0ull, (unsigned long)w, (unsigned long)rd);
+   }
+   if (!refused)
+      DebugPrintf("removed:   no allocation is refused alone (0xC000000D for each, written and"
+                  " read)\n");
+   walloc[0] = saved_first;
+   *(MW_COMMAND *)wcmd = saved_cmd;
+   free(list);
 }
 
 /* The runtime removed this device (it moved the device's function table,
@@ -2488,6 +2939,19 @@ malikm_note_removed(void *hRTDevice)
       DebugPrintf("removed:   %u BOs live (%u of runtime resources, %u of them given back"
                   " but still held)\n", live, shared, opened_released);
    }
+   DebugPrintf("removed:   callback in flight on this thread: %s (0x%x)\n",
+               cb_flight ? cb_flight : "none", cb_flight ? cb_flight_a : 0);
+   for (unsigned k = 1; k <= CB_RING; k++) {
+      const struct cb_note *c = &cb_ring[((ULONG)cb_ring_next + k) % CB_RING];
+      if (!c->name)
+         continue;
+      DebugPrintf("removed:   callback %lu ms before, thread %lu, device %p: %s(0x%x, 0x%x) 0x%08lx\n",
+                  (unsigned long)(now - c->tick), (unsigned long)c->tid, c->device, c->name, c->a,
+                  c->b, (unsigned long)c->hr);
+   }
+   log_device_states();
+   if (nested && cb_flight && !strcmp(cb_flight, "Render"))
+      render_probe(cb_flight_a, cb_flight_b);
    /* The notes are this shim's own small array: read without the lock, a
     * note being written shows half old, half new, nothing worse. */
    for (unsigned k = 0; k < SUBMIT_NOTES; k++) {
@@ -2529,7 +2993,8 @@ malikm_shared_end(void)
    if (shared_next.mode && !shared_next.done)
       DebugPrintf("shared %s: resource %p: no buffer was made on the allocation\n",
                   shared_next.mode == SHARED_CREATE ? "create" :
-                  shared_next.mode == SHARED_PRIMARY ? "primary" : "open",
+                  shared_next.mode == SHARED_PRIMARY ? "primary" :
+                  shared_next.mode == SHARED_PRESENT ? "present" : "open",
                   shared_next.rt_resource);
    memset(&shared_next, 0, sizeof(shared_next));
    return ret;
@@ -2565,7 +3030,8 @@ malikm_shared_destroy(void *hRTDevice, void *hRTResource)
          held++;
       }
       d.hResource = hRTResource;
-      hr = ddi.cb.pfnDeallocateCb((HANDLE)hRTDevice, &d);
+      cb_begin("Deallocate(resource)", held);
+      hr = cb_end("Deallocate(resource)", ddi.cb.pfnDeallocateCb((HANDLE)hRTDevice, &d), held, 0);
       MALI_SLOW(slow_t0, "shared-destroy", "resource %p, %u buffer(s) held, pfnDeallocateCb 0x%08lx",
                 hRTResource, held, (unsigned long)hr);
       DebugPrintf("shared destroy: resource %p device %p, idle %d, %u buffer(s) still held,"
@@ -2613,7 +3079,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
 
       /* The primary's buffer holds all its rows; anything smaller made
        * first is something else. */
-      if (shared == SHARED_PRIMARY && sz < (uint64_t)shared_next.pitch * shared_next.h)
+      if ((shared == SHARED_PRIMARY || shared == SHARED_PRESENT) &&
+          sz < (uint64_t)shared_next.pitch * shared_next.h)
          shared = 0;
 
       memset(&priv, 0, sizeof(priv));
@@ -2715,6 +3182,15 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          if (hr < 0)
             return -MK_ENOMEM;
       } else {
+         if (shared == SHARED_PRESENT) {
+            /* Described to maliwddm, which blts a present from it, and on
+             * cached pages. A KMD that does not know the flag ignores it. */
+            priv.pi.Flags = MW_ALLOC_NOEXEC | MW_ALLOC_CACHED;
+            priv.pi.Width = shared_next.w;
+            priv.pi.Height = shared_next.h;
+            priv.pi.Pitch = shared_next.pitch;
+            priv.pi.Format = D3DDDIFMT_X8R8G8B8;
+         }
          if (w_create(&ai) < 0)
             return -MK_ENOMEM;
          where.hAllocation = ai.hAllocation;
@@ -2733,7 +3209,9 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          uint32_t cap = wbo_cap ? wbo_cap * 2 : 256;
          struct wbo *n = realloc(wbo, cap * sizeof(*n));
          if (!n) {
-            if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
+            if (shared == SHARED_PRESENT) {
+               w_destroy(ai.hAllocation);
+            } else if (shared == SHARED_CREATE || shared == SHARED_PRIMARY) {
                D3DDDICB_DEALLOCATE d = {0};
                d.hResource = shared_next.rt_resource;
                ddi.cb.pfnDeallocateCb(shared_next.device, &d);
@@ -2748,10 +3226,16 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          wbo_cap = cap;
       }
       wbo[h - 1] = (struct wbo){ai.hAllocation, where.Size, where.GpuVa, NULL};
-      if (shared) {
+      if (shared == SHARED_PRESENT) {
+         /* A BO of this device's own; only the handle goes back. */
+         wbo[h - 1].present = 1;
+         shared_next.allocation = ai.hAllocation;
+         shared_next.done = 1;
+      } else if (shared) {
          wbo[h - 1].rt_resource = shared_next.rt_resource;
          wbo[h - 1].rt_device = shared_next.device;
          wbo[h - 1].primary = shared == SHARED_PRIMARY;
+         wbo[h - 1].opened = shared == SHARED_OPEN;
          shared_next.allocation = ai.hAllocation;
          shared_next.done = 1;
       }
@@ -2945,6 +3429,11 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
    }
 }
 
+/* Syncobjs that keep their state, when the Vulkan driver asks for them
+ * (malikm_syncobj_state); at the end of this file. */
+static int sstate;
+static int sync_layer(int w, uint32_t nr, uint8_t *b, uint32_t size);
+
 static void
 wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
 {
@@ -2996,7 +3485,8 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
       h->Result = 0;   /* the Lock stays until GEM_CLOSE */
       break;
    case IOCTL_MALIKM_DRM:
-      h->Result = wddm_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
+      h->Result = sstate ? sync_layer(1, h->Nr, (uint8_t *)(h + 1), h->Size)
+                         : wddm_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
       break;
    default:
       h->Result = -MK_ENOSYS;
@@ -3225,7 +3715,8 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
       h->Result = 0;
       break;
    case IOCTL_MALIKM_DRM:
-      h->Result = fake_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
+      h->Result = sstate ? sync_layer(0, h->Nr, (uint8_t *)(h + 1), h->Size)
+                         : fake_drm(h->Nr, (uint8_t *)(h + 1), h->Size);
       break;
    default:
       h->Result = -MK_ENOSYS;
@@ -3234,4 +3725,288 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
    if (fake_trace() && code != IOCTL_MALIKM_VERSION)
       fprintf(stderr, "malikm-fake:   -> %d\n", h->Result);
    ReleaseSRWLockExclusive(&fake_lock);
+}
+
+/* ---- syncobjs that keep their state ----
+ *
+ * Without this, a syncobj of the maliwddm and emulated paths is a number:
+ * signal and reset do nothing and a wait waits for the device's queue to
+ * go idle. That is all Gallium Panfrost needs, since it waits only on
+ * fences it has submitted, and the KMD runs one in-order queue, so a job's
+ * in_syncs (earlier work) always hold. Vulkan asks more: a fence nobody
+ * submitted is not signalled, an event the host set is, vkGetFenceStatus
+ * never blocks. So for the Vulkan driver (and only there: the Direct3D and
+ * OpenGL drivers never turn it on) each syncobj has a state:
+ *
+ *   SO_UNSIG  no fence; SO_SIG  signalled; SO_PEND  waiting for submission
+ *   seq of device dev (the shim's wseq, or the emulated driver's fseq).
+ *
+ * A submission is known complete once a wait for idle returned after it,
+ * or when the KMD's statistics say nothing is queued or running (the
+ * emulated driver finishes every job as it is submitted). A zero timeout
+ * never blocks. A nonzero one on a pending syncobj waits for the queue to go
+ * idle, as before. One with no fence behind it is polled, with the lock
+ * dropped, until something submits or signals it or the time is up
+ * (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT; without that flag it is EINVAL,
+ * as on Linux). Under wddm_lock (w) or fake_lock (!w), as the callers are.
+ */
+#define SO_UNSIG 1
+#define SO_SIG   2
+#define SO_PEND  3
+struct sobj {
+   uint8_t st;
+   uint8_t dev;
+   uint64_t seq;
+};
+static struct sobj *sobjs;
+static uint32_t sobj_cap;
+static uint64_t sdone[WDEV_MAX];
+
+void
+malikm_syncobj_state(int on)
+{
+   sstate = on != 0;
+}
+
+int
+malikm_adapter_luid(void *luid)
+{
+   if (!wddm_on() || fake_on())
+      return 0;
+   memcpy(luid, &wluid, sizeof(wluid));
+   return 1;
+}
+
+static struct sobj *
+sobj_get(uint32_t h)
+{
+   return h && h <= sobj_cap && sobjs[h - 1].st ? &sobjs[h - 1] : NULL;
+}
+
+static unsigned
+s_dev(int w)
+{
+   return w ? (unsigned)(wactive - wdevs) : 0;
+}
+
+static uint64_t
+s_seq(int w)
+{
+   return w ? wseq : fseq;
+}
+
+static int
+sobj_new(int w, int signaled, uint32_t *handle)
+{
+   uint32_t i;
+   for (i = 0; i < sobj_cap && sobjs[i].st; i++)
+      ;
+   if (i == sobj_cap) {
+      uint32_t cap = sobj_cap ? sobj_cap * 2 : 64;
+      struct sobj *n = realloc(sobjs, cap * sizeof(*n));
+      if (!n)
+         return -MK_ENOMEM;
+      memset(n + sobj_cap, 0, (cap - sobj_cap) * sizeof(*n));
+      sobjs = n;
+      sobj_cap = cap;
+   }
+   sobjs[i].st = signaled ? SO_SIG : SO_UNSIG;
+   sobjs[i].dev = (uint8_t)s_dev(w);
+   sobjs[i].seq = 0;
+   *handle = i + 1;
+   return 0;
+}
+
+/* Is submission seq of the current device done? No waiting. */
+static int
+s_done(int w, uint64_t seq)
+{
+   if (!w)
+      return 1;
+   unsigned d = s_dev(w);
+   if (seq <= sdone[d])
+      return 1;
+   if (ddi.on) {
+      wring_poll();
+      if (wring.done > sdone[d])
+         sdone[d] = wring.done;
+   } else {
+      MW_ESCAPE_STATS_DATA st = {0};
+      st.Code = MW_ESCAPE_STATS;
+      if (w_escape(&st, sizeof(st)) >= 0 && st.LastCompletedFence == st.LastSubmittedFence &&
+          !st.Queued && !st.Running)
+         sdone[d] = wseq;
+   }
+   return seq <= sdone[d];
+}
+
+static int
+s_ready(int w, const struct sobj *o)
+{
+   if (o->st == SO_SIG)
+      return 1;
+   if (o->st != SO_PEND)
+      return 0;
+   if (w && o->dev != s_dev(w)) {
+      struct wdev *was = wactive;
+      wselect(&wdevs[o->dev]);
+      int r = s_done(w, o->seq);
+      wselect(was);
+      return r;
+   }
+   return s_done(w, o->seq);
+}
+
+/* Wait until everything device dev submitted is done. */
+static int
+s_idle(int w, unsigned dev)
+{
+   if (!w)
+      return 0;
+   struct wdev *was = wactive;
+   wselect(&wdevs[dev]);
+   int r = wddm_idle("syncobj-wait");
+   if (r == 0)
+      sdone[dev] = wseq;
+   wselect(was);
+   return r;
+}
+
+/* Let another thread in for a millisecond. */
+static void
+s_pause(int w)
+{
+   if (w) {
+      struct wdev *was = wactive;
+      wunlock();
+      Sleep(1);
+      wlock("syncobj-wait");
+      wselect(was);
+   } else {
+      ReleaseSRWLockExclusive(&fake_lock);
+      Sleep(1);
+      AcquireSRWLockExclusive(&fake_lock);
+   }
+}
+
+static int
+s_wait(int w, struct drm_syncobj_wait *a, const uint32_t *hs)
+{
+   const int all = (a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
+   const int infinite = a->timeout_nsec == MALIKM_TIMEOUT_INFINITE;
+   const ULONGLONG end = GetTickCount64() +
+      (infinite ? 0 : (ULONGLONG)((a->timeout_nsec + 999999) / 1000000));
+
+   if (a->count_handles == 0)
+      return -MK_EINVAL;
+   for (;;) {
+      uint32_t ready = 0, first = UINT32_MAX, unsub = 0;
+      for (uint32_t i = 0; i < a->count_handles; i++) {
+         const struct sobj *o = sobj_get(hs[i]);
+         if (!o)
+            return -MK_EINVAL;
+         if (s_ready(w, o)) {
+            ready++;
+            if (first == UINT32_MAX)
+               first = i;
+         } else if (o->st != SO_PEND) {
+            unsub++;
+         }
+      }
+      if (all ? ready == a->count_handles : ready > 0) {
+         a->first_signaled = first;
+         return 0;
+      }
+      if (unsub && !(a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))
+         return -MK_EINVAL;
+      if (a->timeout_nsec == 0)
+         return -MK_ETIME;
+      /* Pending ones: wait for their devices to go idle, then look again. */
+      int waited = 0;
+      for (uint32_t i = 0; i < a->count_handles; i++) {
+         const struct sobj *o = sobj_get(hs[i]);
+         if (o && o->st == SO_PEND && !s_ready(w, o)) {
+            int r = s_idle(w, o->dev);
+            if (r < 0)
+               return r;
+            waited = 1;
+         }
+      }
+      if (waited)
+         continue;
+      /* Only syncobjs nothing has submitted yet are left. */
+      if (!infinite && GetTickCount64() >= end)
+         return -MK_ETIME;
+      s_pause(w);
+   }
+}
+
+static int
+sync_layer(int w, uint32_t nr, uint8_t *b, uint32_t size)
+{
+   switch (nr) {
+   case MALIKM_NR_SYNCOBJ_CREATE: {
+      struct drm_syncobj_create *a = (void *)b;
+      return sobj_new(w, (a->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0, &a->handle);
+   }
+   case MALIKM_NR_SYNCOBJ_DESTROY: {
+      struct sobj *o = sobj_get(((struct drm_syncobj_destroy *)b)->handle);
+      if (!o)
+         return -MK_EINVAL;
+      memset(o, 0, sizeof(*o));
+      return 0;
+   }
+   case MALIKM_NR_SYNCOBJ_RESET:
+   case MALIKM_NR_SYNCOBJ_SIGNAL: {
+      struct drm_syncobj_array *a = (void *)b;
+      const uint32_t *hs = (const uint32_t *)(b + a->handles);
+      for (uint32_t i = 0; i < a->count_handles; i++)
+         if (!sobj_get(hs[i]))
+            return -MK_EINVAL;
+      for (uint32_t i = 0; i < a->count_handles; i++)
+         sobj_get(hs[i])->st = nr == MALIKM_NR_SYNCOBJ_SIGNAL ? SO_SIG : SO_UNSIG;
+      return 0;
+   }
+   case MALIKM_NR_SYNCOBJ_WAIT: {
+      struct drm_syncobj_wait *a = (void *)b;
+      return s_wait(w, a, (const uint32_t *)(b + a->handles));
+   }
+   case MALIKM_NR_SYNCOBJ_EXPORT_SEQ: {
+      MALIKM_SYNCOBJ_SEQ *q = (void *)b;
+      const struct sobj *o = sobj_get(q->Handle);
+      if (!o || o->st == SO_UNSIG)
+         return -MK_EINVAL;   /* no fence to export, as on Linux */
+      q->Seq = o->st == SO_PEND ? o->seq : 0;
+      return 0;
+   }
+   case MALIKM_NR_SYNCOBJ_IMPORT_SEQ: {
+      MALIKM_SYNCOBJ_SEQ *q = (void *)b;
+      struct sobj *o = sobj_get(q->Handle);
+      if (!o)
+         return -MK_EINVAL;
+      o->dev = (uint8_t)s_dev(w);
+      o->seq = q->Seq == MALIKM_SEQ_LATEST ? s_seq(w) : q->Seq;
+      o->st = o->seq ? SO_PEND : SO_SIG;
+      return 0;
+   }
+   case MALIKM_NR_PANFROST_SUBMIT: {
+      struct drm_panfrost_submit *a = (void *)b;
+      uint32_t out = a->out_sync;
+      if (out && !sobj_get(out))
+         return -MK_EINVAL;
+      /* The in_syncs are met by the queue's order. The backend ignores
+       * both fields, except that an out_sync keeps a chain from being held
+       * back for merging (wmerge), which a syncobj pending on it needs. */
+      int r = w ? wddm_drm(nr, b, size) : fake_drm(nr, b, size);
+      if (r == 0 && out) {
+         struct sobj *o = sobj_get(out);
+         o->st = SO_PEND;
+         o->dev = (uint8_t)s_dev(w);
+         o->seq = s_seq(w);
+      }
+      return r;
+   }
+   default:
+      return w ? wddm_drm(nr, b, size) : fake_drm(nr, b, size);
+   }
 }

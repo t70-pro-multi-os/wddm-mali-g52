@@ -14,9 +14,13 @@
  *
  * Preemption (setting TimeSlice, off by default). The scheduler asks for it
  * with DxgkDdiPreemptCommand when a context of higher priority (dwm) has
- * work; the INF's EnablePreemption 0 stops it from ever asking, so both
- * have to be set. A request is answered with DMA_PREEMPTED once nothing of
- * the submissions before it is on the GPU: those not started are handed
+ * work. The INF's EnablePreemption 0 only stops the policy from asking:
+ * dxgkrnl still forces a preemption when a context holds the node past its
+ * switch deadline (MwPreemptCommand). With TimeSlice 0 such a request is
+ * answered once the queue has drained; with TimeSlice set (and
+ * EnablePreemption 1 for the policy requests) a request is answered with
+ * DMA_PREEMPTED once nothing of the submissions before it is on the GPU:
+ * those not started are handed
  * back, a fragment chain that has run for at least TimeSlice ms is
  * soft-stopped (the Job Manager stops it between tiles and JS_TAIL says
  * where it stopped), and a vertex/tiler chain is let finish. The scheduler
@@ -30,6 +34,7 @@
  */
 #include "maliwddm.h"
 #include "wddm2.h"
+#include "vsync_calc.h"
 
 #define MW_DMA_MAGIC            0x4D57444Du /* 'MWDM' in the private data */
 #define MW_DMA_BUFFER_SIZE      (16 * 1024)
@@ -60,6 +65,11 @@ void MwCommandSettings(MW_ADAPTER *A)
      * raised. */
     v = MwSetting(A, L"PollMs", MW_POLL_MS);
     A->PollMs = v < 1 ? 1 : v > MW_POLL_MAX_MS ? MW_POLL_MAX_MS : v;
+    /* PreemptAnswer (default 1): see MwPreemptCommand. */
+    A->PreemptAnswer = MwSetting(A, L"PreemptAnswer", 1) != 0;
+    /* VsyncTimer (default 1): the emulated vsync at the mode's own rate on
+     * a high-resolution timer. 0: the 16 ms KTIMER it always was. */
+    A->VsyncMode = MwSetting(A, L"VsyncTimer", 1) != 0 ? 1 : 0;
     A->SliceRead = TRUE;
 }
 
@@ -93,6 +103,8 @@ static void JobEnded(MW_ADAPTER *A, ULONG Flags, BOOLEAN ByPoll)
 {
     ULONG64 now = MwTick(), d = now - A->JobStartTick;
     const MW_SUBMISSION *s = &A->Queue[A->QHead];
+
+    A->LastChainEndTick = now;
     ULONG slot = A->RunningSlot & 1;
     MW_PERF_JOB *r = &A->Ring[A->RingNext % MW_PERF_RING];
 
@@ -131,6 +143,8 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
 
 NTSTATUS APIENTRY MwDestroyDevice(IN_CONST_HANDLE hDevice)
 {
+    /* its video decoder session ends: buffers and imports (vdecproxy.c) */
+    MwVdecKmdDeviceGone((MW_DEVICE *)hDevice);
     ExFreePoolWithTag(hDevice, MW_TAG);
     return STATUS_SUCCESS;
 }
@@ -210,6 +224,13 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
     }
     priv->Count = count;
     priv->Reserved = MW_DMA_MAGIC;
+    /* dxgkrnl hands the private data out again as it is. What a present
+     * left here was carried out once more at this render's submission, and
+     * at every render after it until the next present: a second and third
+     * full blt of each frame (750 blts for 250 presents, presenttest,
+     * 2026-11-27), and, once the window's surfaces had been destroyed, a
+     * blt between freed allocations (the bugcheck 0x7E of that day). */
+    RtlZeroMemory(&priv->Present, sizeof(priv->Present));
 
     PatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
     MarkDmaBuffer(&Arg->pDmaBuffer);
@@ -281,6 +302,9 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
          * no allocation. */
         op->Src = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
         op->Dst = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+        /* Which allocations those were, for the look-up at submission. */
+        op->SrcSerial = op->Src != NULL ? op->Src->Serial : 0;
+        op->DstSerial = op->Dst != NULL ? op->Dst->Serial : 0;
         op->SrcRect = Arg->SrcRect;
         op->DstRect = Arg->DstRect;
         op->NumRects = Arg->SubRectCnt <= MW_MAX_RECTS ? Arg->SubRectCnt : 0;
@@ -304,13 +328,94 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
     return STATUS_SUCCESS;
 }
 
+/* ---- allocations a present may still use ---- */
+
+void MwAllocLive(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
+{
+    KIRQL irql;
+
+    Alloc->Pins = 0;
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    Alloc->Serial = ++A->LiveSerial;
+    InsertTailList(&A->LiveAllocs, &Alloc->Live);
+    KeReleaseSpinLock(&A->LiveLock, irql);
+}
+
+static void WaitForPins(MW_ALLOCATION *Alloc)
+{
+    /* A pin lasts one frame's copy. PASSIVE_LEVEL (DestroyAllocation,
+     * BuildPagingBuffer). */
+    for (ULONG i = 0; Alloc->Pins != 0 && i < 20000; i++) {
+        if (KeGetCurrentIrql() < DISPATCH_LEVEL) {
+            LARGE_INTEGER ms;
+            ms.QuadPart = -10000;
+            KeDelayExecutionThread(KernelMode, FALSE, &ms);
+        } else {
+            KeStallExecutionProcessor(50);
+        }
+    }
+}
+
+/* Destroyed: no present finds it from here on, and the ones copying
+ * finish first. */
+void MwAllocDead(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    RemoveEntryList(&Alloc->Live);
+    InitializeListHead(&Alloc->Live);
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    WaitForPins(Alloc);
+}
+
+/* Its pages are going back to VidMm (UNMAP_APERTURE_SEGMENT): a present
+ * that starts now sees no pages, one that is copying finishes first. */
+void MwAllocNoPages(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    Alloc->Mdl = NULL;
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    WaitForPins(Alloc);
+}
+
+/* The allocation a present named, if it is still that one. Pinned: undo
+ * with Unpin. The MDL is returned as it is under the lock (NULL: not
+ * resident). */
+static BOOLEAN AllocPin(MW_ADAPTER *A, MW_ALLOCATION *Alloc, ULONG64 Serial, PMDL *Mdl)
+{
+    KIRQL irql;
+    BOOLEAN found = FALSE;
+
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs; e = e->Flink) {
+        if (CONTAINING_RECORD(e, MW_ALLOCATION, Live) == Alloc) {
+            found = (BOOLEAN)(Alloc->Serial == Serial);
+            break;
+        }
+    }
+    if (found) {
+        InterlockedIncrement(&Alloc->Pins);
+        *Mdl = Alloc->Mdl;
+    }
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    return found;
+}
+
+static void Unpin(MW_ALLOCATION *Alloc)
+{
+    InterlockedDecrement(&Alloc->Pins);
+}
+
 /* The CPU view of a resident allocation, or NULL. */
-static PUCHAR AllocationVa(MW_ALLOCATION *Alloc)
+static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
 {
     PUCHAR va;
-    if (Alloc == NULL || Alloc->Mdl == NULL)
+    if (Alloc == NULL || Mdl == NULL)
         return NULL;
-    va = (PUCHAR)MmGetSystemAddressForMdlSafe(Alloc->Mdl, NormalPagePriority | MdlMappingNoExecute);
+    va = (PUCHAR)MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority | MdlMappingNoExecute);
     return va != NULL ? va + (SIZE_T)Alloc->MdlPage * PAGE_SIZE : NULL;
 }
 
@@ -322,8 +427,9 @@ static void ClipRect(RECT *R, LONG W, LONG H)
     if (R->bottom > H) R->bottom = H;
 }
 
-/* Carry out a present on the CPU. 32-bit pixels only. */
-static void DoPresent(MW_ADAPTER *A, const MW_PRESENT_OP *Op)
+/* Carry out a present on the CPU. 32-bit pixels only. Both allocations
+ * are pinned (DoPresent). */
+static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl, PMDL DstMdl)
 {
     PUCHAR dst, src = NULL;
     LONG dstW, dstH, dstPitch, srcPitch = 0, srcW = 0, srcH = 0;
@@ -334,7 +440,24 @@ static void DoPresent(MW_ADAPTER *A, const MW_PRESENT_OP *Op)
      * source mode's that the window scales (MwScrW, scanout.c). */
     UINT sw = MwScrW(A), sh = MwScrH(A);
 
-    if (Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) && A->FbVa != NULL) {
+    if (MwDualOn(A) && Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) &&
+        MwDualSourceOfAlloc(A, Op->Dst) == 1) {
+        /* HdmiExtend: a primary of source 1's goes to source 1's
+         * framebuffer, unrotated (rotation is source 0's). */
+        MW_SRC2 *s2 = &A->Hdmi.S2;
+        if (s2->FbVa == NULL) {
+            A->PresentSkips++;
+            return;
+        }
+        MwScan2ToFb(A);
+        dst = s2->FbVa;
+        dstW = (LONG)s2->FbW;
+        dstH = (LONG)s2->FbH;
+        dstPitch = (LONG)s2->FbPitch;
+        sw = s2->FbW;
+        sh = s2->FbH;
+        s2->Blts++;
+    } else if (Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) && A->FbVa != NULL) {
         UINT lw, lh;
         A->Hdmi.ToFbFrom = 2;
         MwScanToFb(A);          /* a blt goes to the framebuffer: show it */
@@ -347,7 +470,7 @@ static void DoPresent(MW_ADAPTER *A, const MW_PRESENT_OP *Op)
         dstH = (LONG)lh;
         dstPitch = (LONG)A->Fb.Pitch;
     } else {
-        dst = AllocationVa(Op->Dst);
+        dst = AllocationVa(Op->Dst, DstMdl);
         if (dst == NULL) {
             A->PresentSkips++;
             return;
@@ -357,7 +480,7 @@ static void DoPresent(MW_ADAPTER *A, const MW_PRESENT_OP *Op)
         dstPitch = (LONG)(Op->Dst->Pitch ? Op->Dst->Pitch : Op->Dst->Width * 4);
     }
     if (Op->Kind == MW_PRESENT_BLT) {
-        src = AllocationVa(Op->Src);
+        src = AllocationVa(Op->Src, SrcMdl);
         if (src == NULL) {
             A->PresentSkips++;
             return;
@@ -365,6 +488,14 @@ static void DoPresent(MW_ADAPTER *A, const MW_PRESENT_OP *Op)
         srcW = (LONG)Op->Src->Width;
         srcH = (LONG)Op->Src->Height;
         srcPitch = (LONG)(Op->Src->Pitch ? Op->Src->Pitch : Op->Src->Width * 4);
+        /* A cached source the GPU drew into: the CPU's caches hold the
+         * frame before it (cache.asm). The rows this present reads. */
+        if ((Op->Src->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED && srcW > 0 && srcH > 0) {
+            LONG top = Op->SrcRect.top < 0 ? 0 : Op->SrcRect.top;
+            LONG bottom = Op->SrcRect.bottom > srcH ? srcH : Op->SrcRect.bottom;
+            if (bottom > top)
+                MwDcCleanInvalidate(src + (SIZE_T)top * srcPitch, (SIZE_T)(bottom - top) * srcPitch);
+        }
     }
 
     for (ULONG i = 0; i < n; i++) {
@@ -421,6 +552,32 @@ static void DoPresent(MW_ADAPTER *A, const MW_PRESENT_OP *Op)
     MwTickAdd(&A->PresentBltTicks, &longest, t0);
 }
 
+/* The allocations are the ones DxgkDdiPresent saw only if they are still
+ * in the list with the same number: dxgkrnl can destroy either before the
+ * present's DMA buffer is submitted, and the structure is freed then. */
+static void DoPresent(MW_ADAPTER *A, const MW_PRESENT_OP *Op)
+{
+    PMDL srcMdl = NULL, dstMdl = NULL;
+    BOOLEAN src = FALSE, dst = FALSE;
+    BOOLEAN needSrc = (BOOLEAN)(Op->Kind == MW_PRESENT_BLT && Op->Src != NULL);
+
+    if (Op->Dst != NULL)
+        dst = AllocPin(A, Op->Dst, Op->DstSerial, &dstMdl);
+    if (needSrc)
+        src = AllocPin(A, Op->Src, Op->SrcSerial, &srcMdl);
+    if ((Op->Dst != NULL && !dst) || (needSrc && !src) ||
+        (Op->Kind == MW_PRESENT_BLT && Op->Src == NULL)) {
+        A->PresentGone++;
+        A->PresentSkips++;
+    } else {
+        DoPresentPinned(A, Op, srcMdl, dstMdl);
+    }
+    if (src)
+        Unpin(Op->Src);
+    if (dst)
+        Unpin(Op->Dst);
+}
+
 NTSTATUS APIENTRY MwPatch(IN_CONST_HANDLE hAdapter, const DXGKARG_PATCH *Arg)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
@@ -448,7 +605,14 @@ static void NotifyCompleted(MW_ADAPTER *A, ULONG Fence)
     n.DmaCompleted.EngineOrdinal = 0;
     MwRing(MW_RING_DMA_DONE, 0, Fence);
     A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
+    A->LastNotifiedFence = Fence;
+    A->LastNotifiedNode = 0;
     A->LastCompletedFence = Fence;
+    A->LastDoneTick = MwTick();
+    A->Node0Notifies++;
+    for (ULONG i = 0; i < MW_SUB_LOG; i++)
+        if (A->SubLog[i].Fence == Fence && A->SubLog[i].DoneTick == 0)
+            A->SubLog[i].DoneTick = A->LastDoneTick;
     A->NeedDpc = TRUE;
     (void)InterlockedCompareExchange64(&A->NotifyTick, (LONG64)MwTick(), 0);
 }
@@ -496,6 +660,7 @@ static void FinishPreempt(MW_ADAPTER *A)
     n.DmaPreempted.EngineOrdinal = 0;
     MwRing(MW_RING_PREEMPTED, 0, A->PreemptFence);
     A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
+    A->PreemptAnswered++;
     A->PreemptPending = FALSE;
     MwTickAdd(&A->PreemptTicks, &A->PreemptMaxTicks, A->PreemptTick);
     A->NeedDpc = TRUE;
@@ -518,13 +683,16 @@ static void Kick(MW_ADAPTER *A)
             A->QCount--;
             continue;
         }
-        if (A->PreemptPending) {
+        if (A->PreemptPending && A->Slice != 0) {
             /* Nothing is running: answer before anything else starts. */
             if (FenceBefore(s->FenceId, A->PreemptFence) && s->Next != 0 && s->ResumeTail == 0)
                 A->StopsAtBoundary++;
             FinishPreempt(A);
             continue;
         }
+        /* No chain runs: a clock change asked for is written here, before
+         * the next one starts (gpuclk_calc.h). */
+        MwGpuClkBetweenChains(A);
         const MW_COMMAND *c = &s->Commands[s->Next++];
         ULONG64 jc = s->ResumeTail != 0 ? s->ResumeTail : c->Jc;
         s->ResumeTail = 0;
@@ -556,8 +724,14 @@ static void Kick(MW_ADAPTER *A)
         InterlockedExchange(&A->Gpu.MmuIrqStatus, 0);
         MkJobStart(&A->Gpu, c->Slot, jc, A->RunningFlag);
     }
+    /* TimeSlice 0 answers here only: the queue has drained, every DMA
+     * buffer ran to its end and was notified complete, so the answer hands
+     * nothing back and nothing is resubmitted (dxgkrnl submits nothing on
+     * the node while its preemption packet waits). */
     if (!A->Running && A->PreemptPending)
         FinishPreempt(A);
+    if (!A->Running)
+        MwGpuClkBetweenChains(A);
 }
 
 /* With a preemption request waiting: soft-stop the running chain once it
@@ -568,7 +742,7 @@ static void MaybeStop(MW_ADAPTER *A)
 {
     ULONG64 now;
 
-    if (!A->PreemptPending || !A->Running)
+    if (!A->PreemptPending || !A->Running || A->Slice == 0)
         return;
     now = KeQueryInterruptTime();
     if (A->StopAsked) {
@@ -694,6 +868,7 @@ static BOOLEAN SyncSubmit(PVOID Context)
     MW_CONTEXT *c = s->New->Ctx;
 
     a->Submissions++;
+    a->LastSubmitTick = MwTick();
     a->QueueDepthSum += a->QCount;
     if (a->QCount > a->QueueDepthMax)
         a->QueueDepthMax = a->QCount;
@@ -720,6 +895,13 @@ static BOOLEAN SyncSubmit(PVOID Context)
     }
     a->QCount++;
     a->LastSubmittedFence = s->New->FenceId;
+    {
+        MW_SUB_REC *r = &a->SubLog[a->SubLogNext++ % MW_SUB_LOG];
+        r->Fence = s->New->FenceId;
+        r->Info = s->New->Info;
+        r->SubmitTick = a->LastSubmitTick;
+        r->DoneTick = 0;
+    }
     Kick(a);
     if (a->NeedDpc) {
         a->NeedDpc = FALSE;
@@ -734,6 +916,7 @@ static BOOLEAN SyncPoll(PVOID Context)
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 
     a->PollRuns++;
+    a->LastPollTick = MwTick();
     if (Reap(a, TRUE))
         Kick(a);
     MaybeStop(a);
@@ -789,12 +972,24 @@ static BOOLEAN SyncVsync(PVOID Context)
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
 
-    n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-    n.CrtcVsync.VidPnTargetId = a->Hdmi.ActiveTarget;     /* 0 unless HdmiHpd moved VP0 to HDMI */
-    /* The flip this vsync completes: the one whose pixels are shown. */
-    n.CrtcVsync.PhysicalAddress = a->CopyThread != NULL ? a->ShownAddr : a->ScanAddr;
-    MwRing(MW_RING_VSYNC, n.CrtcVsync.VidPnTargetId, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
-    a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
+    /* HdmiExtend: source 0's target only while source 0 has a path. */
+    if (!MwDualOn(a) || a->PathActive) {
+        n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        n.CrtcVsync.VidPnTargetId = a->Hdmi.ActiveTarget;     /* 0 unless HdmiHpd moved VP0 to HDMI */
+        /* The flip this vsync completes: the one whose pixels are shown. */
+        n.CrtcVsync.PhysicalAddress = a->CopyThread != NULL ? a->ShownAddr : a->ScanAddr;
+        MwRing(MW_RING_VSYNC, n.CrtcVsync.VidPnTargetId, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
+        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
+    }
+    /* And source 1's target, from the same emulated tick (hpd.c). */
+    if (MwDualOn(a) && a->Hdmi.S2.Active) {
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA n2 = {0};
+        n2.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        n2.CrtcVsync.VidPnTargetId = a->Hdmi.S2.Target;
+        n2.CrtcVsync.PhysicalAddress = a->Hdmi.S2.ShownAddr;
+        MwRing(MW_RING_VSYNC, n2.CrtcVsync.VidPnTargetId, (ULONG64)n2.CrtcVsync.PhysicalAddress.QuadPart);
+        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n2);
+    }
     return TRUE;
 }
 
@@ -935,12 +1130,117 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
             }
         }
     }
+    /* HdmiExtend: source 1's flip, if it was not scanned out at once, to
+     * the copy thread; without a primary, or invisible, it is done as it is.
+     * Without the copy thread it is shown as it stands (a copy takes
+     * CopyLock, which a DPC cannot). */
+    if (MwDualOn(a) && a->Hdmi.S2.Active) {
+        MW_SRC2 *s2 = &a->Hdmi.S2;
+        LONG seq = s2->FlipSeq;
+        if (seq != s2->ShownSeq) {
+            if (s2->ScanAlloc != NULL && s2->Visible && a->CopyThread != NULL) {
+                if (InterlockedCompareExchange(&s2->CopyBusy, 1, 0) == 0)
+                    KeSetEvent(&a->CopyEvent, IO_NO_INCREMENT, FALSE);
+            } else {
+                s2->ShownAddr = s2->ScanAddr;
+                InterlockedExchange(&s2->ShownSeq, seq);
+            }
+        }
+        s2->Vsyncs++;
+    }
     /* An IOMMU fault turns scan-out off (scanout.c); look every 8th tick. */
     if ((a->Vsyncs & 7) == 0)
         MwScanCheck(a);
     a->Vsyncs++;
     if (Synchronize(a, SyncVsync, a))
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+}
+
+/* The period the emulated vsync should keep now (vsync_calc.h). */
+static LONGLONG VsyncWant(const MW_ADAPTER *A)
+{
+    return (LONGLONG)MwVsyncChoose(A->Hdmi.Switch, A->Hdmi.RefNum, A->Hdmi.RefDen, A->TimingPixelRate,
+                                   A->TimingTotalW, A->TimingTotalH);
+}
+
+/* VsyncTimer 1: the high-resolution timer, one shot at a time, each tick
+ * aimed at Base + n periods of interrupt time. A periodic ExSetTimer
+ * counted each period from when the last tick fired, which is up to a
+ * clock interrupt late: on the board it kept 17.04 ms for a 16.67 ms
+ * period. Here a late tick does not move the next one. */
+static void VsyncExNext(MW_ADAPTER *A)
+{
+    EXT_SET_PARAMETERS sp;
+    LONGLONG p = A->VsyncArmed, now = (LONGLONG)KeQueryInterruptTime(), due;
+
+    if (p <= 0)
+        return;
+    A->VsyncN++;
+    due = A->VsyncBase + A->VsyncN * p;
+    if (due <= now) {
+        /* Missed one or more (a debugger, a long DPC): next one ahead. */
+        A->VsyncN = (now - A->VsyncBase) / p + 1;
+        due = A->VsyncBase + A->VsyncN * p;
+        A->VsyncLate++;
+    }
+    ExInitializeSetTimerParameters(&sp);
+    ExSetTimer(A->VsyncEx, -(due - now), 0, &sp);
+}
+
+/* (Re)arm at the mode's period, the first tick one period from now.
+ * FALSE when it is not in use. */
+static BOOLEAN VsyncExArm(MW_ADAPTER *A)
+{
+    LONGLONG p;
+
+    if (A->VsyncMode == 0 || A->VsyncEx == NULL)
+        return FALSE;
+    p = VsyncWant(A);
+    A->VsyncBase = (LONGLONG)KeQueryInterruptTime();
+    A->VsyncN = 0;
+    InterlockedExchange64(&A->VsyncArmed, p);
+    InterlockedIncrement(&A->VsyncRearms);
+    MwLog(A, L"VsyncPeriod100ns", (ULONG)p);
+    VsyncExNext(A);
+    return TRUE;
+}
+
+/* Cancels it and waits for a callback already running (PASSIVE_LEVEL in
+ * MwCommandStop; from ControlInterrupt only the cancel). */
+static void VsyncExCancel(MW_ADAPTER *A)
+{
+    if (A->VsyncEx == NULL)
+        return;
+    /* Armed 0 first: a callback running now then sets no next tick. */
+    InterlockedExchange64(&A->VsyncArmed, 0);
+    ExCancelTimer(A->VsyncEx, NULL);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER ms;
+        ms.QuadPart = -10000;
+        while (A->VsyncInCb != 0)
+            KeDelayExecutionThread(KernelMode, FALSE, &ms);
+        ExCancelTimer(A->VsyncEx, NULL);
+    }
+}
+
+/* The high-resolution timer's tick, at DISPATCH_LEVEL: the same work as
+ * the KTIMER's DPC, then the next tick. Every 64th tick it looks whether
+ * the mode's period changed (a mode set does not turn the interrupt off
+ * and on). */
+static VOID VsyncExCallback(PEX_TIMER Timer, PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    UNREFERENCED_PARAMETER(Timer);
+
+    InterlockedIncrement(&a->VsyncInCb);
+    if (!a->Stopping && a->VsyncOn && a->VsyncArmed != 0) {
+        VsyncDpc(NULL, a, NULL, NULL);
+        if ((a->Vsyncs & 63) == 0 && MwVsyncRearm((mwv_u64)a->VsyncArmed, (mwv_u64)VsyncWant(a)))
+            (void)VsyncExArm(a);
+        else
+            VsyncExNext(a);
+    }
+    InterlockedDecrement(&a->VsyncInCb);
 }
 
 /* Copies the current primary to the framebuffer when the vsync DPC asks,
@@ -965,7 +1265,10 @@ static VOID CopyThread(PVOID Context)
         if (a->CopyStop)
             break;
         ExAcquireFastMutex(&a->CopyLock);
-        {
+        /* HdmiExtend wakes this thread for source 1 too: source 0's copy only
+         * when the vsync DPC asked for it (CopyBusy). Without HdmiExtend
+         * every wake is source 0's, as it always was. */
+        if (!MwDualOn(a) || a->CopyBusy) {
             LONG seq = a->FlipSeq;
             MW_ALLOCATION *p = a->ScanAlloc;
             PHYSICAL_ADDRESS addr = a->ScanAddr;
@@ -989,8 +1292,12 @@ static VOID CopyThread(PVOID Context)
             if (flipped != 0)
                 MwTickAdd(&a->FlipWaitTicks, &a->FlipWaitMaxTicks, flipped);
         }
+        if (MwDualOn(a) && a->Hdmi.S2.CopyBusy)
+            MwDualCopy(a);
         ExReleaseFastMutex(&a->CopyLock);
         InterlockedExchange(&a->CopyBusy, 0);
+        if (MwDualOn(a))
+            InterlockedExchange(&a->Hdmi.S2.CopyBusy, 0);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1004,8 +1311,12 @@ void MwCopyForget(MW_ADAPTER *A, MW_ALLOCATION *Alloc, BOOLEAN Freed)
         InterlockedCompareExchangePointer((PVOID volatile *)&A->ScanAlloc, NULL, Alloc);
         if (A->ShownAlloc == Alloc)
             A->ShownAlloc = NULL;
+        /* HdmiExtend's source 1; NULL without it. */
+        InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.S2.ScanAlloc, NULL, Alloc);
     } else {
-        Alloc->Mdl = NULL;
+        /* Mdl = NULL, once the presents copying from it are done; under
+         * CopyLock still, for the copy thread. */
+        MwAllocNoPages(A, Alloc);
     }
     ExReleaseFastMutex(&A->CopyLock);
 }
@@ -1017,6 +1328,8 @@ void MwCommandInit(MW_ADAPTER *A)
 
     A->Stopping = FALSE;
     ExInitializeFastMutex(&A->CopyLock);
+    KeInitializeSpinLock(&A->LiveLock);
+    InitializeListHead(&A->LiveAllocs);
     KeInitializeEvent(&A->CopyEvent, SynchronizationEvent, FALSE);
     A->CopyStop = FALSE;
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -1030,6 +1343,18 @@ void MwCommandInit(MW_ADAPTER *A)
     KeInitializeDpc(&A->PollDpc, PollDpc, A);
     KeInitializeTimer(&A->VsyncTimer);
     KeInitializeDpc(&A->VsyncDpc, VsyncDpc, A);
+    /* Without it (it cannot fail but for memory) VsyncTimer 1 falls back
+     * to the KTIMER. */
+    A->VsyncEx = ExAllocateTimer(VsyncExCallback, A, EX_TIMER_HIGH_RESOLUTION);
+}
+
+/* RemoveDevice: after MwCommandStop; waits for a callback still running. */
+void MwCommandFree(MW_ADAPTER *A)
+{
+    if (A->VsyncEx != NULL) {
+        ExDeleteTimer(A->VsyncEx, TRUE, TRUE, NULL);
+        A->VsyncEx = NULL;
+    }
 }
 
 void MwCommandStop(MW_ADAPTER *A)
@@ -1039,6 +1364,7 @@ void MwCommandStop(MW_ADAPTER *A)
     KeCancelTimer(&A->PollTimer);
     InterlockedExchange(&A->VsyncOn, 0);
     KeCancelTimer(&A->VsyncTimer);
+    VsyncExCancel(A);
     KeFlushQueuedDpcs();
     InterlockedExchange(&A->PollArmed, 0);
     /* A preemption request still waiting is not answered: dxgkrnl is
@@ -1092,6 +1418,11 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
         sub.Count = priv->Count;
         RtlCopyMemory(sub.Commands, priv->Commands, sub.Count * sizeof(MW_COMMAND));
     }
+    sub.Info = (sub.Count & MW_SUB_CHAINS) | (Arg->Flags.Paging ? MW_SUB_PAGING : 0);
+    if (priv == NULL || Arg->DmaBufferPrivateDataSize < sizeof(*priv) || priv->Reserved != MW_DMA_MAGIC)
+        sub.Info |= MW_SUB_NOPRIV;
+    else if (!Arg->Flags.Paging && priv->Present.Kind != MW_PRESENT_NONE)
+        sub.Info |= MW_SUB_PRESENT | ((ULONG)priv->Present.Kind & 0xFF) << 16;
 
     sync.A = a;
     sync.New = &sub;
@@ -1142,10 +1473,24 @@ NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEM
     if (Arg->NodeOrdinal == MW_COPY_NODE && MwNodeCount() > 1)
         return MwCopyNodePreempt(a, Arg->PreemptionFenceId);
 
-    /* TimeSlice 0: as before, when the INF's EnablePreemption 0 meant this
-     * was never called. With EnablePreemption 1 and TimeSlice 0 the request
-     * is never answered and dxgkrnl's timeout detection resets the GPU. */
-    if (a->Slice == 0)
+    InterlockedIncrement(&a->PreemptCalls);
+    InterlockedExchange64(&a->LastPreemptCallTick, (LONG64)MwTick());
+    InterlockedExchange((volatile LONG *)&a->LastPreemptCallFence, (LONG)Arg->PreemptionFenceId);
+    /* EnablePreemption 0 (the INF) does not keep this from being called.
+     * dxgmms2 (22631) has a second path: when it wants another context on
+     * the node and the policy refuses (EnablePreemption 0), it sets a
+     * deadline (VidSchiSwitchContextWithCheck, node +0x80/+0x88), and if
+     * the same context still holds the hardware queue when it passes,
+     * VidSchiCheckHwProgress -> VidSchiNeedToForcePreemptNode ->
+     * VidSchiSubmitPreemptionCommand preempts anyway. Until 2026-11-25 a
+     * request with TimeSlice 0 was dropped here, never answered, and
+     * TdrDelay later dxgkrnl reset node 0 with the driver idle: FurMark at
+     * 5.5 frames a second against dwm, 4 TDRs in 5 minutes, every snapshot
+     * with nothing queued and everything notified (docs/PERF.md).
+     * With TimeSlice 0 it is now answered once the queue has drained (Kick):
+     * no chain is stopped and nothing is handed back. PreemptAnswer 0 drops
+     * it as before. */
+    if (a->Slice == 0 && !a->PreemptAnswer)
         return STATUS_SUCCESS;
     p.A = a;
     p.Fence = Arg->PreemptionFenceId;
@@ -1165,13 +1510,114 @@ NTSTATUS APIENTRY MwQueryCurrentFence(IN_CONST_HANDLE hAdapter, DXGKARG_QUERYCUR
 
 /* ---- recovery ---- */
 
+/* ms from Then to Now (performance counter), 0xFFFFFFFF for never. */
+static ULONG MsSince(MW_ADAPTER *A, ULONG64 Then, ULONG64 Now)
+{
+    if (Then == 0 || A->PerfHz == 0 || Now < Then)
+        return 0xFFFFFFFFu;
+    return (ULONG)((Now - Then) * 1000 / A->PerfHz);
+}
+
+/* What the job layer looked like when dxgkrnl decided on a reset: before
+ * anything is touched. At the interrupt's level. Which of these says what
+ * is in docs/PERF.md ("TDRs with no job fault"). */
+static void TdrSnap(MW_ADAPTER *a)
+{
+    LONG n = InterlockedIncrement(&a->TdrCount) - 1;
+    MW_TDR_SNAP *t = &a->Tdr[n % MW_TDR_SNAPS];
+    ULONG64 now = MwTick(), it = KeQueryInterruptTime();
+    const MW_SUBMISSION *h = &a->Queue[a->QHead];
+
+    RtlZeroMemory(t, sizeof(*t));
+    t->Node = a->TdrNode;
+    t->Running = a->Running;
+    t->Slot = a->RunningSlot;
+    t->RunMs = a->Running ? (ULONG)((it - a->JobStart) / 10000) : 0;
+    if (a->Gpu.Regs != NULL && a->GpuUp) {
+        t->JsStatus = MkJobSlotStatus(&a->Gpu, a->RunningSlot);
+        t->JsHeadLo = (ULONG)MkJobHead(&a->Gpu, a->RunningSlot);
+        t->JsTailLo = (ULONG)MkJobTail(&a->Gpu, a->RunningSlot);
+        t->JobRaw = MkJobRawStat(&a->Gpu);
+    }
+    t->JobPending = (ULONG)a->Gpu.JobIrqStatus;
+    t->QCount = a->QCount;
+    if (a->QCount != 0) {
+        t->HeadFence = h->FenceId;
+        t->HeadNext = h->Next;
+        t->HeadCount = h->Count;
+        t->HeadStarted = h->Started;
+        t->HeadAgeMs = MsSince(a, h->SubmitTick, now);
+    }
+    t->LastSubmitted = a->LastSubmittedFence;
+    t->LastCompleted = a->LastCompletedFence;
+    t->SinceDoneMs = MsSince(a, a->LastDoneTick, now);
+    t->SinceChainEndMs = MsSince(a, a->LastChainEndTick, now);
+    t->SinceIsrMs = MsSince(a, a->LastIsrTick, now);
+    t->SincePollMs = MsSince(a, a->LastPollTick, now);
+    t->SinceSubmitMs = MsSince(a, a->LastSubmitTick, now);
+    t->PreemptPending = a->PreemptPending;
+    t->PreemptMs = a->PreemptPending ? MsSince(a, a->PreemptTick, now) : 0;
+    t->StopAsked = a->StopAsked;
+    t->StopMs = a->StopAsked ? (ULONG)((it - a->StopAskedAt) / 10000) : 0;
+    t->GpuClk = a->GpuClk;
+    t->MilliC = (ULONG)a->Therm.LastMilliC;
+    t->JobsDone = a->JobsDone;
+    t->ClkPending = a->ClkPending;
+    t->SinceDpcMs = MsSince(a, (ULONG64)a->LastDpcTick, now);
+    t->NotifyPending = a->NotifyTick != 0;
+    t->LastNotifiedFence = a->LastNotifiedFence;
+    t->LastNotifiedNode = a->LastNotifiedNode;
+    {
+        ULONG c[2];
+        Mw2xCounters(c, 2);         /* copy-node submits and fence */
+        t->CopySubmits = c[0];
+        t->CopyFence = c[1];
+    }
+    t->VsyncOn = (ULONG)a->VsyncOn;
+    t->SinceVsyncMs = MsSince(a, a->LastVsyncTick, now);
+    t->FlipsUnreported = (ULONG)(a->FlipSeq - a->ReportedSeq);
+    t->SinceFlipMs = MsSince(a, a->FlipTick, now);
+    t->SourceVisible = a->SourceVisible;
+    t->PreemptCalls = (ULONG)a->PreemptCalls;
+    t->PreemptAnswered = a->PreemptAnswered;
+    t->SincePreemptMs = MsSince(a, (ULONG64)a->LastPreemptCallTick, now);
+    t->LastPreemptFence = a->LastPreemptCallFence;
+    {
+        ULONG c[9];
+        Mw2xCounters(c, 9);
+        t->CopyPreempts = c[8];
+    }
+    t->Node0Submits = a->Submissions;
+    t->Node0Notifies = a->Node0Notifies;
+    for (ULONG k = 0; k < MW_SUB_LOG; k++) {
+        const MW_SUB_REC *r = &a->SubLog[(a->SubLogNext - 1 - k) % MW_SUB_LOG];
+        if (r->SubmitTick == 0) {
+            t->Sub[k][2] = t->Sub[k][3] = 0xFFFFFFFFu;
+            continue;
+        }
+        t->Sub[k][0] = r->Fence;
+        t->Sub[k][1] = r->Info;
+        t->Sub[k][2] = MsSince(a, r->SubmitTick, now);
+        t->Sub[k][3] = MsSince(a, r->DoneTick, now);
+    }
+}
+
+static BOOLEAN SyncTdrSnapOnly(PVOID Context)
+{
+    TdrSnap((MW_ADAPTER *)Context);
+    return TRUE;
+}
+
 static BOOLEAN SyncReset(PVOID Context)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 
+    TdrSnap(a);
     if (a->Running)
         MkJobHardStop(&a->Gpu, a->RunningSlot);
     a->Running = FALSE;
+    /* A TDR above 600 MHz: 594 MHz now, counted for the fault policy. */
+    MwGpuClkResetFault(a);
     a->QHead = a->QCount = 0;
     a->NeedDpc = FALSE;
     /* A request waiting is part of what the reset recovers from, and a
@@ -1189,7 +1635,9 @@ static BOOLEAN SyncReset(PVOID Context)
 NTSTATUS APIENTRY MwResetFromTimeout(IN_CONST_HANDLE hAdapter)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
+    a->TdrNode = 0xFFFFFFFFu;
     (void)Synchronize(a, SyncReset, a);
+    MwTdrLogQueue(a);
     return STATUS_SUCCESS;
 }
 
@@ -1246,11 +1694,16 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     if (Arg->NodeOrdinal == MW_COPY_NODE) {     /* nothing runs there */
+        a->TdrNode = Arg->NodeOrdinal;
+        (void)Synchronize(a, SyncTdrSnapOnly, a);
+        MwTdrLogQueue(a);
         Arg->LastAbortedFenceId = MwCopyNodeFence();
         return STATUS_SUCCESS;
     }
+    a->TdrNode = Arg->NodeOrdinal;
     (void)Synchronize(a, SyncReset, a);
     Arg->LastAbortedFenceId = a->LastCompletedFence;
+    MwTdrLogQueue(a);
     return STATUS_SUCCESS;
 }
 
@@ -1286,11 +1739,14 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
         if (InterlockedExchange(&a->VsyncOn, 1) == 0) {
             LARGE_INTEGER due;
             a->LastVsyncTick = 0;       /* the gap while it was off is not a period */
-            due.QuadPart = -166667;           /* 16.7 ms, relative */
-            KeSetTimerEx(&a->VsyncTimer, due, 16, &a->VsyncDpc);
+            if (!VsyncExArm(a)) {
+                due.QuadPart = -166667;           /* 16.7 ms, relative */
+                KeSetTimerEx(&a->VsyncTimer, due, 16, &a->VsyncDpc);
+            }
         }
     } else if (InterlockedExchange(&a->VsyncOn, 0) != 0) {
         KeCancelTimer(&a->VsyncTimer);
+        VsyncExCancel(a);
     }
     MwLog(a, L"VsyncOn", (ULONG)a->VsyncOn);
     return STATUS_SUCCESS;

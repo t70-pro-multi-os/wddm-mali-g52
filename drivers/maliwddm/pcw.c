@@ -6,7 +6,10 @@
  *   \RK3576 GPU(gpu0)\Temperature (C)   the hotter of TSADC 3 and 5, whole C
  *   \RK3576 GPU(gpu0)\Clock (MHz)       CRU_CLKSEL_CON165 now
  *   \RK3576 GPU(gpu0)\% busy            job chains on the GPU, per interval
- *   \RK3576 GPU(gpu0)\Throttled         1 while the 85 C fallback holds 594 MHz
+ *   \RK3576 GPU(gpu0)\Throttled         1 while the guard holds 594 MHz
+ *   \RK3576 GPU(gpu0)\Throttled reason  0 none, 1 thermal, 2 faults (thermal_calc.h)
+ *   \RK3576 GPU(gpu0)\WDDM version      20 for 2.0, 13 for 1.3
+ *   \RK3576 GPU(gpu0)\WDDM fallback reason  why 1.3 (wddm2plan.h MW2_REASON_*)
  *
  * The set is described in maliwddm.man; ctrpp turns it into
  * maliwddmCounters.h (the Register/Add/Unregister helpers used here) and
@@ -26,6 +29,7 @@
  * no adapter, the set has no instance.
  */
 #include "maliwddm.h"
+#include "wddm2.h"
 
 /* The structure maliwddm.man names (struct GpuValues). */
 typedef struct _MW_PCW_GPU_VALUES {
@@ -33,7 +37,25 @@ typedef struct _MW_PCW_GPU_VALUES {
     ULONG ClockMhz;
     ULONGLONG Busy100ns;
     ULONG Throttled;
+    ULONG ThrottledReason;
+    ULONG WddmVersion;
+    ULONG WddmFallbackReason;
 } MW_PCW_GPU_VALUES;
+
+/*
+ * The ctrpp helpers register with PCW_CURRENT_VERSION, which the 26100 WDK
+ * makes PCW_VERSION_2 (build 20348 and later). Windows 10 19041's
+ * PcwRegister takes only PCW_VERSION_1 and fails anything else with
+ * STATUS_INVALID_PARAMETER_2 (PcwRegister = 0xc00000f0 in the trace on the
+ * CM5-IO Windows 10 19045), so the counters never existed there. Ask for
+ * the version the running kernel knows; Windows 11 keeps PCW_VERSION_2.
+ */
+static ULONG MwPcwVersion(void)
+{
+    return RtlIsNtDdiVersionAvailable(NTDDI_WIN10_FE) ? PCW_VERSION_2 : PCW_VERSION_1;
+}
+#undef PCW_CURRENT_VERSION
+#define PCW_CURRENT_VERSION MwPcwVersion()
 
 #pragma warning(push)
 #pragma warning(disable: 4201 4214)
@@ -55,7 +77,11 @@ static void Values(MW_ADAPTER *A, MW_PCW_GPU_VALUES *V)
     V->TemperatureC = (ULONG)MwPcwTempC(valid, mc);
     V->ClockMhz = (ULONG)MwPcwMhz(MwGpuClkHzNow(A));
     V->Busy100ns = MwPcwTicksTo100ns(ticks, A->PerfHz);
-    V->Throttled = A->ThermOn && A->Therm.Held ? 1u : 0u;
+    V->ThrottledReason = A->ThermOn ? MwThrottleReason(&A->Therm) : MW_THROTTLE_NONE;
+    V->Throttled = V->ThrottledReason != MW_THROTTLE_NONE ? 1u : 0u;
+    /* 0x2000 -> 20, 0x1300 -> 13, 0x2400 -> 24. */
+    V->WddmVersion = ((MwWddmVersion >> 12) & 0xF) * 10 + ((MwWddmVersion >> 8) & 0xF);
+    V->WddmFallbackReason = MwWddmFallbackReason;
 }
 
 static NTSTATUS NTAPI PcwCallback(PCW_CALLBACK_TYPE Type, PPCW_CALLBACK_INFORMATION Info, PVOID Context)

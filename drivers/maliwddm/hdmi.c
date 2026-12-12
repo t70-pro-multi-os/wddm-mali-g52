@@ -149,6 +149,7 @@ enum { M_IOC = 1, M_GPIO4 = 2, M_VO0 = 4, M_PHYGRF = 8, M_PHY = 16, M_CTL = 32, 
 #define HDCP2LOGIC_CONFIG0      0x8e0
 #define HDCP2_BYPASS            (1u << 0)
 #define SCRAMB_CONFIG0          0x960
+#define SCRAMB_EN               (1u << 0)
 #define LINK_CONFIG0            0x968
 #define OPMODE_FRL_4LANES       (1u << 8)
 #define OPMODE_DVI              (1u << 4)
@@ -525,6 +526,13 @@ static void Msg(DDC_MSG *M, UCHAR Addr, BOOLEAN Read, ULONG Len, UCHAR *Buf)
 #define DDC_SEGMENT_ADDR    0x30
 #define DDC_ADDR            0x50
 #define SCDC_ADDR           0x54
+#define SCDC_TMDS_CONFIG        0x20
+#define SCDC_TMDS_RATIO_40      (1u << 1)
+#define SCDC_SCRAMBLING_EN      (1u << 0)
+#define SCDC_SCRAMBLER_STATUS   0x21
+#define SCDC_SINK_VERSION       0x01
+#define SCDC_SOURCE_VERSION     0x02
+#define SCDC_STATUS_FLAGS_0     0x40    /* bit 0 clock detected, 1..3 channel 0..2 locked */
 
 /* DwHdmiQpI2cXfer. */
 static NTSTATUS DdcXfer(DDC *D, DDC_MSG *M, ULONG N)
@@ -657,6 +665,47 @@ NTSTATUS MwHdmiReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len)
     MwLog(A, L"Edid_Nacks", d.Nacks);
     MwLog(A, L"Edid_Ms", (ULONG)((Now100ns() - t0) / 10000));
     return st;
+}
+
+/* The poll thread's check of a scrambled mode (hpd.c ScrambleCheck), under
+ * HwLock. What says the sink still expects scrambling is TMDS_Config
+ * (the vendor kernel's test after a plug): a sink that was power cycled or
+ * replugged has it back at 0, and is told again. Scrambler_Status is not
+ * used: on the AOC Q27B3S2 it read 0 at 1440p100 while TMDS_Config kept
+ * 0x03, and rewriting it every 2 s changed nothing. 0: fine, or no
+ * answer; 1: lost and the write failed; 2: lost and written again. The
+ * status flags (clock detected, channels locked) and Scrambler_Status go
+ * to the trace when they change. */
+ULONG MwHdmiScrambleCheck(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    DDC d;
+    UCHAR cfg = 0, flags = 0, status = 0;
+    ULONG gates, seen;
+
+    if (!MwHdmiPowered(A) || !Clocked(H, &gates))
+        return 0;
+    RtlZeroMemory(&d, sizeof(d));
+    d.A = A;
+    d.C = H->Ctl;
+    d.Deadline = Now100ns() + 300 * 10000ull;
+    if (NT_SUCCESS(ScdcRead(&d, SCDC_STATUS_FLAGS_0, &flags)) &&
+        NT_SUCCESS(ScdcRead(&d, SCDC_SCRAMBLER_STATUS, &status))) {
+        seen = 0x10000u | (ULONG)status << 8 | flags;
+        if (seen != H->ScrSeen) {
+            H->ScrSeen = seen;
+            MwLog(A, L"Scr_Flags", seen);
+        }
+    }
+    if (!NT_SUCCESS(ScdcRead(&d, SCDC_TMDS_CONFIG, &cfg)) || (cfg & 3) == 3)
+        return 0;
+    /* Read once more: one bad read is not a lost setting. */
+    d.Deadline = Now100ns() + 200 * 10000ull;
+    if (!NT_SUCCESS(ScdcRead(&d, SCDC_TMDS_CONFIG, &cfg)) || (cfg & 3) == 3)
+        return 0;
+    MwLog(A, L"Scr_LostCfg", cfg);
+    d.Deadline = Now100ns() + 200 * 10000ull;
+    return NT_SUCCESS(ScdcWrite(&d, SCDC_TMDS_CONFIG, SCDC_TMDS_RATIO_40 | SCDC_SCRAMBLING_EN)) ? 2 : 1;
 }
 
 /* ---- clocks and resets (HdmiTxIomux, without the board's GPIO) ---- */
@@ -847,7 +896,7 @@ static NTSTATUS PhyTmdsModeConfig(MW_HDMI *H, ULONG BitRate, ULONG *Status)
     PhyW(H, 0x116, 0x00);
     PhyW(H, 0x117, 0x00);
     PhyW(H, 0x200, 0x06);
-    if (BitRate >= 3400000) {
+    if (BitRate > 3400000) {
         PhyW(H, 0x201, 0x00);                   /* 1/40 bit rate clock */
         PhyW(H, 0x202, 0x00);
         PhyW(H, 0x203, 0x0f);
@@ -916,8 +965,11 @@ static void VpProgram(MW_HDMI *H, const MW_TIMING *T, BOOLEAN Dsi, ULONG FbAddr,
         VopW(H, VOP_MIPI0_IF_CTRL, R->IfCtrl);
     } else {
         /* MIPI0 off the port as the firmware's DSI handoff leaves it:
-         * CFG_DONE_IMD and PIN_POL 3 (memory: project_tspi3m_uefi_linux_display_touch). */
-        VopW(H, VOP_MIPI0_IF_CTRL, MW_IF_CFG_DONE_IMD | MW_IF_PIN_POL(3));
+         * CFG_DONE_IMD and PIN_POL 3 (memory: project_tspi3m_uefi_linux_display_touch).
+         * Not while HdmiExtend has the panel on VP2: MIPI0 is VP2's then,
+         * and this port is VP0. */
+        if (H->PanelVp != MW_PANEL_VP2)
+            VopW(H, VOP_MIPI0_IF_CTRL, MW_IF_CFG_DONE_IMD | MW_IF_PIN_POL(3));
         VopW(H, VOP_HDMI0_IF_CTRL, R->IfCtrl);
     }
     VopW(H, VP0_CLK_CTRL, R->ClkCtrl);
@@ -1016,11 +1068,17 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
     MW_HDMI *H = M->H;
     PUCHAR c = H->Ctl;
     ULONG bitrate = T->Clock * 10, st = 0;
+    BOOLEAN scr = MwHdmiScrambled(T);
     MW_ROPLL cfg;
     NTSTATUS s;
 
     if (!MwRopllFor(bitrate, &cfg))
         return STATUS_NOT_SUPPORTED;
+    /* Above 340 MHz only scrambled, and only to a sink with SCDC
+     * (MwEdidLimitsHf offers such modes on no other). */
+    if (scr && !(H->ScrambleSetting && H->Sink.Scdc))
+        return STATUS_NOT_SUPPORTED;
+    H->Scrambling = FALSE;
 
     /* [0] interrupts masked, the timer base at 396 MHz; [0b] the I2C master
      * again for it. */
@@ -1099,6 +1157,43 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
     if (!NT_SUCCESS(s))
         return s;
     Ms(5);
+
+    /* [10b] Above 340 MHz (dw-hdmi-qp's dw_hdmi_qp_set_scrambling, Linux
+     * bf01e0353815, which reached 1440p100 on this AOC): TMDS_CONFIG
+     * TMDS_Bit_Clock_Ratio and Scrambling_Enable on the sink over SCDC, then
+     * the controller's scrambler; the sink takes up to 100 ms to lock to
+     * the new clock and data. The lanes are already at 1/40
+     * (PhyTmdsModeConfig). */
+    if (scr) {
+        UCHAR rb = 0xFF, status = 0xFF, flags = 0xFF, ver = 0;
+        NTSTATUS ss = STATUS_UNSUCCESSFUL;
+        Step(M, 13);
+        M->D.Deadline = KeQueryInterruptTime() + 500 * 10000ull;
+        /* Source_Version, as the vendor kernel writes it first: the
+         * smaller of the sink's and 1. */
+        if (NT_SUCCESS(ScdcRead(&M->D, SCDC_SINK_VERSION, &ver)))
+            (void)ScdcWrite(&M->D, SCDC_SOURCE_VERSION, ver < 1 ? ver : 1);
+        for (ULONG i = 0; i < 3; i++) {
+            ss = ScdcWrite(&M->D, SCDC_TMDS_CONFIG, SCDC_TMDS_RATIO_40 | SCDC_SCRAMBLING_EN);
+            if (NT_SUCCESS(ss))
+                break;
+            Us(2000);
+        }
+        Wr(c, SCRAMB_CONFIG0, SCRAMB_EN);
+        Ms(100);
+        if (NT_SUCCESS(ss))
+            (void)ScdcRead(&M->D, SCDC_TMDS_CONFIG, &rb);
+        M->D.Deadline = KeQueryInterruptTime() + 200 * 10000ull;
+        (void)ScdcRead(&M->D, SCDC_SCRAMBLER_STATUS, &status);
+        (void)ScdcRead(&M->D, SCDC_STATUS_FLAGS_0, &flags);
+        MwLog(M->A, L"Mset_ScrScdc", NT_SUCCESS(ss) ? rb : (ULONG)ss);
+        MwLog(M->A, L"Mset_ScrStatus", status);
+        MwLog(M->A, L"Mset_ScrFlags", flags);
+        MwLog(M->A, L"Mset_ScrSinkVer", ver);
+        H->Scrambling = TRUE;
+        H->ScrSeen = 0;
+        H->NextScrCheck = KeQueryInterruptTime() + 3000ull * 10000;
+    }
 
     /* [11] AVMUTE cleared: GCP with CLEAR_AVMUTE, after 50 ms (vendor U-Boot). */
     Ms(50);
@@ -1312,6 +1407,7 @@ NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     MW_VP_REGS r;
     ULONG div;
 
+    H->Scrambling = FALSE;          /* HDMI is no longer driven */
     if (!H->HavePanel || !MwHdmiPowered(A)) {
         MwLog(A, L"Dsi_Status", (ULONG)STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
@@ -1327,4 +1423,155 @@ NTSTATUS MwHdmiDsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     MwLog(A, L"Dsi_Step", 3);
     MwLog(A, L"Dsi_Status", 0);
     return STATUS_SUCCESS;
+}
+
+/* ---- HdmiExtend: the panel on VP2 (dual_calc.h, docs/DUAL-DISPLAY.md) ----
+ *
+ * What Linux runs on this board while HDMI is on VP0: the panel's MIPI0 on
+ * VP2, dclk_vp2 = CPLL / 15, one Esmart window on VP2 (Esmart1 here: the
+ * vendor kernel used Esmart2, mainline allows Esmart0..3 on VP2, and
+ * Esmart1 is on AXI bus 0 like Esmart0, so the IOMMU setup scanout.c
+ * already has serves it). Every value is from dual_calc.h, which
+ * tests/dual-host checks against the vendor kernel's register dump. As
+ * everywhere in this file the VOP2 is written, never read back, except
+ * the interrupt raw status the firmware itself polls for DSP_HOLD_VALID. */
+
+#define VOP_VP2_INT_CLR         0x0C4
+#define VOP_VP2_INT_RAW         0x0CC
+#define VOP_LINE_FLAG2          0x078
+#define VP2_BASE                0xE00
+#define VOP_CFG_DONE_VP2        0x00048004u
+#define DUAL_ESMART             1u      /* Esmart1 */
+
+static __inline void VopList(MW_HDMI *H, const MW_REGW *L, ULONG N)
+{
+    for (ULONG i = 0; i < N; i++)
+        VopW(H, L[i].Off, L[i].Val);
+}
+
+/* VP2 into standby at the end of its frame, as VpStandby does VP0. TRUE if
+ * DSP_HOLD_VALID said so within 50 ms; a port that never ran says nothing,
+ * and is in standby once the write lands anyway. */
+static BOOLEAN Vp2Standby(MW_HDMI *H)
+{
+    VopW(H, VOP_VP2_INT_CLR, (VP_INT_DSP_HOLD_VALID << 16) | VP_INT_DSP_HOLD_VALID);
+    VopW(H, VP2_BASE + 0x00, MW_VP_DSP_STANDBY);
+    VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP2);
+    for (ULONG w = 0; w < 500; w++) {
+        if (Rd(H->Vop, VOP_VP2_INT_RAW) & VP_INT_DSP_HOLD_VALID) {
+            VopW(H, VOP_VP2_INT_CLR, (VP_INT_DSP_HOLD_VALID << 16) | VP_INT_DSP_HOLD_VALID);
+            return TRUE;
+        }
+        Us(100);
+    }
+    VopW(H, VOP_VP2_INT_CLR, (VP_INT_DSP_HOLD_VALID << 16) | VP_INT_DSP_HOLD_VALID);
+    return FALSE;
+}
+
+/* The panel's pixels from VP2 instead of VP0 (FromVp0) or instead of no
+ * port at all (HDMI alone had it). PASSIVE_LEVEL, HwLock held, flips held
+ * off. VP0 is put in standby only when it was the panel's; when it is
+ * HDMI's it is not touched. The DSI host and the panel keep running, as
+ * on every panel restore: only the source of their pixels changes. Trace:
+ * Dual_P2Step (1 VP2 standby, 2 clock, 3 overlay and window, 4 timing, 5
+ * VP0 standby, 6 MIPI0 on VP2, 7 released), Dual_P2Hold, Dual_P2Vp0Hold,
+ * Dual_P2Div, Dual_P2Status. */
+NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN FromVp0)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_VP_REGS r;
+    MW_REGW w[MW_ESMART_WRITES > MW_OVL_WRITES ? MW_ESMART_WRITES : MW_OVL_WRITES];
+    MW_REGW en;
+    ULONG n, cpll, div;
+    const MW_TIMING *T = &H->Panel;
+
+    if (!H->HavePanel || !MwHdmiPowered(A)) {
+        MwLog(A, L"Dual_P2Status", (ULONG)STATUS_DEVICE_NOT_READY);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    MwVpRegsPort(T, TRUE, 2, &r);
+    /* CPLL as the CRU has it (the firmware takes 1 GHz for granted). */
+    cpll = PllRate(H, CRU_CPLL_CON0, 8) / 1000;
+    if (cpll == 0)
+        cpll = 1000000;
+    div = MwDclkDiv(cpll, T->Clock);
+    MwLog(A, L"Dual_P2Div", div);
+    MwLog(A, L"Dual_P2Step", 1);
+    MwLog(A, L"Dual_P2Hold", Vp2Standby(H));
+
+    /* dclk_vp2 with VP2 in standby: running before standby is released
+     * (memory: project_rk3576_standby_serror). */
+    MwLog(A, L"Dual_P2Step", 2);
+    {
+        MW_REGW c[MW_DCLK_WRITES];
+        n = MwDclkWrites(2, MW_DCLK_CPLL, div, c);
+        for (ULONG i = 0; i < n; i++)
+            Wr(H->Cru, c[i].Off, c[i].Val);
+        Us(2000);
+    }
+
+    /* The overlay (Esmart1 as VP2's one layer, the mixers, BG_DLY) and the
+     * window on the panel's framebuffer, enabled last. */
+    MwLog(A, L"Dual_P2Step", 3);
+    n = MwOvlWrites(2, MwEsmartLayerId(DUAL_ESMART, 2), w);
+    VopList(H, w, n);
+    n = MwEsmartWrites(DUAL_ESMART, 2, T->HDisplay, T->VDisplay, Pitch, FbAddr, w);
+    VopList(H, w, n);
+    en = MwEsmartEnable(DUAL_ESMART, TRUE);
+    VopW(H, en.Off, en.Val);
+
+    /* VP2's timing, STANDBY still set (VP_DSP_CTRL written whole, memory:
+     * project_rk3576_vop2_single_write). */
+    MwLog(A, L"Dual_P2Step", 4);
+    VopW(H, VP2_BASE + 0x0C, r.ClkCtrl);
+    VopW(H, VP2_BASE + 0x00, r.DspCtrl | MW_VP_DSP_STANDBY);
+    VopW(H, VP2_BASE + 0x48, r.HTotalHsEnd);
+    VopW(H, VP2_BASE + 0x4C, r.HActStEnd);
+    VopW(H, VP2_BASE + 0x54, r.VActStEnd);
+    VopW(H, VP2_BASE + 0x50, r.VTotalVsEnd);
+    VopW(H, VP2_BASE + 0x34, r.PostHAct);
+    VopW(H, VP2_BASE + 0x38, r.PostVAct);
+    VopW(H, VP2_BASE + 0x3C, r.PostSclFactor);
+    VopW(H, VP2_BASE + 0x40, r.PostSclCtrl);
+    VopW(H, VP2_BASE + 0x30, r.PreScan);
+    VopW(H, VOP_LINE_FLAG2, r.LineFlag);
+    VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP2);
+
+    /* The panel's port changes over: VP0 let go of first (when it was the
+     * panel's), MIPI0 onto VP2, VP2 out of standby. */
+    if (FromVp0) {
+        MwLog(A, L"Dual_P2Step", 5);
+        MwLog(A, L"Dual_P2Vp0Hold", VpStandby(H));
+    }
+    MwLog(A, L"Dual_P2Step", 6);
+    VopW(H, VOP_MIPI0_IF_CTRL, r.IfCtrl);
+    MwLog(A, L"Dual_P2IfCtrl", r.IfCtrl);
+    VopW(H, VOP_VP2_INT_CLR, (VP_INT_POST_BUF_EMPTY << 16) | VP_INT_POST_BUF_EMPTY);
+    VopW(H, VP2_BASE + 0x00, r.DspCtrl);
+    VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP2);
+    Ms(20);
+    MwLog(A, L"Dual_P2Step", 7);
+    MwLog(A, L"Dual_P2Status", 0);
+    return STATUS_SUCCESS;
+}
+
+/* VP2 let go of: MIPI0 off it (CFG_DONE_IMD and PIN_POL 3, as the HDMI
+ * mode set leaves MIPI0), VP2 to standby, Esmart1 off and VP2's layer
+ * off. The clocks stay as they are. PASSIVE_LEVEL, HwLock held, flips held
+ * off. Trace: Dual_ParkHold. */
+void MwHdmiVp2Park(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_REGW w[MW_OVL_WRITES], en;
+    ULONG n;
+
+    if (!MwHdmiPowered(A))
+        return;
+    VopW(H, VOP_MIPI0_IF_CTRL, MW_IF_CFG_DONE_IMD | MW_IF_PIN_POL(3));
+    MwLog(A, L"Dual_ParkHold", Vp2Standby(H));
+    en = MwEsmartEnable(DUAL_ESMART, FALSE);
+    VopW(H, en.Off, en.Val);
+    n = MwOvlWrites(2, 0xF, w);
+    VopList(H, w, n);
+    VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP2);
 }

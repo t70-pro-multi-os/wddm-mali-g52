@@ -414,13 +414,178 @@ static void test_modes(void)
     CHECK(!MwKnownTiming(&t, &k), "the AOC's 241.70 MHz is no table's");
 }
 
+/* The default mode (MwHdmiDefaultFirst): the largest size at 60 Hz first,
+ * nothing dropped. */
+static unsigned find_mode(const MW_TIMING *m, unsigned n, unsigned w, unsigned h, unsigned lo, unsigned hi)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (m[i].HDisplay == w && m[i].VDisplay == h && MwTimingMilliHz(&m[i]) >= lo && MwTimingMilliHz(&m[i]) <= hi)
+            return i;
+    return n;
+}
+
+static void test_default60(void)
+{
+    unsigned char e[384];
+    MW_TIMING m[48], c[48], t;
+    unsigned n, i75, i60, len = make_monitor(e, 68);
+
+    n = MwHdmiModes(e, len, 2560 * 1600, m, 48);
+    i75 = find_mode(m, n, 2560, 1440, 74900, 75100);
+    i60 = find_mode(m, n, 2560, 1440, 59900, 60100);
+    CHECK(i75 < n && i60 < n, "the monitor has 1440p60 and 1440p75");
+
+    /* A monitor (or firmware) that puts 1440p75 first: 1440p60 becomes the
+     * default, and 1440p75 is still offered. */
+    memcpy(c, m, sizeof(m));
+    t = c[0];
+    c[0] = c[i75];
+    c[i75] = t;
+    MwHdmiDefaultFirst(c, n);
+    CHECK(c[0].HDisplay == 2560 && c[0].VDisplay == 1440 && MwTimingFrom60(&c[0]) <= 100,
+          "default %ux%u@%u mHz", c[0].HDisplay, c[0].VDisplay, MwTimingMilliHz(&c[0]));
+    CHECK(find_mode(c, n, 2560, 1440, 74900, 75100) < n, "1440p75 still selectable");
+    for (unsigned i = 0; i < n; i++)
+        CHECK(find_mode(c, n, m[i].HDisplay, m[i].VDisplay, MwTimingMilliHz(&m[i]), MwTimingMilliHz(&m[i])) < n,
+              "mode %u kept", i);
+
+    /* Already right: unchanged. */
+    memcpy(c, m, sizeof(m));
+    MwHdmiDefaultFirst(c, n);
+    CHECK(memcmp(c, m, n * sizeof(m[0])) == 0 || MwTimingFrom60(&c[0]) <= MwTimingFrom60(&m[0]),
+          "a 60 Hz first mode stays");
+    CHECK(c[0].HDisplay == 2560 && MwTimingFrom60(&c[0]) <= 100, "1440p60 first");
+
+    /* 1080p: 60.000 before 59.94, 120, 144. */
+    {
+        MW_TIMING k[16];
+        unsigned kn = 0;
+        for (unsigned i = 0; i < n && kn < 16; i++)
+            if (m[i].HDisplay == 1920 && m[i].VDisplay == 1080 && MwTimingFrom60(&m[i]) > 10)
+                k[kn++] = m[i];
+        for (unsigned i = 0; i < n && kn < 16; i++)
+            if (m[i].HDisplay == 1920 && m[i].VDisplay == 1080 && MwTimingFrom60(&m[i]) <= 10)
+                k[kn++] = m[i];
+        MwHdmiDefaultFirst(k, kn);
+        CHECK(kn >= 3 && MwTimingFrom60(&k[0]) <= 10, "1080p: 60.000 first, got %u mHz", MwTimingMilliHz(&k[0]));
+    }
+
+    /* 1440 only at 75 (60 removed): 1440p75 stays the default, not 1080p60. */
+    {
+        unsigned cn = 0;
+        for (unsigned i = 0; i < n; i++)
+            if (i != i60)
+                c[cn++] = m[i];
+        t = c[0];
+        for (unsigned i = 0; i < cn; i++)
+            if (c[i].HDisplay == 1920 && c[i].VDisplay == 1080 && MwTimingFrom60(&c[i]) <= 10) {
+                c[0] = c[i];
+                c[i] = t;
+                break;
+            }
+        MwHdmiDefaultFirst(c, cn);
+        CHECK(c[0].HDisplay == 2560 && c[0].VDisplay == 1440, "largest size kept: %ux%u", c[0].HDisplay, c[0].VDisplay);
+    }
+
+    /* The safe list (no EDID): 1080p60 first. One mode or none: nothing moves. */
+    n = MwHdmiModes(NULL, 0, 2560 * 1600, m, 48);
+    MwHdmiDefaultFirst(m, n);
+    CHECK(n >= 1 && m[0].HDisplay == 1920 && MwTimingFrom60(&m[0]) <= 10, "no EDID: 1080p60");
+    MwHdmiDefaultFirst(m, 1);
+    MwHdmiDefaultFirst(m, 0);
+}
+
+
+/* The AOC Q27B3S2 on the TaishanPi 3M (2026-11-28, from Windows' copy):
+ * HDMI VSDB 340 MHz, HF-VSDB SCDC_Present and 600 MHz, and an extension
+ * DTD 2560x1440@100 at 397.98 MHz. */
+static const unsigned char aoc_q27b3s2[256] = {
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x05, 0xe3, 0x03, 0x27, 0x04, 0x2c, 0x00, 0x00,
+    0x02, 0x22, 0x01, 0x03, 0x80, 0x3c, 0x22, 0x78, 0x2e, 0x99, 0x65, 0xac, 0x4f, 0x49, 0xa6, 0x27,
+    0x0f, 0x50, 0x54, 0xbf, 0xef, 0x00, 0xd1, 0xc0, 0xb3, 0x00, 0x95, 0x00, 0x81, 0x80, 0x81, 0xc0,
+    0x31, 0x68, 0x45, 0x68, 0x61, 0x68, 0x6a, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20,
+    0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xff, 0x00, 0x31, 0x41, 0x51,
+    0x51, 0x31, 0x48, 0x41, 0x30, 0x31, 0x31, 0x32, 0x36, 0x38, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x51,
+    0x32, 0x37, 0x42, 0x33, 0x53, 0x32, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfd,
+    0x00, 0x30, 0x64, 0x1e, 0x96, 0x3c, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x01, 0x4f,
+    0x02, 0x03, 0x3c, 0xf1, 0x4b, 0x10, 0x1f, 0x05, 0x14, 0x04, 0x13, 0x03, 0x12, 0x02, 0x11, 0x01,
+    0x23, 0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0x67, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x38, 0x44,
+    0x67, 0xd8, 0x5d, 0xc4, 0x01, 0x78, 0x80, 0x00, 0xe3, 0x05, 0xe3, 0x01, 0xe6, 0x06, 0x07, 0x01,
+    0x62, 0x62, 0x00, 0x68, 0x1a, 0x00, 0x00, 0x01, 0x01, 0x30, 0x64, 0xe6, 0x76, 0x9b, 0x00, 0x78,
+    0xa0, 0xa0, 0x2d, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1e, 0x05, 0x76,
+    0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x98, 0x04, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a,
+    0xf0, 0x3c, 0x00, 0xd0, 0x51, 0xa0, 0x35, 0x50, 0x60, 0x88, 0x3a, 0x00, 0x55, 0x50, 0x21, 0x00,
+    0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9b,
+};
+
+static int has_clk(const MW_TIMING *m, mwh_u32 n, unsigned w, unsigned h, unsigned clk_lo, unsigned clk_hi)
+{
+    for (mwh_u32 i = 0; i < n; i++)
+        if (m[i].HDisplay == w && m[i].VDisplay == h && m[i].Clock >= clk_lo && m[i].Clock <= clk_hi)
+            return 1;
+    return 0;
+}
+
+static void test_scrambling(void)
+{
+    MW_SINK s;
+    MW_EDID_LIMITS l;
+    MW_TIMING m[64];
+    MW_ROPLL c;
+    mwh_u32 n;
+    unsigned char e[256];
+
+    MwEdidSink(aoc_q27b3s2, 256, &s);
+    CHECK(s.IsHdmi && s.Scdc && s.HfMaxKhz == 600000, "AOC: HDMI, SCDC, 600 MHz (got %u %u %u)", s.IsHdmi, s.Scdc, s.HfMaxKhz);
+    MwEdidLimits(aoc_q27b3s2, 256, &l);
+    CHECK(l.MaxClock == 340000, "without HdmiScrambling the cap stays 340 MHz, got %u", l.MaxClock);
+    MwEdidLimitsHf(aoc_q27b3s2, 256, &l, 1);
+    CHECK(l.MaxClock == 600000, "with it the HF-VSDB's 600 MHz, got %u", l.MaxClock);
+
+    n = MwHdmiModesHf(aoc_q27b3s2, 256, 2560 * 1600, m, 64, 0);
+    CHECK(!has_clk(m, n, 2560, 1440, 397000, 399000), "no 1440p100 without scrambling");
+    CHECK(has_clk(m, n, 2560, 1440, 241000, 242000), "1440p60 always");
+    n = MwHdmiModesHf(aoc_q27b3s2, 256, 2560 * 1600, m, 64, 1);
+    CHECK(has_clk(m, n, 2560, 1440, 397000, 399000), "1440p100 with scrambling (%u modes)", n);
+    CHECK(n > 0 && m[0].Clock == 241700, "the preferred mode stays first, got %u", n ? m[0].Clock : 0);
+
+    /* The same sink without SCDC_Present: never above 340 MHz. */
+    memcpy(e, aoc_q27b3s2, 256);
+    for (unsigned i = 128 + 4; i < 128 + 0x3c; i++)
+        if (e[i] == 0x67 && e[i + 1] == 0xd8)
+            e[i + 6] &= 0x7f;
+    MwEdidSink(e, 256, &s);
+    CHECK(!s.Scdc, "SCDC_Present cleared");
+    MwEdidLimitsHf(e, 256, &l, 1);
+    CHECK(l.MaxClock == 340000, "no SCDC: 340 MHz, got %u", l.MaxClock);
+
+    /* An HF-SCDB (extended tag 0x79) counts as an HF-VSDB does. */
+    {
+        const unsigned char scdb[8] = { 0xE7, 0x79, 0x00, 0x00, 0x01, 0x78, 0x80, 0x00 };
+        CHECK(MwHfBlock(scdb, 8), "HF-SCDB recognised");
+    }
+
+    /* The PHY makes both rates (TMDS rate x 10, kbps). */
+    CHECK(MwRopllFor(3979800, &c) && c.Sdiv == 1, "ROPLL for 1440p100 (sdiv %u)", c.Sdiv);
+    CHECK(MwRopllFor(5940000, &c) && c.Mdiv == 124, "ROPLL for 4K60 from the table");
+    {
+        MW_TIMING t = { 594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1, 97, 0 };
+        CHECK(MwTimingUsable(&t, 3840 * 2160) && MwHdmiScrambled(&t), "4K60 usable and scrambled");
+        CHECK(!MwTimingUsable(&t, 2560 * 1600), "4K60 needs HdmiMaxPixels for 3840x2160");
+        t.Clock = 600001;
+        CHECK(!MwTimingUsable(&t, 3840 * 2160), "above 600 MHz never");
+    }
+}
+
 int main(void)
 {
+    test_scrambling();
     test_vp();
     test_pll();
     test_infoframes();
     test_edid();
     test_modes();
+    test_default60();
     /* The HdmiHpd level: an explicit value wins, none is 3 on HDMI, 0 on the panel. */
     CHECK(MwHpdLevelFor(MW_HPD_UNSET, 0) == 3 && MwHpdLevelFor(MW_HPD_UNSET, 1) == 0, "defaults");
     for (unsigned v = 0; v <= 3; v++)

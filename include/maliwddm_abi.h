@@ -27,6 +27,12 @@ typedef __int32 mw_s32;
 /* Allocation private data (D3DDDI_ALLOCATIONINFO.pPrivateDriverData). */
 #define MW_ALLOC_NOEXEC         0x1     /* not shader code: may lie anywhere, XN */
 #define MW_ALLOC_PRIMARY        0x2     /* scan-out capable (step d) */
+#define MW_ALLOC_CACHED         0x4     /* backed by cached pages: the surface a windowed present
+                                         * is copied from on the CPU (maliwddm invalidates the
+                                         * CPU caches before it reads). Never mapped by the UMD. */
+#define MW_ALLOC_CPU            0x8     /* with MW_ALLOC_CACHED: only the CPU reads and writes it
+                                         * (dxgkrnl's shadow and staging surfaces), so nothing
+                                         * has to be invalidated. Set by maliwddm alone. */
 
 typedef struct _MW_ALLOCATION_INFO {
     mw_u32 Version;                     /* MW_ABI_VERSION */
@@ -57,6 +63,8 @@ typedef struct _MW_COMMAND {
 #define MW_ESCAPE_STATS         3
 #define MW_ESCAPE_SCANOUT       4
 #define MW_ESCAPE_WDDM          8
+#define MW_ESCAPE_VDEC_EXPORT   9
+#define MW_ESCAPE_VDEC_CALL     10      /* the decoder's calls through maliwddm: video/vdec_kmd.h */
 
 /* The WDDM version the KMD reported at this start (DXGK_DRIVERCAPS), and
  * what that asks of the UMD. A KMD that does not know the code refuses it:
@@ -91,6 +99,24 @@ typedef struct _MW_ESCAPE_ALLOC_INFO_DATA {
     mw_u64 GpuVa;                       /* out */
     mw_u64 Size;                        /* out */
 } MW_ESCAPE_ALLOC_INFO_DATA;
+
+/* Zero-copy decode (docs/VIDEO-DECODE.md, V3b): the allocation's pages for
+ * the VDPU383, which writes the picture into them through its own IOMMU.
+ * The KMD returns a token naming the export, for the calling process only;
+ * the process gives it to vdpu383.sys (IOCTL_VDPU383_IMPORT), which gets
+ * the pages from the KMD kernel to kernel (video/vdpu383/vdpu383_import.h).
+ * The same token comes back while the export lasts; the KMD ends it when
+ * the pages stop being the allocation's (eviction, destruction), after
+ * vdpu383.sys has let go of them. Refused (STATUS_NOT_SUPPORTED) unless
+ * UmdVideo and UmdVideoZeroCopy are on, and for an allocation that is not
+ * resident. */
+typedef struct _MW_ESCAPE_VDEC_EXPORT_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_VDEC_EXPORT */
+    mw_u32 hAllocation;                 /* in: D3DKMT allocation handle */
+    mw_u64 Token;                       /* out */
+    mw_u32 Pages;                       /* out: 4 KiB pages, the whole allocation */
+    mw_u32 Reserved;
+} MW_ESCAPE_VDEC_EXPORT_DATA;
 
 /* GET_PARAM's values for the UMD, by Panfrost parameter number. */
 #define MW_GPU_PARAMS           45
@@ -171,10 +197,12 @@ typedef struct _MW_UMD_PROC {
 typedef struct _MW_UMD_ADAPTER_INFO {
     mw_u32 Magic;                       /* MW_UMD_INFO_MAGIC */
     mw_u32 Size;                        /* bytes filled in */
-    mw_u32 Ddi;                         /* UmdDdi: the highest DDI, MW_UMD_DDI_* (default 100) */
+    mw_u32 Ddi;                         /* UmdDdi: the highest DDI, MW_UMD_DDI_* (default 101) */
     mw_u32 FeatureLevel;                /* UmdFeatureLevel: a D3D_FEATURE_LEVEL (default 0xa000) */
     mw_u32 Dxgi12;                      /* UmdDxgi12: the DXGI 1.2 DDI and flip model (default 0) */
-    mw_u32 Video;                       /* UmdVideo: 0 none, 1 video DDI without profiles, 2 with (default 0) */
+    mw_u32 Video;                       /* UmdVideo: 0 none, 1 video DDI without profiles, 2 with,
+                                         * 3 2 in every process (default 0); with it nonzero,
+                                         * the decoder's switches above it (MW_UMD_VIDEO_*) */
     mw_u32 DecodeNode;                  /* node ordinal of the VIDEO_DECODE engine, MW_UMD_NO_NODE none */
     mw_u32 VirtualMode;                 /* 1: WDDM 2.x with GPU virtual addressing (D3DWDDM2_0 DDI) */
     mw_u32 KmdBuild;                    /* the CI run that built the KMD (MW_BUILD) */
@@ -183,8 +211,41 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * in the browsers and d3dprobe only (ANGLE then
                                          * uses 1x, which Skia needs); 2 the same in every
                                          * process; 4 and 5 as 1 and 2 (default 1) */
-    mw_u32 Reserved[6];
+    mw_u32 Redirect;                    /* UmdRedirect, MW_UMD_REDIRECT_*: which processes
+                                         * get DXGI redirection by default (Mesa patch
+                                         * 0077); 0 from a KMD that predates it */
+    mw_u32 ReportFl11;                  /* UmdReportFL11: 1 the Chromium GPU process
+                                         * (msedge.exe, chrome.exe, msedgewebview2.exe
+                                         * with --type=gpu-process) gets the D3D11.1
+                                         * DDI at feature level 11_0, without hull,
+                                         * domain or compute shaders (Mesa patch 0080,
+                                         * docs/CHROMIUM-VIDEO.md C1); 0 nothing
+                                         * changes (default 0) */
+    mw_u32 Reserved[4];
 } MW_UMD_ADAPTER_INFO;
+
+/* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0
+ * the KMD adds, from Device Parameters (Mesa patch 0081, Video.cpp):
+ * UmdVideoCodecs, which decoder profiles (bit 0 H.264, 1 HEVC Main, 2 VP9
+ * profile 0, 3 AV1 Main; 0 or absent: all four); UmdAv1Synth, how AV1
+ * tiles are wrapped for the decoder (0 a tile group OBU, 1 a frame OBU);
+ * UmdVp9Mpp, VP9 frame context handling (0 the specification's, 1-3
+ * MPP's, V383_VP9_OPT_*); UmdVideoZeroCopy 0, MW_UMD_VIDEO_NO_ZERO_COPY.
+ * A UMD that predates them offers no video at all when any is set. */
+#define MW_UMD_VIDEO_LEVEL(v)       ((v) & 0xFFu)
+#define MW_UMD_VIDEO_CODECS(v)      (((v) >> 8) & 0xFFu)
+#define MW_UMD_VIDEO_AV1_SYNTH(v)   (((v) >> 16) & 1u)
+#define MW_UMD_VIDEO_VP9_MPP(v)     (((v) >> 18) & 3u)
+/* UmdVideoZeroCopy 0 (default 1): the decoder's pictures are copied into
+ * the application's texture by the CPU, as before zero copy (V3b). */
+#define MW_UMD_VIDEO_NO_ZERO_COPY   (1u << 20)
+
+/* MW_UMD_ADAPTER_INFO.Redirect. The files C:\mali\redirect and
+ * C:\mali\noredirect still win over it in the UMD. */
+#define MW_UMD_REDIRECT_UNSAID  0       /* an older KMD: the UMD keeps patch 0076's default */
+#define MW_UMD_REDIRECT_NONE    1       /* no process */
+#define MW_UMD_REDIRECT_BROWSERS 2      /* msedge, chrome, msedgewebview2, d3dprobe (the default at 1.3) */
+#define MW_UMD_REDIRECT_ALL     3       /* every process (the default at WDDM 2.x) */
 
 /* The KMD's counters, for tests and bring-up. */
 typedef struct _MW_ESCAPE_STATS_DATA {
@@ -207,7 +268,8 @@ typedef struct _MW_ESCAPE_STATS_DATA {
     mw_u32 Patches, PatchAllocations, PatchPatchLocations, PatchSegment0;
     mw_u64 PatchAddress0;
     /* Presents carried out on the CPU, and skipped (no pages known). */
-    mw_u32 PresentBlts, PresentFills, PresentSkips, Reserved0;
+    mw_u32 PresentBlts, PresentFills, PresentSkips;
+    mw_u32 PresentGone;                 /* dropped: an allocation was destroyed before the submission */
     /* Emulated vsyncs, flips (SetVidPnSourceAddress), and flips whose
      * primary was copied to the framebuffer or could not be. */
     mw_u32 Vsyncs, Flips, FlipCopies, FlipCopySkips;
@@ -296,7 +358,8 @@ typedef struct _MW_ESCAPE_STATS_DATA {
  * 32. At most 600 MHz unless the setting GpuClkHigh allows more and the
  * supply meets the operating point (adapter.c, GpuClkWrite).
  * Mode: 0 report only; 1 set now; 2 set now and at every start; 3 forget
- * the stored setting (the firmware's rate is kept from the next start).
+ * the stored setting (from the next start: 702 MHz when GpuClkHigh is on
+ * and allows it, else 594 MHz).
  * A caller may send only the first six fields (MW_ESCAPE_GPUCLK_V1_SIZE). */
 typedef struct _MW_ESCAPE_GPUCLK_DATA {
     mw_u32 Code;                        /* MW_ESCAPE_GPUCLK */
@@ -304,9 +367,9 @@ typedef struct _MW_ESCAPE_GPUCLK_DATA {
     mw_u32 Parent, Div;
     mw_u32 Applied;                     /* what this driver last wrote, or 0: (Parent << 8) | Div */
     mw_u32 Stored;                      /* the setting kept for the next start, same form, or 0 */
-    mw_u32 High;                        /* the GpuClkHigh setting this start: 0 off, 1 mainline OPPs, 2 vendor slowest */
+    mw_u32 High;                        /* GpuClkHigh this start: 0 off, 1 mainline OPPs, 2 vendor slowest (not set: 1 when the firmware's rail is >= 775 mV) */
     mw_u32 RailUv;                      /* the supply the checks use, 0 unknown */
-    mw_u32 RailSource;                  /* 1 firmware, 2 GpuRailUv, 3 both; 0x100: not a plain RK3576 */
+    mw_u32 RailSource;                  /* 1 firmware, 2 GpuRailUv, 3 both; 0x100: not a plain RK3576; 0x200: High is the default, GpuClkHigh not set */
     mw_u32 AllowedHz;                   /* the highest operating point allowed now */
     mw_u32 NeedUv702;                   /* what 702 MHz (SPLL / 1) needs, 0 with High 0 */
     mw_u32 Fallbacks;                   /* clocks dropped to 594 MHz by a job fault */
@@ -317,9 +380,18 @@ typedef struct _MW_ESCAPE_GPUCLK_DATA {
     mw_u32 ThermalDrops;                /* times held for heat */
     mw_u32 ThermalRestores;             /* times the clock asked for came back */
     mw_u32 Wanted;                      /* the clock above 600 MHz asked for, (Parent << 8) | Div, or 0 */
+    /* The switch between job chains and the fault policy (gpuclk_calc.h,
+     * thermal_calc.h). */
+    mw_u32 ThrottleReason;              /* 0 none, 1 thermal, 2 faults (locked at 594 MHz until restart) */
+    mw_u32 HighFaults;                  /* job faults, timeouts and TDRs while above 600 MHz */
+    mw_u32 RestoreHoldSec;              /* the time below 75 C before the clock comes back */
+    mw_u32 CoolForSec;                  /* below 75 C for this long now, while held */
+    mw_u32 Switches;                    /* clock changes written, each between two job chains */
+    mw_u32 Deferred;                    /* of those, how many waited for a running chain to end */
 } MW_ESCAPE_GPUCLK_DATA;
 #define MW_ESCAPE_GPUCLK_V1_SIZE  24
 #define MW_ESCAPE_GPUCLK_V2_SIZE  48
+#define MW_ESCAPE_GPUCLK_V3_SIZE  80
 #define MW_MEM_PROCS            64
 
 typedef struct _MW_MEM_PROC {
