@@ -18,13 +18,17 @@ without mtkvcu fails cleanly.
 With --plans (tests/mtkvdec-host `make plans`): every plan decodes
 through the decoder's AP side (vcuhost --decode) and the made-up
 decoder, each frame holding the picture and the bytes sent, and the
-frames the decoder holds the next picture's references; a file that is
-not a plan, a plan cut short, a picture with references the decoder does
-not hold, a picture into a surface the decoder holds and an instance
-opened for another codec (the decoder's codec check) all fail.
+frames the decoder holds the next picture's references (NAME.hevc.plan
+as HEVC: pictures whose surfaces the decoder still has go into spare
+frame buffers and are copied, every HEVC test stream has some); a file
+that is not a plan, a plan cut short, a picture with references the
+decoder does not hold, a picture into a surface the decoder holds (for
+HEVC, into one of its own references) and an instance opened for
+another codec (the decoder's codec check) all fail.
 """
 import argparse
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -43,6 +47,18 @@ NO_DEVINFO = 'devinfo: no file'
 
 class Prefix(str):
     """A RESULT line expected to start with this text."""
+
+
+class Pattern(str):
+    """A RESULT line expected to match this regular expression whole."""
+
+
+def matches(want, got):
+    if isinstance(want, Prefix):
+        return got.startswith(want)
+    if isinstance(want, Pattern):
+        return re.fullmatch(want, got) is not None
+    return got == want
 
 
 def plan_pictures(data):
@@ -89,8 +105,7 @@ def main():
             log = os.path.join(tmp, name + '.log')
             rc = run(host, args, log)
             lines, got = results(log) if os.path.exists(log) else ([], [])
-            missing = [w for w in want if not any(
-                g.startswith(w) if isinstance(w, Prefix) else g == w for g in got)]
+            missing = [w for w in want if not any(matches(w, g) for g in got)]
             ok = rc == want_rc and not missing
             print('%s %s (exit %d)' % ('ok:  ' if ok else 'FAIL:', name, rc))
             if not ok:
@@ -145,10 +160,14 @@ def main():
                 path = os.path.join(a.plans, name)
                 with open(path, 'rb') as f:
                     n = len(plan_pictures(f.read()))
-                step('decode ' + name, decode + [path], 0, [
+                hevc = name.endswith('.hevc.plan')
+                step('decode ' + name, decode + [path] + (['--codec', '2'] if hevc else []), 0, [
                     'decode: %d pictures, %d frames shown, %d made-up frames checked, held frames matched '
                     'the references %d times, %d frames back on the free list' % (n, n, n, n - 1, n),
-                    'decode requests: %d core locks, %d interrupt waits, %d frame callbacks' % (n, n, n)])
+                    'decode requests: %d core locks, %d interrupt waits, %d frame callbacks' % (n, n, n),
+                    Pattern(r'decode spares: ([1-9][0-9]*) pictures into a spare frame buffer, \1 copied '
+                            r'into their surfaces') if hevc else
+                    'decode spares: 0 pictures into a spare frame buffer, 0 copied into their surfaces'])
 
             # The checks themselves, on the first stream of P pictures.
             base = os.path.join(a.plans, 'testsrc-176x144-baseline.plan')
@@ -175,6 +194,22 @@ def main():
                 'decode failed at picture 2: the surface is still held by the decoder')])
             step('decode-other-codec', decode + [base, '--codec', '5'], 1, [
                 'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
+
+            # HEVC: an instance opened for H.264, and a picture into the
+            # surface of one of its own references.
+            hevc = os.path.join(a.plans, 'testsrc-176x144-main.hevc.plan')
+            step('decode-hevc-as-h264', decode + [hevc], 1, [
+                'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
+            with open(hevc, 'rb') as f:
+                hpics = plan_pictures(f.read())
+            k = next(j for j in range(1, len(hpics)) if hpics[j][1])
+            own = [list(p) for p in hpics]
+            own[k][0] = (own[k][1] & -own[k][1]).bit_length() - 1
+            path = os.path.join(tmp, 'decode-hevc-own-reference.plan')
+            with open(path, 'wb') as f:
+                f.write(plan_bytes(own))
+            step('decode-hevc-own-reference', decode + [path, '--codec', '2'], 1, [Prefix(
+                'decode failed at picture %d: the surface is still held by the decoder' % k)])
     print('PASS' if not failed else 'FAIL: ' + ', '.join(failed))
     return 1 if failed else 0
 

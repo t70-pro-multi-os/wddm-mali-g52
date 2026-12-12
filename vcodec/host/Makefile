@@ -18,7 +18,7 @@ LLD_LINK ?= lld-link
 CORE = ../../drivers/mtkvcu
 SRC = elf.c main.c rt_fmt.c rt_io.c rt_mem.c rt_misc.c rt_thread.c shims.c vcu_driver.c vcu_fake.c vdec_drive.c \
       $(CORE)/vcu_core.c $(CORE)/vdec_core.c
-HDR = plat.h rt.h vcu_driver.h vcu_fake.h ../include/mtkvcu_ioctl.h ../include/vcu_uapi.h $(CORE)/vcu_core.h $(CORE)/vdec_core.h $(CORE)/vcu_devinfo.h \
+HDR = plat.h rt.h vcu_driver.h vcu_fake.h ../../video/mtk/mtk_vdec_frames.h ../include/mtkvcu_ioctl.h ../include/vcu_uapi.h $(CORE)/vcu_core.h $(CORE)/vdec_core.h $(CORE)/vcu_devinfo.h \
       ../tests/fakevpud/fakedec.h
 
 COMMON = -O2 -g -std=gnu11 -Wall -Wextra -Wno-unused-parameter \

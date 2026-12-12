@@ -145,11 +145,28 @@ DXVA hands over. The backend therefore:
    the same reference lists, which is what the host tests check;
 3. ignores the decoder's display queue (DXVA does its own output order)
    and only uses its free list to know when a texture is no longer read,
-   never decoding into a texture the decoder still has.
+   never decoding into a texture the decoder still has (the stock driver
+   never hands the decoder a buffer it has not given back).
+
+The last needs one more step for HEVC. H.264 marks references at the end
+of each picture, so after a picture the decoder has exactly the next
+one's references and the application never reuses a surface it has.
+HEVC drops the frames a picture's reference picture set leaves out when
+that picture starts, so after a picture the decoder still has the frames
+the next one drops, and an application that frees surfaces in the
+spec's order (C.5.2.2) decodes the next picture into one of them. That
+picture goes into one of 16 spare frame buffers of the backend's own (one
+per DPB picture) and is copied into its surface once the decoder gives
+the surface's buffer back, which it does while decoding that very
+picture, before the application can read it. The decoder then refers to
+the spare for that picture and DXVA to the surface, with the same
+pixels; the spare is free again when the decoder gives it back. Every
+HEVC test stream sends some of its pictures this way.
 
 `video/mtk/mtk_vdec.c` is that part for H.264 and HEVC: the access unit
-of a DXVA picture, its surface and its references' surfaces, and which
-surfaces the decoder still has.
+of a DXVA picture, its surface and its references' surfaces, and
+(`mtk_vdec_frames.h`) which frame buffers the decoder still has, the
+spare a picture goes into and the copies due.
 
 For H.264 (`video/mtk/h264_ps.h`, which lists every choice):
 
@@ -372,7 +389,7 @@ library for AArch64 Linux and Windows ARM64:
 | Test | Where | What it shows |
 |---|---|---|
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
-| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264 decoder (the repository's parser) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode, the frames the decoder holds are exactly the next picture's DXVA references, a flush gives every frame back; references the decoder does not hold, a surface it holds, an instance of another codec and broken plans fail |
+| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264 and HEVC decoder (the repository's parsers) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode, the frames the decoder holds are exactly the next picture's DXVA references (for HEVC they hold those and are among the current picture's and itself), HEVC pictures into a surface the decoder still has go into spare frame buffers and are copied into their surfaces during the same decode, a flush gives every frame back; references the decoder does not hold, a surface it holds (for HEVC, one of the picture's own references), an instance of another codec and broken plans fail |
 | `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
 | `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; vcuhost's `IOCTL_MTKVCU_DEVINFO` client (`vcodec/host/vcu_driver.c`) against mtkvcu's keeping of `DVIN`'s answer and its answer to the ioctl, through `METHOD_BUFFERED`'s copies: LK's bytes and the most mtkvcu keeps arrive whole, none and bad answers give none, a handle that is not the service's and a buffer too small for the bytes are refused; the record's names in the decoder (section 5) |
 
@@ -411,8 +428,8 @@ CUs and constrained intra); their recipes are in `video/README.md`:
   coded;
 - the access units are made by the backend's code (`mtk_vdec.c`), which
   refuses one too big for its buffer without losing the sets it owes the
-  decoder, and `make plans` writes the H.264 ones, with their surfaces
-  and references, for the decode test of section 4;
+  decoder, and `make plans` writes them for every test stream, with
+  their surfaces and references, for the decode test of section 4;
 - maliwddm's check of the MT6789's escapes takes the decode calls with
   their sizes only, and none of the VDPU383's.
 
@@ -725,7 +742,9 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
   output is written by the decoder or needs the MM21 pass.
 - That the stock daemon's messages and VSI have the layout of the 6.12
   GPL headers `vcu_uapi.h` follows, and that it keeps references and
-  gives frames back as the made-up decoder does.
+  gives frames back as the made-up decoder does: an HEVC frame the next
+  picture's reference picture set drops comes back while that picture
+  is decoded, so a spare's copy is never late.
 - Every profile's output against software decode, and the encoder's
   output in a player.
 
