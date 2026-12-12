@@ -1087,6 +1087,7 @@ int main(int argc, char **argv)
     TestPowerStuck();
     TestGuard();
     TestOppTables();
+    TestDevinfo();
     TestGovernor();
     TestOppChanges();
     TestOppFailures();

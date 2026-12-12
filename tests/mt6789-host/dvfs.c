@@ -121,6 +121,89 @@ void TestOppTables(void)
               "cap %u%% not monotonic", p);
 }
 
+/* ---- the segment, from LK's devinfo ---- */
+
+/* LK's atag,devinfo as the firmware republishes it: the count, then the
+ * words (here word i is 0xD0000000 | i), word 30 the segment. */
+static UCHAR Dv[4 + 4 * 220];
+
+static void DvMake(ULONG Count, ULONG Segment)
+{
+    for (ULONG i = 0; i < sizeof(Dv) / 4; i++) {
+        ULONG v = i == 0 ? Count : 0xD0000000u | (i - 1);
+        if (i - 1 == MT_DEVINFO_SEGMENT)
+            v = Segment;
+        Dv[4 * i] = (UCHAR)v;
+        Dv[4 * i + 1] = (UCHAR)(v >> 8);
+        Dv[4 * i + 2] = (UCHAR)(v >> 16);
+        Dv[4 * i + 3] = (UCHAR)(v >> 24);
+    }
+}
+
+static ULONG TopFrom(NTSTATUS St, ULONG Len, ULONG Setting, ULONG *Source, NTSTATUS *Why)
+{
+    return MtDvfsTopFrom(St, Len != 0 ? Dv : NULL, Len, Setting, Source, Why);
+}
+
+void TestDevinfo(void)
+{
+    ULONG v, src;
+    NTSTATUS why;
+
+    /* The words as the stock provider reads them: cell offset R is word
+     * R / 4, little endian; the segment cell's offset 0x78. */
+    CHECK(MT_DEVINFO_SEGMENT == 0x78u / 4u && MT_DEVINFO_PTPOD16 == 66u, "devinfo indices");
+    DvMake(220, 0x12345602);
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv), 0, &v) == STATUS_SUCCESS && v == 0xD0000000u, "devinfo: word 0 is %08x", v);
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv), 219, &v) == STATUS_SUCCESS && v == 0xD00000DBu, "devinfo: word 219");
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv), 30, &v) == STATUS_SUCCESS && v == 0x12345602u, "devinfo: word 30");
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv), 220, &v) == STATUS_INVALID_PARAMETER && v == 0, "devinfo: past the count");
+    CHECK(MtDevinfoWord(Dv, 0, 0, &v) == STATUS_NOT_FOUND && MtDevinfoWord(NULL, 884, 0, &v) == STATUS_NOT_FOUND,
+          "devinfo: empty");
+    CHECK(MtDevinfoWord(Dv, 3, 0, &v) == STATUS_INVALID_PARAMETER, "devinfo: no count");
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv) - 1, 30, &v) == STATUS_INVALID_PARAMETER, "devinfo: count beyond the buffer");
+    DvMake(31, 0x02);
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv), 30, &v) == STATUS_SUCCESS && v == 2 &&
+          MtDevinfoWord(Dv, 4 + 4 * 31, 30, &v) == STATUS_SUCCESS &&
+          MtDevinfoWord(Dv, 4 + 4 * 30, 30, &v) == STATUS_INVALID_PARAMETER,
+          "devinfo: a shorter count");
+    DvMake(30, 0x02);
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv), 30, &v) == STATUS_INVALID_PARAMETER, "devinfo: count 30 has no word 30");
+    DvMake(401, 0x02);
+    CHECK(MtDevinfoWord(Dv, sizeof(Dv), 30, &v) == STATUS_INVALID_PARAMETER, "devinfo: more than the stock limit");
+
+    /* The top row: the segment's low byte, as the stock module takes it. */
+    DvMake(220, 0x12345602);
+    CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), MT_OPP_COUNT, &src, &why) == MT_OPP_TOP_T && why == STATUS_SUCCESS &&
+          src == MT_TOP_SOURCE(MT_TOP_SEGMENT, 0x02, MT_OPP_COUNT) && src == (1u | 0x02u << 8 | 45u << 24),
+          "segment 2: row 0, source %08x", src);
+    DvMake(220, 0x01);
+    CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), MT_OPP_COUNT, &src, &why) == MT_OPP_TOP &&
+          src == MT_TOP_SOURCE(MT_TOP_SEGMENT, 0x01, MT_OPP_COUNT), "segment 1: row 7");
+    for (ULONG seg = 0; seg < 0x400; seg += 0x41) {
+        DvMake(220, seg);
+        CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), ~0u, &src, &why) == ((seg & 0xFF) == 2 ? MT_OPP_TOP_T : MT_OPP_TOP) &&
+              (src & 0xFF) == MT_TOP_SEGMENT && (src >> 8 & 0xFF) == (seg & 0xFF) && src >> 24 == 0xFF,
+              "segment 0x%x", seg);
+    }
+    /* No DVIN, an empty buffer, a failure, a malformed buffer: row 7. */
+    DvMake(220, 0x02);
+    CHECK(TopFrom(STATUS_OBJECT_NAME_NOT_FOUND, sizeof(Dv), MT_OPP_COUNT, &src, &why) == MT_OPP_TOP &&
+          (src & 0xFFFF) == MT_TOP_NO_DEVINFO && why == STATUS_OBJECT_NAME_NOT_FOUND, "no DVIN");
+    CHECK(TopFrom(STATUS_SUCCESS, 0, MT_OPP_COUNT, &src, &why) == MT_OPP_TOP && (src & 0xFFFF) == MT_TOP_NO_DEVINFO &&
+          why == STATUS_NOT_FOUND, "an empty buffer");
+    CHECK(TopFrom(STATUS_UNSUCCESSFUL, sizeof(Dv), MT_OPP_COUNT, &src, &why) == MT_OPP_TOP &&
+          (src & 0xFFFF) == MT_TOP_DEVINFO_BAD && why == STATUS_UNSUCCESSFUL, "DVIN failed");
+    CHECK(TopFrom(STATUS_SUCCESS, 100, MT_OPP_COUNT, &src, &why) == MT_OPP_TOP && (src & 0xFFFF) == MT_TOP_DEVINFO_BAD &&
+          why == STATUS_INVALID_PARAMETER, "a short buffer");
+    /* Mt6789DvfsTop only lowers it. */
+    CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), 3, &src, &why) == 3 && src >> 24 == 3, "setting 3 on segment 2");
+    CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), 20, &src, &why) == 20, "setting 20");
+    CHECK(TopFrom(STATUS_OBJECT_NAME_NOT_FOUND, 0, 3, &src, &why) == MT_OPP_TOP, "setting 3 without a segment");
+    CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), 44, &src, &why) == 44 &&
+          TopFrom(STATUS_SUCCESS, sizeof(Dv), 45, &src, &why) == MT_OPP_TOP_T, "settings 44 and 45");
+}
+
 /* ---- the governor ---- */
 
 static void Feed(MT_GOV *G, ULONG N, ULONG Util, ULONG SpanUs)
@@ -677,8 +760,14 @@ void TestDvfsFile(const char *Path)
     Q.Opp = MT_OPP_FIXED;
     CHECK(MtPowerOn(&Q) == STATUS_SUCCESS, "record: on");
     MtRecAppend(Dr, 'W', MT_STEP_START_DONE, STATUS_SUCCESS, 7400, 1, 3, 1, 1);
-    MtDvfsStart(&D, &Q, MT_DVFS_ON, MtOppTopFor(TRUE, 0x01), MT_TOP_SOURCE(MT_TOP_SEGMENT, 0x01, ~0u),
-                STATUS_SUCCESS);
+    {
+        ULONG src, top;
+        NTSTATUS why;
+
+        DvMake(220, 0x01);
+        top = TopFrom(STATUS_SUCCESS, sizeof(Dv), ~0u, &src, &why);
+        MtDvfsStart(&D, &Q, MT_DVFS_ON, top, src, why);
+    }
     MtDvfsSummary(&D, &Q, 7400, FALSE);
     Run(6, 100, NULL);
     CHECK(MtDvfsCap(&D, &Q, 50) == STATUS_SUCCESS && Q.Opp == 29, "record: cap");

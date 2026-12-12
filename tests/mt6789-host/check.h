@@ -18,6 +18,7 @@ extern int fails, checks;
 
 /* dvfs.c */
 void TestOppTables(void);
+void TestDevinfo(void);
 void TestGovernor(void);
 void TestOppChanges(void);
 void TestOppFailures(void);

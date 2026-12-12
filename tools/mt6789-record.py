@@ -266,7 +266,8 @@ DVFS_MODE = {0: "off", 1: "on", 2: "shadow"}
 OPP_PART = {0: "none", 1: "state (the rails or MFGPLL not at the row the driver had)",
             2: "voltage (a selector write or its readback)", 3: "post-divider", 4: "hop",
             5: "rate (MFGPLL not at the new rate after the hop)"}
-TOP_SOURCE = {0: "no efuse reader", 1: "the efuse segment", 2: "the efuse read failed"}
+TOP_SOURCE = {0: "no devinfo (no DVIN, or an empty buffer)", 1: "the devinfo segment",
+              2: "devinfo unreadable (DVIN failed or malformed)"}
 
 
 def opp(r):
@@ -284,7 +285,7 @@ def dvfs_start(w, v):
     top = "%s" % TOP_SOURCE.get(src, "source %d" % src)
     if src == 1:
         top += " 0x%02X (%s)" % ((v[2] >> 8) & 0xFF, "MT6789T" if (v[2] >> 8) & 0xFF == 2 else "MT6789")
-    if src == 2:
+    if src != 1 and v[3] != 0:
         top += " (%s)" % status_name(v[3])
     setting = v[2] >> 24
     return ["asked " + mode(v[0] & 0xFF), "running " + mode((v[0] >> 8) & 0xFF),

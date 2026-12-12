@@ -1069,7 +1069,7 @@ NTSTATUS MtPowerSetOpp(MT_POWER *P, ULONG Target, ULONG Top)
 
 /* ---- DVFS ---- */
 
-void MtDvfsStart(MT_DVFS *D, MT_POWER *P, ULONG Asked, ULONG Top, ULONG Source, NTSTATUS Efuse)
+void MtDvfsStart(MT_DVFS *D, MT_POWER *P, ULONG Asked, ULONG Top, ULONG Source, NTSTATUS Why)
 {
     BOOLEAN table = MtOppTableValid(), hop = P->Io.Hop != NULL;
 
@@ -1090,7 +1090,7 @@ void MtDvfsStart(MT_DVFS *D, MT_POWER *P, ULONG Asked, ULONG Top, ULONG Source, 
     else
         D->Mode = MT_DVFS_OFF;
     Rec(P, MT_STEP_DVFS_START, table ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR,
-        Asked | D->Mode << 8 | (ULONG)hop << 16 | (ULONG)table << 17, D->Top, Source, (ULONG)Efuse);
+        Asked | D->Mode << 8 | (ULONG)hop << 16 | (ULONG)table << 17, D->Top, Source, (ULONG)Why);
 }
 
 static void DvfsRefused(MT_DVFS *D, MT_POWER *P, NTSTATUS St, ULONG Level)

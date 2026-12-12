@@ -163,7 +163,7 @@ def dvfs_checks(path):
     check(not r.guard()[0] and r.guard()[1] == 0x3F, "dvfs: the guard goes on (%s)" % (r.guard()[:2],))
     code, out = run(path)
     for want_ in ("0xD0 DVFS_START", "asked 1 (on); running 1 (on); hop yes, table valid; top row 7 (1003 MHz, "
-                  "856.25 mV); from the efuse segment 0x01 (MT6789)\n",
+                  "856.25 mV); from the devinfo segment 0x01 (MT6789)\n",
                   "from row 44 (390 MHz, 675.00 mV); to row 41 (467 MHz, 681.25 mV); rail steps 1; MFGPLL_CON1 "
                   "0x0211F627 (posdiv 4, PCW 0x11F627, 467.0 MHz)",
                   "50%; ceiling row 29 (733 MHz, 718.75 mV); was row 7 (1003 MHz, 856.25 mV); budget 444 mW",

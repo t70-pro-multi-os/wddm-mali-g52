@@ -222,15 +222,35 @@ uses.
 | 44 | 390 | 675.00 | 750.00 | 4 | `0x020F0000` | 213 | both, fixed point |
 
 The chip's segment picks where the table starts
-(`__gpufreq_init_segment_id`, the low byte of efuse `0x11C10000 + 0x78`,
-DT `efuse_segment_cell`): 2 is MT6789T, rows 0 to 44; any other value is
-MT6789, rows 7 to 44. When the efuse cannot be read the module takes its
-engineering segment, from row 0; this driver takes row 7 then, since an
-MT6789 may not run row 0. SPM0's interface version 1 has no efuse reader,
-so until version 2 is there the top is row 7. The setting `Mt6789DvfsTop`
-can only lower it. The module's AVS (PTPOD efuse `0x5C0` to `0x5C8`) and
-aging margins are not applied: both only lower voltages, so the table as
-written is the safe side of what stock runs.
+(`__gpufreq_init_segment_id`): 2 is MT6789T, rows 0 to 44; any other value
+is MT6789, rows 7 to 44. When the segment cannot be read the module takes
+its engineering segment, from row 0; this driver takes row 7 then, since
+an MT6789 may not run row 0. The setting `Mt6789DvfsTop` can only lower
+it.
+
+The module reads the segment as the low byte of its `efuse_segment_cell`,
+offset `0x78` of the `mediatek,devinfo` nvmem provider. That provider
+(`mtk-devinfo.c`) is not the efuse block: it reads offset R as word R / 4
+of LK's `/chosen` `atag,devinfo`, so the segment is word 30. LK builds
+that property (884 bytes: the count 220, then 220 words, little endian)
+from a table of efuse addresses (stock LK, the table at `0x0b2100` filled
+by the function at `0x0451f0`, the property written by the one at
+`0x0707f0`); word 30 is one of its special entries, the low byte of efuse
+`0x11C10050`. The raw efuse word at `0x11C10078` is word 78 and is not
+the segment.
+
+The driver reads the same words: the firmware republishes LK's
+`atag,devinfo` unchanged, and GPU0's `DVIN` method returns it ("What the
+firmware has to publish"). `MtDevinfoWord` checks the count against the
+buffer and the stock provider's limit of 400 words; `MtDvfsTopFrom` takes
+word 30. No `DVIN`, an empty buffer, a failed evaluation or a malformed
+buffer all mean row 7, and DVFS_START records which (MT6789-RECORD.md).
+
+The module's AVS (PTPOD16 to 18, read raw at efuse `0x11C105C0`,
+`0x5C4`, `0x5C8`: devinfo words 66, 67, 68, plain copies in LK's table)
+and aging margins are not applied: both only lower voltages, so the table
+as written is the safe side of what stock runs. AVS needs no other source
+when it comes.
 
 No Vcore or DVFSRC coupling: `gpufreq_mt6789.c`, GED and the kbase
 platform make no `dvfsrc` or Vcore request for the GPU's rate (GED's
@@ -339,9 +359,11 @@ malikm stays at the fixed point.
 ### What SPM0 has to add
 
 The lease already gives the PMIC selector writes (`0x1526` and `0x1BF4`
-bits 6 to 0, live, with their readback). Two things are missing.
+bits 6 to 0, live, with their readback). One thing is missing, the hop.
+The efuse words DVFS needs come from LK's devinfo instead ("What the
+firmware has to publish").
 
-**The hop.** MFGPLL's frequency hopping is in the FHCTL block,
+MFGPLL's frequency hopping is in the FHCTL block,
 `0x1000CE00` (APMIXEDSYS `+0xE00`): MFGPLL is hopper 6, its `CFG`,
 `UPDNLMT`, `DDS`, `DVFS`, `MON` at `+0xEB4` to `+0xEC4`, and the block's
 `HP_EN`, `CLK_CON`, `RST_CON`, `SLOPE0` and `SLOPE1` at `+0xE00` to
@@ -356,22 +378,18 @@ flow (`clk-fhctl-ap.c`: DDS synced to the PCW, hopper enabled in `CFG`
 and `HP_EN`, the new PCW with `DVFS` bit 31, `MON` polled until it reads
 it, the PCW written back to `CON1`, `HP_EN` cleared).
 
-**The efuse.** The segment at `0x11C10000 + 0x78` (and, for AVS later,
-the GPU's PTP values at `+0x5C0`, `+0x5C4`, `+0x5C8`), read only.
-
 The exact addition, a version 2 of the MFG power interface with a new
 GUID. `drivers/common/mt6789.h` carries the same definition until
 `MfgPowerInterface.h` does, and queries version 2 first, then 1:
 
 ```c
-/* Version 2: version 1, then the MFGPLL hop and the efuse read. */
+/* Version 2: version 1, then the MFGPLL hop. */
 static const GUID GUID_MTK_MFG_POWER_INTERFACE_V2 =
     {0x1feeb8e3,0x7008,0x4350,{0x9f,0x81,0x7d,0xbe,0x63,0xe1,0xd9,0xa9}};
 #define MTK_MFG_POWER_INTERFACE_VERSION_2 2U
 typedef struct {
     MTK_MFG_POWER_INTERFACE V1;     /* Header.Size = sizeof(V2), Version = 2 */
     NTSTATUS (NTAPI *MfgPllHop)(PVOID Context,ULONGLONG Token,ULONG Pcw);
-    NTSTATUS (NTAPI *EfuseRead32)(PVOID Context,ULONGLONG Token,ULONG Offset,PULONG Value);
 } MTK_MFG_POWER_INTERFACE_V2;
 ```
 
@@ -385,9 +403,6 @@ typedef struct {
   3.8 GHz, or with MFGPLL off; this is an out-of-contract call and may
   poison the lease as other such calls do. Serialised against MCUPM's
   hopping.
-- `EfuseRead32`: valid between Enter and Leave, `PASSIVE_LEVEL`. One
-  32-bit read at `0x11C10000 + Offset`, for `Offset` `0x78`, `0x5C0`,
-  `0x5C4` and `0x5C8` only; any other offset is refused.
 - The PMIC: nothing new. The live selector writes `MtPowerSetOpp` makes
   are the ones the executor already allows; a rule that a write moves a
   selector by at most 200 mV (`MT_BUCK_DIFF_UV`), or keeps `0x1BF4` at or
@@ -395,6 +410,27 @@ typedef struct {
 
 Without version 2 nothing breaks: DVFS asked for runs as shadow, and the
 record's DVFS_START says why (hop no).
+
+### What the firmware has to publish
+
+LK's `atag,devinfo`, unchanged: the firmware keeps LK's boot FDT (as
+`MtkUsbPhyPlatform.c` reads it) and publishes the property's 884 bytes
+once as `\_SB.DVIF`, a Buffer. GPU0 gets a method that returns it, or an
+empty buffer when the firmware published none:
+
+```asl
+Method (DVIN, 0, Serialized)
+{
+    If (CondRefOf (\_SB.DVIF)) {
+        Return (\_SB.DVIF)
+    }
+    Return (Buffer (Zero) {})
+}
+```
+
+maliwddm evaluates `DVIN` once a start, right after it takes SPM0's lease
+(`DvfsStart` in `mt6789.c`, the same way as `DFBI`), at most 1604 bytes
+(400 words). Without it DVFS still starts, from row 7.
 
 ## Power on
 
@@ -474,8 +510,8 @@ unless the override asks for one try
   timeout. This driver stops at the first step that does not complete,
   records it and turns off what it turned on.
 - DVFS is off unless set, and needs SPM0's version 2 for the hop; no
-  per-chip AVS or aging adjustment; with the efuse unread the top is row
-  7, not the engineering segment's row 0.
+  per-chip AVS or aging adjustment; without the devinfo segment the top is
+  row 7, not the engineering segment's row 0.
 - A failed change stops DVFS until the next start, at the row it reached;
   the stock module logs it and carries on.
 - The selectors are written before the rails are enabled, so `vsram_gpu`
@@ -522,6 +558,10 @@ outside its VCO range. The test checks:
 - the table against the stock rules, the module's PCWs, springboards,
   settle times and power model, the segment's top row and the cap's
   lookup;
+- the devinfo buffer: words by index as the stock provider reads them,
+  the count against the buffer and the 400-word limit, the segment's low
+  byte, every way of not having it (no `DVIN`, empty, failed, malformed)
+  giving row 7, and `Mt6789DvfsTop` only lowering;
 - the governor against GED's four cases at a row, the last row's
   threshold, the bounds, the window and its history, and the busy time
   across chains, including a reader that finds a writer in the middle;
@@ -550,8 +590,9 @@ outside its VCO range. The test checks:
 
 - Nothing of this has run on the tablet. The first start's record shows
   what the preloader leaves and how far the sequence gets.
-- DVFS: only the tablet can show the chip's segment (and so whether rows
-  0 to 6 exist on it), whether MCUPM hops MFGPLL or leaves FHCTL to the
+- DVFS: only the tablet can show the chip's segment (devinfo word 30 as
+  the firmware republishes it, and so whether rows 0 to 6 exist on it),
+  whether MCUPM hops MFGPLL or leaves FHCTL to the
   AP under Windows (so how SPM0 implements the hop), what one change costs
   through SPM0's gate and the PMIC executor (each change enters the lease,
   and the governor can ask every 2 ms), the governor's decisions on real
