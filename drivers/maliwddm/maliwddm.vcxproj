@@ -65,6 +65,11 @@
     <Inf>
       <SpecifyArchitecture>true</SpecifyArchitecture>
       <Architecture>arm64</Architecture>
+      <!-- DriverVer: ci.yml gives malikm and maliwddm of one run the same
+           date and version (MaliDriverDate, MaliDriverVersion); without
+           them stampinf stamps the date and time of the build. -->
+      <DateStamp Condition="'$(MaliDriverDate)'!=''">$(MaliDriverDate)</DateStamp>
+      <TimeStamp Condition="'$(MaliDriverVersion)'!=''">$(MaliDriverVersion)</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
 

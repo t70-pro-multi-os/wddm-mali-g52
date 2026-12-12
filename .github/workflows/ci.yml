@@ -9,6 +9,13 @@ permissions:
 
 env:
   WDK_VERSION: '10.0.26100.0'
+  # The package job makes the MT6789's package (docs/MT6789.md): GPU0
+  # alone, so no malivop.inf, which names the RK3576's display controller
+  # (rk3576 puts it back). MW_OPENCL '0' leaves the OpenCL ICD out even when
+  # opencl.yml built this commit's inputs: the first rounds on the tablet
+  # are Direct3D, OpenGL and Vulkan.
+  MALI_SOC: mt6789
+  MW_OPENCL: '0'
 
 jobs:
   driver:
@@ -35,9 +42,18 @@ jobs:
           # is made in the package job, once the DLL is next to the INF.
           $extra = @()
           if ($env:DRV -eq 'maliwddm') { $extra += '/p:EnableInf2cat=false' }
+          # One DriverVer for every driver of this run, so malikm and
+          # maliwddm installed from it say they belong together: the
+          # commit's date (UTC) and 1.0.<run number>.0, the build number
+          # maliwddm also records (MW_BUILD, docs/MT6789-RECORD.md).
+          $ct = [long](git log -1 --format=%ct)
+          $date = [DateTimeOffset]::FromUnixTimeSeconds($ct).UtcDateTime.ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)
+          $ver = "1.0.$env:GITHUB_RUN_NUMBER.0"
+          Write-Host "DriverVer = $date,$ver"
           msbuild drivers\$env:DRV\$env:DRV.vcxproj `
             /p:Configuration=Release /p:Platform=ARM64 `
             /p:WindowsTargetPlatformVersion=$env:WDK_VERSION `
+            "/p:MaliDriverDate=$date" "/p:MaliDriverVersion=$ver" `
             /p:SignMode=Off @extra /m /nologo /v:minimal
           if ($LASTEXITCODE -ne 0) { throw "msbuild failed" }
 
@@ -52,6 +68,7 @@ jobs:
             Where-Object { $_.FullName -match '\\ARM64\\Release\\' } |
             Copy-Item -Destination $out -Force
           if (-not (Test-Path "$out\$env:DRV.sys")) { throw "no $env:DRV.sys came out of the build" }
+          Select-String -Path "$out\$env:DRV.inf" -Pattern '^\s*DriverVer' | ForEach-Object { $_.Line }
           # The kernel driver's symbols, outside the folder that is packaged and
           # signed: a dump of a hang (docs/EDGE-PRESENT.md, "The WDDM 2.0 session
           # hang") had maliwddm's frames and .data but nothing to name them with.
@@ -374,14 +391,37 @@ jobs:
           path: vk
           run-id: ${{ needs.umd.outputs.run_id }}
           github-token: ${{ github.token }}
-      # The OpenCL ICD, when opencl.yml built this commit's inputs.
+      # The OpenCL ICD, when opencl.yml built this commit's inputs and
+      # MW_OPENCL asks for it.
       - uses: actions/download-artifact@v4
-        if: needs.cl.outputs.run_id != ''
+        if: needs.cl.outputs.run_id != '' && env.MW_OPENCL == '1'
         with:
           name: malicl-arm64
           path: cl
           run-id: ${{ needs.cl.outputs.run_id }}
           github-token: ${{ github.token }}
+
+      # malikm of this run, for its DriverVer.
+      - uses: actions/download-artifact@v4
+        with:
+          name: malikm-arm64
+          path: km
+
+      - name: One DriverVer for malikm and maliwddm
+        shell: pwsh
+        run: |
+          # The driver job stamps both INFs with the commit's date and this
+          # run's number; a build that fell back to stampinf's own time
+          # would give each its own.
+          $ct = [long](git log -1 --format=%ct)
+          $want = [DateTimeOffset]::FromUnixTimeSeconds($ct).UtcDateTime.ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture) + ",1.0.$env:GITHUB_RUN_NUMBER.0"
+          foreach ($inf in 'km\malikm\malikm.inf', 'kmd\maliwddm\maliwddm.inf') {
+            $line = (Select-String -Path $inf -Pattern '^\s*DriverVer\s*=\s*(\S+)').Matches
+            if ($line.Count -ne 1) { throw "${inf}: no DriverVer" }
+            $got = $line[0].Groups[1].Value
+            Write-Host "${inf}: DriverVer = $got"
+            if ($got -ne $want) { throw "${inf}: DriverVer $got, not $want" }
+          }
 
       - name: Assemble and sign
         shell: pwsh
@@ -390,8 +430,13 @@ jobs:
           $drv = 'pkg\maliwddm'
           New-Item -ItemType Directory -Force -Path $drv | Out-Null
           Copy-Item kmd\maliwddm\maliwddm.inf, kmd\maliwddm\maliwddm.sys, kmd\maliwddm\maliwddm.man $drv
-          # The null driver for the display controller; a catalog of its own.
-          Copy-Item drivers\maliwddm\malivop.inf $drv
+          # The RK3576 only: the null driver for its display controller, a
+          # catalog of its own. The MT6789's GPU0 has no such device.
+          $cats = @("$drv\maliwddm.cat")
+          if ($env:MALI_SOC -eq 'rk3576') {
+            Copy-Item drivers\maliwddm\malivop.inf $drv
+            $cats += "$drv\malivop.cat"
+          }
           # The INF copies this to System32\maliumd.dll (see the INF for why
           # the name differs).
           Copy-Item umd\libgallium_d3d10.dll "$drv\maliumd_arm64.dll"
@@ -406,7 +451,7 @@ jobs:
           # OpenCL: the ICD and the Khronos loader.
           # Without them the INF's [opencl] lines go.
           $clFiles = @('malicl_arm64.dll', 'OpenCL.dll')
-          if (Test-Path cl\malicl_arm64.dll) {
+          if ($env:MW_OPENCL -eq '1' -and (Test-Path cl\malicl_arm64.dll)) {
             foreach ($f in $clFiles) { Copy-Item "cl\$f" $drv }
             $signCl = @("$drv\malicl_arm64.dll", "$drv\OpenCL.dll")
             "HAS_OPENCL=1" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
@@ -416,7 +461,10 @@ jobs:
             (Get-Content $inf) | Where-Object { $_ -notmatch '; \[opencl\]' } | Set-Content -Encoding ascii $inf
             $signCl = @()
             "HAS_OPENCL=0" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-            Write-Host 'OpenCL ICD: none for this commit, [opencl] lines removed from the INF'
+            if ($env:MW_OPENCL -eq '1') { $why = 'none for this commit' } else { $why = 'left out (MW_OPENCL)' }
+            Write-Host "OpenCL ICD: $why, [opencl] lines removed from the INF"
+            $left = @(Get-Content $inf | Where-Object { $_ -notmatch '^\s*;' -and $_ -match 'opencl|malicl' })
+            if ($left) { throw "the INF still installs OpenCL: $($left -join ' | ')" }
           }
           $kits = 'C:\Program Files (x86)\Windows Kits\10'
           $st   = Join-Path $kits "bin\$env:WDK_VERSION\x86\signtool.exe"
@@ -440,7 +488,7 @@ jobs:
           # The OS list of maliwddm.vcxproj; 24H2 (10_GE) cannot run on RK3576.
           & $i2c /driver:"$((Resolve-Path $drv).Path)" /os:10_RS3_ARM64,10_RS4_ARM64,10_RS5_ARM64,10_19H1_ARM64,10_VB_ARM64,10_CO_ARM64,10_NI_ARM64
           if ($LASTEXITCODE) { throw "inf2cat failed: $LASTEXITCODE" }
-          & $st sign /fd sha256 /f C:\t.pfx /p $pw "$drv\maliwddm.cat" "$drv\malivop.cat"
+          & $st sign /fd sha256 /f C:\t.pfx /p $pw @cats
           if ($LASTEXITCODE) { throw "signtool failed: $LASTEXITCODE" }
           Remove-Item C:\t.pfx
           Get-ChildItem $drv | Format-Table Name, Length
