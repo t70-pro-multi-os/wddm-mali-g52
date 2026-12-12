@@ -14,7 +14,8 @@
  * whether another buffer, one the job does not use, is busy (the BO cache
  * and WRITE_DISCARD maps ask with a timeout of 0), and wait for a syncobj.
  * Then the same waits on syncobjs with a state of their own, as the Vulkan
- * driver has them. Last, a D3D shared resource opened as a BO
+ * driver has them, and on the fences Gallium Panfrost makes from a sync
+ * file without them. Last, a D3D shared resource opened as a BO
  * (malikm_import_shared), as the Vulkan driver's swap chain opens its D3D11
  * textures: its GPU address, how submissions list it, and its close.
  * Built with MALIKM_CLIENT_MINOR=6, as the Vulkan driver's kmod builds the
@@ -33,6 +34,7 @@
 #include <winternl.h>
 #include <d3dkmthk.h>
 #include <errno.h>
+#include <io.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -639,6 +641,67 @@ syncobj_state_phase(uint32_t a)
    malikm_syncobj_state(0);
 }
 
+/* A wait for a BO with no time limit, as a map that reads it back asks. */
+static double
+bo_wait_forever_ms(uint32_t bo)
+{
+   struct drm_panfrost_wait_bo w = {.handle = bo, .timeout_ns = INT64_MAX};
+   int64_t t0 = os_time_get_nano();
+   CHECK(drmIoctl(fd, DRM_IOCTL_PANFROST_WAIT_BO, &w) == 0, "a wait with no limit for a BO failed");
+   return (os_time_get_nano() - t0) / 1e6;
+}
+
+/* The Direct3D and OpenGL drivers' fences, on syncobjs without a state of
+ * their own: Panfrost snapshots its context's syncobj through a sync file
+ * into a new syncobj (panfrost_fence_create). A wait on that fence comes
+ * back when the job it was taken after is done, not when the jobs
+ * submitted after it are too (a Direct3D event query); so does a wait with
+ * no limit for a BO whose last job is followed by others. */
+static void
+fence_phase(uint32_t a, uint32_t b)
+{
+   const int after = 4;
+   uint32_t ctx_sync = 0, fence = 0;
+   int sfd = -1;
+   double fence_ms, bo_ms;
+
+   CHECK(drmSyncobjCreate(fd, DRM_SYNCOBJ_CREATE_SIGNALED, &ctx_sync) == 0 && ctx_sync,
+         "no context syncobj");
+   /* The context's syncobj is no fence: a wait on it is for the queue. */
+   CHECK(sync_wait(ctx_sync, 5000000000ll) == 0, "the queue did not go idle");
+
+   submit(a, ctx_sync);
+   CHECK(drmSyncobjExportSyncFile(fd, ctx_sync, &sfd) == 0 && sfd >= 0, "no sync file");
+   CHECK(drmSyncobjCreate(fd, 0, &fence) == 0 && fence, "no fence syncobj");
+   CHECK(drmSyncobjImportSyncFile(fd, fence, sfd) == 0, "the sync file did not import");
+   if (sfd >= 0)
+      _close(sfd);
+   for (int i = 0; i < after; i++)
+      submit(b, ctx_sync);
+   int64_t t0 = os_time_get_nano();
+   CHECK(sync_wait(fence, 5000000000ll) == 0, "the fence did not signal");
+   fence_ms = (os_time_get_nano() - t0) / 1e6;
+   CHECK(sync_wait(ctx_sync, 5000000000ll) == 0, "the queue did not go idle");
+   drmSyncobjDestroy(fd, fence);
+
+   submit(a, 0);
+   for (int i = 0; i < after; i++)
+      submit(b, 0);
+   bo_ms = bo_wait_forever_ms(a);
+   CHECK(sync_wait(ctx_sync, 5000000000ll) == 0, "the queue did not go idle");
+   drmSyncobjDestroy(fd, ctx_sync);
+
+   printf("%s, fences without state: the fence of a job with %d after it signalled in %.1f ms;"
+          " a wait with no limit for that job's BO took %.1f ms (%d ms a job)\n",
+          with_events ? "completion events" : "no events", after, fence_ms, bo_ms, JOB_MS);
+   if (with_events) {
+      CHECK(fence_ms < 2.5 * JOB_MS, "the fence's wait took %.1f ms: it waited for the %d jobs"
+            " after its own", fence_ms, after);
+      CHECK(bo_ms < 2.5 * JOB_MS, "the BO's wait took %.1f ms: it waited for the %d jobs"
+            " after its own", bo_ms, after);
+   }
+}
+
 /* The write flag the last Render gave an allocation; -1 if not listed. */
 static int
 listed_write(D3DKMT_HANDLE h)
@@ -890,6 +953,7 @@ main(int argc, char **argv)
    }
 
    syncobj_state_phase(a);
+   fence_phase(a, b);
    import_phase(a);
    cached_phase(b);
 
