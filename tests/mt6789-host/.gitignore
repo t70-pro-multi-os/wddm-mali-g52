@@ -1,2 +1,4 @@
 mt6789-host
 *.dSYM/
+ring.bin
+record-forms/

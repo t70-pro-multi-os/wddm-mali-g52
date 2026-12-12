@@ -19,6 +19,16 @@ It can be read from the running Windows (`reg query ... /v Mt6789Record`)
 or offline from the `SYSTEM` hive (`reg load`, or any hive reader) after a
 hang.
 
+`tools/mt6789-record.py` prints it decoded, start by start: step names,
+status names, the register fields below. It reads the raw value, a
+`reg export` or `reg query` of the key, or an offline `SYSTEM` hive (with
+regipy). A hive copied from a Windows that did not shut down cleanly may
+have the last entries only in its `.LOG1`/`.LOG2`: `reg load` replays them,
+`--apply-logs` replays them with regipy. CI checks the decoder on a record
+the host model writes the way the drivers do
+(`make -C tests/mt6789-host record`), and on the same record saved by
+Windows as a hive.
+
 ## When it is written
 
 - Every entry is added to a copy in memory, at any IRQL, without a lock.

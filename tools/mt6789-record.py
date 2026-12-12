@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Decode the MT6789 start record (docs/MT6789-RECORD.md).
+
+malikm and maliwddm keep a ring of what each start, power change and stop
+did on the T70 Pro's GPU0 in the REG_BINARY value Mt6789Record, under
+GPU0's Device Parameters key. This prints every entry kept, oldest first,
+start by start: the step's name, the status's name and the four values
+read the way the record's table describes them.
+
+The input is one file; its kind is told from its contents:
+
+  raw       the value's 16384 bytes, as tools/device-round saves them
+  .reg      a `reg export` of the key (UTF-16 or ANSI), or of a parent key
+  query     the output of `reg query <key> /v Mt6789Record`
+  hive      an offline SYSTEM hive (needs regipy: pip install regipy).
+            Every ControlSetNNN\\Enum\\ACPI\\HANA678E\\<instance>\\Device
+            Parameters is read.
+
+A SYSTEM hive copied from a Windows that did not shut down cleanly is
+"dirty": the newest changes, the record's last entries among them, may
+still be only in SYSTEM.LOG1 and SYSTEM.LOG2 beside it. Windows replays
+them when it loads the hive (at boot, or `reg load` from another Windows
+or WinPE), so the surest way is a `reg export` from there. --apply-logs
+replays them here with regipy instead, into a copy, oldest log first; it
+does not check the logs' sequence numbers or hashes as Windows does, so
+the result is printed next to the primary file's, not instead of it.
+
+Usage:
+  mt6789-record.py FILE [--session N] [--last N] [--raw]
+  mt6789-record.py SYSTEM --apply-logs [--log SYSTEM.LOG1 --log SYSTEM.LOG2]
+
+Exit: 0 a record was decoded, 1 none was found or it does not have the
+record's layout, 2 bad arguments.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+
+MAGIC = 0x47523754                      # "T7RG"
+VERSION = 1
+HEADER = 32
+ENTRY = 32
+CAPACITY = 511
+BYTES = HEADER + CAPACITY * ENTRY       # 16384
+VALUE = "Mt6789Record"
+BEGIN = 0x8000
+
+WRITERS = {ord("W"): "maliwddm", ord("K"): "malikm"}
+
+NTSTATUS = {
+    0x00000000: "STATUS_SUCCESS",
+    0x00000102: "STATUS_TIMEOUT",
+    0x00000103: "STATUS_PENDING",
+    0x80000011: "STATUS_DEVICE_BUSY",
+    0x8000001A: "STATUS_NO_MORE_ENTRIES",
+    0xC0000001: "STATUS_UNSUCCESSFUL",
+    0xC0000002: "STATUS_NOT_IMPLEMENTED",
+    0xC0000004: "STATUS_INFO_LENGTH_MISMATCH",
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC0000008: "STATUS_INVALID_HANDLE",
+    0xC000000D: "STATUS_INVALID_PARAMETER",
+    0xC000000E: "STATUS_NO_SUCH_DEVICE",
+    0xC0000010: "STATUS_INVALID_DEVICE_REQUEST",
+    0xC0000017: "STATUS_NO_MEMORY",
+    0xC0000022: "STATUS_ACCESS_DENIED",
+    0xC0000023: "STATUS_BUFFER_TOO_SMALL",
+    0xC0000034: "STATUS_OBJECT_NAME_NOT_FOUND",
+    0xC0000035: "STATUS_OBJECT_NAME_COLLISION",
+    0xC000009A: "STATUS_INSUFFICIENT_RESOURCES",
+    0xC000009D: "STATUS_DEVICE_NOT_CONNECTED",
+    0xC00000A3: "STATUS_DEVICE_NOT_READY",
+    0xC00000B5: "STATUS_IO_TIMEOUT",
+    0xC00000BB: "STATUS_NOT_SUPPORTED",
+    0xC00000E5: "STATUS_INTERNAL_ERROR",
+    0xC0000120: "STATUS_CANCELLED",
+    0xC0000182: "STATUS_DEVICE_CONFIGURATION_ERROR",
+    0xC0000184: "STATUS_INVALID_DEVICE_STATE",
+    0xC0000185: "STATUS_IO_DEVICE_ERROR",
+    0xC0000225: "STATUS_NOT_FOUND",
+    0xC00002B6: "STATUS_DEVICE_REMOVED",
+    0xC00002B9: "STATUS_NOINTERFACE",
+    0xC0000483: "STATUS_DEVICE_HARDWARE_ERROR",
+}
+
+
+def status_name(s):
+    if s in NTSTATUS:
+        return NTSTATUS[s]
+    kind = {0: "success", 1: "informational", 2: "warning", 3: "error"}[s >> 30]
+    return "0x%08X (%s)" % (s, kind)
+
+
+def failed(s):
+    return s >> 30 == 3
+
+
+# ---- register fields (docs/MT6789-POWER.md) ----
+
+def h(v):
+    return "0x%08X" % v
+
+
+def bits(v, names):
+    on = [n for b, n in names if v & b]
+    return " ".join(on) if on else "none"
+
+
+def mfg_domains(v):
+    on = ["MFG%d" % n for n in range(4) if v & (1 << (n + 2))]
+    return "+".join(on) if on else "no MFG"
+
+
+PWR_CON = [(0x1, "RST_B"), (0x2, "ISO"), (0x4, "ON"), (0x8, "ON_2ND"), (0x10, "CLK_DIS"),
+           (0x100, "SRAM_PDN"), (0x1000, "SRAM_ACK")]
+
+
+def pwr_con(v):
+    return "%s (%s)" % (h(v), bits(v, PWR_CON))
+
+
+def clk_cfg4(v):
+    return "%s (ref parent %d, %s, ref gate %s)" % (
+        h(v), (v >> 16) & 3, "pll_sel MFGPLL" if v & 0x40000 else "pll_sel mfg_ref",
+        "closed" if v & 0x800000 else "open")
+
+
+def pll_rate(con1):
+    pcw = con1 & 0x3FFFFF
+    posdiv = (con1 >> 24) & 7
+    return pcw * 26000000 // (1 << 14) // (1 << posdiv)
+
+
+def pll_con0(v):
+    return "%s (%s)" % (h(v), "enabled" if v & 1 else "disabled")
+
+
+def pll_con1(v):
+    return "%s (posdiv %d, PCW 0x%06X, %.1f MHz%s)" % (
+        h(v), 1 << ((v >> 24) & 7), v & 0x3FFFFF, pll_rate(v) / 1e6, ", change" if v & 0x80000000 else "")
+
+
+def pll_con3(v):
+    return "%s (power %s, isolation %s)" % (h(v), "on" if v & 1 else "off", "on" if v & 2 else "off")
+
+
+def mv(sel):
+    return "%.2f mV" % (500 + 6.25 * (sel & 0x7F))
+
+
+def rail_en_sta(v):
+    return "enable %s, status %s" % ("on" if v & 1 else "off", "on" if (v >> 16) & 1 else "off")
+
+
+def selector(v):
+    return "%s (sel %d, %s)" % (h(v), v & 0x7F, mv(v))
+
+
+def vsram_sel_da(v):
+    sel, da = v & 0xFFFF, v >> 16
+    return "sel %d (%s), readback %d (%s)" % (sel & 0x7F, mv(sel), (da >> 8) & 0x7F, mv(da >> 8))
+
+
+def onoff(v, bit=1):
+    return "%s (%s)" % (h(v), "on" if v & bit else "off")
+
+
+def prot(which, v):
+    mask = {"_1": 0x200000, "": 0x600000, "_2": 0xE0}[which]
+    have = v & mask
+    state = "MFG protected" if have == mask else "MFG released" if have == 0 else "MFG part protected"
+    return "%s (%s)" % (h(v), state)
+
+
+def bg3d(v):
+    return "%s (BG3D %s)" % (h(v), "gated" if v & 1 else "running")
+
+
+def hz(v):
+    return "%d Hz (%.1f MHz)" % (v, v / 1e6) if v else "0"
+
+
+D3DFMT = {0: "none", 20: "R8G8B8", 21: "A8R8G8B8", 22: "X8R8G8B8"}
+
+
+def d3dfmt(v):
+    return "%d (%s)" % (v, D3DFMT.get(v, "D3DDDIFMT %d" % v))
+
+
+FB_DIFF = [(0x1, "base"), (0x2, "width"), (0x4, "height"), (0x8, "pitch"), (0x10, "format"),
+           (0x20, "past the region")]
+
+HAVE = [(0x1, "Mali"), (0x2, "MFG_TOP"), (0x4, "OVL"), (0x8, "DSI"), (0x10, "DISP_PWM")]
+
+# maliwddm: DEVICE_POWER_STATE; malikm: WDF_POWER_DEVICE_STATE.
+DSTATE_W = {0: "unspecified", 1: "D0", 2: "D1", 3: "D2", 4: "D3"}
+DSTATE_K = {0: "invalid", 1: "D0", 2: "D1", 3: "D2", 4: "D3", 5: "D3Final", 6: "PrepareForHibernation"}
+
+RAWSTAT = [(0x1, "GPU_FAULT"), (0x80, "MULTIPLE_GPU_FAULTS"), (0x100, "RESET_COMPLETED"),
+           (0x200, "POWER_CHANGED_SINGLE"), (0x400, "POWER_CHANGED_ALL"),
+           (0x10000, "PRFCNT_SAMPLE_COMPLETED"), (0x20000, "CLEAN_CACHES_COMPLETED")]
+
+# Mali exception codes (JS_STATUS, AS_FAULTSTATUS low byte), as Linux
+# panfrost_exception_name has them for a job-manager GPU.
+EXCEPTION = {
+    0x00: "NOT_STARTED", 0x01: "DONE", 0x02: "INTERRUPTED", 0x03: "STOPPED", 0x04: "TERMINATED",
+    0x08: "ACTIVE", 0x40: "JOB_CONFIG_FAULT", 0x41: "JOB_POWER_FAULT", 0x42: "JOB_READ_FAULT",
+    0x43: "JOB_WRITE_FAULT", 0x44: "JOB_AFFINITY_FAULT", 0x48: "JOB_BUS_FAULT",
+    0x50: "INSTR_INVALID_PC", 0x51: "INSTR_INVALID_ENC", 0x52: "INSTR_TYPE_MISMATCH",
+    0x53: "INSTR_OPERAND_FAULT", 0x54: "INSTR_TLS_FAULT", 0x55: "INSTR_BARRIER_FAULT",
+    0x56: "INSTR_ALIGN_FAULT", 0x58: "DATA_INVALID_FAULT", 0x59: "TILE_RANGE_FAULT",
+    0x5A: "ADDR_RANGE_FAULT", 0x5B: "IMPRECISE_FAULT", 0x60: "OOM", 0x68: "UNKNOWN",
+    0x80: "DELAYED_BUS_FAULT", 0x88: "SHAREABILITY_FAULT",
+}
+for _n in range(4):
+    EXCEPTION[0xC0 + _n] = "TRANSLATION_FAULT_%d" % _n
+    EXCEPTION[0xC8 + _n] = "PERMISSION_FAULT_%d" % _n
+    EXCEPTION[0xD0 + _n] = "TRANSTAB_BUS_FAULT_%d" % _n
+    EXCEPTION[0xD8 + _n] = "ACCESS_FLAG_%d" % _n
+    EXCEPTION[0xE0 + _n] = "ADDRESS_SIZE_FAULT_IN%d" % _n
+    EXCEPTION[0xE8 + _n] = "MEMORY_ATTRIBUTES_FAULT_%d" % _n
+
+
+def exception(v):
+    return "%s (%s)" % (h(v), EXCEPTION.get(v & 0xFF, "exception 0x%02X" % (v & 0xFF)))
+
+
+def mmu_fault(v):
+    if v == 0:
+        return "0 (none)"
+    access = ["ATOMIC", "EXECUTE", "READ", "WRITE"][(v >> 8) & 3]
+    return "%s (%s, %s, source 0x%04X)" % (h(v), EXCEPTION.get(v & 0xFF, "0x%02X" % (v & 0xFF)), access,
+                                          v >> 16)
+
+
+def gpu_id(v):
+    if v == 0:
+        return "0"
+    p = v >> 16
+    return "%s (product 0x%04X: arch %d.%d.%d, r%dp%d, status %d)" % (
+        h(v), p, p >> 12, (p >> 8) & 0xF, (p >> 4) & 0xF, (v >> 12) & 0xF, (v >> 4) & 0xFF, v & 0xF)
+
+
+def mask_count(v):
+    return "%s (%d)" % (h(v), bin(v).count("1"))
+
+
+# ---- the steps ----
+# Each: name, and a function of (writer, values) giving the four fields.
+
+def step_name(step):
+    s = step & ~BEGIN
+    if 0x23 <= s <= 0x26:
+        return "MFG_ON(%d)" % (s - 0x23)
+    if 0x34 <= s <= 0x37:
+        return "MFG_OFF(%d)" % (s - 0x34)
+    return STEPS[s][0] if s in STEPS else "step 0x%02X" % s
+
+
+def named_step(v):
+    return "0" if v == 0 else "0x%02X %s" % (v, step_name(v))
+
+
+def mfg_on_off(w, v):
+    return ["PWR_STATUS %s (%s)" % (h(v[0]), mfg_domains(v[0])),
+            "PWR_STATUS_2ND %s (%s)" % (h(v[1]), mfg_domains(v[1])),
+            "PWR_CON before " + pwr_con(v[2]),
+            "after " + (pwr_con(v[3]) if v[3] or w is None else "0 (not started)")]
+
+
+def dstate(w, v):
+    names = DSTATE_W if w == ord("W") else DSTATE_K
+    f = ["from %d (%s)" % (v[0], names.get(v[0], "?")), "to %d (%s)" % (v[1], names.get(v[1], "?"))]
+    if w == ord("W"):
+        f += ["GPU up %d" % v[2], "GPU powered %d" % v[3]]
+    return f
+
+
+def start(w, v):
+    return ["maliwddm build %d" % v[0]] if w == ord("W") else ["resources in the list %d" % v[0]]
+
+
+def start_done(w, v):
+    if w == ord("W"):
+        return ["GPU up %d" % v[0], "interrupt sources %d" % v[1], "child devices %d" % v[2],
+                "GPU powered %d" % v[3]]
+    return ["GPU ready %d" % v[0], "interrupts connected %d" % v[1], "GPU powered %d" % v[2]]
+
+
+def stop(w, v):
+    if w == ord("W"):
+        return ["jobs done %d" % v[0], "jobs failed %d" % v[1], "GPU resets %d" % v[2]]
+    return []
+
+
+def spm_enter(w, v, status=0):
+    if status == 0xC00000A3:
+        return ["lease held %d" % v[0], "lease poisoned %d" % v[1]]
+    return ["power %s" % ("on" if v[0] else "off")]
+
+
+def which_core(names):
+    def f(v):
+        return "%d (%s)" % (v, names.get(v, "?")) if v else "0 (none)"
+    return f
+
+
+STEPS = {
+    0x01: ("START", start),
+    0x02: ("RESOURCES", lambda w, v: ["found %s (%s)" % (h(v[0]), bits(v[0], HAVE)), "memory ranges %d" % v[1],
+                                      "at no known address %d" % v[2], "known but short %d" % v[3]]),
+    0x03: ("SPM_FIND", lambda w, v: ["SPM0 interfaces %d" % v[0]]),
+    0x04: ("SPM_QUERY", lambda w, v: ["interface size %d" % v[0], "version %d" % v[1]]),
+    0x05: ("SPM_ACQUIRE", lambda w, v: []),
+    0x06: ("SPM_ENTER", spm_enter),
+    0x07: ("SPM_LEAVE", lambda w, v: ["left poisoned %d" % v[0], "failed step " + named_step(v[1]),
+                                      "GPU clock " + hz(v[2]), "power %s" % ("on" if v[3] else "off")]),
+    0x08: ("SPM_RELEASE", lambda w, v: ["not given back, lease poisoned" if v[0] else "given back"]),
+    0x09: ("MFGTOP_MAP", lambda w, v: ["MFG_TOP 0x%X" % (v[1] << 32 | v[0])]),
+    0x0A: ("POST_DISPLAY", lambda w, v: ["width %d" % v[0], "height %d" % v[1], "pitch %d" % v[2],
+                                         "reported " + d3dfmt(v[3])]),
+    0x0B: ("POST_FB", lambda w, v: ["framebuffer 0x%X" % (v[1] << 32 | v[0]), "used " + d3dfmt(v[2]),
+                                    "target %d" % v[3]]),
+    0x0C: ("DFBI", lambda w, v: ["%dx%d" % (v[0] >> 16, v[0] & 0xFFFF), "pitch %d" % v[1],
+                                 "base 0x%X" % (v[3] << 32 | v[2])]),
+    0x0D: ("DFBI_FB", lambda w, v: ["differs: %s (%s)" % (h(v[0]), bits(v[0], FB_DIFF)),
+                                    "region 0x%X bytes" % (v[3] << 32 | v[1]),
+                                    "ready %d, revision %d, format %d" % (v[2] & 0xFF, (v[2] >> 8) & 0xFF,
+                                                                          v[2] >> 16)]),
+    0x0E: ("EDID", lambda w, v: ["bytes %d" % v[0], "manufacturer 0x%04X" % v[1], "product 0x%04X" % v[2]]),
+    0x0F: ("START_DONE", start_done),
+    0x10: ("SURVEY_SPM", lambda w, v: ["PWR_STATUS %s (%s)" % (h(v[0]), mfg_domains(v[0])),
+                                       "PWR_STATUS_2ND %s (%s)" % (h(v[1]), mfg_domains(v[1])),
+                                       "MFG0 " + pwr_con(v[2] & 0xFFFF), "MFG1 " + pwr_con(v[2] >> 16),
+                                       "MFG2 " + pwr_con(v[3] & 0xFFFF), "MFG3 " + pwr_con(v[3] >> 16)]),
+    0x11: ("SURVEY_BUS", lambda w, v: ["_1 " + prot("_1", v[0]), "sta " + prot("", v[1]), "_2 " + prot("_2", v[2])]),
+    0x12: ("SURVEY_CLK", lambda w, v: ["CLK_CFG_4 " + clk_cfg4(v[0]), "MFGPLL_CON0 " + pll_con0(v[1]),
+                                       "CON1 " + pll_con1(v[2]), "CON3 " + pll_con3(v[3])]),
+    0x13: ("SURVEY_RAILS", lambda w, v: ["vgpu " + rail_en_sta(v[0]), "vgpu " + selector(v[1]),
+                                         "vsram_gpu " + rail_en_sta(v[2]), "vsram_gpu " + vsram_sel_da(v[3])]),
+    0x20: ("RAIL_SELECT", lambda w, v: ["vgpu before " + selector(v[0]), "after " + selector(v[1]),
+                                        "vsram_gpu before " + selector(v[2]), "after " + selector(v[3])]),
+    0x21: ("VGPU_ON", lambda w, v: ["enable before " + onoff(v[0]), "status " + onoff(v[1]),
+                                    "readback " + selector(v[2]), "wanted " + selector(v[3])]),
+    0x22: ("VSRAM_ON", lambda w, v: ["enable before " + onoff(v[0]), "status " + onoff(v[1]),
+                                     "readback %s (sel %d, %s)" % (h(v[2]), (v[2] >> 8) & 0x7F, mv(v[2] >> 8)),
+                                     "wanted " + selector(v[3])]),
+    0x27: ("BUS_RELEASE", lambda w, v: ["_1 " + prot("_1", v[0]), "sta " + prot("", v[1]), "_2 " + prot("_2", v[2])]),
+    0x28: ("REF_ON", lambda w, v: ["CLK_CFG_4 before " + clk_cfg4(v[0]), "after " + clk_cfg4(v[1]),
+                                   "MAINPLL_CON0 " + pll_con0(v[2]), "MAINPLL_CON3 " + pll_con3(v[3])]),
+    0x29: ("PLL_PROGRAM", lambda w, v: ["CON1 before " + pll_con1(v[0]), "after " + pll_con1(v[1]),
+                                        "CON0 " + pll_con0(v[2]), "CON3 " + pll_con3(v[3])]),
+    0x2A: ("PLL_ON", lambda w, v: ["CON0 " + pll_con0(v[0]), "CON1 " + pll_con1(v[1]), "CON3 " + pll_con3(v[2]),
+                                   "rate " + hz(v[3])]),
+    0x2B: ("MUX_PLL", lambda w, v: ["CLK_CFG_4 " + clk_cfg4(v[0]),
+                                    "retries %d%s" % (v[1], " (none took)" if v[1] == 7 else
+                                                      " (the first set took)" if v[1] == 0 else "")]),
+    0x2C: ("BG3D_ON", lambda w, v: [bg3d(v[0])]),
+    0x2D: ("MFGTOP_CONFIG", lambda w, v: ["+0x20 " + h(v[0]), "+0xB0 " + h(v[1]), "+0xB4 " + h(v[2]),
+                                          "+0x24 0x%X, +0xF60 0x%X" % (v[3] & 0xFFFF, v[3] >> 16)]),
+    0x2E: ("MFGTOP_DCM", lambda w, v: ["+0x130 " + h(v[0])]),
+    0x2F: ("ON_DONE", lambda w, v: ["PWR_STATUS %s (%s)" % (h(v[0]), mfg_domains(v[0])),
+                                    "CLK_CFG_4 " + clk_cfg4(v[1]), "MFGPLL_CON1 " + pll_con1(v[2]),
+                                    "rate " + hz(v[3])]),
+    0x30: ("BUS_IDLE", lambda w, v: ["MFG_TOP +0x178 " + h(v[1])]),
+    0x31: ("BG3D_OFF", lambda w, v: [bg3d(v[0])]),
+    0x32: ("MUX_REF", lambda w, v: ["CLK_CFG_4 before " + clk_cfg4(v[0]), "after " + clk_cfg4(v[1])]),
+    0x33: ("PLL_OFF", lambda w, v: ["CON0 before " + pll_con0(v[0]), "CON3 before " + pll_con3(v[1]),
+                                    "CON0 after " + pll_con0(v[2]), "CON3 after " + pll_con3(v[3])]),
+    0x38: ("BUS_PROTECT", lambda w, v: ["%s" % ("all took" if v[0] == 0 else "write %d did not take" % v[0]),
+                                        "_1 " + prot("_1", v[1]), "sta " + prot("", v[2]),
+                                        "_2 " + prot("_2", v[3])]),
+    0x39: ("REF_OFF", lambda w, v: ["CLK_CFG_4 before " + clk_cfg4(v[0]), "after " + clk_cfg4(v[1])]),
+    0x3A: ("VSRAM_OFF", lambda w, v: ["enable before " + onoff(v[0]), "after " + onoff(v[1]),
+                                      "status " + onoff(v[2])]),
+    0x3B: ("VGPU_OFF", lambda w, v: ["enable before " + onoff(v[0]), "after " + onoff(v[1]),
+                                     "status " + onoff(v[2])]),
+    0x3F: ("OFF_DONE", lambda w, v: ["PWR_STATUS %s (%s)" % (h(v[0]), mfg_domains(v[0])),
+                                     "CLK_CFG_4 " + clk_cfg4(v[1]), "MFGPLL_CON0 " + pll_con0(v[2]),
+                                     "first failed step " + named_step(v[3])]),
+    0x40: ("UNWIND", lambda w, v: ["failed step " + named_step(v[0]), "power-off failed at " + named_step(v[1]),
+                                   "left uncertain %d" % v[2]]),
+    0x41: ("CLEAR", lambda w, v: ["power-off failed at " + named_step(v[0]), "left uncertain %d" % v[1]]),
+    0x50: ("GPU_ID", lambda w, v: ["read " + gpu_id(v[0]), "expected 0x%04X" % v[1]]),
+    0x51: ("GPU_RESET", lambda w, v: ["%d (%s)" % (v[0], {0: "neither", 1: "soft", 2: "hard"}.get(v[0], "?")),
+                                      "GPU_INT_RAWSTAT %s (%s)" % (h(v[1]), bits(v[1], RAWSTAT))]),
+    0x52: ("GPU_PRESENT", lambda w, v: ["SHADER " + mask_count(v[0]), "TILER " + mask_count(v[1]),
+                                        "L2 " + mask_count(v[2]), "STACK " + mask_count(v[3])]),
+    0x53: ("GPU_FEATURES", lambda w, v: ["L2_FEATURES " + h(v[0]), "CORE_FEATURES " + h(v[1]),
+                                         "MMU_FEATURES %s (VA %d bits, PA %d bits)" % (h(v[2]), v[2] & 0xFF,
+                                                                                      (v[2] >> 8) & 0xFF),
+                                         "AS_PRESENT 0x%X, JS_PRESENT 0x%X" % (v[3] & 0xFFFF, v[3] >> 16)]),
+    0x54: ("GPU_CORES", lambda w, v: ["L2_READY " + h(v[0]), "SHADER_READY " + h(v[1]), "TILER_READY " + h(v[2]),
+                                      "did not come up " + which_core({1: "L2", 2: "shader", 3: "tiler"})(v[3])]),
+    0x55: ("GPU_AS", lambda w, v: ["TRANSTAB " + h(v[0]), "TRANSCFG %s (mode %d)" % (h(v[1]), v[1] & 0xF),
+                                   "MEMATTR 0x%08X%08X" % (v[3], v[2])]),
+    0x57: ("GPU_READY", lambda w, v: []),
+    0x58: ("GPU_OFF", lambda w, v: ["SHADER_READY " + h(v[0]), "TILER_READY " + h(v[1]), "L2_READY " + h(v[2]),
+                                    "did not go " + which_core({1: "shader", 2: "tiler", 3: "L2"})(v[3])]),
+    0x59: ("GPU_AGAIN", lambda w, v: ["GPU resets %d" % v[0]]),
+    0x60: ("FIRST_JOB", lambda w, v: ["slot %d" % v[0],
+                                      "bits %s (%s)" % (h(v[1]), bits(v[1], [(1 << v[0], "done"),
+                                                                             (1 << (16 + v[0]), "error")])),
+                                      "JS_STATUS " + exception(v[2]), "MMU fault " + mmu_fault(v[3])]),
+    0x70: ("DSTATE", dstate),
+    0x71: ("STOP", stop),
+}
+for _n in range(4):
+    STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)
+    STEPS[0x34 + _n] = ("MFG_OFF(%d)" % _n, mfg_on_off)
+
+
+def fields(e):
+    s = e["step"] & ~BEGIN
+    if s not in STEPS:
+        return ["V %s" % " ".join(h(x) for x in e["v"])]
+    fn = STEPS[s][1]
+    if e["step"] & BEGIN:
+        # A BEGIN entry carries what the step knew before it ran.
+        if s == 0x50:
+            return ["expected 0x%04X" % e["v"][1]]
+        if s == 0x40:
+            return ["failed step " + named_step(e["v"][0])]
+        return [] if not any(e["v"]) else ["V %s" % " ".join(h(x) for x in e["v"])]
+    if fn is spm_enter:
+        return spm_enter(e["writer"], e["v"], e["status"])
+    if fn is mfg_on_off:
+        return mfg_on_off(e["writer"], e["v"])
+    return fn(e["writer"], e["v"])
+
+
+# ---- the ring ----
+
+class Ring:
+    def __init__(self, data):
+        if len(data) < HEADER:
+            raise ValueError("%d bytes, not a record" % len(data))
+        (self.magic, self.version, self.header_size, self.entry_size, self.capacity, self.next,
+         self.session) = struct.unpack_from("<IHHHHII", data, 0)
+        self.size = len(data)
+        problems = []
+        if self.magic != MAGIC:
+            problems.append("magic 0x%08X, not 0x%08X" % (self.magic, MAGIC))
+        if (self.version, self.header_size, self.entry_size, self.capacity) != (VERSION, HEADER, ENTRY, CAPACITY):
+            problems.append("version %d, header %d, entry %d, capacity %d" % (
+                self.version, self.header_size, self.entry_size, self.capacity))
+        if len(data) != BYTES:
+            problems.append("%d bytes, not %d" % (len(data), BYTES))
+        if problems:
+            raise ValueError("not a version 1 record: " + "; ".join(problems))
+        self.entries = []
+        self.writing = 0
+        for i in range(CAPACITY):
+            seq, writer, sess, step, status, t, v0, v1, v2, v3 = struct.unpack_from(
+                "<IBBHIIIIII", data, HEADER + i * ENTRY)
+            if seq == 0:
+                if writer or step:
+                    self.writing += 1
+                continue
+            self.entries.append({"seq": seq, "slot": i, "writer": writer, "session": sess, "step": step,
+                                 "status": status, "time": t, "v": (v0, v1, v2, v3)})
+        self.entries.sort(key=lambda e: e["seq"])
+        # Entry number Next went to slot (Next - 1) % 511.
+        self.misplaced = [e for e in self.entries if (e["seq"] - 1) % CAPACITY != e["slot"] or e["seq"] > self.next]
+        self.lost = max(0, self.next - CAPACITY)
+
+    def starts(self):
+        """The entries in runs of one Session byte, in Seq order."""
+        runs = []
+        for e in self.entries:
+            if runs and runs[-1][0]["session"] == e["session"]:
+                runs[-1].append(e)
+            else:
+                runs.append([e])
+        return runs
+
+
+def entry_line(e, t0):
+    flag = "BEGIN" if e["step"] & BEGIN else ""
+    name = "0x%02X %s" % (e["step"] & ~BEGIN, step_name(e["step"]))
+    wr = chr(e["writer"]) if 32 < e["writer"] < 127 else "?"
+    line = "%6d %9d ms %+7d  %s  %-5s %-17s %s" % (e["seq"], e["time"], e["time"] - t0, wr, flag, name,
+                                                status_name(e["status"]))
+    f = fields(e)
+    return line + ("\n" + " " * 33 + "; ".join(f) if f else "")
+
+
+def summary(run, is_last):
+    first, last = run[0], run[-1]
+    writers = sorted({WRITERS.get(e["writer"], "writer 0x%02X" % e["writer"]) for e in run})
+    out = ["start (session byte %d), %s: %d entries, seq %d to %d, %d to %d ms since boot" % (
+        first["session"], ", ".join(writers), len(run), first["seq"], last["seq"], first["time"], last["time"])]
+    if first["step"] != 0x01:
+        out.append("  its beginning is not kept (the ring wrapped over it)")
+    for e in run:
+        if failed(e["status"]) and not e["step"] & BEGIN:
+            out.append("  failed: seq %d %s %s" % (e["seq"], step_name(e["step"]), status_name(e["status"])))
+    if last["step"] & BEGIN:
+        out.append("  ENDS AT A BEGIN: seq %d %s did not come back%s" % (
+            last["seq"], step_name(last["step"]),
+            " (the newest entry: the start hung there or the record stopped)" if is_last else
+            " before the next start"))
+    elif last["step"] & ~BEGIN not in (0x71, 0x08):
+        out.append("  ends at %s, without a stop: the rest was not flushed before the next start" %
+                   step_name(last["step"]))
+    else:
+        out.append("  ends at %s" % step_name(last["step"]))
+    return out
+
+
+def decode(data, args, where):
+    r = Ring(data)
+    print("record from %s" % where)
+    print("  %d entries written since the ring was made (Next), %d starts (Session); %d kept%s" % (
+        r.next, r.session, len(r.entries),
+        ", the %d oldest overwritten" % r.lost if r.lost else ""))
+    if r.writing:
+        print("  %d slot(s) were being written when the value was read (Seq 0)" % r.writing)
+    if r.misplaced:
+        print("  %d entry(ies) are not in the slot their Seq gives: the value is torn or not one ring" %
+              len(r.misplaced))
+    all_runs = r.starts()
+    runs = all_runs
+    if args.session is not None:
+        runs = [run for run in runs if run[0]["session"] == args.session & 0xFF]
+    if args.last:
+        runs = runs[-args.last:]
+    for run in runs:
+        print()
+        for line in summary(run, run is all_runs[-1]):
+            print(line)
+        if args.summary:
+            continue
+        print("   seq      time     +ms  W  flag  step              status")
+        t0 = run[0]["time"]
+        for e in run:
+            if args.raw:
+                print("%6d %9d ms  %s %04X %08X %s" % (e["seq"], e["time"], chr(e["writer"]), e["step"],
+                                                      e["status"], " ".join(h(x) for x in e["v"])))
+            else:
+                print(entry_line(e, t0))
+    return r
+
+
+# ---- inputs ----
+
+HEXLINE = re.compile(r'^\s*"%s"\s*=\s*hex:(.*)$' % VALUE, re.I)
+
+
+def from_reg_export(text):
+    """Each "Mt6789Record"=hex:... with the key it is under."""
+    found = []
+    key = None
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("[") and line.rstrip().endswith("]"):
+            key = line.strip()[1:-1]
+        m = HEXLINE.match(line)
+        if m:
+            hexs = m.group(1)
+            while hexs.rstrip().endswith("\\") and i + 1 < len(lines):
+                hexs = hexs.rstrip()[:-1]
+                i += 1
+                hexs += lines[i].strip()
+            data = bytes(int(b, 16) for b in hexs.replace(" ", "").split(",") if b)
+            found.append((key, data))
+        i += 1
+    return found
+
+
+def from_reg_query(text):
+    found = []
+    key = None
+    for line in text.splitlines():
+        if line.startswith("HKEY_"):
+            key = line.strip()
+        m = re.match(r"^\s*%s\s+REG_BINARY\s+([0-9A-Fa-f]*)\s*$" % VALUE, line)
+        if m:
+            found.append((key, bytes.fromhex(m.group(1))))
+    return found
+
+
+def text_of(raw):
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    if len(raw) > 4 and raw[1:2] == b"\0" and raw[3:4] == b"\0":
+        return raw.decode("utf-16-le")
+    return raw.decode("latin-1")
+
+
+def hive_header(path):
+    with open(path, "rb") as f:
+        b = f.read(48)
+    seq1, seq2 = struct.unpack_from("<II", b, 4)
+    return seq1, seq2
+
+
+def from_hive(path):
+    try:
+        from regipy.registry import RegistryHive
+    except ImportError:
+        sys.exit("reading a hive needs regipy (pip install regipy)")
+    hive = RegistryHive(path)
+    current = None
+    try:
+        sel = hive.get_key("\\Select")
+        current = sel.get_value("Current")
+    except Exception:
+        pass
+    found = []
+    sets = sorted(k.name for k in hive.root.iter_subkeys() if re.match(r"(?i)^ControlSet\d{3}$", k.name))
+    for cs in sets:
+        try:
+            acpi = hive.get_key("\\%s\\Enum\\ACPI\\HANA678E" % cs)
+        except Exception:
+            continue
+        for inst in acpi.iter_subkeys():
+            try:
+                dp = hive.get_key("\\%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters" % (cs, inst.name))
+                val = dp.get_value(VALUE)
+            except Exception:
+                val = None
+            mark = " (Select\\Current)" if current is not None and cs.lower() == "controlset%03d" % current else ""
+            if isinstance(val, (bytes, bytearray)):
+                found.append(("%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters%s" % (cs, inst.name, mark),
+                              bytes(val)))
+            else:
+                print("%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters%s: no %s" % (cs, inst.name, mark, VALUE))
+    return found
+
+
+def replay_logs(path, logs):
+    from regipy.recovery import apply_transaction_logs
+    # The older log first, as Windows alternates between the two.
+    logs = sorted(logs, key=lambda p: hive_header(p)[0])
+    tmp = tempfile.mkdtemp(prefix="mt6789-record-")
+    out = os.path.join(tmp, "SYSTEM.replayed")
+    if len(logs) == 2:
+        apply_transaction_logs(path, logs[1], logs[0], restored_hive_path=out)
+    else:
+        apply_transaction_logs(path, logs[0], restored_hive_path=out)
+    return tmp, out
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Decode the MT6789 start record (docs/MT6789-RECORD.md).")
+    ap.add_argument("file", help="raw value, reg export, reg query output or SYSTEM hive")
+    ap.add_argument("--session", type=int, help="only the start(s) with this session number (low byte)")
+    ap.add_argument("--last", type=int, help="only the last N starts")
+    ap.add_argument("--summary", action="store_true", help="only each start's summary")
+    ap.add_argument("--raw", action="store_true", help="entries as raw hex, not decoded")
+    ap.add_argument("--apply-logs", action="store_true",
+                    help="hive: also replay SYSTEM.LOG1/LOG2 (or --log) into a copy and decode that")
+    ap.add_argument("--log", action="append", default=[], help="a transaction log of the hive (twice for both)")
+    args = ap.parse_args()
+
+    with open(args.file, "rb") as f:
+        raw = f.read()
+
+    if raw[:4] == struct.pack("<I", MAGIC):
+        sources = [("raw value " + args.file, raw)]
+    elif raw[:4] == b"regf":
+        seq1, seq2 = hive_header(args.file)
+        dirty = seq1 != seq2
+        print("hive %s: sequence numbers %d and %d, %s" % (
+            args.file, seq1, seq2, "DIRTY: changes may be only in its .LOG1/.LOG2" if dirty else "clean"))
+        sources = [("hive " + k, v) for k, v in from_hive(args.file)]
+        if args.apply_logs:
+            logs = args.log or [p for p in (args.file + ".LOG1", args.file + ".LOG2",
+                                            os.path.splitext(args.file)[0] + ".LOG1",
+                                            os.path.splitext(args.file)[0] + ".LOG2") if os.path.isfile(p)]
+            logs = list(dict.fromkeys(logs))
+            if not logs:
+                sys.exit("--apply-logs: no SYSTEM.LOG1 or SYSTEM.LOG2 beside the hive; give them with --log")
+            tmp, out = replay_logs(args.file, logs)
+            try:
+                sources += [("hive with %s replayed: %s" % (", ".join(os.path.basename(p) for p in logs), k), v)
+                            for k, v in from_hive(out)]
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        elif dirty:
+            print("  the newest entries may be missing: see --apply-logs, or reg load it on Windows and reg export")
+    else:
+        text = text_of(raw)
+        if re.search(r"(?m)^(Windows Registry Editor|REGEDIT4)", text):
+            sources = [("reg export [%s]" % k, v) for k, v in from_reg_export(text)]
+        else:
+            sources = [("reg query %s" % k, v) for k, v in from_reg_query(text)]
+
+    if not sources:
+        print("no %s found in %s" % (VALUE, args.file))
+        return 1
+    ok = 0
+    for i, (where, data) in enumerate(sources):
+        if i:
+            print("\n" + "=" * 78)
+        try:
+            decode(data, args, where)
+            ok += 1
+        except ValueError as e:
+            print("%s: %s" % (where, e))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

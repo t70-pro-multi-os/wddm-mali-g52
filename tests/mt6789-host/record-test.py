@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""tools/mt6789-record.py against the ring mt6789-host --record wrote.
+
+  record-test.py RING              the checks below
+  record-test.py RING --forms DIR  keep the reg export and reg query forms
+                                   of the ring it writes, in DIR
+
+Checks: every step in drivers/common/mt6789.h and maligpu.h has its
+name in the decoder; the ring reads back as test.c TestRecordFile made it
+(wrapped, four starts, a failed MFG2 with its unwind, maliwddm's display
+entries, a start that ends at a BEGIN); a reg export (UTF-16, wrapped hex)
+and reg query output of the same bytes decode to the same text; a value
+of another size or layout is refused.
+"""
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+TOOL = os.path.join(ROOT, "tools", "mt6789-record.py")
+
+spec = importlib.util.spec_from_file_location("mt6789_record", TOOL)
+rec = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rec)
+
+fails = 0
+checks = 0
+
+
+def check(cond, what):
+    global fails, checks
+    checks += 1
+    if not cond:
+        fails += 1
+        print("FAIL: " + what)
+
+
+def reg_export(data, key):
+    """As reg export writes it: UTF-16 LE with a BOM, CRLF, hex wrapped."""
+    head = '"%s"=hex:' % rec.VALUE
+    out, line = [], head
+    hexes = ["%02x" % b for b in data]
+    for i, x in enumerate(hexes):
+        piece = x + ("," if i + 1 < len(hexes) else "")
+        if len(line) + len(piece) > 77 and i + 1 < len(hexes):
+            out.append(line + "\\")
+            line = "  "
+        line += piece
+    out.append(line)
+    text = "Windows Registry Editor Version 5.00\r\n\r\n[%s]\r\n%s\r\n\r\n" % (key, "\r\n".join(out))
+    return b"\xff\xfe" + text.encode("utf-16-le")
+
+
+def reg_query(data, key):
+    return ("\r\n%s\r\n    %s    REG_BINARY    %s\r\n\r\n" % (key, rec.VALUE, data.hex().upper())).encode("ascii")
+
+
+def run(path, *extra):
+    p = subprocess.run([sys.executable, TOOL, path] + list(extra), capture_output=True, text=True)
+    return p.returncode, p.stdout
+
+
+def body(text):
+    """The decoded text without the line naming where it came from."""
+    return "\n".join(l for l in text.splitlines() if not l.startswith("record from "))
+
+
+def main():
+    ring_path = sys.argv[1]
+    forms = sys.argv[3] if len(sys.argv) == 4 and sys.argv[2] == "--forms" else None
+    data = open(ring_path, "rb").read()
+
+    # The decoder knows every step the drivers write.
+    hdr = open(os.path.join(ROOT, "drivers", "common", "mt6789.h")).read()
+    hdr += open(os.path.join(ROOT, "drivers", "common", "maligpu.h")).read()
+    steps = {}
+    for name, val in re.findall(r"#define\s+(?:MT|MK)_STEP_(\w+)\s+\(?0x([0-9A-Fa-f]+)u", hdr):
+        if name != "BEGIN":
+            steps[name] = int(val, 16)
+    for n in range(4):
+        steps["MFG_ON(%d)" % n] = 0x23 + n
+        steps["MFG_OFF(%d)" % n] = 0x34 + n
+    check(len(steps) > 50, "only %d steps found in the headers" % len(steps))
+    for name, val in steps.items():
+        if name in ("MFG_ON", "MFG_OFF"):
+            continue
+        check(rec.step_name(val) == name, "step 0x%02X: the headers say %s, the decoder %s" % (
+            val, name, rec.step_name(val)))
+    check(rec.BEGIN == 0x8000 and "BEGIN" in re.findall(r"#define\s+MT_STEP_(BEGIN)\s+0x8000u", hdr),
+          "BEGIN is 0x8000")
+
+    # The ring as TestRecordFile made it.
+    r = rec.Ring(data)
+    check(r.next == 691 and r.session == 4, "Next %d, Session %d" % (r.next, r.session))
+    check(len(r.entries) == 511 and r.lost == 180 and r.entries[0]["seq"] == 181 and r.entries[-1]["seq"] == 691,
+          "kept %d, lost %d" % (len(r.entries), r.lost))
+    check(not r.misplaced and r.writing == 0, "misplaced or half-written entries")
+    runs = r.starts()
+    check(len(runs) == 4, "%d starts" % len(runs))
+    if len(runs) == 4:
+        w, k1, w2, k2 = runs
+        check({e["writer"] for e in w} == {ord("W")} and w[0]["step"] != 0x01, "start 1: maliwddm, wrapped")
+        check(sum(1 for e in w if e["step"] == 0x2F) == 5, "start 1: five ON_DONE kept")
+        check(w2[0]["step"] == 0x01 and w2[-1]["step"] == 0x08 and w2[0]["v"][0] == 14, "start 3: maliwddm build 14")
+        check(k1[0]["step"] == 0x01 and k1[-1]["step"] == 0x71, "start 2: START to STOP")
+        bad = [e for e in k1 if rec.failed(e["status"]) and not e["step"] & rec.BEGIN]
+        check([rec.step_name(e["step"]) for e in bad] == ["MFG_ON(2)", "SPM_LEAVE"],
+              "start 2 failures: %s" % [rec.step_name(e["step"]) for e in bad])
+        unwind = [e for e in k1 if e["step"] == 0x40]
+        check(len(unwind) == 1 and unwind[0]["v"][0] == 0x25 and unwind[0]["status"] == 0, "start 2: UNWIND")
+        check(k2[-1]["step"] == 0x8050 and k2[-1]["seq"] == 691, "start 4 ends at BEGIN GPU_ID")
+        on = [e for e in w if e["step"] == 0x2F][0]
+        check(on["v"][3] == 390000000 and on["v"][0] & 0x3C == 0x3C, "ON_DONE: 390 MHz, MFG0 to MFG3")
+
+    # The printed text, from the raw value.
+    code, raw_out = run(ring_path)
+    check(code == 0, "exit %d on the raw value" % code)
+    for want in ("691 entries written since the ring was made (Next), 4 starts (Session); 511 kept, "
+                 "the 180 oldest overwritten",
+                 "its beginning is not kept",
+                 "failed: seq 525 MFG_ON(2) STATUS_IO_TIMEOUT",
+                 "ENDS AT A BEGIN: seq 691 GPU_ID did not come back (the newest entry",
+                 "read 0x90930010 (product 0x9093: arch 9.0.9, r0p1, status 0); expected 0x9093",
+                 "PWR_STATUS 0x0000003F (MFG0+MFG1+MFG2+MFG3)",
+                 "CON1 0x020F0000 (posdiv 4, PCW 0x0F0000, 390.0 MHz)",
+                 "vgpu before 0x000001B0 (sel 48, 800.00 mV); after 0x0000019C (sel 28, 675.00 mV)",
+                 "from 4 (D3); to 1 (D0); GPU up 0; GPU powered 0",
+                 "from 5 (D3Final); to 1 (D0)",
+                 "width 2240; height 1400; pitch 8960; reported 20 (R8G8B8)",
+                 "framebuffer 0x7E000000; used 22 (X8R8G8B8); target 0",
+                 "2240x1400; pitch 8960; base 0x7E000000",
+                 "differs: 0x00000000 (none); region 0xC00000 bytes; ready 1, revision 1, format 1",
+                 "slot 1; bits 0x00000002 (done); JS_STATUS 0x00000001 (DONE); MMU fault 0 (none)",
+                 "jobs done 96; jobs failed 0; GPU resets 0",
+                 "maliwddm build 14"):
+        check(want in raw_out, "not in the output: " + want)
+    code, summ = run(ring_path, "--summary")
+    check(code == 0 and "   seq      time" not in summ and "ENDS AT A BEGIN" in summ, "--summary")
+    code, last = run(ring_path, "--last", "1")
+    check(code == 0 and "session byte 3" not in last and "session byte 4" in last, "--last 1")
+
+    # The same bytes as reg export and reg query give them.
+    key = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0\Device Parameters"
+    tmp = forms or os.path.join(HERE, "record-forms")
+    os.makedirs(tmp, exist_ok=True)
+    exp = os.path.join(tmp, "record.reg")
+    qry = os.path.join(tmp, "record-query.txt")
+    open(exp, "wb").write(reg_export(data, key))
+    open(qry, "wb").write(reg_query(data, key))
+    found = rec.from_reg_export(rec.text_of(open(exp, "rb").read()))
+    check(len(found) == 1 and found[0][0] == key and found[0][1] == data, "reg export does not read back")
+    found = rec.from_reg_query(rec.text_of(open(qry, "rb").read()))
+    check(len(found) == 1 and found[0][1] == data, "reg query does not read back")
+    for path in (exp, qry):
+        code, out = run(path)
+        check(code == 0 and body(out) == body(raw_out), "%s decodes differently" % os.path.basename(path))
+
+    # Values that are not this record.
+    bad = os.path.join(tmp, "bad.bin")
+    open(bad, "wb").write(data[:-32])
+    code, out = run(bad)
+    check(code == 1 and "not 16384" in out, "a short value was taken (%d)" % code)
+    open(bad, "wb").write(b"T7RG" + data[4:6] + b"\x02\x00" + data[8:])
+    code, out = run(bad)
+    check(code == 1, "a value with another header size was taken")
+    os.remove(bad)
+    if not forms:
+        for path in (exp, qry):
+            os.remove(path)
+        os.rmdir(tmp)
+
+    print("record-test: %d checks, %d failed -> %s" % (checks, fails, "FAIL" if fails else "PASS"))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

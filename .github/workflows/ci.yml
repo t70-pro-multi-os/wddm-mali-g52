@@ -177,6 +177,13 @@ jobs:
         run: make -C tests/malikm-host run
       - name: the MT6789's GPU power sequence against a model of the SoC, one failure at a time (mt6789_power.c)
         run: make -C tests/mt6789-host run
+      - name: the MT6789 record as the drivers write it, read back by tools/mt6789-record.py
+        run: make -C tests/mt6789-host record
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mt6789-record-ring
+          path: tests/mt6789-host/ring.bin
+          if-no-files-found: error
       - name: maliwddm's rotation against the Basic Display Driver sample's
         run: make -C tests/rotate-host run
       - name: maliwddm's HDMI arithmetic against the firmware's numbers
@@ -199,6 +206,58 @@ jobs:
         run: make -C tests/dp-host run
       - name: the UMD's video backend and the VDPU383 register builders, fake decoder, against vdpu383test's registers (video/vdec.c)
         run: make -C tests/vdec-host run
+
+  record-hive:
+    # tools/mt6789-record.py on a hive as Windows writes one: the ring the
+    # host model wrote, as GPU0's Mt6789Record under a ControlSet001 and a
+    # Select key saved with reg save (16 KiB is a big-data value), and the
+    # same key as reg export and reg query give it. All four must decode
+    # to the same entries.
+    name: the MT6789 record from a registry hive (Windows, regipy)
+    needs: malikm-host
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mt6789-record-ring
+          path: ring
+      - name: Hive, export and query, decoded
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --disable-pip-version-check regipy
+          if ($LASTEXITCODE) { throw 'pip install regipy failed' }
+          $key = 'HKEY_CURRENT_USER\Software\MaliRecordTest'
+          $dp = "$key\ControlSet001\Enum\ACPI\HANA678E\0\Device Parameters"
+          New-Item -Path "Registry::$dp" -Force | Out-Null
+          New-Item -Path "Registry::$key\Select" -Force | Out-Null
+          New-ItemProperty -Path "Registry::$key\Select" -Name Current -PropertyType DWord -Value 1 | Out-Null
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path ring\ring.bin).Path)
+          New-ItemProperty -Path "Registry::$dp" -Name Mt6789Record -PropertyType Binary -Value $bytes | Out-Null
+          reg save $key hive.dat /y
+          if ($LASTEXITCODE) { throw 'reg save failed' }
+          reg export $dp export.reg /y
+          if ($LASTEXITCODE) { throw 'reg export failed' }
+          reg query $dp /v Mt6789Record > query.txt
+          if ($LASTEXITCODE) { throw 'reg query failed' }
+          Remove-Item -Recurse -Force "Registry::$key"
+          Get-ChildItem hive.dat, export.reg, query.txt | Format-Table Name, Length
+          $outs = @{}
+          foreach ($f in 'ring\ring.bin', 'hive.dat', 'export.reg', 'query.txt') {
+            $o = @(python tools\mt6789-record.py $f)
+            if ($LASTEXITCODE) { $o | Out-Host; throw "the decoder failed on $f ($LASTEXITCODE)" }
+            Write-Host "== ${f}: $($o.Count) lines"
+            $o | Select-Object -First 6 | Out-Host
+            # Without the lines that name the source.
+            $outs[$f] = ($o | Where-Object { $_ -notmatch '^(record from |hive )' }) -join "`n"
+          }
+          foreach ($f in 'hive.dat', 'export.reg', 'query.txt') {
+            if ($outs[$f] -ne $outs['ring\ring.bin']) { throw "$f decodes differently from the raw value" }
+          }
+          $h = (python tools\mt6789-record.py hive.dat --summary) -join "`n"
+          if ($h -notmatch 'ControlSet001\\Enum\\ACPI\\HANA678E\\0\\Device Parameters \(Select\\Current\)') { throw 'the hive key was not named' }
+          if ($h -notmatch 'clean') { throw 'a hive from reg save is not clean' }
+          if ($h -notmatch 'ENDS AT A BEGIN') { throw 'the hung start was not found in the hive' }
 
   umd:
     # The UMD for the package: mesa.yml's Panfrost build of the same inputs.

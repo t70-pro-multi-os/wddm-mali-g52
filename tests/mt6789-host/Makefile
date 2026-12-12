@@ -1,5 +1,5 @@
 # The MT6789 power sequence against a model of the SoC, and the MT6789's
-# tables and checks. `make run`.
+# tables and checks. `make run`; `make record` for the record's decoder.
 CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -Imock -I../../drivers/common -pthread
 COMMON = ../../drivers/common
@@ -13,5 +13,11 @@ mt6789-host: $(DEPS)
 run: mt6789-host
 	./mt6789-host
 
+# The record as the drivers write it (ring.bin), and tools/mt6789-record.py
+# reading it back.
+record: mt6789-host
+	./mt6789-host --record ring.bin
+	python3 record-test.py ring.bin
+
 clean:
-	rm -f mt6789-host
+	rm -f mt6789-host ring.bin

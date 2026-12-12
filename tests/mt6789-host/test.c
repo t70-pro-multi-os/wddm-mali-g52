@@ -522,8 +522,196 @@ static void TestPowerStuck(void)
     }
 }
 
-int main(void)
+/* ---- a record as the drivers leave it, for tools/mt6789-record.py ----
+ * mt6789-host --record FILE also writes a ring the way the drivers do:
+ * MtRecAdopt and MtRecAppend, the power sequences of mt6789_power.c run on
+ * the model, and the drivers' own entries as mt6789.c, device.c,
+ * mt6789_host.c and maligpu.c make them. Four boots: maliwddm, going to
+ * D3 and back often enough to wrap the ring; malikm with MFG2 never
+ * powering up; maliwddm starting, its first job and its stop; malikm
+ * stopping at its first read of GPU_ID, as a hang leaves it. */
+
+static unsigned char Out[MT_REC_BYTES];
+
+/* maligpu.h's steps; that header needs more of the WDK than mock/ has. */
+#define MK_STEP_BEGIN           MT_STEP_BEGIN
+#define MK_STEP_GPU_ID          0x50u
+#define MK_STEP_GPU_RESET       0x51u
+#define MK_STEP_GPU_PRESENT     0x52u
+#define MK_STEP_GPU_FEATURES    0x53u
+#define MK_STEP_GPU_CORES       0x54u
+#define MK_STEP_GPU_AS          0x55u
+#define MK_STEP_GPU_READY       0x57u
+#define MK_STEP_GPU_OFF         0x58u
+#define MK_STEP_FIRST_JOB       0x60u
+
+#define OUT_FB          0x7E000000u
+#define OUT_FB_SIZE     0x00C00000u
+
+static void Put(ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
 {
+    MtRecAppend(Out, SocRingWriter, Step, St, SocRingT0 + (ULONG)(Soc.Us / 1000), A, B, C, D);
+}
+
+static void Boot(UCHAR Writer, ULONG T0)
+{
+    Fresh(SOC_BOOT);
+    SocRing = Out;
+    SocRingWriter = Writer;
+    SocRingT0 = T0;
+    MtRecAdopt(Out, MT_REC_BYTES);
+}
+
+/* MtHostAttach: MFG_TOP mapped, SPM0 found and queried, the lease taken. */
+static void Attach(void)
+{
+    Put(MT_STEP_MFGTOP_MAP, STATUS_SUCCESS, (ULONG)MT_MFGTOP_PA, 0, 0, 0);
+    Put(MT_STEP_SPM_FIND, STATUS_SUCCESS, 1, 0, 0, 0);
+    Put(MT_STEP_SPM_QUERY, STATUS_SUCCESS, 0x58, 1, 0, 0);
+    Put(MT_STEP_SPM_ACQUIRE, STATUS_SUCCESS, 0, 0, 0, 0);
+}
+
+/* mt6789_host.c Run. */
+static NTSTATUS Leased(BOOLEAN On)
+{
+    NTSTATUS st;
+    Put(MT_STEP_SPM_ENTER, STATUS_SUCCESS, On, 0, 0, 0);
+    st = On ? MtPowerOn(&P) : MtPowerOff(&P);
+    Put(MT_STEP_SPM_LEAVE, st, P.Uncertain, P.FailStep, P.Hz, On);
+    return st;
+}
+
+/* MkGpuInit on a G57 MC2 that answers. */
+static void GpuUp(void)
+{
+    Put(MK_STEP_GPU_ID | MK_STEP_BEGIN, STATUS_SUCCESS, 0, 0x9093, 0, 0);
+    Put(MK_STEP_GPU_ID, STATUS_SUCCESS, 0x90930010, 0x9093, 0, 0);
+    Put(MK_STEP_GPU_RESET, STATUS_SUCCESS, 1, 0x100, 0, 0);
+    Put(MK_STEP_GPU_PRESENT, STATUS_SUCCESS, 0x5, 0x1, 0x1, 0x5);
+    Put(MK_STEP_GPU_FEATURES, STATUS_SUCCESS, 0x07120206, 0x1, 0x2830, 0xFF | 0x7 << 16);
+    Put(MK_STEP_GPU_CORES, STATUS_SUCCESS, 0x1, 0x5, 0x1, 0);
+    Put(MK_STEP_GPU_AS, STATUS_SUCCESS, 0x40000003, 0x00000006, 0x88888888, 0x88888888);
+    Put(MK_STEP_GPU_READY, STATUS_SUCCESS, 0, 0, 0, 0);
+}
+
+static void GpuDown(void)
+{
+    Put(MK_STEP_GPU_OFF, STATUS_SUCCESS, 0, 0, 0, 0);
+}
+
+/* maliwddm's start up to the lease (mt6789.c): resources, the display
+ * dxgkrnl handed over against DFBI, the panel's EDID. */
+static void WddmStart(void)
+{
+    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
+    Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
+        0, 0);
+    Put(MT_STEP_POST_DISPLAY, STATUS_SUCCESS, 2240, 1400, 8960, MT_D3DFMT_R8G8B8);
+    Put(MT_STEP_POST_FB, STATUS_SUCCESS, OUT_FB, 0, MT_D3DFMT_X8R8G8B8, 0);
+    Put(MT_STEP_DFBI, STATUS_SUCCESS, 2240u << 16 | 1400, 8960, OUT_FB, 0);
+    Put(MT_STEP_DFBI_FB, STATUS_SUCCESS, 0, OUT_FB_SIZE, 1 | 1 << 8 | 1 << 16, 0);
+    Put(MT_STEP_EDID, STATUS_SUCCESS, 128, 0x0E4C, 0x7010, 0);
+    Attach();
+}
+
+static void TestRecordFile(const char *Path)
+{
+    MT_REC_HEADER *h = (MT_REC_HEADER *)Out;
+    MT_REC_ENTRY *e = (MT_REC_ENTRY *)(Out + sizeof(*h));
+    NTSTATUS st;
+    FILE *f;
+
+    /* Boot 1, maliwddm: the display handed over, the GPU from what the
+     * firmware left, six trips to D3 and back, then the stop. */
+    Boot('W', 7400);
+    WddmStart();
+    st = Leased(TRUE);
+    CHECK(st == STATUS_SUCCESS, "record: first power-on 0x%x", st);
+    GpuUp();
+    Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
+    Put(MK_STEP_FIRST_JOB, STATUS_SUCCESS, 1, 0x2, 0, 0);
+    for (int i = 0; i < 6; i++) {
+        SocRingT0 += 60000;
+        Put(MT_STEP_DSTATE, STATUS_SUCCESS, 1, 4, 1, 1);
+        GpuDown();
+        CHECK(Leased(FALSE) == STATUS_SUCCESS, "record: off %d", i);
+        SocRingT0 += 5000;
+        Put(MT_STEP_DSTATE, STATUS_SUCCESS, 4, 1, 0, 0);
+        CHECK(Leased(TRUE) == STATUS_SUCCESS, "record: on %d", i);
+        GpuUp();
+    }
+    SocRingT0 += 30000;
+    GpuDown();
+    (void)Leased(FALSE);
+    Put(MT_STEP_STOP, STATUS_SUCCESS, 5210, 0, 0, 0);
+    Put(MT_STEP_SPM_RELEASE, STATUS_SUCCESS, 0, 0, 0, 0);
+
+    /* Boot 2, malikm: MFG2 never says it is on; the sequence unwinds, D0
+     * entry fails, the lease goes back. */
+    Boot('K', 6900);
+    Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
+    Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
+        0, 0);
+    Attach();
+    Put(MT_STEP_DSTATE, STATUS_SUCCESS, 5, 1, 0, 0);
+    Soc.Stuck = STUCK_POWER_ON;
+    Soc.StuckArg = 2;
+    st = Leased(TRUE);
+    CHECK(!NT_SUCCESS(st) && P.FailStep == MT_STEP_MFG_ON(2), "record: MFG2 0x%x step 0x%x", st, P.FailStep);
+    Soc.Stuck = STUCK_NONE;
+    Put(MT_STEP_SPM_RELEASE, STATUS_SUCCESS, 0, 0, 0, 0);
+    Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
+
+    /* Boot 3, maliwddm: up, its first job, then disabled: D3, the GPU
+     * off, the stop. */
+    Boot('W', 7300);
+    WddmStart();
+    CHECK(Leased(TRUE) == STATUS_SUCCESS, "record: boot 3 on");
+    GpuUp();
+    Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
+    Put(MK_STEP_FIRST_JOB, STATUS_SUCCESS, 1, 0x2, 0x1, 0);
+    SocRingT0 += 20000;
+    Put(MT_STEP_DSTATE, STATUS_SUCCESS, 1, 4, 1, 1);
+    GpuDown();
+    (void)Leased(FALSE);
+    Put(MT_STEP_STOP, STATUS_SUCCESS, 96, 0, 0, 0);
+    Put(MT_STEP_SPM_RELEASE, STATUS_SUCCESS, 0, 0, 0, 0);
+
+    /* Boot 4, malikm: powered, then nothing after the BEGIN of the first
+     * read of GPU_ID. */
+    Boot('K', 7100);
+    Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
+    Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
+        0, 0);
+    Attach();
+    Put(MT_STEP_DSTATE, STATUS_SUCCESS, 5, 1, 0, 0);
+    CHECK(Leased(TRUE) == STATUS_SUCCESS, "record: boot 4 on");
+    Put(MK_STEP_GPU_ID | MK_STEP_BEGIN, STATUS_SUCCESS, 0, 0x9093, 0, 0);
+    SocRing = NULL;
+
+    {
+        ULONG last = ((ULONG)h->Next - 1) % MT_REC_CAPACITY;
+        CHECK(h->Session == 4 && (ULONG)h->Next > MT_REC_CAPACITY, "record: session %u, next %d", h->Session,
+              (int)h->Next);
+        CHECK(e[last].Seq == (ULONG)h->Next && e[last].Writer == 'K' && e[last].Session == 4 &&
+                  e[last].Step == (MK_STEP_GPU_ID | MK_STEP_BEGIN),
+              "record: last entry");
+    }
+    f = fopen(Path, "wb");
+    CHECK(f != NULL && fwrite(Out, 1, sizeof(Out), f) == sizeof(Out) && fclose(f) == 0, "record: writing %s", Path);
+    printf("record: %d entries over %u starts, %u kept, in %s\n", (int)h->Next, h->Session, MT_REC_CAPACITY, Path);
+}
+
+int main(int argc, char **argv)
+{
+    const char *record = NULL;
+
+    if (argc == 3 && !strcmp(argv[1], "--record"))
+        record = argv[2];
+    else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--record FILE]\n", argv[0]);
+        return 2;
+    }
     TestTables();
     TestMmu();
     TestResources();
@@ -532,6 +720,8 @@ int main(void)
     TestPowerOrder();
     TestPowerFailures();
     TestPowerStuck();
+    if (record)
+        TestRecordFile(record);
     printf("%d checks, %d failed -> %s\n", checks, fails, fails ? "FAIL" : "PASS");
     return fails != 0;
 }

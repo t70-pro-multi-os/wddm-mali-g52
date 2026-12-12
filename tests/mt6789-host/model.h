@@ -64,6 +64,14 @@ typedef struct {
 
 extern SOC Soc;
 
+/* With SocRing set, every entry the sequences make also goes into that
+ * ring through MtRecAppend, as the drivers' record does: SocRingWriter as
+ * the writer, SocRingT0 + Soc.Us / 1000 as the time in ms. Not cleared by
+ * SocReset. */
+extern PUCHAR SocRing;
+extern UCHAR SocRingWriter;
+extern ULONG SocRingT0;
+
 /* Fresh state: COLD all off as after reset with the firmware leaving
  * nothing; BOOT as the firmware has been seen to leave clocks and rails
  * (mfg_ref ungated, MFGPLL running, both rails on at a table voltage);

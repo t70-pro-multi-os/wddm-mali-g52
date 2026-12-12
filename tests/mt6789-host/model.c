@@ -5,6 +5,9 @@
 #include "model.h"
 
 SOC Soc;
+PUCHAR SocRing;
+UCHAR SocRingWriter;
+ULONG SocRingT0;
 
 #define REF_SEL         0x030000u
 #define PLL_SEL         0x040000u
@@ -443,7 +446,9 @@ static void DelayUs(void *Ctx, ULONG Us)
 
 static void Rec(void *Ctx, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
 {
-    (void)Ctx; (void)A; (void)B; (void)C; (void)D;
+    (void)Ctx;
+    if (SocRing != NULL)
+        MtRecAppend(SocRing, SocRingWriter, Step, St, SocRingT0 + (ULONG)(Soc.Us / 1000), A, B, C, D);
     if (Soc.Steps < 1024) {
         Soc.Step[Soc.Steps] = Step;
         Soc.StepStatus[Soc.Steps] = St;
