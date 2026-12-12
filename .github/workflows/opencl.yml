@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 env:
-  MESA_TAG: mesa-26.2.0
+  MESA_TAG: mesa-26.2.8
   MESA_URL: https://github.com/chaotic-cx/mesa-mirror.git
   LLVM_VER: '20.1.8'
   SPIRV_LLVM_TAG: v20.1.9

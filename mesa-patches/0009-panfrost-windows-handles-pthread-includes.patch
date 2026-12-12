@@ -135,21 +135,3 @@ index 6fa2aad..caa6379 100644
  
        if (ret) {
           panfrost_resource_destroy(screen, &so->base);
-diff --git a/src/panfrost/perf/pan_perf.h b/src/panfrost/perf/pan_perf.h
-index 854b849..7666ef5 100644
---- a/src/panfrost/perf/pan_perf.h
-+++ b/src/panfrost/perf/pan_perf.h
-@@ -45,6 +45,13 @@ int pan_perf_disable(struct pan_perf *perf);
- 
- int pan_perf_dump(struct pan_perf *perf);
- 
-+#ifdef _WIN32
-+typedef int clockid_t;
-+#ifndef CLOCK_MONOTONIC_RAW
-+#define CLOCK_MONOTONIC_RAW 4
-+#endif
-+#endif
-+
- static inline clockid_t
- pan_perf_gpu_clock_id(const struct pan_perf *perf)
- {

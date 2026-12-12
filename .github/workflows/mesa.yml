@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 env:
-  MESA_TAG: mesa-26.2.0
+  MESA_TAG: mesa-26.2.8
   # gitlab.freedesktop.org was returning 502/504 when this was written; the
   # GitHub mirror carries the same tags.
   MESA_URL: https://github.com/chaotic-cx/mesa-mirror.git
