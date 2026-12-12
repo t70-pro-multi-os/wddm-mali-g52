@@ -214,21 +214,56 @@ Taking ours out means presenting the Vulkan image itself:
 - **Rendering into the DXGI swap chain's buffers**: a D3D11 flip-model
   swap chain gives out only its current back buffer, and its buffers are
   not shared resources the shim can open. Not possible as it is.
-- **Full screen, independent flip**: DWM flips an application's swap chain
-  buffer to the screen instead of composing it, if the driver says it can.
-  KMD: `SupportDirectFlip` in its caps, and a flip
-  (`SetVidPnSourceAddress`) to an allocation that is not one of DWM's own
-  primaries; the display side already scans out any primary of the
-  panel's shape without a copy (2240x1400, pitch 8960, its format, not
-  CPU-cached). UMD: `CheckDirectFlipSupport` saying yes for swap chain
-  buffers of that shape. That removes DWM's composition, not our copy.
+- **Full screen, direct and independent flip**: DWM flips an
+  application's swap chain buffer to the screen instead of composing it,
+  if the driver says it can. The KMD side is done (`mt6789-display`,
+  [MT6789-DISPLAY.md](MT6789-DISPLAY.md), "Direct and independent flip").
+  `maliwddm` reports `SupportDirectFlip` and `FlipIndependent` (setting
+  `DirectFlip`). A flip to an application's primary is read in place
+  through the display IOMMU when it has the panel's shape, copied when it
+  has the format but not the shape, and not shown at all otherwise
+  (`SCAN_FLIP` 1 in the record). That removes DWM's composition, not our
+  copy.
+
+  The UMD's part is `pfnCheckDirectFlipSupport` in
+  `D3D11_1DDI_DEVICEFUNCS` (0078's `CheckDirectFlipSupport11` says FALSE
+  today). DWM calls it before presenting an application's swap chain by
+  direct flip, after each mode change, and when it makes its own swap
+  chain again. `hResource1` is the application's resource, `hResource2`
+  DWM's. `*pSupported` is TRUE only if:
+
+  - both are primaries (made with `pPrimaryDesc`, `MW_ALLOC_PRIMARY`) on
+    the same `VidPnSourceId`;
+  - both have the same width and height, and these are the mode's
+    (2240x1400 on the panel);
+  - the format is `DXGI_FORMAT_B8G8R8A8_UNORM` or `B8G8R8X8_UNORM`, or
+    their `_SRGB` forms. OVL reads linear 32-bit pixels in that byte order
+    only;
+  - one sample, not stereo, one array slice, one mip level;
+  - linear, with the pitch DWM's primary has (width times four, rounded
+    up to 64 bytes: 8960);
+  - not CPU-cached (`MW_ALLOC_CACHED` clear).
+
+  `D3D11_1DDI_CHECK_DIRECT_FLIP_IMMEDIATE` may be accepted with the rest:
+  the flip is a change of the layer's address, latched at the next blank.
+
+  The KMD can only check `MW_ALLOCATION_INFO`. The shim's primary path
+  writes `D3DDDIFMT_A8R8G8B8` whatever the resource's format, so it has to
+  write the real one (A8B8G8R8 is 32, A2B10G10R10 31, A16B16G16R16F 113)
+  and the real pitch. Otherwise an RGBA application buffer is shown with
+  red and blue swapped instead of being refused. Allocations the UMD
+  approves are never refused by the KMD; if the two disagree, the KMD's
+  check wins.
 - **AFBC instead of linear**: shared textures are linear, so the GPU
   writes and reads them uncompressed. An AFBC layout would need its
   modifier in the shared resource's description (`SharedResourceDesc`)
-  and the other side to read it.
+  and the other side to read it. OVL on the MT6789 decodes AFBC 1.2 with
+  MTK's 32x8 tiles (stock `AFBC_V1_2_MTK_1`); the KMD does not program
+  that decoder.
 
-None of these is needed for the first measure, and each touches the KMD,
-so they wait for the device round's numbers.
+None of these is needed for the first measure. Apart from direct flip's
+KMD side, each touches the KMD, so they wait for the device round's
+numbers.
 
 ## 5. Memory types
 
