@@ -27,8 +27,10 @@ What it will be, and what it will not:
   "G31, G52, G76, Bifrost (v7), Vulkan 1.0". Mesa's `docs/features.txt` has panvk
   under Vulkan 1.0 and only `panvk/v10+` under 1.1.
 - **Enough for vulkaninfo, vkcube-class programs and simple compute.** A
-  window gets its frames by the WSI's CPU path (section 4): a GPU copy into a
-  host-visible buffer, then GDI. The same cost the OpenGL ICD pays today.
+  window first got its frames by the WSI's CPU path: a GPU copy into a
+  host-visible buffer, then GDI, the same cost the OpenGL ICD pays. On
+  maliwddm it now gets them through a D3D11 swap chain, one GPU copy and no
+  CPU one (section 4).
 - **Not enough for DXVK, VKD3D-Proton or modern Vulkan games** (section 7).
   Minecraft's Vulkan renderer and the like want 1.2 or newer.
 
@@ -113,37 +115,118 @@ windows-11-arm image has no Vulkan runtime).
 
 ## 4. WSI: getting a frame into a window
 
-Mesa's Windows WSI (`wsi_common_win32.cpp`) has two swap chains:
+Mesa's Windows WSI (`wsi_common_win32.cpp`) has, with
+`mesa-patches-panvk/vulkan/0006`, three swap chains:
 
-- **DXGI**: images are D3D12 resources of a DXGI composition swap chain.
-  Chosen only when the driver supplies `win32.get_d3d12_command_queue`
-  (`supports_dxgi`, line 963). Only dozen does. Not for us: there is no
+- **DXGI with D3D12**: images are D3D12 resources of a DXGI composition
+  swap chain. Only for a driver that supplies
+  `win32.get_d3d12_command_queue`, which only dozen does. There is no
   D3D12 on this adapter.
-- **CPU ("sw")**: each swap chain image is rendered as usual, then the WSI
-  records a copy to a host-visible linear buffer (`WSI_SWAPCHAIN_BUFFER_BLIT`,
-  `wsi_configure_cpu_image`, chosen because `wants_linear` is false), maps
-  it, copies the rows into a DIB section and `StretchBlt`s it into the
-  window's DC (`wsi_win32_queue_present`, line 810). DWM composes the window
-  like any GDI window.
+- **D3D11** (`0006`, ours): for a driver with no D3D12 queue whose adapter
+  has a D3D11 driver, which is maliwddm's own UMD. Section 4.1.
+- **CPU ("sw")**: each image is rendered as usual, then the WSI records a
+  copy into a host-visible linear buffer (`WSI_SWAPCHAIN_BUFFER_BLIT`,
+  `wsi_configure_cpu_image`), waits for it, copies the rows into a DIB
+  section and `StretchBlt`s them into the window's DC. One GPU copy, one
+  CPU read of the frame from uncached memory, one GDI blit: about 6 frames
+  a second on the boards (section 10). It is the fallback now.
 
-The CPU path works for any driver with a host-visible memory type and a
-graphics or compute queue, so panvk gets `VK_KHR_win32_surface` and
-`VK_KHR_swapchain` for free. Its cost is what the OpenGL ICD pays today
-(`0060`, `wgl_panfrost_present`): one GPU copy out of the tiled/AFBC image,
-one CPU read of the frame from uncached memory, one GDI blit. At 1024x640
-that is fine; at 2560x1440 it is the same wall the GL ICD hits.
+panvk passes `sw_device = true` on Windows: the CPU swap chain must wait for
+its copy's fence before the CPU reads the buffer (`wsi_common.c`, in
+`wsi_common_queue_present`), and the WSI must not ask for
+`vkGetMemoryFdKHR`. The D3D11 swap chain waits on its own thread instead
+(`present_waits_itself`).
 
-panvk passes `sw_device = false` on Linux. On Windows the patch passes
-`true`, and it has to: only a "sw" WSI device waits for the copy's fence
-before the present reads the buffer (`wsi_common.c:2882`); without it the
-CPU would copy a frame the GPU has not finished writing. The same flag keeps
-the WSI from asking for `vkGetMemoryFdKHR` and skips the DXGI factory and
-DirectComposition device the CPU path never uses.
+### 4.1 The D3D11 swap chain
 
-A faster present later: render into a shared resource the D3D UMD can open
-and present (the path DWM's own buffers take, `0034`, `0035`), which is
-what Mesa's DXGI swap chain does with D3D12. That needs a Vulkan
-external-memory type backed by a runtime resource, and it is not small.
+What it uses is already there and already proven by other programs:
+shared D3D11 textures of our UMD, which DWM and Edge open
+(`mesa-patches/0034-d3d10umd-shared-resources-on-runtime-allocations.patch`
+and `0035`), and DXGI composition swap chains on our UMD
+([EDGE-PRESENT.md](EDGE-PRESENT.md)). The KMD needs no change.
+
+- **Images.** For each swap chain image the WSI makes a D3D11 texture
+  with `D3D11_RESOURCE_MISC_SHARED` on a D3D11 device of the Vulkan
+  device's adapter (`EnumAdapterByLuid` with the LUID the shim gives).
+  Our UMD makes shared textures linear. The texture's
+  `GetSharedHandle` goes to panvk as a
+  `VkImportMemoryWin32HandleInfoKHR` with
+  `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT` (`0005`). panvk
+  does not advertise `VK_KHR_external_memory_win32`; only the WSI asks.
+  The VkImage is linear with an explicit row pitch: the width in bytes
+  rounded up to 64, the rule Gallium Panfrost uses for a linear texture it
+  lays out itself (`pan_mod_linear_init_slice_layout`, the same in 26.2.8
+  and in panvk's tree). panvk passes that alignment with the LUID
+  (`wsi_device_options::d3d11_row_align`).
+- **Import.** `pan_kmod_bo_import_d3d` calls the shim's
+  `malikm_import_shared`, which opens the resource on its own D3DKMT
+  device (`D3DKMTQueryResourceInfo`, `D3DKMTOpenResource`), takes the
+  allocation's fixed GPU address from `MW_ESCAPE_ALLOC_INFO` and, at WDDM
+  2.x, makes it resident there. The rest is a dma-buf import. Freeing the
+  memory closes the resource once the GPU is idle. A submission that does
+  not name the texture lists it as read, so the D3D11 device's copy and the
+  next frame's rendering do not wait for each other. `tests/kmt-events`
+  checks all of it on a mock KMD.
+- **Present.** `vkQueuePresentKHR` queues the image for the swap chain's
+  thread and returns. The thread waits for the image's fence, copies the
+  texture into the back buffer of a DXGI composition swap chain
+  (`CopyResource`, on the GPU), presents it with a sync interval of 1 for
+  FIFO and 0 for MAILBOX and IMMEDIATE, and hands the image back to
+  `vkAcquireNextImageKHR` when the copy is done
+  (`IDXGIDevice2::EnqueueSetEvent`, or an event query if that fails). The
+  swap chain is shown through a DirectComposition visual from its first
+  frame on, so a new swap chain on the same window does not flash white.
+  A window that changed size gets `VK_SUBOPTIMAL_KHR`.
+- **Cost.** One GPU copy of the frame (at 2240x1400 about 12.5 MB read and
+  12.5 MB written), then DWM's composition, as for any flip-model window.
+  No CPU copy and no GDI. DWM's own frames reach the panel without a copy
+  once the display side has its zero-copy scan-out (MT6789-DISPLAY.md on
+  the `mt6789-display` branch).
+- **Fallback.** On a device without a LUID (the emulated GPU in CI), with
+  `MESA_VK_WSI_DEBUG=nod3d11`, or if anything of the above fails, swap
+  chains are the CPU ones. Each swap chain says on stderr which one it got
+  and, for the CPU one after a failed D3D11 attempt, why:
+  `wsi-win32: 2240x1400 swap chain through a D3D11 device of the adapter`
+  or `wsi-win32: the D3D11 swap chain failed (...); CPU swap chain`.
+- **Device round.** `b-check.ps1` runs vkprobe in a small window, then
+  maximized with the D3D11 swap chain and maximized with the CPU one
+  (`MESA_VK_WSI_DEBUG=nod3d11`). The frame rates of the last two, and the
+  `wsi-win32` line in `vkprobe-max.err`, are the measure.
+
+The frame rate also depends on the shim's syncobj waits: a wait for a
+fence holds the shim's lock, so while the present thread waits, the
+application's next submission waits too. That and the timer resolution of
+those waits are the next change (high-resolution waits).
+
+### 4.2 No copy at all: what it would need
+
+Two copies remain between the application's frame and the panel in a
+window (ours, and DWM's composition), and one in a full-screen window.
+Taking ours out means presenting the Vulkan image itself:
+
+- **Windowed, through the composition swap chain API**
+  (`IPresentationManager`): it presents an application's own textures, but
+  only textures made with `D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE`. Our UMD
+  would have to report displayable support and make such textures, and the
+  KMD accept them. Not tried.
+- **Rendering into the DXGI swap chain's buffers**: a D3D11 flip-model
+  swap chain gives out only its current back buffer, and its buffers are
+  not shared resources the shim can open. Not possible as it is.
+- **Full screen, independent flip**: DWM flips an application's swap chain
+  buffer to the screen instead of composing it, if the driver says it can.
+  KMD: `SupportDirectFlip` in its caps, and a flip
+  (`SetVidPnSourceAddress`) to an allocation that is not one of DWM's own
+  primaries; the display side already scans out any primary of the
+  panel's shape without a copy (2240x1400, pitch 8960, its format, not
+  CPU-cached). UMD: `CheckDirectFlipSupport` saying yes for swap chain
+  buffers of that shape. That removes DWM's composition, not our copy.
+- **AFBC instead of linear**: shared textures are linear, so the GPU
+  writes and reads them uncompressed. An AFBC layout would need its
+  modifier in the shared resource's description (`SharedResourceDesc`)
+  and the other side to read it.
+
+None of these is needed for the first measure, and each touches the KMD,
+so they wait for the device round's numbers.
 
 ## 5. Memory types
 
