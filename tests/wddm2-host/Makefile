@@ -41,6 +41,13 @@ lint:
 	@! sed -n '/^static void SyncBoOp(/,/^}/p;/^NTSTATUS MwEscapeSyncBo(/,/^}/p' $(SRC)/memory.c | grep -n 'MwAllocFromHandle' || { echo "FAIL: SYNC_BO uses an allocation it has not pinned"; exit 1; }
 	@sed -n '/^static void SyncBoOp(/,/^}/p' $(SRC)/memory.c | awk '/ExAcquireFastMutex/{l=1} /ExReleaseFastMutex/{l=0} l && /MwDc/{bad=1} /MwAllocPinHandle/{pin=1} END{exit bad || !pin}' || { echo "FAIL: SYNC_BO cleans under MmuLock, or without a pin"; exit 1; }
 	@sed -n '/case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT/,/^    default:/p' $(SRC)/memory.c | awk '/MwDcCleanInvalidate/{n++} END{exit n != 1}' || { echo "FAIL: UNMAP_APERTURE_SEGMENT leaves a cached allocation's lines"; exit 1; }
+	@# Blt presents in queue order (present_calc.h): Kick decides the head with
+	@# MwHeadNext, a present being carried out holds the preemption answer,
+	@# and SubmitCommand carries one out itself only without the copy thread.
+	@sed -n '/^static void Kick(/,/^}/p' $(SRC)/command.c | awk '/MwHeadNext\(/{n++} END{exit n != 1}' || { echo "FAIL: Kick does not decide the head with MwHeadNext"; exit 1; }
+	@grep -q 'if (!A->Running && !held && A->PreemptPending)' $(SRC)/command.c || { echo "FAIL: a present being carried out does not hold the preemption answer"; exit 1; }
+	@sed -n '/^NTSTATUS APIENTRY MwSubmitCommand(/,/^}/p' $(SRC)/command.c | awk '/MwPresentInOrder\(a\)/{p++} /DoPresent\(/{d++} END{exit !(p == 1 && d == 1)}' || { echo "FAIL: SubmitCommand carries out presents out of order"; exit 1; }
+	@sed -n '/^static BOOLEAN SyncPresentEnd(/,/^}/p' $(SRC)/command.c | awk '/MwPresentEnd\(/{n++} END{exit n != 1}' || { echo "FAIL: the copy thread's end does not check the head (MwPresentEnd)"; exit 1; }
 	@echo "lint: ok"
 
 run: wddm2-host lint

@@ -388,6 +388,10 @@ typedef struct _MW_SUBMISSION {
     ULONG64 SubmitTick;
     BOOLEAN Started, BehindOther;
     ULONG Info;                 /* MW_SUB_*, for the TDR snapshot */
+    /* A blt or fill present carried out in queue order (present_calc.h):
+     * where it is (MW_PS_*), and what it is. */
+    unsigned PresentState;      /* unsigned, as present_calc.h takes it */
+    MW_PRESENT_OP Present;
 } MW_SUBMISSION;
 
 /* One TDR as the job layer saw it (command.c, TdrSnap). Times in ms
@@ -679,6 +683,10 @@ struct _MW_ADAPTER {
     ULONG PresentGone;          /* presents dropped: an allocation was destroyed first */
     volatile LONG CopyBusy;
     volatile BOOLEAN CopyStop;
+    /* Kick handed the copy thread a present (MW_PS_HANDED); the DPC wakes
+     * it (MwPresentWake). The presents it carried out in queue order. */
+    volatile LONG PresentWake;
+    ULONG PresentsInOrder;
     PHYSICAL_ADDRESS ShownAddr;
     ULONG CopyDeferred;
     ULONG Vsyncs, Flips, FlipCopies, FlipCopySkips;
@@ -986,6 +994,11 @@ void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG P
 void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D);
 void MwCommandInit(MW_ADAPTER *A);
+/* From the DPC: wake the copy thread for a present Kick handed it. */
+void MwPresentWake(MW_ADAPTER *A);
+/* The copy thread carries out blt presents in queue order (present_calc.h);
+ * the UMD then need not wait for the GPU before one. */
+BOOLEAN MwPresentInOrder(const MW_ADAPTER *A);
 void MwCopyForget(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Freed);
 void MwAllocLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocDead(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);

@@ -1216,6 +1216,8 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
             a->DpcMaxTicks = d;
     }
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+    /* A present Kick handed to the copy thread (command.c). */
+    MwPresentWake(a);
 #ifdef MALI_SOC_MT6789
     /* Record entries made at interrupt level (a job's result, a reset). */
     MtRecKick(&a->Mt.Rec);
@@ -2137,6 +2139,7 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             ExReleaseFastMutex(&a->UmdLock);
             MwLog(a, L"T_UmdReports", a->UmdReports);
             MwLog(a, L"T_UmdFlags", UmdFlags(a));
+            MwLog(a, L"T_PresentsInOrder", a->PresentsInOrder);
             for (ULONG k = 0; k < MW_UMD_KINDS; k++) {
                 WCHAR n[48];
                 UNICODE_STRING us;

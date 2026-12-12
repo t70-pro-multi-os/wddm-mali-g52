@@ -35,6 +35,7 @@
 #include "maliwddm.h"
 #include "wddm2.h"
 #include "vsync_calc.h"
+#include "present_calc.h"
 
 #define MW_DMA_MAGIC            0x4D57444Du /* 'MWDM' in the private data */
 #define MW_DMA_BUFFER_SIZE      (16 * 1024)
@@ -713,10 +714,25 @@ static void FinishPreempt(MW_ADAPTER *A)
  * the queue owned (interrupt level). */
 static void Kick(MW_ADAPTER *A)
 {
+    BOOLEAN held = FALSE;
+
     while (!A->Running && A->QCount != 0) {
         MW_SUBMISSION *s = &A->Queue[A->QHead];
+        ULONG next = MwHeadNext(A->GpuUp && A->Gpu.Ready && s->Next < s->Count, s->PresentState);
 
-        if (!A->GpuUp || !A->Gpu.Ready || s->Next >= s->Count) {
+        if (next == MW_HEAD_PRESENT) {
+            /* Every chain before it has ended: the copy thread carries it
+             * out (PresentsInOrder), woken from the DPC (MwPresentWake). */
+            s->PresentState = MW_PS_HANDED;
+            s->Next = s->Count;
+            InterlockedExchange(&A->PresentWake, 1);
+            A->NeedDpc = TRUE;
+        }
+        if (next == MW_HEAD_PRESENT || next == MW_HEAD_HOLD) {
+            held = TRUE;
+            break;
+        }
+        if (next == MW_HEAD_COMPLETE) {
             if (s->Count != 0 && s->SubmitTick != 0)
                 Sample(A, MwTick() - s->SubmitTick, &A->FenceCount, &A->FenceTicks, &A->FenceMaxTicks,
                        A->FenceHist);
@@ -769,8 +785,10 @@ static void Kick(MW_ADAPTER *A)
     /* TimeSlice 0 answers here only: the queue has drained, every DMA
      * buffer ran to its end and was notified complete, so the answer hands
      * nothing back and nothing is resubmitted (dxgkrnl submits nothing on
-     * the node while its preemption packet waits). */
-    if (!A->Running && A->PreemptPending)
+     * the node while its preemption packet waits). Not while a present is
+     * being carried out: it cannot be handed back part done, and its end
+     * comes back here. */
+    if (!A->Running && !held && A->PreemptPending)
         FinishPreempt(A);
     if (!A->Running)
         MwGpuClkBetweenChains(A);
@@ -1298,6 +1316,88 @@ static VOID VsyncExCallback(PEX_TIMER Timer, PVOID Context)
     InterlockedDecrement(&a->VsyncInCb);
 }
 
+/* ---- blt presents in queue order (present_calc.h) ---- */
+
+typedef struct {
+    MW_ADAPTER *A;
+    BOOLEAN Got;
+    ULONG Fence, Gen;
+    MW_PRESENT_OP Op;
+} MW_PRESENT_TAKE;
+
+/* The head's present, if Kick handed it over. */
+static BOOLEAN SyncPresentTake(PVOID Context)
+{
+    MW_PRESENT_TAKE *t = (MW_PRESENT_TAKE *)Context;
+    MW_ADAPTER *a = t->A;
+    MW_SUBMISSION *s;
+
+    t->Got = FALSE;
+    if (a->QCount == 0)
+        return TRUE;
+    s = &a->Queue[a->QHead];
+    if (!MwPresentTake(&s->PresentState))
+        return TRUE;
+    t->Got = TRUE;
+    t->Fence = s->FenceId;
+    t->Gen = a->ResetGen;
+    t->Op = s->Present;
+    return TRUE;
+}
+
+/* Carried out: its fence completes, and what waited behind it goes on.
+ * After a reset (the queue emptied, ResetGen moved on) nothing is the
+ * present's any more. */
+static BOOLEAN SyncPresentEnd(PVOID Context)
+{
+    MW_PRESENT_TAKE *t = (MW_PRESENT_TAKE *)Context;
+    MW_ADAPTER *a = t->A;
+    MW_SUBMISSION *s = &a->Queue[a->QHead];
+
+    if (MwPresentEnd(a->QCount != 0 && a->ResetGen == t->Gen && s->FenceId == t->Fence, &s->PresentState)) {
+        a->PresentsInOrder++;
+        Kick(a);
+        MaybeStop(a);
+    }
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/* The copy thread, PASSIVE_LEVEL: every present Kick handed over, one at a
+ * time (the end of one may hand over the next). The allocations are found
+ * again by their serials (DoPresent): dxgkrnl may have destroyed one. */
+static void PresentsInOrder(MW_ADAPTER *A)
+{
+    MW_PRESENT_TAKE t;
+
+    for (;;) {
+        RtlZeroMemory(&t, sizeof(t));
+        t.A = A;
+        if (!Synchronize(A, SyncPresentTake, &t) || !t.Got)
+            return;
+        /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
+        if (MwHpdFbEnter(A)) {
+            DoPresent(A, &t.Op);
+            MwHpdFbLeave(A);
+        }
+        (void)Synchronize(A, SyncPresentEnd, &t);
+    }
+}
+
+void MwPresentWake(MW_ADAPTER *A)
+{
+    if (InterlockedExchange(&A->PresentWake, 0) != 0)
+        KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
+}
+
+BOOLEAN MwPresentInOrder(const MW_ADAPTER *A)
+{
+    return A->CopyThread != NULL && !A->CopyStop;
+}
+
 /* Copies the current primary to the framebuffer when the vsync DPC asks,
  * and then lets the next vsync report that flip. It reads which primary
  * under CopyLock, so an allocation freed meanwhile is not touched. */
@@ -1319,11 +1419,11 @@ static VOID CopyThread(PVOID Context)
         KeWaitForSingleObject(&a->CopyEvent, Executive, KernelMode, FALSE, NULL);
         if (a->CopyStop)
             break;
+        PresentsInOrder(a);
         ExAcquireFastMutex(&a->CopyLock);
-        /* HdmiExtend wakes this thread for source 1 too: source 0's copy only
-         * when the vsync DPC asked for it (CopyBusy). Without HdmiExtend
-         * every wake is source 0's, as it always was. */
-        if (!MwDualOn(a) || a->CopyBusy) {
+        /* Source 0's copy only when the vsync DPC asked for it (CopyBusy):
+         * HdmiExtend's source 1 and the presents wake this thread too. */
+        if (a->CopyBusy) {
             LONG seq = a->FlipSeq;
             MW_ALLOCATION *p = a->ScanAlloc;
             PHYSICAL_ADDRESS addr = a->ScanAddr;
@@ -1476,15 +1576,22 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
      * and written to with TimeSlice set. Paging submissions have none. */
     if (!Arg->Flags.Paging)
         sub.Ctx = (MW_CONTEXT *)Arg->hContext;
-    /* A present: done here, on the CPU; the submission then carries no
-     * job and completes at once. */
+    /* A present waits in the queue behind the chains submitted before it,
+     * and the copy thread carries it out on the CPU when it reaches the
+     * head (present_calc.h); its fence completes after it. Without the
+     * copy thread it is done here, at once, and the UMD is not told it may
+     * skip its wait for the GPU (MW_UMD_FLAG_PRESENT_IN_ORDER). */
     if (!Arg->Flags.Paging && priv != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(*priv) &&
-        priv->Reserved == MW_DMA_MAGIC && priv->Present.Kind != MW_PRESENT_NONE)
-        /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
-        if (MwHpdFbEnter(a)) {
+        priv->Reserved == MW_DMA_MAGIC && priv->Present.Kind != MW_PRESENT_NONE) {
+        if (MwPresentInOrder(a)) {
+            sub.Present = priv->Present;
+            sub.PresentState = MW_PS_WAITING;
+        } else if (MwHpdFbEnter(a)) {
+            /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
             DoPresent(a, &priv->Present);
             MwHpdFbLeave(a);
         }
+    }
     /* Paging buffers (empty: map/unmap happen on the CPU), presents and
      * anything without our private data carry no jobs. */
     if (!Arg->Flags.Paging && priv != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(*priv) &&
