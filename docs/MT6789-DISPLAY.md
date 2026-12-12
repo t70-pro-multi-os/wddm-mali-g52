@@ -9,7 +9,8 @@ and where each fact comes from.
 
 | Tag | What |
 |---|---|
-| DRM | MediaTek's `kernel_device_modules` for 6.12, `drivers/gpu/drm/mediatek/mediatek_v2/`: `platform/mtk_drm_6789.c` and `.h` (the MT6789 data, routing registers), `mtk_disp_ovl.c`, `mtk_disp_rdma.c`, `mtk_dsi.c`, `mtk_drm_crtc.c`, `mtk_disp_ccorr.c`, `mtk_disp_gamma.c`, `mtk_disp_dither.c`, `mtk_disp_color.c`, `mtk_disp_aal.c`, `mtk_disp_postmask.c`, `mtk_disp_inlinerotate.c`; `drivers/clk/mediatek/clk-mt6789-mmsys.c` |
+| DRM | MediaTek's 6.12 kernel modules (`kernel_device_modules`), in the kernel's `drivers/gpu/drm/mediatek/mediatek_v2/`: `platform/mtk_drm_6789.c` and `.h` (the MT6789 data, routing registers), `mtk_disp_ovl.c`, `mtk_disp_rdma.c`, `mtk_dsi.c`, `mtk_drm_crtc.c`, `mtk_disp_ccorr.c`, `mtk_disp_gamma.c`, `mtk_disp_dither.c`, `mtk_disp_color.c`, `mtk_disp_aal.c`, `mtk_disp_postmask.c`, `mtk_disp_inlinerotate.c` |
+| CLK | the same kernel's `drivers/clk/mediatek/clk-mt6789-mmsys.c` (MMSYS clock gates) |
 | DT | the T70 Pro's stock device tree (`dispsys_config@14000000`, `disp_*@1400x000`, `dsi@14013000`, `mdp@1f000000`) |
 | LK | the stock LK image's display code: its path table, connect and per-block config routines |
 | MU | Mu-Silicium's `MtkDisplayCore.c` (`ReadLkAccessState`), which accepts the firmware's display only on LK's routes 0 and 1 |
