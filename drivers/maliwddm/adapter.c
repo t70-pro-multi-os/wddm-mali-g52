@@ -147,6 +147,50 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
     return STATUS_SUCCESS;
 }
 
+PDRIVER_OBJECT MwDriverObject;
+
+/* The TDR snapshots not written yet (command.c, TdrSnap), as
+ * Tdr<n>_<field>, n = the snapshot's number mod MW_TDR_SNAPS. */
+static void TdrLogNew(MW_ADAPTER *A)
+{
+    static const PCWSTR names[] = {
+        L"Node", L"Running", L"Slot", L"RunMs", L"JsStatus", L"JsHeadLo", L"JsTailLo", L"JobRaw",
+        L"JobPending", L"QCount", L"HeadFence", L"HeadNext", L"HeadCount", L"HeadStarted",
+        L"HeadAgeMs", L"LastSubmitted", L"LastCompleted", L"SinceDoneMs", L"SinceChainEndMs",
+        L"SinceIsrMs", L"SincePollMs", L"SinceSubmitMs", L"PreemptPending", L"PreemptMs",
+        L"StopAsked", L"StopMs", L"GpuClk", L"MilliC", L"JobsDone", L"ClkPending",
+        L"SinceDpcMs", L"NotifyPending", L"LastNotifiedFence", L"LastNotifiedNode",
+        L"CopySubmits", L"CopyFence", L"VsyncOn", L"SinceVsyncMs",
+        L"FlipsUnreported", L"SinceFlipMs", L"SourceVisible",
+        L"PreemptCalls", L"PreemptAnswered", L"SincePreemptMs", L"LastPreemptFence", L"CopyPreempts",
+        L"Node0Submits", L"Node0Notifies",
+        L"S0Fence", L"S0Info", L"S0AgeMs", L"S0DoneMs",
+        L"S1Fence", L"S1Info", L"S1AgeMs", L"S1DoneMs",
+        L"S2Fence", L"S2Info", L"S2AgeMs", L"S2DoneMs",
+        L"S3Fence", L"S3Info", L"S3AgeMs", L"S3DoneMs",
+        L"S4Fence", L"S4Info", L"S4AgeMs", L"S4DoneMs",
+        L"S5Fence", L"S5Info", L"S5AgeMs", L"S5DoneMs",
+        L"S6Fence", L"S6Info", L"S6AgeMs", L"S6DoneMs",
+        L"S7Fence", L"S7Info", L"S7AgeMs", L"S7DoneMs",
+    };
+    LONG count = A->TdrCount;
+
+    C_ASSERT(sizeof(MW_TDR_SNAP) == sizeof(names) / sizeof(names[0]) * sizeof(ULONG));
+    if (A->TdrLogged < count - MW_TDR_SNAPS)
+        A->TdrLogged = count - MW_TDR_SNAPS;
+    for (; A->TdrLogged < count; A->TdrLogged++) {
+        const ULONG *v = (const ULONG *)&A->Tdr[A->TdrLogged % MW_TDR_SNAPS];
+        for (ULONG i = 0; i < ARRAYSIZE(names); i++) {
+            WCHAR name[48];
+            UNICODE_STRING us;
+            RtlInitEmptyUnicodeString(&us, name, sizeof(name));
+            if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"Tdr%u_%ws", (ULONG)(A->TdrLogged % MW_TDR_SNAPS), names[i])))
+                MwLog(A, name, v[i]);
+        }
+        MwLog(A, L"TdrCount", (ULONG)(A->TdrLogged + 1));
+    }
+}
+
 #ifdef MALI_SOC_RK3576
 /* The GPU's clock.
  *
@@ -269,48 +313,6 @@ static PUCHAR TsadcMapIfRunning(MW_ADAPTER *A)
 
 static BOOLEAN SyncThermDrop(PVOID Context);
 static BOOLEAN SyncThermRestore(PVOID Context);
-
-/* The TDR snapshots not written yet (command.c, TdrSnap), as
- * Tdr<n>_<field>, n = the snapshot's number mod MW_TDR_SNAPS. */
-static void TdrLogNew(MW_ADAPTER *A)
-{
-    static const PCWSTR names[] = {
-        L"Node", L"Running", L"Slot", L"RunMs", L"JsStatus", L"JsHeadLo", L"JsTailLo", L"JobRaw",
-        L"JobPending", L"QCount", L"HeadFence", L"HeadNext", L"HeadCount", L"HeadStarted",
-        L"HeadAgeMs", L"LastSubmitted", L"LastCompleted", L"SinceDoneMs", L"SinceChainEndMs",
-        L"SinceIsrMs", L"SincePollMs", L"SinceSubmitMs", L"PreemptPending", L"PreemptMs",
-        L"StopAsked", L"StopMs", L"GpuClk", L"MilliC", L"JobsDone", L"ClkPending",
-        L"SinceDpcMs", L"NotifyPending", L"LastNotifiedFence", L"LastNotifiedNode",
-        L"CopySubmits", L"CopyFence", L"VsyncOn", L"SinceVsyncMs",
-        L"FlipsUnreported", L"SinceFlipMs", L"SourceVisible",
-        L"PreemptCalls", L"PreemptAnswered", L"SincePreemptMs", L"LastPreemptFence", L"CopyPreempts",
-        L"Node0Submits", L"Node0Notifies",
-        L"S0Fence", L"S0Info", L"S0AgeMs", L"S0DoneMs",
-        L"S1Fence", L"S1Info", L"S1AgeMs", L"S1DoneMs",
-        L"S2Fence", L"S2Info", L"S2AgeMs", L"S2DoneMs",
-        L"S3Fence", L"S3Info", L"S3AgeMs", L"S3DoneMs",
-        L"S4Fence", L"S4Info", L"S4AgeMs", L"S4DoneMs",
-        L"S5Fence", L"S5Info", L"S5AgeMs", L"S5DoneMs",
-        L"S6Fence", L"S6Info", L"S6AgeMs", L"S6DoneMs",
-        L"S7Fence", L"S7Info", L"S7AgeMs", L"S7DoneMs",
-    };
-    LONG count = A->TdrCount;
-
-    C_ASSERT(sizeof(MW_TDR_SNAP) == sizeof(names) / sizeof(names[0]) * sizeof(ULONG));
-    if (A->TdrLogged < count - MW_TDR_SNAPS)
-        A->TdrLogged = count - MW_TDR_SNAPS;
-    for (; A->TdrLogged < count; A->TdrLogged++) {
-        const ULONG *v = (const ULONG *)&A->Tdr[A->TdrLogged % MW_TDR_SNAPS];
-        for (ULONG i = 0; i < ARRAYSIZE(names); i++) {
-            WCHAR name[48];
-            UNICODE_STRING us;
-            RtlInitEmptyUnicodeString(&us, name, sizeof(name));
-            if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"Tdr%u_%ws", (ULONG)(A->TdrLogged % MW_TDR_SNAPS), names[i])))
-                MwLog(A, name, v[i]);
-        }
-        MwLog(A, L"TdrCount", (ULONG)(A->TdrLogged + 1));
-    }
-}
 
 /* The registry trace of the guard and of TDRs (MwLog needs PASSIVE_LEVEL),
  * from a work item queued when something changed. */
@@ -526,8 +528,6 @@ typedef struct {
     MW_ADAPTER *A;
     ULONG Val;
 } MW_CLK_REQ;
-
-PDRIVER_OBJECT MwDriverObject;
 
 static void ClkApply(MW_ADAPTER *A)
 {
@@ -765,12 +765,47 @@ static void GpuRailInit(MW_ADAPTER *A)
     A->RailSource = 1;
     A->RailUv = MwMt6789Start(A);
     MwLog(A, L"GpuRailUv", A->RailUv);
+    if (A->ClkLogItem == NULL && MwDriverObject != NULL) {
+        A->ClkLogItem = (PIO_WORKITEM)ExAllocatePool2(POOL_FLAG_NON_PAGED, IoSizeofWorkItem(), MW_TAG);
+        if (A->ClkLogItem != NULL)
+            IoInitializeWorkItem(MwDriverObject, A->ClkLogItem);
+    }
 }
 
 static BOOLEAN GpuClkSafe(MW_ADAPTER *A)
 {
     MwMt6789Stop(A);
     return TRUE;
+}
+
+/* No clock change is ever pending between chains here, and there is no
+ * fault lock to reset (both are the RK3576's clock guard). */
+void MwGpuClkBetweenChains(MW_ADAPTER *A)
+{
+    UNREFERENCED_PARAMETER(A);
+}
+
+void MwGpuClkResetFault(MW_ADAPTER *A)
+{
+    UNREFERENCED_PARAMETER(A);
+}
+
+/* The TDR snapshots into the registry, from a work item (MwLog needs
+ * PASSIVE_LEVEL), as on the RK3576 without its clock guard's values. */
+static VOID TdrLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    UNREFERENCED_PARAMETER(IoObject);
+    UNREFERENCED_PARAMETER(Item);
+
+    TdrLogNew(a);
+    InterlockedExchange(&a->ClkLogQueued, 0);
+}
+
+void MwTdrLogQueue(MW_ADAPTER *A)
+{
+    if (A->ClkLogItem != NULL && InterlockedCompareExchange(&A->ClkLogQueued, 1, 0) == 0)
+        IoQueueWorkItemEx(A->ClkLogItem, TdrLogWork, DelayedWorkQueue, A);
 }
 
 void MwGpuClkFallback(MW_ADAPTER *A)

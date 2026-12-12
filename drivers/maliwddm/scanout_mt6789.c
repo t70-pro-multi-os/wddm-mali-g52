@@ -236,6 +236,35 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
     return TRUE;
 }
 
+/* HdmiExtend's second source (scanout.c on the RK3576): the MT6789 has no
+ * HDMI, so there is never a second source to show. */
+ULONG MwScan2Why(MW_ADAPTER *A, MW_ALLOCATION *P)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(P);
+    return MW_SCAN_WHY_OFF;
+}
+
+BOOLEAN MwScan2Flip(MW_ADAPTER *A, MW_ALLOCATION *P)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(P);
+    return FALSE;
+}
+
+void MwScan2ToFb(MW_ADAPTER *A)
+{
+    UNREFERENCED_PARAMETER(A);
+}
+
+void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Mst);
+    UNREFERENCED_PARAMETER(Cfg);
+    UNREFERENCED_PARAMETER(Pa);
+}
+
 /* No scaler is set up on the MT6789: only the firmware's own size. */
 BOOLEAN MwScanScale(MW_ADAPTER *A, UINT Width, UINT Height, UINT How)
 {
