@@ -13,7 +13,7 @@ what is done.
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode (H.264 first) | H.264 parameter sets from DXVA written and tested on the host (`video/mtk`); the IPI backend not written |
+| DXVA decode (H.264 first) | H.264 parameter sets from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; mtkvcu's kernel interface for them, the maliwddm escape and the UMD backend not written |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
@@ -161,6 +161,35 @@ For H.264 (`video/mtk/h264_ps.h`, which lists every choice):
 Profiles are offered only for codecs that pass on the tablet, in the
 order H.264, HEVC Main, VP9 profile 0, VP8, MPEG-2, MPEG-4 Part 2, H.263.
 HEVC Main 10 and VP9 profile 2 come with P010 output.
+
+### The decoder's messages (`drivers/mtkvcu/vdec_core.c`)
+
+mtkvcu speaks to the daemon as the stock kernel's `vdec_vcu_if.c` and
+`vdec_common_if.c` do, with the message and VSI layouts of the 6.12 GPL
+headers in `vcodec/include/vcu_uapi.h` (sizes and offsets checked at
+compile time):
+
+- an instance is opened with `AP_IPIMSG_DEC_INIT`, its id (never 0) as
+  `ap_inst_addr`; the answer names the instance's VSI, a structure in
+  the shared memory both sides read and write, and every index and count
+  mtkvcu reads from it is checked first;
+- the first `AP_IPIMSG_DEC_START` has no frame buffer: the decoder reads
+  the sequence header and answers `VDEC_RES_CHANGE` with the picture
+  and buffer sizes and the DPB size; each later one names the bitstream
+  buffer and the frame buffer (both by IO address) in the VSI;
+- while it decodes, the daemon asks on the same IPI id, and mtkvcu
+  answers in the message: the codec check (the instance's codec, no
+  secure path), the core's lock and unlock (power for one picture, or
+  kept between pictures), the wait for its interrupt (one second), a
+  frame buffer when it takes them by request, and the frames it put on
+  the display and free lists;
+- a frame buffer is the decoder's until it is on the free list; one the
+  decoder refused (`VDEC_HW_NOT_SUPPORT`, `VDEC_NEED_SEQ_HEADER`) or
+  failed on goes there at once, as on Android;
+- `AP_IPIMSG_DEC_RESET` flushes (both queues) or drains, and
+  `AP_IPIMSG_DEC_DEINIT` closes; closing waits for the daemon's requests
+  still being answered, and the instance table is never held across a
+  wait for the hardware.
 
 ### Surfaces
 
@@ -310,7 +339,7 @@ library for AArch64 Linux and Windows ARM64:
 | Test | Where | What it shows |
 |---|---|---|
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
-| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file |
+| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264 decoder (the repository's parser) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode, the frames the decoder holds are exactly the next picture's DXVA references, a flush gives every frame back; references the decoder does not hold, a surface it holds, an instance of another codec and broken plans fail |
 | `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
 | `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; the record's names in the decoder (section 5) |
 
@@ -636,6 +665,9 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
   display's ports translate through the lease.
 - That the firmware's `DVIN` carries the eFuse words, and whether NV12
   output is written by the decoder or needs the MM21 pass.
+- That the stock daemon's messages and VSI have the layout of the 6.12
+  GPL headers `vcu_uapi.h` follows, and that it keeps references and
+  gives frames back as the made-up decoder does.
 - Every profile's output against software decode, and the encoder's
   output in a player.
 

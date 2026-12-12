@@ -10,6 +10,10 @@
  *   --fake            serve /dev/vcu from this process (no hardware)
  *   --query-cap       with --fake: after the daemon's hello, ask it for the
  *                     decoder's formats and frame sizes as the kernel does
+ *   --decode PLAN     with --fake: after the hello, decode the access units
+ *                     of PLAN through the decoder's AP side (vdec_drive.c)
+ *   --codec N         the codec --decode opens (enum mtk_codec_type), H.264
+ *                     when not given
  *   --load-only       load, relocate and run constructors, then stop
  *   --strict          an import nobody provides is an error at load
  *   --tpidr-test      check that TPIDR_EL0 keeps each thread's value
@@ -28,6 +32,7 @@
 #include "vcu_devinfo.h"
 
 int elf_unresolved_count(void);
+int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms);
 
 /* LK's devinfo for the stock files (drivers/mtkvcu/vcu_devinfo.h): the
  * bytes of VCU0's DVIN, served as the device tree property the decoder,
@@ -316,9 +321,10 @@ static int parse_int(const char *s)
 
 int host_main(int argc, char **argv, char **envp)
 {
-	const char *root = 0, *log = 0, *devinfo_path = 0;
+	const char *root = 0, *log = 0, *devinfo_path = 0, *plan = 0;
 	int fake = 0, query_cap = 0, load_only = 0, tp_test = 0, i;
 	int64_t timeout_ms = 10000;
+	uint32_t codec = VDEC_H264;
 	struct elfobj *exe;
 	struct vthread *d;
 
@@ -331,6 +337,8 @@ int host_main(int argc, char **argv, char **envp)
 		if (!strcmp(a, "--root") && v) root = v, i++;
 		else if (!strcmp(a, "--log") && v) log = v, i++;
 		else if (!strcmp(a, "--devinfo") && v) devinfo_path = v, i++;
+		else if (!strcmp(a, "--decode") && v) plan = v, i++;
+		else if (!strcmp(a, "--codec") && v) codec = (uint32_t)parse_int(v), i++;
 		else if (!strcmp(a, "--log-level") && v) rt_log_level = parse_int(v), i++;
 		else if (!strcmp(a, "--timeout-ms") && v) timeout_ms = parse_int(v), i++;
 		else if (!strcmp(a, "--prop") && v) {
@@ -406,6 +414,8 @@ int host_main(int argc, char **argv, char **envp)
 			(unsigned long long)vcu_fake_count(8));
 		plat_exit(r);
 	}
+	if (plan)
+		plat_exit(vdec_drive(plan, codec, timeout_ms));
 	for (;;)
 		plat_sleep_ns(1000000000);
 }

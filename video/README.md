@@ -69,7 +69,9 @@ states it):
 
 `tools/windows/vdectest/h264parse.*`, `hevcparse.*`, `vp9parse.*`,
 `av1parse.*` and `md5.*` are vdpu383test's (woa-rockchip
-`tools/vdpu383test`, the same commit), with the include paths changed.
+`tools/vdpu383test`, the same commit), with the include paths changed;
+`h264parse.*` also takes a stream one access unit at a time
+(`h264_feed`, `h264_flush`), for the MT6789 tests' made-up decoder.
 
 Test streams in `tests/data`, FFmpeg's `testsrc` (FFmpeg 6.1.1), each
 frame's I420 output (`ffmpeg -i F -autoscale 0 -f rawvideo -pix_fmt

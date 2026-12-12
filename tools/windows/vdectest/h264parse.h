@@ -143,4 +143,12 @@ void h264_free(H264Parser *p);
 int  h264_run(H264Parser *p, const uint8_t *data, size_t len, unsigned max_pictures,
               H264DecodeFn decode, void *decode_ctx);
 
+/* A decoder fed one access unit at a time: the NAL units of d, which end
+ * with a whole picture, keeping the DPB for the next call. Returns 0, or
+ * -1 with p->err set. h264_flush outputs every frame the DPB holds for
+ * output, in POC order, and drops those that are not references (after
+ * each picture: a decoder that outputs at once). */
+int  h264_feed(H264Parser *p, const uint8_t *data, size_t len, H264DecodeFn decode, void *decode_ctx);
+void h264_flush(H264Parser *p);
+
 #endif

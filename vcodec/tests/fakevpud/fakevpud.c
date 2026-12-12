@@ -11,7 +11,9 @@
  *      into the shared memory and map the shared memory over it;
  *   2. say hello on IPI_VCU_INIT with a firmware version and capabilities;
  *   3. serve the decoder's QUERY_CAP from a thread, answering with the
- *      address of a table in that data.
+ *      address of a table in that data, and the decoder instances'
+ *      messages (AP_IPIMSG_DEC_*) with the library's made-up H.264
+ *      decoder (fakedec.c).
  *
  * The library's self-test result goes in the hello: the encoder
  * capability is its failure count, and the firmware version names the
@@ -23,6 +25,7 @@
 extern struct mtk_video_fmt fake_formats[];
 extern struct mtk_codec_framesizes fake_sizes[];
 int fakecodec_selftest(char *why, size_t n);
+int fakedec_message(int fd, const struct share_obj *msg, struct share_obj *out);
 
 #define LOG(...) __android_log_print(4, "fakevpud", __VA_ARGS__)
 
@@ -93,7 +96,10 @@ static void *vdec_service(void *arg)
 		}
 		memcpy(&q, in.share_buf, sizeof(q));
 		if (q.h.msg_id != AP_IPIMSG_DEC_QUERY_CAP) {
-			LOG("message 0x%x not handled", q.h.msg_id);
+			if (fakedec_message(vcu_fd, &in, &out))
+				ioctl(vcu_fd, VCU_SET_OBJECT, &out);
+			else
+				LOG("message 0x%x not handled", q.h.msg_id);
 			continue;
 		}
 		memset(&ack, 0, sizeof(ack));

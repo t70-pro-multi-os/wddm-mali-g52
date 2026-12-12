@@ -18,7 +18,14 @@
  * force emulation prevention. The rebuilt stream is then only parsed, not
  * decoded.
  *
- *   mtkvdec-host STREAM [--out FILE] [--perturb]
+ * --plan FILE: what the backend sends the decoder for each picture, for
+ * vcuhost --decode (vcodec/host/vdec_drive.c): "MTKVDEC1", u32 pictures,
+ * then for each the DXVA surface it goes into, the surfaces its
+ * references are in (bit s for surface s; frames the stream skipped,
+ * which no surface holds, are left out), the access unit's length and
+ * the access unit: the rebuilt sets when they changed, then the slices.
+ *
+ *   mtkvdec-host STREAM [--out FILE] [--plan FILE] [--perturb]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +48,8 @@ typedef struct Ctx {
     size_t nrec, cap;
     uint8_t *out;
     size_t out_len, out_cap;
+    uint8_t *plan;
+    size_t plan_len, plan_cap;
     size_t checked;
     unsigned sps_sent, pps_sent;
     int perturb;
@@ -92,6 +101,40 @@ static void append(Ctx *c, const uint8_t *d, size_t n)
     c->out_len += n;
 }
 
+static void plan_bytes(Ctx *c, const uint8_t *d, size_t n)
+{
+    if (c->plan_len + n > c->plan_cap) {
+        c->plan_cap = (c->plan_len + n) * 2;
+        c->plan = realloc(c->plan, c->plan_cap);
+        if (!c->plan)
+            exit(2);
+    }
+    memcpy(c->plan + c->plan_len, d, n);
+    c->plan_len += n;
+}
+
+static void plan_u32(Ctx *c, uint32_t v)
+{
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+
+    plan_bytes(c, b, 4);
+}
+
+/* The picture's record: its access unit is c->out from au. */
+static void plan_picture(Ctx *c, const V383_DXVA_PicParams_H264 *pp, size_t au)
+{
+    uint32_t refs = 0;
+    unsigned i;
+
+    for (i = 0; i < 16; i++)
+        if (!V383_PIC_UNUSED(pp->RefFrameList[i]) && !(pp->NonExistingFrameFlags >> i & 1))
+            refs |= 1u << V383_PIC_INDEX(pp->RefFrameList[i]);
+    plan_u32(c, V383_PIC_INDEX(pp->CurrPic));
+    plan_u32(c, refs);
+    plan_u32(c, (uint32_t)(c->out_len - au));
+    plan_bytes(c, c->out + au, c->out_len - au);
+}
+
 /* No 00 00 00, 00 00 01, 00 00 02 or 00 00 03 inside a set (7.4.1). */
 static int emulates(const uint8_t *nal, size_t len)
 {
@@ -126,6 +169,7 @@ static int rebuild(void *ctx, const H264Picture *pic)
     unsigned pps_id = 0, vw = 0, vh = 0;
     V383_DXVA_PicParams_H264 pp = pic->pp;
     V383_DXVA_Qmatrix_H264 qm = pic->qm;
+    size_t au = c->out_len;
     int k;
 
     nal = first_nal(pic, &len);
@@ -166,6 +210,7 @@ static int rebuild(void *ctx, const H264Picture *pic)
         c->pps_sent++;
     }
     append(c, pic->stream, pic->stream_len);
+    plan_picture(c, &pp, au);
 
     if (c->nrec == c->cap) {
         c->cap = c->cap ? 2 * c->cap : 64;
@@ -331,9 +376,30 @@ static int refusals(void)
     return bad;
 }
 
+static int put_file(const char *path, const char *mode, const void *d, size_t n)
+{
+    FILE *f = fopen(path, mode);
+
+    if (!f || fwrite(d, 1, n, f) != n || fclose(f)) {
+        fprintf(stderr, "%s: cannot write\n", path);
+        return 1;
+    }
+    return 0;
+}
+
+static int write_file(const char *path, const void *d, size_t n)
+{
+    return put_file(path, "wb", d, n);
+}
+
+static int append_file(const char *path, const void *d, size_t n)
+{
+    return put_file(path, "ab", d, n);
+}
+
 int main(int argc, char **argv)
 {
-    const char *path = NULL, *out = NULL;
+    const char *path = NULL, *out = NULL, *plan = NULL;
     int perturb_all = 0;
     H264Parser p;
     Ctx c;
@@ -344,6 +410,8 @@ int main(int argc, char **argv)
     for (a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "--out") && a + 1 < argc)
             out = argv[++a];
+        else if (!strcmp(argv[a], "--plan") && a + 1 < argc)
+            plan = argv[++a];
         else if (!strcmp(argv[a], "--perturb"))
             perturb_all = 1;
         else
@@ -375,13 +443,17 @@ int main(int argc, char **argv)
         return 1;
     }
     h264_free(&p);
-    if (out) {
-        FILE *f = fopen(out, "wb");
+    if (out && write_file(out, c.out, c.out_len))
+        return 2;
+    if (plan) {
+        uint8_t head[12] = "MTKVDEC1";
 
-        if (!f || fwrite(c.out, 1, c.out_len, f) != c.out_len || fclose(f)) {
-            fprintf(stderr, "%s: cannot write\n", out);
+        head[8] = (uint8_t)c.nrec;
+        head[9] = (uint8_t)(c.nrec >> 8);
+        head[10] = (uint8_t)(c.nrec >> 16);
+        head[11] = (uint8_t)(c.nrec >> 24);
+        if (write_file(plan, head, sizeof(head)) || append_file(plan, c.plan, c.plan_len))
             return 2;
-        }
     }
     printf("%s%s: %zu pictures, %u SPS and %u PPS sent, the same DXVA from the rebuilt sets\n", path,
            c.perturb ? " (perturbed)" : "", c.nrec, c.sps_sent, c.pps_sent);
@@ -389,6 +461,7 @@ int main(int argc, char **argv)
         free(c.rec[i].stream);
     free(c.rec);
     free(c.out);
+    free(c.plan);
     free(d);
     return 0;
 }

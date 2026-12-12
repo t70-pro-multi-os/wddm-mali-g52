@@ -1390,13 +1390,14 @@ static int handle_nal(H264Parser *p, const uint8_t *nal, size_t len, unsigned ma
     return 0;
 }
 
-int h264_run(H264Parser *p, const uint8_t *d, size_t len, unsigned max_pictures,
-             H264DecodeFn decode, void *decode_ctx)
+/* The NAL units of d: -1 on an error, 1 when max_pictures were decoded,
+ * 0 at the end of d. */
+static int scan(H264Parser *p, const uint8_t *d, size_t len, unsigned max_pictures,
+                H264DecodeFn decode, void *decode_ctx)
 {
     size_t i = 0, start = (size_t)-1;
     int rc;
 
-    p->err[0] = 0;
     while (i + 3 <= len) {
         if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
             if (start != (size_t)-1) {
@@ -1404,10 +1405,8 @@ int h264_run(H264Parser *p, const uint8_t *d, size_t len, unsigned max_pictures,
                 while (end > start && d[end - 1] == 0)
                     end--;              /* trailing_zero_8bits and the 4th start code byte */
                 rc = handle_nal(p, d + start, end - start, max_pictures, decode, decode_ctx);
-                if (rc < 0)
-                    return -1;
-                if (rc > 0)
-                    goto done;
+                if (rc)
+                    return rc < 0 ? -1 : 1;
             }
             i += 3;
             start = i;
@@ -1420,14 +1419,36 @@ int h264_run(H264Parser *p, const uint8_t *d, size_t len, unsigned max_pictures,
         while (end > start && d[end - 1] == 0)
             end--;
         rc = handle_nal(p, d + start, end - start, max_pictures, decode, decode_ctx);
-        if (rc < 0)
-            return -1;
-        if (rc > 0)
-            goto done;
+        if (rc)
+            return rc < 0 ? -1 : 1;
     }
-    if (finish_picture(p, decode, decode_ctx))
+    return 0;
+}
+
+int h264_run(H264Parser *p, const uint8_t *d, size_t len, unsigned max_pictures,
+             H264DecodeFn decode, void *decode_ctx)
+{
+    int rc;
+
+    p->err[0] = 0;
+    rc = scan(p, d, len, max_pictures, decode, decode_ctx);
+    if (rc < 0)
         return -1;
-done:
+    if (!rc && finish_picture(p, decode, decode_ctx))
+        return -1;
     dpb_flush(p);
     return 0;
+}
+
+int h264_feed(H264Parser *p, const uint8_t *d, size_t len, H264DecodeFn decode, void *decode_ctx)
+{
+    p->err[0] = 0;
+    if (scan(p, d, len, 0, decode, decode_ctx) < 0 || finish_picture(p, decode, decode_ctx))
+        return -1;
+    return 0;
+}
+
+void h264_flush(H264Parser *p)
+{
+    dpb_flush(p);
 }

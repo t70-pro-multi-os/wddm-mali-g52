@@ -132,7 +132,7 @@ int vcu_core_get(struct vcu_core *c, struct share_obj *obj)
 	return 0;
 }
 
-int vcu_core_set(struct vcu_core *c, const struct share_obj *obj)
+int vcu_core_set(struct vcu_core *c, struct share_obj *obj)
 {
 	unsigned char buf[SHARE_BUF_SIZE];
 	int id = obj->id, r;
@@ -143,6 +143,7 @@ int vcu_core_set(struct vcu_core *c, const struct share_obj *obj)
 		return 0;
 	COPY(buf, obj->share_buf, SHARE_BUF_SIZE);
 	r = c->handlers[id].fn(buf, obj->len, c->handlers[id].priv);
+	COPY(obj->share_buf, buf, SHARE_BUF_SIZE);
 	if (id > IPI_VCU_INIT && r == 0) {
 		ST(&c->ack[id], 1);
 		c->ops->wake(c->ctx, VCU_SLOT_ACK(id));

@@ -7,12 +7,14 @@ name: vcodec
 # Also mtkvcu's multimedia IOMMU part against its model and its record
 # against the decoder (tests/mtkvcu-host),
 # and the H.264 parameter sets the MT6789 backend gives the stock decoder
-# (tests/mtkvdec-host).
+# (tests/mtkvdec-host), which also write what vcuhost --decode sends the
+# made-up decoder through mtkvcu's decoder part.
 on:
   push:
     paths:
       - 'vcodec/**'
       - 'drivers/mtkvcu/vcu_core.*'
+      - 'drivers/mtkvcu/vdec_core.*'
       - 'drivers/mtkvcu/mmu_core.*'
       - 'drivers/mtkvcu/mtkvcu.c'
       - 'drivers/mtkvcu/vcu_devinfo.h'
@@ -87,14 +89,18 @@ jobs:
         run: |
           make -C vcodec/host vcuhost vcuhost.exe
           make -C vcodec/tests/fakevpud
+          make -C tests/mtkvdec-host plans PLANS=$PWD/vcodec/tests/fakevpud/plans
       - name: Made-up daemon
-        run: python3 vcodec/tests/fakevpud/check.py --host vcodec/host/vcuhost --root vcodec/tests/fakevpud/root
+        run: >-
+          python3 vcodec/tests/fakevpud/check.py --host vcodec/host/vcuhost
+          --root vcodec/tests/fakevpud/root --plans vcodec/tests/fakevpud/plans
       - uses: actions/upload-artifact@v4
         with:
           name: vcuhost-windows
           path: |
             vcodec/host/vcuhost.exe
             vcodec/tests/fakevpud/root
+            vcodec/tests/fakevpud/plans
             vcodec/tests/fakevpud/check.py
 
   host-windows:
@@ -114,5 +120,5 @@ jobs:
         shell: pwsh
         run: |
           python --version
-          python art\tests\fakevpud\check.py --host art\host\vcuhost.exe --root art\tests\fakevpud\root
+          python art\tests\fakevpud\check.py --host art\host\vcuhost.exe --root art\tests\fakevpud\root --plans art\tests\fakevpud\plans
           if ($LASTEXITCODE) { throw "check failed ($LASTEXITCODE)" }
