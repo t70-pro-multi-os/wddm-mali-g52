@@ -3,7 +3,8 @@
 // vkprobe: what vulkaninfo says about the Mali under panvk, then a little
 // GPU work through it, with no Vulkan loader in between.
 //
-//   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--window <seconds>] [--as-app]
+//   vkprobe.exe [<path to the ICD DLL> | loader] [--emulated] [--window <seconds>]
+//               [--maximized] [--as-app]
 //
 // The first argument is the ICD to load (malivk_arm64.dll, or Mesa's
 // vulkan_panfrost.dll in CI). The tool asks it for vk_icdGetInstanceProcAddr
@@ -33,7 +34,9 @@
 //     checked;
 //   - with --window <s>: a window, a Win32 surface, a swap chain, and
 //     frames cleared to a cycling colour and presented for that long, with
-//     the rate.
+//     the rate. --maximized makes the window as large as the screen allows.
+//     The WSI says on stderr which swap chain it made (the D3D11 one, or
+//     the CPU one and why).
 //
 // --emulated: the GPU executes nothing (MALIKM_FAKE): the buffer and image
 // contents are printed but not judged. Everything else still is.
@@ -492,6 +495,8 @@ wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
    return DefWindowProcA(h, m, w, l);
 }
 
+static int window_maximized;
+
 static int
 window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
 {
@@ -502,8 +507,9 @@ window_test(VkPhysicalDevice pd, uint32_t qfi, double seconds)
    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
    RegisterClassA(&wc);
    HWND hwnd = CreateWindowA("vkprobe", "vkprobe (panvk on the Mali)",
-                             WS_OVERLAPPEDWINDOW | WS_VISIBLE, 64, 64, 656, 519, NULL, NULL,
-                             wc.hInstance, NULL);
+                             WS_OVERLAPPEDWINDOW | WS_VISIBLE |
+                                (window_maximized ? WS_MAXIMIZE : 0),
+                             64, 64, 656, 519, NULL, NULL, wc.hInstance, NULL);
    if (!hwnd) {
       printf("window: CreateWindow failed (%lu)\n", GetLastError());
       return 5;
@@ -709,6 +715,8 @@ main(int argc, char **argv)
          window_s = atof(argv[++i]);
       else if (!strcmp(argv[i], "--as-app"))
          as_app = 1;
+      else if (!strcmp(argv[i], "--maximized"))
+         window_maximized = 1;
       else
          icd = argv[i];
    }
