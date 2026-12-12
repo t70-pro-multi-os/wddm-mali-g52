@@ -1856,11 +1856,15 @@ jobs:
           New-Item -ItemType Directory -Force abi | Out-Null
           Set-Content -Encoding ascii build\abi-flags.rsp $flags
           Push-Location build
+          # The pack helpers assert on field ranges, and the build's flags
+          # send assert() to mali_wassert in Mesa's util library
+          # (mesa-patches/0055), so the checks link it as cs.c does.
+          $syslibs = 'advapi32.lib', 'ole32.lib', 'shell32.lib', 'dbghelp.lib', 'ws2_32.lib', 'synchronization.lib'
           foreach ($v in 10, 9) {
-            & $cc '@abi-flags.rsp' ..\gcc\check_v$v.c /Fe:..\abi\check_v$v.exe /link /SUBSYSTEM:CONSOLE
+            & $cc '@abi-flags.rsp' ..\gcc\check_v$v.c /Fe:..\abi\check_v$v.exe /link /SUBSYSTEM:CONSOLE @libs @syslibs
             if ($LASTEXITCODE) { Pop-Location; throw "check_v$v.c did not build" }
           }
-          & $cc '@abi-flags.rsp' ..\tests\valhall-pack\cs.c /Fe:..\abi\cs.exe /link /SUBSYSTEM:CONSOLE @libs advapi32.lib ole32.lib shell32.lib dbghelp.lib ws2_32.lib synchronization.lib
+          & $cc '@abi-flags.rsp' ..\tests\valhall-pack\cs.c /Fe:..\abi\cs.exe /link /SUBSYSTEM:CONSOLE @libs @syslibs
           if ($LASTEXITCODE) { Pop-Location; throw 'cs.c did not build' }
           Pop-Location
           foreach ($v in 10, 9) {
