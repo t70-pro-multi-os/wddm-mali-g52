@@ -15,6 +15,7 @@ on:
       - 'drivers/mtkvcu/vcu_core.*'
       - 'drivers/mtkvcu/mmu_core.*'
       - 'drivers/mtkvcu/mtkvcu.c'
+      - 'drivers/mtkvcu/vcu_devinfo.h'
       - 'tools/mt6789-record.py'
       - 'tests/mtkvcu-host/**'
       - 'video/mtk/**'

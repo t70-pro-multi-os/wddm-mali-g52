@@ -19,11 +19,17 @@
  * leases the display a window of it (MtkMmIommuInterface.h). Until MtkSpm
  * reports DISP's power to it, DISP is taken to be on whenever the panel
  * is, which the firmware's display handoff requires.
+ *
+ * At each start it evaluates VCU0's DVIN, LK's devinfo as the firmware
+ * republishes it (vcu_devinfo.h), and gives it to the service, which
+ * serves it to the stock files as their device tree property.
  */
 #include <ntddk.h>
 #include <wdf.h>
+#include <acpiioct.h>
 #include "vcu_core.h"
 #include "mmu_core.h"
+#include "vcu_devinfo.h"
 #include "mtkvcu_ioctl.h"
 #include "MtkMmIommuInterface.h"
 
@@ -74,6 +80,7 @@ enum {
 	VCU_HELLO = 0xE6,
 	VCU_MAP = 0xE9,
 	VCU_LEASE = 0xEA,
+	VCU_DEVINFO = 0xEB,
 	VCU_STOP = 0xEF,
 };
 
@@ -140,6 +147,9 @@ typedef struct {
 	uint8_t L2Used[L2_POOL];
 	MTK_MM_IOMMU_DISPLAY_INTERFACE Lease;
 	volatile LONG LeaseRefs;
+	/* LK's devinfo from DVIN; DevinfoLen 0: none */
+	UCHAR Devinfo[VCU_DEVINFO_MAX_BYTES];
+	ULONG DevinfoLen;
 } DEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, Ctx)
 
@@ -652,6 +662,16 @@ static VOID EvtIoInCallerContext(WDFDEVICE device, WDFREQUEST request)
 			RecWrite(c, VCU_MAP, s, (ULONG)m->offset, (ULONG)m->len, 0, 0);
 		}
 		break;
+	case IOCTL_MTKVCU_DEVINFO:
+		s = STATUS_SUCCESS;
+		if (c->DevinfoLen) {
+			s = WdfRequestRetrieveOutputBuffer(request, c->DevinfoLen, &out, NULL);
+			if (NT_SUCCESS(s)) {
+				RtlCopyMemory(out, c->Devinfo, c->DevinfoLen);
+				info = c->DevinfoLen;
+			}
+		}
+		break;
 	}
 	WdfRequestCompleteWithInformation(request, s, info);
 }
@@ -699,6 +719,68 @@ static VOID EvtFileCleanup(WDFFILEOBJECT file)
 	InterlockedExchangePointer((PVOID volatile *)&c->Service, NULL);
 }
 
+/* VCU0's DVIN, LK's devinfo as the firmware republishes it, kept for the
+ * service. PASSIVE_LEVEL, each start. No DVIN, an empty buffer, a failed
+ * evaluation and bytes that are not LK's devinfo all leave the service no
+ * file, which the stock files handle as on a device without the
+ * property; the start goes on either way. */
+C_ASSERT(VCU_ACPI_OUT_SIGNATURE == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE);
+C_ASSERT(VCU_ACPI_OUT_ARG_TYPE == FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument));
+C_ASSERT(VCU_ACPI_OUT_ARG_DATA == FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data));
+C_ASSERT(VCU_ACPI_ARG_BUFFER == ACPI_METHOD_ARGUMENT_BUFFER);
+C_ASSERT(VCU_DEVINFO_MAX_BYTES == MTKVCU_DEVINFO_MAX);
+
+static void DevinfoRead(DEVICE_CONTEXT *c)
+{
+	const ULONG outSize = VCU_ACPI_OUT_ARG_DATA + VCU_DEVINFO_MAX_BYTES;
+	ACPI_EVAL_INPUT_BUFFER in;
+	WDF_MEMORY_DESCRIPTOR inDesc, outDesc;
+	ULONG_PTR got = 0;
+	PUCHAR out;
+	const uint8_t *data;
+	uint32_t len;
+	int32_t size;
+	ULONG kind = VCU_DEVINFO_BAD, word = 0;
+	NTSTATUS s;
+
+	c->DevinfoLen = 0;
+	out = ExAllocatePool2(POOL_FLAG_PAGED, outSize, TAG);
+	if (!out) {
+		s = STATUS_INSUFFICIENT_RESOURCES;
+	} else {
+		RtlZeroMemory(&in, sizeof(in));
+		in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+		in.MethodNameAsUlong = (ULONG)'NIVD'; /* "DVIN" */
+		WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, &in, sizeof(in));
+		WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outDesc, out, outSize);
+		s = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(c->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
+						      &inDesc, &outDesc, NULL, &got);
+		if (s == STATUS_OBJECT_NAME_NOT_FOUND) {
+			kind = VCU_DEVINFO_NONE;
+		} else if (NT_SUCCESS(s)) {
+			if (vcu_acpi_buffer(out, (uint32_t)got, &data, &len)) {
+				s = STATUS_INVALID_PARAMETER;
+			} else {
+				size = vcu_devinfo_size(data, len);
+				if (size < 0) {
+					s = STATUS_INVALID_PARAMETER;
+				} else if (size == 0) {
+					kind = VCU_DEVINFO_NONE;
+				} else {
+					RtlCopyMemory(c->Devinfo, data, (size_t)size);
+					c->DevinfoLen = (ULONG)size;
+					kind = VCU_DEVINFO_SERVED;
+				}
+			}
+		}
+		ExFreePoolWithTag(out, TAG);
+	}
+	if (c->DevinfoLen >= 4 + 4 * (VCU_DEVINFO_CODEC_WORD + 1))
+		word = vcu_devinfo_le32(c->Devinfo + 4 + 4 * VCU_DEVINFO_CODEC_WORD);
+	RecWrite(c, VCU_DEVINFO, s, kind, c->DevinfoLen,
+		 c->DevinfoLen ? vcu_devinfo_le32(c->Devinfo) : 0, word);
+}
+
 static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
 {
 	DEVICE_CONTEXT *c = Ctx(device);
@@ -736,6 +818,7 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 	RecWrite(c, VCU_START, s, c->Found, c->Ranges, c->Interrupts, unknown);
 	/* MtkSpm has no codec lease yet (docs/MT6789-VIDEO.md section 7). */
 	RecWrite(c, VCU_SPM_LEASE, STATUS_NOT_FOUND, 0, 0, 0, 0);
+	DevinfoRead(c);
 	if (NT_SUCCESS(s))
 		MmuPrepare(c, raw, translated);
 	return s;

@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0
 """tools/mt6789-record.py on mtkvcu's record (docs/MT6789-VIDEO.md section 5).
 
-Checks: every step, IOMMU event and lease event mtkvcu.c defines has the
-decoder's name, and VCU_START's range bits are mtkvcu's ranges; a ring
-written the way RecOpen and RecWrite write it (two starts: one that takes
-the IOMMU, serves the display and stops, one that finds a table in use
-and ends without a stop) decodes to the values written; a reg export of
+Checks: every step, IOMMU event, lease event and devinfo kind mtkvcu
+defines has the decoder's name, and VCU_START's range bits are mtkvcu's
+ranges; a ring written the way RecOpen and RecWrite write it (two starts:
+one that serves LK's devinfo, takes the IOMMU, serves the display and
+stops, one without DVIN that finds a table in use and ends without a
+stop) decodes to the values written; a reg export of
 VCU0's key decodes to the same text; an offline hive is searched under
 both GPU0's and VCU0's keys (regipy stood in for by a stub).
 """
@@ -33,6 +34,7 @@ spec.loader.exec_module(rec)
 STATUS_SUCCESS = 0
 STATUS_DEVICE_BUSY = 0x80000011
 STATUS_NOT_FOUND = 0xC0000225
+STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
 VCU_KEY = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67C8\0\Device Parameters"
 
 fails = 0
@@ -72,13 +74,14 @@ class Writer:
                          nxt, ord("V"), sess & 0xFF, step, status, self.t, v0, v1, v2, v3)
 
 
-def ring(steps, io, lease):
+def ring(steps, io, lease, kinds):
     w = Writer()
     # A start that takes the IOMMU (case A), leases the display a window
     # and stops.
     w.open()
     w.write(steps["VCU_START"], STATUS_SUCCESS, 0x3FF, 10, 3, 0)
     w.write(steps["VCU_SPM_LEASE"], STATUS_NOT_FOUND)
+    w.write(steps["VCU_DEVINFO"], STATUS_SUCCESS, kinds["VCU_DEVINFO_SERVED"], 884, 220, 0xC0)
     disp = 0x100
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT"] | disp, 0, 0x110, 0x2 | 0x60 << 16)
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT_PORTS"] | disp, 0, 0, 0)
@@ -95,6 +98,7 @@ def ring(steps, io, lease):
     w.open()
     w.write(steps["VCU_START"], STATUS_SUCCESS, 0x3FF, 10, 3, 0)
     w.write(steps["VCU_SPM_LEASE"], STATUS_NOT_FOUND)
+    w.write(steps["VCU_DEVINFO"], STATUS_OBJECT_NAME_NOT_FOUND, kinds["VCU_DEVINFO_NONE"])
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT"] | disp, 0x5F000000, 0x110, 0x2)
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT_PORTS"] | disp, 1 | 1 << 16, 0, 0)
     w.write(steps["VCU_IOMMU"], STATUS_DEVICE_BUSY, io["IO_EV_RUNNING"] | disp, 0x5F000000, 3, 0)
@@ -185,10 +189,14 @@ def main():
     for (bit, name), comment in zip(rec.VCU_RANGES, ranges):
         check(name in comment.split(), "range bit 0x%X: mtkvcu.c %r, decoder %s" % (bit, comment, name))
 
-    data = ring(steps, io, lease)
+    hdr = open(os.path.join(ROOT, "drivers", "mtkvcu", "vcu_devinfo.h")).read()
+    kinds = {n: int(v) for n, v in re.findall(r"#define\s+(VCU_DEVINFO_(?:NONE|SERVED|BAD))\s+(\d+)u", hdr)}
+    check(len(kinds) == 3 and all(v in rec.VCU_DEVINFO_KIND for v in kinds.values()),
+          "devinfo kinds %s, decoder %s" % (kinds, sorted(rec.VCU_DEVINFO_KIND)))
+    data = ring(steps, io, lease, kinds)
     r = rec.Ring(data)
     runs = r.starts()
-    check(r.next == 18 and r.session == 2 and len(runs) == 2, "Next %d, Session %d, %d starts" % (
+    check(r.next == 20 and r.session == 2 and len(runs) == 2, "Next %d, Session %d, %d starts" % (
         r.next, r.session, len(runs)))
 
     tmp = tempfile.mkdtemp(prefix="vcu-record-")
@@ -197,10 +205,13 @@ def main():
         open(raw, "wb").write(data)
         code, out = run(raw)
         check(code == 0, "exit %d on the raw value" % code)
-        for want in ("18 entries written since the ring was made (Next), 2 starts (Session); 18 kept",
-                     "start (session byte 1), mtkvcu: 13 entries",
+        for want in ("20 entries written since the ring was made (Next), 2 starts (Session); 20 kept",
+                     "start (session byte 1), mtkvcu: 14 entries",
                      "  ends at VCU_STOP",
-                     "start (session byte 2), mtkvcu: 5 entries",
+                     "start (session byte 2), mtkvcu: 6 entries",
+                     "failed: seq 17 VCU_DEVINFO STATUS_OBJECT_NAME_NOT_FOUND",
+                     "1 (served); bytes 884; count 220; word 3 0x000000C0",
+                     "0 (none: no DVIN or an empty buffer, no file); bytes 0",
                      "failed: seq 2 VCU_SPM_LEASE STATUS_NOT_FOUND",
                      "  ends at VCU_IOMMU, without a stop",
                      "ranges 0x000003FF (VDEC VDEC_FMT larb7 VENC_SYS VENC SMI IOMMU GCE larb0 larb1); "

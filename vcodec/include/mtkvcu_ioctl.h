@@ -59,4 +59,12 @@ struct mtkvcu_map {
 	uint64_t va;
 };
 
+/* LK's devinfo as VCU0's DVIN gave it at the start
+ * (drivers/mtkvcu/vcu_devinfo.h), which the service serves as
+ * /proc/device-tree/chosen/atag,devinfo. Out: the bytes, at most
+ * MTKVCU_DEVINFO_MAX; the request's information is their length, 0 when
+ * there is none (then no file). */
+#define IOCTL_MTKVCU_DEVINFO MTKVCU_CTL(0x903)
+#define MTKVCU_DEVINFO_MAX 1604
+
 #endif

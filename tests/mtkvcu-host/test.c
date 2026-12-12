@@ -7,11 +7,15 @@
  * physical address bits 34:32 in the extra entry bits), and a TLB that
  * keeps what it walked until it is invalidated. The display lease is
  * checked against docs/MT6789-DISPLAY.md, "The IOMMU lease".
+ *
+ * Also the checks on VCU0's DVIN answer (vcu_devinfo.h) that mtkvcu and
+ * vcuhost share.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "mmu_core.h"
+#include "vcu_devinfo.h"
 
 static int failures;
 #define CHECK(c)                                                                 \
@@ -602,6 +606,97 @@ static void test_random(void)
 	CHECK(l2_in_use() == 0);
 }
 
+/* ---- LK's devinfo from DVIN ---- */
+
+static void put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+/* IOCTL_ACPI_EVAL_METHOD's answer with one argument of type, data and
+ * length as ACPI.sys writes it: Length covers the header and the
+ * argument, whose data takes at least four bytes. */
+static uint32_t acpi_answer(uint8_t *out, uint16_t type, const uint8_t *data, uint16_t len)
+{
+	uint32_t total = VCU_ACPI_OUT_ARG_DATA + (len < 4 ? 4 : len);
+
+	memset(out, 0, total);
+	put32(out, VCU_ACPI_OUT_SIGNATURE);
+	put32(out + VCU_ACPI_OUT_LENGTH, total);
+	put32(out + VCU_ACPI_OUT_COUNT, 1);
+	out[VCU_ACPI_OUT_ARG_TYPE] = (uint8_t)type;
+	out[VCU_ACPI_OUT_ARG_TYPE + 1] = (uint8_t)(type >> 8);
+	out[VCU_ACPI_OUT_ARG_LENGTH] = (uint8_t)len;
+	out[VCU_ACPI_OUT_ARG_LENGTH + 1] = (uint8_t)(len >> 8);
+	if (len)
+		memcpy(out + VCU_ACPI_OUT_ARG_DATA, data, len);
+	return total;
+}
+
+static void test_devinfo(void)
+{
+	static uint8_t lk[4 + 4 * 220], big[VCU_DEVINFO_MAX_BYTES + 8], out[VCU_ACPI_OUT_ARG_DATA + sizeof(big)];
+	const uint8_t *data;
+	uint32_t len, n, i;
+
+	/* LK's devinfo: 220 words. */
+	put32(lk, 220);
+	for (i = 0; i < 220; i++)
+		put32(lk + 4 + 4 * i, 0x11c10020u + 4 * i);
+	CHECK(vcu_devinfo_size(lk, sizeof(lk)) == 884);
+	CHECK(vcu_devinfo_le32(lk + 4 + 4 * VCU_DEVINFO_CODEC_WORD) == 0x11c1002cu);
+	/* Bytes past the words are not part of it; a word short is not LK's. */
+	CHECK(vcu_devinfo_size(lk, 600) == -1);
+	CHECK(vcu_devinfo_size(lk, sizeof(lk) - 1) == -1);
+	put32(big, 220);
+	CHECK(vcu_devinfo_size(big, sizeof(big)) == 884);
+	/* None, too short for the count, no words, the stock provider's limit. */
+	CHECK(vcu_devinfo_size(lk, 0) == 0);
+	CHECK(vcu_devinfo_size(NULL, 0) == 0);
+	CHECK(vcu_devinfo_size(lk, 3) == -1);
+	put32(big, 0);
+	CHECK(vcu_devinfo_size(big, 4) == 4);
+	put32(big, VCU_DEVINFO_MAX_WORDS);
+	CHECK(vcu_devinfo_size(big, VCU_DEVINFO_MAX_BYTES) == (int32_t)VCU_DEVINFO_MAX_BYTES);
+	put32(big, VCU_DEVINFO_MAX_WORDS + 1);
+	CHECK(vcu_devinfo_size(big, sizeof(big)) == -1);
+	put32(big, 0xffffffffu);
+	CHECK(vcu_devinfo_size(big, sizeof(big)) == -1);
+
+	/* DVIN's answer: LK's bytes, and the empty buffer of no \_SB.DVIF. */
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
+	CHECK(n == 900);
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == 0 && data == out + 16 && len == 884);
+	CHECK(vcu_devinfo_size(data, len) == 884 && !memcmp(data, lk, 884));
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, NULL, 0);
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == 0 && len == 0 && vcu_devinfo_size(data, len) == 0);
+	/* Not a buffer, no argument, a bad signature, a Length past what came
+	 * back, data past Length, less than a header. */
+	n = acpi_answer(out, 0 /* integer */, lk, 4);
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1 && !data && !len);
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
+	put32(out + VCU_ACPI_OUT_COUNT, 0);
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1);
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
+	out[0] ^= 1;
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1);
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
+	CHECK(vcu_acpi_buffer(out, n - 1, &data, &len) == -1);
+	put32(out + VCU_ACPI_OUT_LENGTH, n - 1);
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1);
+	CHECK(vcu_acpi_buffer(out, VCU_ACPI_OUT_ARG_DATA - 1, &data, &len) == -1);
+	CHECK(vcu_acpi_buffer(NULL, 0, &data, &len) == -1);
+	/* A buffer larger than LK's devinfo can be: the answer reads, the
+	 * devinfo check refuses it. */
+	memset(big, 0, sizeof(big));
+	put32(big, VCU_DEVINFO_MAX_WORDS + 2);
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, big, sizeof(big));
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == 0 && len == sizeof(big) && vcu_devinfo_size(data, len) == -1);
+}
+
 int main(void)
 {
 	l1_mem = aligned_alloc(MMU_L1_BYTES, MMU_L1_BYTES);
@@ -620,6 +715,7 @@ int main(void)
 	test_restore();
 	test_release_and_drop();
 	test_random();
+	test_devinfo();
 	free(l1_mem);
 	free(l2_mem);
 	if (failures) {

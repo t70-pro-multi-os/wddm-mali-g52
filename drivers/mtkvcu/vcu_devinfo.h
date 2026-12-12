@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * LK's devinfo for the stock codec files (docs/MT6789-VIDEO.md section 6,
+ * "The eFuse words"): the bytes of the boot device tree's /chosen
+ * atag,devinfo, a little-endian word count and then that many words. The
+ * firmware republishes them as \_SB.DVIF and VCU0's DVIN method returns
+ * them, or an empty buffer when there are none; mtkvcu evaluates DVIN and
+ * vcuhost serves the bytes as /proc/device-tree/chosen/atag,devinfo.
+ *
+ * No operating system in here: mtkvcu.sys, vcuhost and tests/mtkvcu-host
+ * use the same checks.
+ */
+#ifndef VCU_DEVINFO_H
+#define VCU_DEVINFO_H
+
+#ifdef _KERNEL_MODE
+#ifndef VCU_KERNEL_STDINT
+#define VCU_KERNEL_STDINT
+typedef unsigned __int8 uint8_t;
+typedef __int32 int32_t;
+typedef unsigned __int32 uint32_t;
+typedef __int64 int64_t;
+typedef unsigned __int64 uint64_t;
+#endif
+#else
+#include <stdint.h>
+#endif
+
+/* The stock nvmem provider (mtk-devinfo.c) takes at most 400 words; LK
+ * writes 220 (884 bytes). */
+#define VCU_DEVINFO_MAX_WORDS 400u
+#define VCU_DEVINFO_MAX_BYTES (4u + 4u * VCU_DEVINFO_MAX_WORDS)
+/* The word the stock decoder and encoder read (eFuse 0x11C10040). */
+#define VCU_DEVINFO_CODEC_WORD 3u
+
+/* What DVIN gave, as mtkvcu records it (VCU_DEVINFO's V[0]). */
+#define VCU_DEVINFO_NONE 0u	/* no DVIN, or an empty buffer: no file */
+#define VCU_DEVINFO_SERVED 1u	/* LK's devinfo: the file */
+#define VCU_DEVINFO_BAD 2u	/* DVIN failed, or not LK's devinfo: no file */
+
+static inline uint32_t vcu_devinfo_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* The bytes of LK's devinfo at the start of buf: 0 when len is 0 (none),
+ * 4 + 4 * count when the count is at most VCU_DEVINFO_MAX_WORDS and its
+ * words are all in buf, else -1 (not LK's devinfo). Bytes past the count's
+ * words are not part of it, as the stock provider reads them. */
+static inline int32_t vcu_devinfo_size(const uint8_t *buf, uint32_t len)
+{
+	uint32_t count;
+
+	if (len == 0)
+		return 0;
+	if (!buf || len < 4)
+		return -1;
+	count = vcu_devinfo_le32(buf);
+	if (count > VCU_DEVINFO_MAX_WORDS || count > (len - 4) / 4)
+		return -1;
+	return (int32_t)(4 + 4 * count);
+}
+
+/* IOCTL_ACPI_EVAL_METHOD's answer (acpiioct.h, ACPI_EVAL_OUTPUT_BUFFER_V1),
+ * by offset so the host tests read it the same way. */
+#define VCU_ACPI_OUT_SIGNATURE 0x426F6541u	/* 'BoeA' */
+#define VCU_ACPI_OUT_LENGTH 4u
+#define VCU_ACPI_OUT_COUNT 8u
+#define VCU_ACPI_OUT_ARG_TYPE 12u
+#define VCU_ACPI_OUT_ARG_LENGTH 14u
+#define VCU_ACPI_OUT_ARG_DATA 16u
+#define VCU_ACPI_ARG_BUFFER 2u
+
+/* The first argument of an answer of n bytes when it is a buffer: 0 and
+ * *data, *len, or -1 when the answer is malformed or not a buffer. */
+static inline int vcu_acpi_buffer(const uint8_t *out, uint32_t n, const uint8_t **data, uint32_t *len)
+{
+	uint32_t length, dlen;
+
+	*data = 0;
+	*len = 0;
+	if (!out || n < VCU_ACPI_OUT_ARG_DATA || vcu_devinfo_le32(out) != VCU_ACPI_OUT_SIGNATURE)
+		return -1;
+	length = vcu_devinfo_le32(out + VCU_ACPI_OUT_LENGTH);
+	if (length > n || vcu_devinfo_le32(out + VCU_ACPI_OUT_COUNT) < 1)
+		return -1;
+	if ((uint32_t)(out[VCU_ACPI_OUT_ARG_TYPE] | out[VCU_ACPI_OUT_ARG_TYPE + 1] << 8) != VCU_ACPI_ARG_BUFFER)
+		return -1;
+	dlen = (uint32_t)(out[VCU_ACPI_OUT_ARG_LENGTH] | out[VCU_ACPI_OUT_ARG_LENGTH + 1] << 8);
+	if (VCU_ACPI_OUT_ARG_DATA + dlen > length)
+		return -1;
+	*data = out + VCU_ACPI_OUT_ARG_DATA;
+	*len = dlen;
+	return 0;
+}
+
+#endif

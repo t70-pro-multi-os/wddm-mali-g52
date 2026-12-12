@@ -2,8 +2,10 @@
 /*
  * fakevpud: a made-up stand-in for the stock codec daemon, so CI can run
  * vcuhost without proprietary files. It is an Android PIE built with no
- * C library, entered through bionic's __libc_init like the real one, and
- * it speaks /dev/vcu the way the stock daemon does at start:
+ * C library, entered through bionic's __libc_init like the real one. It
+ * reads LK's devinfo from the device tree as the stock codec library does
+ * (and reports what it found), and it speaks /dev/vcu the way the stock
+ * daemon does at start:
  *
  *   1. find its codec library's writable data in /proc/self/maps, copy it
  *      into the shared memory and map the shared memory over it;
@@ -53,6 +55,26 @@ static int remap_shmem(void)
 		  (long)MAP_SHMEM_COMMIT_BASE);
 	LOG("shared memory 0x%lx-0x%lx", start, end);
 	return at == (void *)start ? 0 : -1;
+}
+
+/* As the stock decoder and encoder do: the first 404 bytes of LK's devinfo
+ * from the device tree, whose word 3 holds their limits; no file means
+ * their defaults. */
+static void read_devinfo(void)
+{
+	unsigned char b[404];
+	FILE *f = fopen("/proc/device-tree/chosen/atag,devinfo", "rb");
+	size_t n;
+
+	if (!f) {
+		LOG("RESULT devinfo: no file");
+		return;
+	}
+	n = fread(b, 1, sizeof(b), f);
+	fclose(f);
+	LOG("RESULT devinfo: %u bytes read, count %u, word 3 0x%08x", (unsigned)n,
+	    n >= 4 ? (unsigned)(b[0] | b[1] << 8 | b[2] << 16 | (unsigned)b[3] << 24) : 0u,
+	    n >= 20 ? (unsigned)(b[16] | b[17] << 8 | b[18] << 16 | (unsigned)b[19] << 24) : 0u);
 }
 
 static void *vdec_service(void *arg)
@@ -117,6 +139,7 @@ int main(int argc, char **argv, char **envp)
 		LOG("shared memory remap failed");
 		return 1;
 	}
+	read_devinfo();
 	fails = fakecodec_selftest(why, sizeof(why));
 	if (fails)
 		LOG("self-test: %d failed, first: %s", fails, why);

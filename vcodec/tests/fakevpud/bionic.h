@@ -26,6 +26,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long off);
 int munmap(void *addr, size_t len);
 FILE *fopen(const char *path, const char *mode);
 char *fgets(char *s, int n, FILE *f);
+size_t fread(void *buf, size_t size, size_t count, FILE *f);
 int fclose(FILE *f);
 int snprintf(char *s, size_t n, const char *fmt, ...);
 int vsnprintf(char *s, size_t n, const char *fmt, va_list ap);

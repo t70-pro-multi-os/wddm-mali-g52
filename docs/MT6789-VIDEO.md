@@ -12,7 +12,7 @@ what is done.
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
-| The eFuse words for the stock decoder (section 6) | firmware and ASL change specified for the WoA session; service side not written |
+| The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); firmware and ASL change specified for the WoA session |
 | DXVA decode (H.264 first) | H.264 parameter sets from DXVA written and tested on the host (`video/mtk`); the IPI backend not written |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | ASL below; not in the firmware yet |
@@ -299,16 +299,18 @@ library for AArch64 Linux and Windows ARM64:
   (`--tpidr-test`);
 - `/proc/self/maps` lists the loaded objects as bionic maps them; the
   daemon reads it to find its library's data and maps the shared memory
-  over it.
+  over it;
+- `/proc/device-tree/chosen/atag,devinfo` is LK's devinfo as VCU0's
+  `DVIN` gave it (section 6), and is not there when there is none.
 
 ### Tests
 
 | Test | Where | What it shows |
 |---|---|---|
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
-| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory |
+| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file |
 | `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
-| `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3) |
+| `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; the record's names in the decoder (section 5) |
 
 The parameter sets of section 2 are tested on the host
 (`tests/mtkvdec-host`, CI in vcodec.yml) against the H.264 streams in
@@ -349,6 +351,7 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xE8 | VCU_IRQ | VDEC or VENC | status register | | |
 | 0xE9 | VCU_MAP | mmap offset, low | length | | |
 | 0xEA | VCU_LEASE | 1 display lease acquired, 2 released | acquired: window base; released: maps, unmaps << 16 | acquired: framebuffer address, low; released: invalidations, timeouts << 16 | acquired: framebuffer bytes; released: faults, port switches << 16 |
+| 0xEB | VCU_DEVINFO | 0 none (no `DVIN`, or an empty buffer), 1 served, 2 `DVIN` failed or not LK's devinfo; the status is the evaluation's | bytes served | the count (word 0) | word 3, the codec's eFuse word |
 | 0xEF | VCU_STOP | messages sent | timeouts | hellos | |
 
 `VCU_IOMMU`'s events (V[0] bits 7 to 0) and their V[1] to V[3]:
@@ -506,12 +509,19 @@ Method (DVIN, 0, Serialized)
 }
 ```
 
-On the Windows side (not written yet): mtkvcu evaluates VCU0's `DVIN`
-(`IOCTL_ACPI_EVAL_METHOD`), takes the buffer when its length is 884 and
-its count 220, and gives it to the codec service, and vcuhost serves it
-as `/proc/device-tree/chosen/atag,devinfo` (`libvcodec_oal.so` falls
-back to it, as the `dev_info` file does not exist). An empty buffer
-means no file, which the stock files handle as above. maliwddm
+On the Windows side, mtkvcu evaluates VCU0's `DVIN`
+(`IOCTL_ACPI_EVAL_METHOD`) at each start, before it looks at the IOMMU,
+and keeps the buffer when it is LK's devinfo: a count of at most
+400 words (the stock nvmem provider's limit) and that many words
+(`drivers/mtkvcu/vcu_devinfo.h`, shared with vcuhost and the host
+tests). The codec service takes it with `IOCTL_MTKVCU_DEVINFO`, and
+vcuhost serves it as `/proc/device-tree/chosen/atag,devinfo`
+(`libvcodec_oal.so` falls back to it, as the `dev_info` file does not
+exist). No `DVIN`, an empty buffer, a failed evaluation or bytes that are
+not LK's devinfo mean no file, which the stock files handle as above;
+the start goes on in every case, and `VCU_DEVINFO` records which it
+was (section 5). `vcuhost --devinfo FILE` serves a file of the same
+bytes, which the host tests use. maliwddm
 evaluates GPU0's `DVIN` once a start and takes word 30, the segment
 (bytes 124 to 127 of the buffer); words 66 to 68 (bytes 268 to 279) are
 there for AVS, which it does not apply.

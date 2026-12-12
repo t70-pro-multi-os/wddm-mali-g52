@@ -14,6 +14,9 @@
  *   --strict          an import nobody provides is an error at load
  *   --tpidr-test      check that TPIDR_EL0 keeps each thread's value
  *   --prop KEY=VALUE  answer property_get(KEY) with VALUE
+ *   --devinfo FILE    serve FILE, LK's devinfo bytes, as the device tree's
+ *                     /chosen atag,devinfo, as the service serves what
+ *                     mtkvcu read from VCU0's DVIN
  *   --log FILE        log to FILE instead of standard error
  *   --log-level N     2 verbose .. 7 fatal (default 4)
  *   --timeout-ms N    how long to wait for the daemon (default 10000)
@@ -22,8 +25,56 @@
  */
 #include "rt.h"
 #include "vcu_fake.h"
+#include "vcu_devinfo.h"
 
 int elf_unresolved_count(void);
+
+/* LK's devinfo for the stock files (drivers/mtkvcu/vcu_devinfo.h): the
+ * bytes of VCU0's DVIN, served as the device tree property the decoder,
+ * the encoder and libvcodec_oal read. None, or bytes that are not LK's
+ * devinfo: no file, as on a device without the property. */
+static uint8_t devinfo[VCU_DEVINFO_MAX_BYTES];
+
+static void serve_devinfo(const uint8_t *b, uint32_t n, const char *from)
+{
+	int32_t size = n <= VCU_DEVINFO_MAX_BYTES ? vcu_devinfo_size(b, n) : -1;
+
+	if (size > 0) {
+		memcpy(devinfo, b, (size_t)size);
+		vfs_add_file("/proc/device-tree/chosen/atag,devinfo", (const char *)devinfo, (size_t)size);
+		rt_logf("RESULT devinfo: %d bytes from %s, count %u, word 3 0x%08x", (int)size, from,
+			vcu_devinfo_le32(devinfo),
+			size >= (int32_t)(4 + 4 * (VCU_DEVINFO_CODEC_WORD + 1))
+				? vcu_devinfo_le32(devinfo + 4 + 4 * VCU_DEVINFO_CODEC_WORD) : 0u);
+	} else if (size == 0) {
+		rt_logf("RESULT devinfo: none from %s, no file", from);
+	} else {
+		rt_logf("RESULT devinfo: %u bytes from %s are not LK's devinfo, no file", n, from);
+	}
+}
+
+/* --devinfo: a host file of the bytes, read up to one byte past the most
+ * DVIN can give. */
+static int devinfo_file(const char *path)
+{
+	static uint8_t buf[VCU_DEVINFO_MAX_BYTES + 1];
+	intptr_t h = plat_open(path, PLAT_O_RDONLY);
+	int64_t n = 0, got = 0;
+
+	if (h < 0) {
+		rt_logf("cannot read %s", path);
+		return -1;
+	}
+	while (got < (int64_t)sizeof(buf) && (n = plat_read(h, buf + got, sizeof(buf) - (size_t)got)) > 0)
+		got += n;
+	plat_close(h);
+	if (n < 0) {
+		rt_logf("cannot read %s", path);
+		return -1;
+	}
+	serve_devinfo(buf, (uint32_t)got, path);
+	return 0;
+}
 
 static void crash_report(uint64_t pc, uint64_t lr, uint64_t sp, uint64_t addr,
 			 const char *what, const uint64_t *x)
@@ -265,7 +316,7 @@ static int parse_int(const char *s)
 
 int host_main(int argc, char **argv, char **envp)
 {
-	const char *root = 0, *log = 0;
+	const char *root = 0, *log = 0, *devinfo_path = 0;
 	int fake = 0, query_cap = 0, load_only = 0, tp_test = 0, i;
 	int64_t timeout_ms = 10000;
 	struct elfobj *exe;
@@ -279,6 +330,7 @@ int host_main(int argc, char **argv, char **envp)
 
 		if (!strcmp(a, "--root") && v) root = v, i++;
 		else if (!strcmp(a, "--log") && v) log = v, i++;
+		else if (!strcmp(a, "--devinfo") && v) devinfo_path = v, i++;
 		else if (!strcmp(a, "--log-level") && v) rt_log_level = parse_int(v), i++;
 		else if (!strcmp(a, "--timeout-ms") && v) timeout_ms = parse_int(v), i++;
 		else if (!strcmp(a, "--prop") && v) {
@@ -317,6 +369,8 @@ int host_main(int argc, char **argv, char **envp)
 	vfs_add_gen_file("/proc/self/maps", elf_maps_text);
 	/* The stock device tree's root model (drv_getchipname reads it). */
 	vfs_add_file("/proc/device-tree/model", "MT6789", 7);
+	if (devinfo_path && devinfo_file(devinfo_path))
+		return 2;
 	if (fake) {
 		vcu_fake_init();
 		vcu_fake_add_devices();

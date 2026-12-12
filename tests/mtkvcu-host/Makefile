@@ -6,7 +6,7 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Werror
 MTKVCU = ../../drivers/mtkvcu
 
 SRC = test.c $(MTKVCU)/mmu_core.c
-DEPS = $(SRC) $(MTKVCU)/mmu_core.h
+DEPS = $(SRC) $(MTKVCU)/mmu_core.h $(MTKVCU)/vcu_devinfo.h
 
 mtkvcu-host: $(DEPS)
 	$(CC) $(CFLAGS) -I$(MTKVCU) -o $@ $(SRC)
