@@ -9,8 +9,10 @@ D = ../data
 P = ../../tools/windows/vdectest
 STREAMS = $(wildcard $(D)/*.264)
 
-mtkvdec-host: test.c ../../video/mtk/h264_ps.c ../../video/mtk/h264_ps.h $(P)/h264parse.c $(P)/h264parse.h
-	$(CC) $(CFLAGS) -o $@ test.c ../../video/mtk/h264_ps.c $(P)/h264parse.c
+M = ../../video/mtk
+
+mtkvdec-host: test.c $(M)/h264_ps.c $(M)/h264_ps.h $(M)/mtk_vdec.c $(M)/mtk_vdec.h $(P)/h264parse.c $(P)/h264parse.h
+	$(CC) $(CFLAGS) -o $@ test.c $(M)/h264_ps.c $(M)/mtk_vdec.c $(P)/h264parse.c
 
 run: mtkvdec-host
 	@set -e; ./mtkvdec-host; for s in $(STREAMS); do ./mtkvdec-host $$s; ./mtkvdec-host $$s --perturb; done

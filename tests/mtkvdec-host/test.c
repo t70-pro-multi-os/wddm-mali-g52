@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * The MT6789 backend's H.264 parameter sets (video/mtk/h264_ps.c) on the
- * host. Every picture of a stream, as the repository's H.264 parser turns
- * it into DXVA (what the UMD is given), has its SPS and PPS written again
- * from the DXVA values alone; the slices follow as they came. The stream so
+ * The MT6789 backend's H.264 access units (video/mtk/mtk_vdec.c, the sets
+ * from video/mtk/h264_ps.c) on the host. Every picture of a stream, as the
+ * repository's H.264 parser turns it into DXVA (what the UMD is given),
+ * has its SPS and PPS written again from the DXVA values alone; the slices
+ * follow as they came. The stream so
  * rebuilt is then parsed again, and every picture must give the same DXVA
  * picture parameters, scaling lists and slices as the original: the stock
  * decoder, reading the rebuilt sets, decodes what the stream's own would
@@ -32,7 +33,7 @@
 #include <string.h>
 
 #include "../../tools/windows/vdectest/h264parse.h"
-#include "../../video/mtk/h264_ps.h"
+#include "../../video/mtk/mtk_vdec.h"
 
 typedef struct Rec {
     V383_DXVA_PicParams_H264 pp;
@@ -43,7 +44,7 @@ typedef struct Rec {
 } Rec;
 
 typedef struct Ctx {
-    MtkH264Ps ps;
+    MtkVdec v;                  /* the backend's state (video/mtk/mtk_vdec.c) */
     Rec *rec;
     size_t nrec, cap;
     uint8_t *out;
@@ -120,19 +121,13 @@ static void plan_u32(Ctx *c, uint32_t v)
     plan_bytes(c, b, 4);
 }
 
-/* The picture's record: its access unit is c->out from au. */
-static void plan_picture(Ctx *c, const V383_DXVA_PicParams_H264 *pp, size_t au)
+/* The picture's record: what the backend sends. */
+static void plan_picture(Ctx *c, const MtkVdecAu *au, const uint8_t *bytes)
 {
-    uint32_t refs = 0;
-    unsigned i;
-
-    for (i = 0; i < 16; i++)
-        if (!V383_PIC_UNUSED(pp->RefFrameList[i]) && !(pp->NonExistingFrameFlags >> i & 1))
-            refs |= 1u << V383_PIC_INDEX(pp->RefFrameList[i]);
-    plan_u32(c, V383_PIC_INDEX(pp->CurrPic));
-    plan_u32(c, refs);
-    plan_u32(c, (uint32_t)(c->out_len - au));
-    plan_bytes(c, c->out + au, c->out_len - au);
+    plan_u32(c, au->surface);
+    plan_u32(c, au->refs);
+    plan_u32(c, (uint32_t)au->len);
+    plan_bytes(c, bytes, au->len);
 }
 
 /* No 00 00 00, 00 00 01, 00 00 02 or 00 00 03 inside a set (7.4.1). */
@@ -169,7 +164,9 @@ static int rebuild(void *ctx, const H264Picture *pic)
     unsigned pps_id = 0, vw = 0, vh = 0;
     V383_DXVA_PicParams_H264 pp = pic->pp;
     V383_DXVA_Qmatrix_H264 qm = pic->qm;
-    size_t au = c->out_len;
+    MtkVdecAu au;
+    uint8_t *buf;
+    size_t cap = pic->stream_len + 2 * MTK_H264_PS_BYTES;
     int k;
 
     nal = first_nal(pic, &len);
@@ -187,30 +184,44 @@ static int rebuild(void *ctx, const H264Picture *pic)
     }
     if (c->perturb)
         perturb(c, &pp, &qm);
-    k = mtk_h264_ps_build(&c->ps, &pp, &qm, pps_id, vw, vh);
+    buf = malloc(cap);
+    if (!buf)
+        exit(2);
+    /* A buffer too small for the access unit: refused, and the state is
+     * as before, so the sets still go with the next call. */
+    k = mtk_vdec_h264_au(&c->v, &pp, &qm, vw, vh, pic->stream, pic->stream_len, buf,
+                         c->v.ps.sps_len ? 0 : pic->stream_len, &au);
+    if (k != MTK_VDEC_E_SPACE) {
+        fprintf(stderr, "picture %zu: an access unit too big for its buffer not refused (%d)\n", c->nrec, k);
+        c->failed = 1;
+    }
+    k = mtk_vdec_h264_au(&c->v, &pp, &qm, vw, vh, pic->stream, pic->stream_len, buf, cap, &au);
     if (k < 0) {
         fprintf(stderr, "picture %zu: parameter sets refused (%d)\n", c->nrec, k);
         c->failed = 1;
+        free(buf);
         return -1;
     }
-    if (mtk_h264_ps_build(&c->ps, &pp, &qm, pps_id, vw, vh) != 0) {
+    k = au.sets;
+    if (au.surface != V383_PIC_INDEX(pic->pp.CurrPic) || au.len != pic->stream_len +
+        ((k & MTK_H264_PS_SEND_SPS) ? c->v.ps.sps_len : 0) + ((k & MTK_H264_PS_SEND_PPS) ? c->v.ps.pps_len : 0) ||
+        memcmp(buf + au.len - pic->stream_len, pic->stream, pic->stream_len)) {
+        fprintf(stderr, "picture %zu: the access unit is not the sets and the slices\n", c->nrec);
+        c->failed = 1;
+    }
+    if (mtk_h264_ps_build(&c->v.ps, &pp, &qm, pps_id, vw, vh) != 0) {
         fprintf(stderr, "picture %zu: the same sets built twice differ\n", c->nrec);
         c->failed = 1;
     }
-    if (emulates(c->ps.sps, c->ps.sps_len) || emulates(c->ps.pps, c->ps.pps_len)) {
+    if (emulates(c->v.ps.sps, c->v.ps.sps_len) || emulates(c->v.ps.pps, c->v.ps.pps_len)) {
         fprintf(stderr, "picture %zu: a start code inside a set\n", c->nrec);
         c->failed = 1;
     }
-    if (k & MTK_H264_PS_SEND_SPS) {
-        append(c, c->ps.sps, c->ps.sps_len);
-        c->sps_sent++;
-    }
-    if (k & MTK_H264_PS_SEND_PPS) {
-        append(c, c->ps.pps, c->ps.pps_len);
-        c->pps_sent++;
-    }
-    append(c, pic->stream, pic->stream_len);
-    plan_picture(c, &pp, au);
+    c->sps_sent += (k & MTK_H264_PS_SEND_SPS) != 0;
+    c->pps_sent += (k & MTK_H264_PS_SEND_PPS) != 0;
+    append(c, buf, au.len);
+    plan_picture(c, &au, buf);
+    free(buf);
 
     if (c->nrec == c->cap) {
         c->cap = c->cap ? 2 * c->cap : 64;
@@ -343,6 +354,51 @@ static int sizes(void)
     return bad != 0;
 }
 
+/* Which surfaces the decoder has, as the backend follows them. */
+static int tracking(void)
+{
+    V383_DXVA_PicParams_H264 pp;
+    MtkVdec v;
+    int bad = 0;
+    unsigned i;
+
+    mtk_vdec_init(&v);
+    bad |= mtk_vdec_busy(&v, 3) || !mtk_vdec_busy(&v, MTK_VDEC_SURFACES);
+    mtk_vdec_sent(&v, 3);
+    mtk_vdec_sent(&v, 31);
+    mtk_vdec_sent(&v, MTK_VDEC_SURFACES);
+    bad |= !mtk_vdec_busy(&v, 3) || !mtk_vdec_busy(&v, 31) || v.held != (1u << 3 | 1u << 31);
+    bad |= mtk_vdec_back(&v, 3) != 0 || mtk_vdec_back(&v, 3) != -1 || mtk_vdec_back(&v, 4) != -1 ||
+           mtk_vdec_back(&v, MTK_VDEC_SURFACES) != -1 || v.held != 1u << 31;
+
+    /* References: unused entries, frames the stream skipped and surfaces
+     * past the last are not the decoder's. */
+    memset(&pp, 0, sizeof(pp));
+    for (i = 0; i < 16; i++)
+        pp.RefFrameList[i].bPicEntry = 0xFF;
+    pp.RefFrameList[0].bPicEntry = V383_PIC_ENTRY(5, 0);
+    pp.RefFrameList[1].bPicEntry = V383_PIC_ENTRY(7, 1);
+    pp.RefFrameList[2].bPicEntry = V383_PIC_ENTRY(9, 0);
+    pp.RefFrameList[3].bPicEntry = V383_PIC_ENTRY(40, 0);
+    pp.NonExistingFrameFlags = 1u << 2;
+    bad |= mtk_vdec_h264_refs(&pp) != (1u << 5 | 1u << 7);
+    pp.CurrPic.bPicEntry = V383_PIC_ENTRY(40, 0);
+    {
+        static const uint8_t slice[] = { 0, 0, 1, 0x65, 0x88 };
+        uint8_t buf[64];
+        MtkVdecAu au;
+
+        bad |= mtk_vdec_h264_au(&v, &pp, NULL, 0, 0, slice, sizeof(slice), buf, sizeof(buf), &au) !=
+               MTK_VDEC_E_SURFACE;
+        pp.CurrPic.bPicEntry = V383_PIC_ENTRY(1, 0);
+        bad |= mtk_vdec_h264_au(&v, &pp, NULL, 0, 0, slice + 1, sizeof(slice) - 1, buf, sizeof(buf), &au) !=
+               MTK_VDEC_E_SLICE;
+    }
+    if (bad)
+        fprintf(stderr, "tracking: wrong result\n");
+    return bad;
+}
+
 /* Parameter sets the decoder cannot be given are refused, not mangled. */
 static int refusals(void)
 {
@@ -417,7 +473,7 @@ int main(int argc, char **argv)
         else
             path = argv[a];
     }
-    if (refusals() || sizes())
+    if (refusals() || tracking() || sizes())
         return 1;
     if (!path)
         return 0;
@@ -429,7 +485,7 @@ int main(int argc, char **argv)
     memset(&c, 0, sizeof(c));
     c.perturb = perturb_all;
     c.seed = 1;
-    mtk_h264_ps_init(&c.ps);
+    mtk_vdec_init(&c.v);
     h264_init(&p, NULL, NULL);
     if (h264_run(&p, d, len, 0, rebuild, &c) || c.failed) {
         fprintf(stderr, "%s: %s\n", path, p.err[0] ? p.err : "rebuild failed");

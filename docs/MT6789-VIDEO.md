@@ -13,7 +13,7 @@ what is done.
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode (H.264 first) | H.264 parameter sets from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; mtkvcu's kernel interface for them, the maliwddm escape and the UMD backend not written |
+| DXVA decode (H.264 first) | H.264 access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; mtkvcu's kernel interface for them, the maliwddm escape and the UMD backend not written |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
@@ -139,7 +139,12 @@ DXVA hands over. The backend therefore:
    references, so the two agree as long as the rebuilt headers decode to
    the same reference lists, which is what the host tests check;
 3. ignores the decoder's display queue (DXVA does its own output order)
-   and only uses its free list to know when a texture is no longer read.
+   and only uses its free list to know when a texture is no longer read,
+   never decoding into a texture the decoder still has.
+
+`video/mtk/mtk_vdec.c` is that part for H.264: the access unit of a DXVA
+picture, its surface and its references' surfaces, and which surfaces
+the decoder still has.
 
 For H.264 (`video/mtk/h264_ps.h`, which lists every choice):
 
@@ -361,7 +366,11 @@ recipes are in `video/README.md`):
   to reach the sets;
 - FFmpeg decodes the original and the rebuilt stream to the same
   pictures;
-- refusals, and no start code inside any set over every picture size.
+- refusals, and no start code inside any set over every picture size;
+- the access units are made by the backend's code (`mtk_vdec.c`), which
+  refuses one too big for its buffer without losing the sets it owes the
+  decoder, and `make plans` writes them, with their surfaces and
+  references, for the decode test of section 4.
 
 ## 5. Records
 
