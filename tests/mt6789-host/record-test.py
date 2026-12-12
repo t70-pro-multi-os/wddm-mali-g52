@@ -134,6 +134,10 @@ def guard_checks(path, ring_next):
 
 
 def main():
+    power = rec.fields(dict(step=0x95, writer=0, v=[3, 0, 2, 2 | (1 << 8)]))
+    check(power[:4] == ["adapter D0", "action 0", "adapter D0", "child off"], "child still off on adapter D0")
+    timing = rec.fields(dict(step=0x96, writer=0, v=[32, 0, 1400, 1400]))
+    check(timing[-1] == "VACT_NL saved 1400 read 1400", "panel timing readback")
     args = sys.argv[1:]
     forms = None
     if "--forms" in args:

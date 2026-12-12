@@ -57,7 +57,7 @@ typedef struct _MW_PANEL {
     ULONG Level, FwLevel, Cap;  /* Windows' level, the firmware's, the thermal cap (percent) */
     ULONG High, From, Target, Tick;
     ULONG BadState, BadHigh, BadCon1;   /* a CON1 read-back that differed: 1 to record, 2 recorded */
-    BOOLEAN Started, Dark, Smooth, PwmLive, RecLevel, Hibernated;
+    BOOLEAN Started, Dark, Smooth, PwmLive, RecLevel;
     ULONG Sets, Ramps;
 } MW_PANEL;
 
@@ -1078,7 +1078,7 @@ ULONG MwMt6789MaxHz(MW_ADAPTER *A);
 /* The panel (panel_mt6789.c). */
 void MwPanelStart(MW_ADAPTER *A);       /* PASSIVE, StartDevice after the display */
 void MwPanelStop(MW_ADAPTER *A);        /* PASSIVE, the stop and RemoveDevice; lit again; safe to repeat */
-void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State);  /* the child's SetPowerState */
+void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action);  /* the child's SetPowerState */
 void MwPanelAdapterPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action);
 NTSTATUS MwPanelQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi);
 /* The GPU's runtime power (fstate_mt6789.c). */

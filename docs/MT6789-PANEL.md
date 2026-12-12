@@ -4,7 +4,7 @@ maliwddm drives the T70 Pro's internal panel beyond scanout: Windows'
 brightness, a brightness cap for thermal management, and the panel off and
 on with the display (idle timeout, power button, cover, Modern Standby,
 hibernation). The rest of GPU0 is in docs/MT6789-POWER.md; what each step
-records is in docs/MT6789-RECORD.md (steps 0x80 to 0x92).
+records is in docs/MT6789-RECORD.md (steps 0x80 to 0x96).
 
 | File | |
 |---|---|
@@ -64,16 +64,10 @@ driver's key, 1 by default, lowered to what GPU0 gives:
 | 1 | and edp_en, bl_power low | the two GpioIo connections |
 | 2 | and the DSI link stopped, the rails off | all eight, and DSI0 streaming at the start |
 
-Depth 2 is not the default because it does not yet follow the stock order
-around the bridge's reset. `mtk_output_dsi_enable` brings the DSI lanes
-out of ULPS to LP-11 (`mtk_preconfig_dsi_enable`) before
-`drm_panel_prepare` powers the rails and releases edp_rst, and
-`mtk_output_dsi_disable` puts them into ULPS only after
-`drm_panel_unprepare`. The sequences below release the reset with the
-lanes still in ULPS, and enter ULPS before the rails go off. The bridge
-needs nothing over I2C when its rails come back: it runs its own firmware
-from its flash, and neither the stock kernel nor LK writes it any
-configuration (LK's `lcm_init` is pins and waits only).
+Depth 2 stays opt-in pending a hardware trial. The bridge boots its
+own firmware from flash. Its optional I2C connection is used for health
+reads only. As in `mtk_output_dsi_enable`, the lanes reach LP-11 before
+`drm_panel_prepare` releases the reset. They enter ULPS after unprepare.
 
 Off (child `DxgkDdiSetPowerState` to D3), at depth 2, as `jdi_disable` and
 `jdi_unprepare` order it:
@@ -83,22 +77,23 @@ Off (child `DxgkDdiSetPowerState` to D3), at depth 2, as `jdi_disable` and
 | 1 | DISP_PWM0 `EN` cleared | | `led_pwm_set` with 0: `pwm_disable` |
 | 2 | edp_en 0 | 50 ms | `jdi_unprepare` |
 | 3 | bl_power 0 | 10 ms | `jdi_unprepare` |
-| 4 | DSI: video mode off, wait for `DSI_BUSY` clear (up to 50 ms), `DSI_START` VM bit cleared, lanes out of HS, into ULPS (data lane, then clock) | 1 + 1 ms | `mtk_dsi_stop_vdo_mode`, LK operation 8 |
+| 4 | Stop video, wait up to 50 ms for idle, clear VM start and high-speed transmission | 1 ms | `mtk_dsi_stop_vdo_mode` |
 | 5 | edp_rst 0, vdd12 0, avee 0 | 10 ms | `lcm_power_ctrl(0)` |
 | 6 | vdd33 0 | 5 ms | |
 | 7 | vdd18 0 | 10 ms | |
-| 8 | avdd 0 | (510 ms) | |
+| 8 | avdd 0, start the 510 ms rail timer | | |
+| 9 | Enter ULPS, data lane then clock | 1 ms | LK operation 8 |
 
-On (child to D0), as `jdi_prepare` and `jdi_enable`:
+On, when both the child and adapter request D0
 
 | | Step | Wait after | Stock |
 |---|---|---|---|
-| 1 | what is left of the 510 ms since avdd went off | | the end of `jdi_unprepare` |
-| 2 | edp_rst 1 | 2 ms | `lcm_power_ctrl(1)` |
-| 3 | avdd 1, vdd18 1, vdd33 1, avee 1, vdd12 1, edp_rst 0 | | |
-| 4 | bl_power 1 | | `jdi_prepare` |
-| 5 | DSI: `SLEEP_MODE`, wake-up period 179, a `SLEEPOUT_START` pulse (out of ULPS), the lane registers as they were, `DSI_RESET` pulse, the video mode back, a VM start pulse | 1 ms | `mtk_dsi_exit_ulps` (period for 1466 Mbps), LK operations 7, 3, 4 |
-| 6 | | 500 ms | `jdi_enable`'s delayed work |
+| 1 | Wait for the remainder of the 510 ms gap since avdd went off | | `jdi_unprepare` |
+| 2 | Check static timing, exit ULPS with wake-up period 179, reset the engine, verify LP-11 with video stopped | 1 ms during wake | `mtk_dsi_exit_ulps` |
+| 3 | edp_rst 1 | 2 ms | `lcm_power_ctrl(1)` |
+| 4 | avdd 1, vdd18 1, vdd33 1, avee 1, vdd12 1, edp_rst 0 | | |
+| 5 | bl_power 1 | | `jdi_prepare` |
+| 6 | Restore the video mode, enable high speed, start video and verify readback | 500 ms | LK operations 3 and 4, `jdi_enable` |
 | 7 | edp_en 1 | | |
 | 8 | DISP_PWM0 at the level Windows set | | |
 
@@ -126,17 +121,18 @@ started, recorded as PANEL_UNWIND:
 
 | Fails | Goes back to |
 |---|---|
-| edp_en or bl_power, off | lit: bl_power 1, 500 ms, edp_en 1, the PWM |
+| edp_en or bl_power, off | restore the pins, hold the PWM off while power is down |
 | the backlight's connections will not open, off | dark by the PWM alone (depth 0 for this off) |
 | the rails' connections will not open, off | dark with the backlight off |
 | DSI0 never idle, off | video back on, dark with the backlight off |
+| DSI timing unreadable, on | keep the backlight off and retry on a later D0 |
 | a rail, off | the rails on again, the link restarted, dark with the backlight off |
 | a rail, the link or the backlight, on | off: backlight pins, link stopped, rails off |
 | edp_en or bl_power, on at depth 1 | dark |
 
 If the way back fails too the state is "broken": the next off or on then
-runs every step, from wherever the pins are. The stop (and a removal)
-turns the panel on again before the connections close, so Basic Display or
+runs every step, from wherever the pins are. When the adapter is in D0, stop and removal
+turn the panel on again before the connections close, so Basic Display or
 the next start finds it lit; the pins keep their levels after a close
 (`IoRestrictionNoneAndPreserve`).
 
@@ -147,14 +143,22 @@ the next start finds it lit; the pins keep their levels after a close
   cover (LID0, PNP0C0D, makes Windows turn the display off; no lid DDI is
   needed). Windows takes no failure from `DxgkDdiSetPowerState`; a failed
   sequence is in the record.
-- The adapter's D3 is left to mt6789.c. When it was for hibernation, the
-  firmware has lit the panel again by the next D0: if no connection of ours
-  was open the panel is taken as lit, otherwise GpioClx may have put back
-  the levels of the last off, and the next on drives every pin.
-  DISP_PWM0's configuration is read again.
-- Runtime power management (`SupportRuntimePowerManagement`, F-states for
-  the GPU and the monitor) is not implemented. Modern Standby's deepest
-  state is likely to need it; it is separate work.
+- The first request to power down turns the backlight off. Child
+  requests while the adapter is down update the requested state without
+  touching panel hardware. Both must be in D0 before the backlight returns.
+- On adapter D0 the driver reads the current PWM and DSI registers and
+  keeps the rail timer. A hibernate request can be cancelled. The action
+  alone tells us nothing about whether firmware ran.
+- If a previously streaming link has stopped or its settings changed,
+  the driver checks the static video and PHY timing against the takeover
+  snapshot, even at depth 0 or 1. It stops video before restoring changed
+  fields, verifies readback and restarts video before lighting the panel.
+  A shallow wake keeps the bridge rails up. A missing DSI resource leaves
+  the PWM-only path available. Unreadable registers, a fully cleared timing
+  bank or a failed restore keep the display dark for a later D0 retry.
+  This path requires powered display clocks and PHY. It cannot recover
+  loss of the whole display power domain.
+- GPU runtime power is described in [MT6789-RUNTIME-POWER.md](MT6789-RUNTIME-POWER.md).
 - CommitVidPn's `PathPowerTransition` is the display code's; presents
   complete while the panel is off.
 
@@ -187,7 +191,9 @@ in use, since each parent of `disp_pwm_sel` gives 39385 ns its own pair:
 
 With a known pair the register values are the stock driver's to the bit.
 With another, the period is kept and the duty set as its share of it. With
-none (period 0), the 26 MHz pair is written once. The level the firmware
+none (period 0) at initial takeover, the 26 MHz pair is written once.
+If a later D0 finds a cleared period, the next enable restores the saved
+divider and period. A valid new pair is adopted. The level the firmware
 left is Windows' default level, for AC and DC alike.
 
 Changes ramp over 8 steps of 15 ms (as backlight.c does on the RK3576)
