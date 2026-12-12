@@ -432,7 +432,7 @@ static NTSTATUS RailOn(MT_POWER *P, ULONG R, ULONG Sel)
         da = PRd(P, Rail[R].Da);
         if (!NT_SUCCESS(P->IoErr))
             break;
-        if (((da >> Rail[R].DaShift) & 0x7F) == Sel)
+        if ((((ULONG)da >> Rail[R].DaShift) & 0x7Fu) == Sel)
             break;
         if (i == DA_POLLS) {
             st = STATUS_IO_TIMEOUT;
