@@ -13,7 +13,7 @@ what is done.
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode (H.264 first) | H.264 access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; maliwddm's escape reaches mtkvcu's decode sessions, which refuse to open a decoder (`VCU_DECODE`) until SPM0 has the codec lease; the calls for buffers and pictures and the UMD's use of them come with the lease |
+| DXVA decode (H.264 first) | H.264 and HEVC access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; maliwddm's escape reaches mtkvcu's decode sessions, which refuse to open a decoder (`VCU_DECODE`) until SPM0 has the codec lease; the calls for buffers and pictures and the UMD's use of them come with the lease |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
@@ -147,9 +147,9 @@ DXVA hands over. The backend therefore:
    and only uses its free list to know when a texture is no longer read,
    never decoding into a texture the decoder still has.
 
-`video/mtk/mtk_vdec.c` is that part for H.264: the access unit of a DXVA
-picture, its surface and its references' surfaces, and which surfaces
-the decoder still has.
+`video/mtk/mtk_vdec.c` is that part for H.264 and HEVC: the access unit
+of a DXVA picture, its surface and its references' surfaces, and which
+surfaces the decoder still has.
 
 For H.264 (`video/mtk/h264_ps.h`, which lists every choice):
 
@@ -167,6 +167,29 @@ For H.264 (`video/mtk/h264_ps.h`, which lists every choice):
   refused; field pictures keep the MBAFF flag of the last frame;
 - the sets go to the decoder before a picture's slices only when they
   change.
+
+For HEVC (`video/mtk/hevc_ps.h`, which lists every choice):
+
+- the VPS, SPS and PPS have id 0, and every slice segment header is
+  written again, naming PPS 0; every value the slices' decoding depends
+  on is DXVA's;
+- what DXVA does not carry is chosen so that it changes nothing: Main
+  (Main 10 when a bit depth is above 8), Main tier, the smallest level
+  of table A.8 that holds the picture, its DPB and its tiles; seven
+  sub-layers without temporal nesting, so any temporal id the slices
+  carry is valid; no reordering and no latency, so the decoder holds no
+  picture for display order; the cropping of the decoder's sample size;
+- the SPS has no reference picture sets: each slice header carries its
+  own, written from DXVA's references and current lists (short-term
+  pictures by their distance, used when in `RefPicSetStCurrBefore` or
+  `RefPicSetStCurrAfter`; long-term pictures by their whole picture order
+  count where the coded MSB cycles allow it, by their LSBs when those
+  alone find them, refused otherwise); the rest of each header is copied
+  bit for bit, and the slice data as it came;
+- the scaling lists in force go in the PPS, coded explicitly;
+- only 4:2:0 at 8 or 10 bits is taken;
+- the sets go to the decoder before a picture's slices only when they
+  change, all three when the SPS does.
 
 Profiles are offered only for codecs that pass on the tablet, in the
 order H.264, HEVC Main, VP9 profile 0, VP8, MPEG-2, MPEG-4 Part 2, H.263.
@@ -357,25 +380,39 @@ The parameter sets of section 2 are tested on the host
 (`tests/mtkvdec-host`, CI in vcodec.yml) against the H.264 streams in
 `tests/data` (baseline, main with CAVLC and cropping, high with B
 pictures, scaling matrices with three slices and weighted prediction,
-constrained intra with deblocking and chroma offsets, MBAFF; their
-recipes are in `video/README.md`):
+constrained intra with deblocking and chroma offsets, MBAFF) and the
+HEVC ones (B pyramids, Main 10, the default scaling lists, three slices
+with weighted prediction, three temporal layers, open GOPs with CRA and
+RASL pictures, cropping with chroma offsets, transform skip, lossless
+CUs and constrained intra); their recipes are in `video/README.md`:
 
-- every picture, as the repository's H.264 parser gives it to DXVA, has
-  its sets built from the DXVA values alone; the stream rebuilt from
-  those sets and the original slices, parsed again, must give the same
-  DXVA picture parameters, scaling lists, cropping and slices for every
-  picture;
+- every picture, as the repository's H.264 and HEVC parsers give it to
+  DXVA, has its sets (and for HEVC its slice headers) built from the
+  DXVA values alone; the stream rebuilt from them and the original slice
+  data, parsed again, must give the same DXVA picture parameters,
+  references (for HEVC by picture order count), scaling lists, cropping
+  and slices for every picture, and HEVC slice headers written again
+  from the rebuilt stream's DXVA are the same bytes;
 - the same with every value the slice headers do not depend on changed
   per picture (chroma offsets, initial QPs, constrained intra, scaling
-  lists, the level's side of 3.1, direct 8x8 inference), so each is seen
+  lists; for H.264 the level's side of 3.1 and direct 8x8 inference, for
+  HEVC transform skip, sign hiding, strong intra smoothing, AMP,
+  deblocking offsets, the merge level and the DPB size), so each is seen
   to reach the sets;
 - FFmpeg decodes the original and the rebuilt stream to the same
   pictures;
-- refusals, and no start code inside any set over every picture size;
+- refusals, and no start code inside any set over every picture size
+  (HEVC's escaped where their reserved bits need it); for HEVC,
+  random sets with the tools no test stream has (tiles with and without
+  uniform spacing, PCM, extra slice header bits, output flags, header
+  extensions) read back to the same DXVA with an IDR slice, and slice
+  headers with long-term pictures, which no test stream has either,
+  read back to the same references or are refused when they cannot be
+  coded;
 - the access units are made by the backend's code (`mtk_vdec.c`), which
   refuses one too big for its buffer without losing the sets it owes the
-  decoder, and `make plans` writes them, with their surfaces and
-  references, for the decode test of section 4;
+  decoder, and `make plans` writes the H.264 ones, with their surfaces
+  and references, for the decode test of section 4;
 - maliwddm's check of the MT6789's escapes takes the decode calls with
   their sizes only, and none of the VDPU383's.
 

@@ -113,6 +113,7 @@ typedef struct HevcParser {
     unsigned  max_reorder, max_latency, max_dec;
 
     unsigned  decode_index, max_pictures, skipped;
+    unsigned  max_bit_depth_minus8;     /* 0 after hevc_init: 8-bit only */
     HevcOutputFn out_fn;
     void     *out_ctx;
     HevcDecodeFn dec_fn;
