@@ -2,10 +2,10 @@
 ; malikm.inf - milestone M3: the Mali kernel driver Mesa's Panfrost talks to
 ; through \\.\MaliG52 (the name is kept for the libdrm shim). This mt6789
 ; branch builds it for the Mali-G57 MC2 of the MediaTek MT6789 and binds
-; ACPI\HANA678E, GPU0 in the Mu-Silicium T70 Pro DSDT, which is present only
-; when the firmware powered the GPU and read its GPU_ID back. maliwddm binds
-; the same device: install one of the two. (Upstream's RK3576 build binds
-; ACPI\RKCP7402.)
+; ACPI\HANA678E, GPU0 in the Mu-Silicium T70 Pro DSDT. The firmware leaves
+; the GPU off; the driver powers it through SPM0, which GPU0 depends on
+; (docs/MT6789-POWER.md). maliwddm binds the same device: install one of the
+; two. (Upstream's RK3576 build binds ACPI\RKCP7402.)
 ;
 ; SPDX-License-Identifier: GPL-2.0
 ;

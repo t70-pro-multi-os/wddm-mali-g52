@@ -6,6 +6,9 @@
  *   HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters
  */
 #include "malikm.h"
+#ifdef MALI_SOC_MT6789
+#include "../common/mt6789.h"
+#endif
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD MkEvtDeviceAdd;
@@ -35,17 +38,114 @@ VOID MkEvtDpc(WDFINTERRUPT Interrupt, WDFOBJECT Device)
     KeSetEvent(&GetDeviceContext((WDFDEVICE)Device)->JobIrqEvent, 0, FALSE);
 }
 
+#ifdef MALI_SOC_MT6789
+/* The MT6789's GPU0 lists the Mali, MFG_TOP and display blocks; each range
+ * is taken by its address (mt6789.h MtResPick). The GPU's power comes from
+ * SPM0's MFG lease: taken here, entered around each power sequence. Every
+ * step goes to the record in Device Parameters (docs/MT6789-RECORD.md). */
+typedef struct _MK_MT6789 {
+    MT_REC Rec;
+    MT_HOST Host;
+} MK_MT6789;
+
+#define MK_MT_TAG               '9tkM'
+
+static NTSTATUS MtPrepare(WDFDEVICE Device, PDEVICE_CONTEXT Dev, WDFCMRESLIST Translated)
+{
+    MT_RES res[16];
+    MT_RES_PICK pick;
+    PHYSICAL_ADDRESS gpu, top;
+    ULONG n = 0, total = 0, count = WdfCmResourceListGetCount(Translated);
+    NTSTATUS st;
+
+    Dev->Mt = (MK_MT6789 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MK_MT6789), MK_MT_TAG);
+    if (Dev->Mt == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    MtRecOpen(&Dev->Mt->Rec, WdfDeviceWdmGetPhysicalDevice(Device), WdfDeviceWdmGetDeviceObject(Device), 'K');
+    MtRecPut(&Dev->Mt->Rec, MT_STEP_START, STATUS_SUCCESS, count, 0, 0, 0);
+
+    for (ULONG i = 0; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
+        if (d->Type != CmResourceTypeMemory)
+            continue;
+        total++;
+        if (n < ARRAYSIZE(res)) {
+            res[n].Start = (ULONG64)d->u.Memory.Start.QuadPart;
+            res[n].Length = d->u.Memory.Length;
+            n++;
+        }
+    }
+    st = MtResPick(res, n, &pick);
+    MtRecPut(&Dev->Mt->Rec, MT_STEP_RESOURCES, st, pick.Have, total, pick.Unknown, pick.Short);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    gpu.QuadPart = (LONGLONG)res[pick.Gpu].Start;
+    top.QuadPart = (LONGLONG)res[pick.MfgTop].Start;
+    Dev->Gpu.Regs = (volatile ULONG *)MmMapIoSpaceEx(gpu, MT_GPU_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (Dev->Gpu.Regs == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Dev->Gpu.RegsLength = MT_GPU_SIZE;
+    Dev->Gpu.Rec = MtRecHook;
+    Dev->Gpu.RecOwner = &Dev->Mt->Rec;
+    return MtHostAttach(&Dev->Mt->Host, &Dev->Mt->Rec, top);
+}
+
+/* After ReleaseHardware's own work, and after a PrepareHardware that
+ * failed: everything MtPrepare took, whatever it got to. */
+static void MtRelease(PDEVICE_CONTEXT Dev)
+{
+    if (Dev->Gpu.Regs != NULL) {
+        MmUnmapIoSpace((PVOID)Dev->Gpu.Regs, Dev->Gpu.RegsLength);
+        Dev->Gpu.Regs = NULL;
+    }
+    if (Dev->Mt == NULL)
+        return;
+    MtHostDetach(&Dev->Mt->Host);
+    MtRecPut(&Dev->Mt->Rec, MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
+    Dev->Gpu.Rec = NULL;
+    Dev->Gpu.RecOwner = NULL;
+    MtRecClose(&Dev->Mt->Rec);
+    ExFreePoolWithTag(Dev->Mt, MK_MT_TAG);
+    Dev->Mt = NULL;
+}
+
+/* The shader cores, tiler and L2 down, then the power domains, clocks and
+ * rails. Only with the GPU marked not ready under Lock, so no MMU flush is
+ * left touching its registers. */
+static void MtDown(PDEVICE_CONTEXT Dev)
+{
+    if (!Dev->Gpu.Powered)
+        return;
+    (void)MkGpuCoresOff(&Dev->Gpu);
+    Dev->Gpu.Powered = FALSE;
+    (void)MtHostPowerOff(&Dev->Mt->Host);
+}
+#endif
+
 NTSTATUS MkEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
     PDEVICE_CONTEXT dev = GetDeviceContext(Device);
     NTSTATUS st;
 
+#ifdef MALI_SOC_MT6789
+    st = MtPrepare(Device, dev, Translated);
+    if (!NT_SUCCESS(st)) {
+        MtRelease(dev);
+        return st;
+    }
+#endif
     for (ULONG i = 0; i < WdfCmResourceListGetCount(Translated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
-        if (d->Type == CmResourceTypeMemory && dev->Gpu.Regs == NULL) {
-            dev->Gpu.RegsLength = d->u.Memory.Length;
-            dev->Gpu.Regs = (volatile ULONG *)MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length,
-                                                        PAGE_READWRITE | PAGE_NOCACHE);
+        if (d->Type == CmResourceTypeMemory) {
+#ifndef MALI_SOC_MT6789
+            /* The RK3576's GPU0 lists the Mali's registers first. */
+            if (dev->Gpu.Regs == NULL) {
+                dev->Gpu.RegsLength = d->u.Memory.Length;
+                dev->Gpu.Regs = (volatile ULONG *)MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length,
+                                                            PAGE_READWRITE | PAGE_NOCACHE);
+            }
+#endif
         } else if (d->Type == CmResourceTypeInterrupt && dev->InterruptCount < 3) {
             WDF_INTERRUPT_CONFIG cfg;
             WDF_INTERRUPT_CONFIG_INIT(&cfg, MkEvtIsr, MkEvtDpc);
@@ -74,27 +174,50 @@ NTSTATUS MkEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     MkReapZombies(dev);
     ExReleaseFastMutex(&dev->Lock);
     MkMmuFree(&dev->Gpu);
+#ifdef MALI_SOC_MT6789
+    MtRelease(dev);
+#else
     if (dev->Gpu.Regs != NULL) {
         MmUnmapIoSpace((PVOID)dev->Gpu.Regs, dev->Gpu.RegsLength);
         dev->Gpu.Regs = NULL;
     }
+#endif
     return STATUS_SUCCESS;
 }
 
 /* Interrupts are connected after this returns and disconnected before D0Exit
- * runs, so the ISR only ever sees a powered GPU. */
+ * runs, so the ISR only ever sees a powered GPU. On the MT6789 the GPU is
+ * powered here and off again in D0Exit; a D0Entry that fails leaves it off
+ * (D0Exit does not follow a failed D0Entry). */
 NTSTATUS MkEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PDEVICE_CONTEXT dev = GetDeviceContext(Device);
     NTSTATUS st;
     UNREFERENCED_PARAMETER(PreviousState);
 
+#ifdef MALI_SOC_MT6789
+    MtRecPut(&dev->Mt->Rec, MT_STEP_DSTATE, STATUS_SUCCESS, (ULONG)PreviousState, (ULONG)WdfPowerDeviceD0, 0, 0);
+    st = MtHostPowerOn(&dev->Mt->Host);
+    if (!NT_SUCCESS(st))
+        return st;
+    dev->Gpu.Powered = TRUE;
+#endif
     st = MkGpuInit(&dev->Gpu);
+    if (NT_SUCCESS(st)) {
+        st = MkWorkerStart(dev);
+        if (!NT_SUCCESS(st))
+            MkGpuStop(&dev->Gpu);
+    }
     if (!NT_SUCCESS(st)) {
         MkLog(dev, L"InitStatus", (ULONG)st);
-        return st;
+#ifdef MALI_SOC_MT6789
+        MtDown(dev);
+#endif
     }
-    return MkWorkerStart(dev);
+#ifdef MALI_SOC_MT6789
+    MtRecPut(&dev->Mt->Rec, MT_STEP_START_DONE, st, dev->Gpu.Ready, dev->InterruptCount, dev->Gpu.Powered, 0);
+#endif
+    return st;
 }
 
 NTSTATUS MkEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
@@ -103,7 +226,14 @@ NTSTATUS MkEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     UNREFERENCED_PARAMETER(TargetState);
 
     MkWorkerStop(dev);
+    /* Under Lock: an MMU flush runs under it and only while the GPU is ready. */
+    ExAcquireFastMutex(&dev->Lock);
     MkGpuStop(&dev->Gpu);
+    ExReleaseFastMutex(&dev->Lock);
+#ifdef MALI_SOC_MT6789
+    MtRecPut(&dev->Mt->Rec, MT_STEP_DSTATE, STATUS_SUCCESS, (ULONG)WdfPowerDeviceD0, (ULONG)TargetState, 0, 0);
+    MtDown(dev);
+#endif
     return STATUS_SUCCESS;
 }
 

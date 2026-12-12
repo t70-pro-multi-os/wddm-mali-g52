@@ -60,6 +60,9 @@
     <ClCompile Include="gpu.c" />
     <ClCompile Include="uapi.c" />
     <ClCompile Include="..\common\maligpu.c" />
+    <ClCompile Include="..\common\mt6789_calc.c" />
+    <ClCompile Include="..\common\mt6789_power.c" />
+    <ClCompile Include="..\common\mt6789_host.c" />
   </ItemGroup>
 
   <ItemGroup>

@@ -105,6 +105,9 @@ typedef struct _DEVICE_CONTEXT {
 
     WDFINTERRUPT Interrupts[3];
     ULONG InterruptCount;
+
+    /* MT6789: the GPU's power and the record (device.c, mt6789.h). */
+    struct _MK_MT6789 *Mt;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext)
 
