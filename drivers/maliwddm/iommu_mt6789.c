@@ -498,7 +498,7 @@ static ULONG Replay(MW_ADAPTER *A, MW_MTDISP *D)
     KeAcquireSpinLock(&A->LiveLock, &irql);
     for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs && n < MTD_IO_REPLAY; e = e->Flink) {
         MW_ALLOCATION *q = CONTAINING_RECORD(e, MW_ALLOCATION, Live);
-        if ((q->Flags & MW_ALLOC_PRIMARY) && q->Mapped && q->Mdl != NULL && q->MdlPages != 0 &&
+        if (MtsFlippable(q->Flags) && q->Mapped && q->Mdl != NULL && q->MdlPages != 0 &&
             MtiFind(&D->Io, (mts_u64)(ULONG_PTR)q) == MTI_NONE)
             p[n++] = q;
     }

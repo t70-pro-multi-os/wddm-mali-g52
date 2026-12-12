@@ -46,6 +46,7 @@
 #include "mtdisp.h"
 
 C_ASSERT(sizeof(PFN_NUMBER) == sizeof(mts_u64));
+C_ASSERT(MTS_ALLOC_PRIMARY == MW_ALLOC_PRIMARY && MTS_ALLOC_SCANOUT == MW_ALLOC_SCANOUT);
 
 #define MTD_GSIV_DSI0           333u
 #define MTD_PA_LIMIT            0x100000000ull  /* OVL's addresses are 32 bits on the MT6789 */
@@ -1539,7 +1540,8 @@ void MwScanNativeWindow(MW_ADAPTER *A)
 /* MAP_APERTURE_SEGMENT (memory.c, MmuLock held): a primary OVL can read
  * in place gets its address: a slot's in the display IOMMU while OVL's
  * ports translate (any pages), otherwise the pages' own (one run below
- * 4 GB). */
+ * 4 GB). An MW_ALLOC_SCANOUT allocation (a shared buffer DWM may flip to
+ * by direct flip) is taken as a primary. */
 void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
 {
     MW_MTDISP *D = A->Mt.Disp;
@@ -1547,7 +1549,7 @@ void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
     mts_u32 why;
 
     P->ScanIova = 0;
-    if (D == NULL || D->Mode == MTD_MODE_COPY || !(P->Flags & MW_ALLOC_PRIMARY))
+    if (D == NULL || D->Mode == MTD_MODE_COPY || !MtsFlippable(P->Flags))
         return;
     cached = (P->Flags & MW_ALLOC_CACHED) != 0;
     if (D->Io.Port == MTI_PORT_TRANSLATE) {

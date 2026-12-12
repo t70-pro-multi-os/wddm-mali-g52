@@ -518,6 +518,17 @@ MTS_INLINE int MtsFrameCopy(unsigned Deg, unsigned char *Dst, long DstPitch, uns
 #define MTS_DIRECT_NO_SLOT      6u      /* through the IOMMU: no slot free, or its entries failed */
 #define MTS_DIRECT_REASONS      7u
 
+/* Whether an allocation of these MW_ALLOC_* flags is one a flip may name,
+ * and so worth an address OVL can read when it is mapped: a primary, or a
+ * buffer the UMD marked as one DWM may flip to directly. */
+#define MTS_ALLOC_PRIMARY       0x2u    /* MW_ALLOC_PRIMARY */
+#define MTS_ALLOC_SCANOUT       0x10u   /* MW_ALLOC_SCANOUT */
+
+MTS_INLINE int MtsFlippable(mts_u32 Flags)
+{
+    return (Flags & (MTS_ALLOC_PRIMARY | MTS_ALLOC_SCANOUT)) != 0;
+}
+
 /* Pfn[0..Pages): one run? */
 MTS_INLINE int MtsContiguous(const mts_u64 *Pfn, mts_u32 Pages)
 {

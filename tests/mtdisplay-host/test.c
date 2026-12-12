@@ -1152,6 +1152,11 @@ static void TestFlipWhy(void)
         }
     }
     CHECK(bad == 0 && inPlace > 10000, "%u read in place but refused, of %u", bad, inPlace);
+    /* Which allocations get an address OVL can read when mapped. */
+    CHECK(MtsFlippable(0x2) && MtsFlippable(0x10) && MtsFlippable(0x2 | 0x1) && MtsFlippable(0x10 | 0x1),
+          "a primary, a shared buffer marked for direct flip");
+    CHECK(!MtsFlippable(0) && !MtsFlippable(0x1) && !MtsFlippable(0x4 | 0x8) && !MtsFlippable(0x1 | 0x4),
+          "nothing else");
 }
 
 /* DWM's primaries and an application's, all of the framebuffer's shape,
