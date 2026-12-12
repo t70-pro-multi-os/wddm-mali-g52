@@ -87,7 +87,7 @@ its step is the one that did not come back.
 |---|---|---|---|---|---|---|
 | 0x01 | START | W | build number of maliwddm | | | |
 | 0x01 | START | K | resources in the list | | | |
-| 0x02 | RESOURCES | both | found (1 Mali, 2 MFG_TOP, 4 OVL, 8 DSI, 0x10 DISP_PWM) | memory ranges | ranges at no known address | known ranges shorter than the block |
+| 0x02 | RESOURCES | both | found (1 Mali, 2 MFG_TOP, 4 OVL, 8 DSI, 0x10 DISP_PWM, 0x20 RDMA0, 0x40 MMSYS, 0x80 COLOR0 to DITHER0) | memory ranges | ranges at no known address | known ranges shorter than the block |
 | 0x09 | MFGTOP_MAP | both | MFG_TOP address, low | high | | |
 | 0x03 | SPM_FIND | both | SPM0 interfaces found (must be 1) | | | |
 | 0x04 | SPM_QUERY | both | interface size | interface version | | |
@@ -119,6 +119,36 @@ POST_DISPLAY's status is that of `DxgkCbAcquirePostDisplayOwnership`.
 DFBI's is `STATUS_INVALID_PARAMETER` if the method's record fails
 MtkDisplay's checks. A format of 20 (R8G8B8) with a pitch of four bytes a
 pixel is used as 22 (X8R8G8B8).
+
+### Scan-out and colour (maliwddm)
+
+[MT6789-DISPLAY.md](MT6789-DISPLAY.md) explains the modes. Blocks are
+`1 << n`: 0 OVL0, 1 OVL0_2L, 2 RDMA0, 3 DSI0, 4 MMSYS, 5 COLOR0, 6 CCORR0,
+7 AAL0, 8 GAMMA0, 9 POSTMASK0, 10 DITHER0. Modes: 0 copy, 2 2a (blank),
+3 2b (frame done). A why is `MTD_WHY_*` in `drivers/maliwddm/mtdisp.h`.
+
+| Step | Name | V[0] | V[1] | V[2] | V[3] |
+|---|---|---|---|---|---|
+| 0x80 | SCAN_RESOURCES | blocks mapped (clocks not gated) | GPU0's interrupts \| GSIV 333 among them << 16 | first interrupt's vector | last interrupt's vector |
+| 0x81 | SCAN_FIND | found: OVL (0 OVL0, 1 OVL0_2L) \| layer << 4 \| `SRC_CON` << 8; not found (`STATUS_NOT_FOUND`): `SRC_CON` << 8 | `OVL_EN` | found: `L_CON`; not: layer 0's address | found: `L_PITCH`; not: layer 1's address |
+| 0x82 | SCAN_CHECK | why (0: all passed) | RDMA0 `GLOBAL_CON` (~0: not read) | DSI0 `MODE_CTRL` (~0: not read) | OVL states seen (1 idle, 2 waiting, 0x20 fetching) \| highest row << 16 |
+| 0x83 | SCAN_BUFFERS | back buffers | bytes each | first's address | last's address |
+| 0x84 | SCAN_MODE | mode | why not higher | `ScanOut` \| blocks << 8 | lines a frame \| active lines << 16 |
+| 0x85 | SCAN_LOCK | refresh rate, mHz | largest residual, 100 ns | samples | times learned again \| samples skipped << 16 |
+| 0x86 | SCAN_IRQ | 1 enabled, 2 arrives (2b), 3 never arrived (2a), 4 stopped (2a) | `FRAME_DONE`s | DSI0 `INTEN` (1, 2) or `INTSTA` (3, 4) | 3: ticks waited; else mHz |
+| 0x87 | SCAN_FALLBACK | why | from mode | address writes | latches put off |
+| 0x88 | SCAN_ROTATE | degrees the copy turns | 1 copied as it is, 2 copied turned | primary width << 16 \| height | the path's rotation |
+| 0x89 | SCAN_POWER | 0 leaving D0, 1 in D0 | mode | `FRAME_DONE` to enable again | why (D0: a fallback's) |
+| 0x8A | SCAN_STOP | address writes | copies | latches put off \| late writes << 16 | read in place \| stale copies << 16 |
+| 0x8B | COLOR_PATH | MMSYS `0xF0C` \| `0xF20` << 8 \| `0xF28` << 16 \| `0xF30` << 24 (low bytes) | `CG_CON0` | in the path \| usable << 1 \| why << 8 (0 usable, 1 `Gamma` 0, 2 ranges, 3 not in the path, 4 clocks) | blocks mapped |
+| 0x8C | COLOR_STATE | CCORR0 `CFG` \| `EN` << 31 | CCORR0 `SIZE` | GAMMA0 `CFG` \| `EN` << 31 | DITHER0 `CFG` \| `EN` << 31 |
+| 0x8D | COLOR_STATE2 | COLOR0 `CFG_MAIN` | AAL0 `CFG` \| `EN` << 31 | POSTMASK0 `CFG` \| `EN` << 31 | DITHER0 `REG15` |
+| 0x8E | COLOR_SET | ramp type \| kind << 8 (0 identity, 1 gains, 2 other) \| in a blank << 16 \| DITHER0 set << 17 | red coefficient \| green << 16 (2048 = 1.0) | blue coefficient | sets so far |
+
+SCAN_LOCK is written once per lock. COLOR_SET is written for the first
+eight sets and whenever CCORR0 turns on or off; a refused ramp
+(`STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED`, V[0] its type) for the first
+eight. SCAN_ROTATE is written when the turn changes.
 
 ### Power on
 
@@ -199,6 +229,12 @@ W 0x01 START, 0x02 RESOURCES (V0 = 0x1F), 0x0A POST_DISPLAY, 0x0B POST_FB,
   0x06 SPM_ENTER, 0x10..0x13 the survey, 0x20..0x2E each step, 0x2F ON_DONE,
   0x07 SPM_LEAVE, 0x50..0x57 the GPU, 0x0F START_DONE
 ```
+
+and, from the display's start, in this order: 0x80 SCAN_RESOURCES,
+0x81 SCAN_FIND, 0x82 SCAN_CHECK (V0 = 0), 0x83 SCAN_BUFFERS, 0x8B
+COLOR_PATH, 0x8C and 0x8D the colour blocks, 0x86 SCAN_IRQ (only with GSIV
+333), 0x84 SCAN_MODE (V0 = 2); 0x85 SCAN_LOCK within a second of the first
+vsync.
 
 A record that stops at a BEGIN entry names the step that hung; one that
 stops elsewhere ran out of time before the next flush (an entry made at

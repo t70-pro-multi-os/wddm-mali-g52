@@ -40,6 +40,7 @@ typedef struct _MW_MT6789 {
     PHYSICAL_ADDRESS GpuPa, MfgTopPa;
     ULONG PostFormat;           /* the framebuffer's format as dxgkrnl handed it over */
     DEVICE_POWER_STATE Dstate;
+    struct _MW_MTDISP *Disp;    /* scan-out and colour (scanout_mt6789.c), NULL before the start */
 } MW_MT6789;
 #endif
 
@@ -1006,6 +1007,16 @@ void MwMt6789GpuOff(MW_ADAPTER *A);    /* PASSIVE, the GPU not ready */
 void MwMt6789Power(MW_ADAPTER *A, DEVICE_POWER_STATE State);
 void MwMt6789Close(MW_ADAPTER *A);     /* the stop's end and RemoveDevice; safe to repeat */
 void MwMt6789Rec(MW_ADAPTER *A, ULONG Step, NTSTATUS Status, ULONG V0, ULONG V1, ULONG V2, ULONG V3);
+/* scanout_mt6789.c: scan modes 2a and 2b (docs/MT6789-DISPLAY.md) */
+BOOLEAN MwScanQueue(MW_ADAPTER *A, struct _MW_ALLOCATION *P, LONG Seq);  /* SetVidPnSourceAddress, DIRQL */
+ULONG MwScanTick(MW_ADAPTER *A);       /* the vsync tick: 0 mode 0, 1 report the vsync, 2 the interrupt reports it */
+LONGLONG MwScanAim(MW_ADAPTER *A, LONGLONG Period);  /* the next tick, 100 ns from now; 0 the period */
+BOOLEAN MwScanCopy(MW_ADAPTER *A);     /* the copy thread, CopyLock held; FALSE: copy as mode 0 */
+BOOLEAN MwScanIsr(MW_ADAPTER *A);
+void MwScanDpc(MW_ADAPTER *A);
+/* color_mt6789.c: the gamma ramp */
+NTSTATUS MwColorGamma(MW_ADAPTER *A, const D3DKMDT_GAMMA_RAMP *Ramp);
+BOOLEAN MwColorGammaCap(MW_ADAPTER *A);
 void MwMt6789Display(MW_ADAPTER *A, NTSTATUS PostStatus);
 void MwMt6789DisplayBack(MW_ADAPTER *A, PDXGK_DISPLAY_INFORMATION Info);
 ULONG MwMt6789GpuHz(MW_ADAPTER *A, PULONG Raw);

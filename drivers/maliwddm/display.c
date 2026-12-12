@@ -940,6 +940,17 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
         if (how != MW_SCL_DEFAULT_ && !MwScanScale(dev, dev->SrcWidth, dev->SrcHeight, how))
             return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     }
+#ifdef MALI_SOC_MT6789
+    {
+        /* The gamma ramp (Night light), carried by the colour blocks
+         * (color_mt6789.c). */
+        NTSTATUS g = MwColorGamma(dev, &Arg->VidPnPresentPathInfo.GammaRamp);
+        if (!NT_SUCCESS(g)) {
+            MwLog(dev, L"Fail_UpdatePathGamma", (ULONG)Arg->VidPnPresentPathInfo.GammaRamp.Type);
+            return g;
+        }
+    }
+#endif
     SetRotation(dev, deg, L"UpdatePathRotation");
     return STATUS_SUCCESS;
 }
@@ -1083,6 +1094,10 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
         ULONG why = dev->SourceVisible ? MwScanWhy(dev, p) : 0;
         if (!dev->SourceVisible) {
             dev->WhyInvisible++;
+#ifdef MALI_SOC_MT6789
+        } else if (MwScanQueue(dev, p, seq)) {
+            /* Scan modes 2a and 2b: shown from a blank (scanout_mt6789.c). */
+#endif
         } else if (why == 0 && MwScanFlip(dev, p)) {
             dev->ShownAddr = Arg->PrimaryAddress;
             dev->ShownFlipTick = t0;

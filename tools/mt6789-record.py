@@ -195,7 +195,57 @@ def d3dfmt(v):
 FB_DIFF = [(0x1, "base"), (0x2, "width"), (0x4, "height"), (0x8, "pitch"), (0x10, "format"),
            (0x20, "past the region")]
 
-HAVE = [(0x1, "Mali"), (0x2, "MFG_TOP"), (0x4, "OVL"), (0x8, "DSI"), (0x10, "DISP_PWM")]
+HAVE = [(0x1, "Mali"), (0x2, "MFG_TOP"), (0x4, "OVL"), (0x8, "DSI"), (0x10, "DISP_PWM"), (0x20, "RDMA0"),
+        (0x40, "MMSYS"), (0x80, "COLOR..DITHER")]
+
+# ---- maliwddm's scan-out and colour (docs/MT6789-DISPLAY.md) ----
+
+# scanout_mt6789.c's blocks, 1 << MTD_*.
+DISP_BLOCKS = [(1 << i, n) for i, n in enumerate(
+    ["OVL0", "OVL0_2L", "RDMA0", "DSI0", "MMSYS", "COLOR0", "CCORR0", "AAL0", "GAMMA0", "POSTMASK0", "DITHER0"])]
+SCAN_MODE = {0: "0 (copy)", 2: "2a (blank)", 3: "2b (frame done)"}
+SCAN_WHY = {
+    0: "none", 1: "ScanOut 0", 2: "no OVL range", 3: "no layer reads the framebuffer",
+    4: "OVL shadow not bypassed", 5: "layer size or pitch", 6: "layer flipped", 7: "RDMA0 not direct link",
+    8: "DSI0 in command mode", 9: "OVL state machine", 10: "back buffers", 11: "framebuffer above 4 GB",
+    12: "no memory", 13: "a flip waited 2 s", 14: "layer address readback", 15: "OVL underflow",
+    16: "OVL or layer changed", 17: "no GSIV 333 or DSI0 range", 18: "FRAME_DONE never arrived",
+    19: "FRAME_DONE stopped", 20: "escape",
+}
+COLOR_WHY = {0: "usable", 1: "Gamma 0", 2: "ranges missing", 3: "not in the path", 4: "clocks gated"}
+OVL_FSM = [(0x1, "idle"), (0x2, "wait_SOF"), (0x20, "eng_act")]
+RAMP_TYPE = {0: "uninitialized", 1: "default", 2: "RGB256x3x16", 3: "DXGI_1", 4: "MATRIX_3x4", 5: "MATRIX_V2"}
+RAMP_KIND = {0: "identity", 1: "gains", 2: "other"}
+
+
+def why(table):
+    def f(v):
+        return "%d (%s)" % (v, table.get(v, "?"))
+    return f
+
+
+def en_cfg(name, v):
+    return "%s EN %d CFG 0x%X" % (name, v >> 31, v & 0x7FFFFFFF)
+
+
+def scan_find(w, v):
+    # Found: the layer's L_CON and L_PITCH; not found (status
+    # STATUS_NOT_FOUND): layers 0 and 1's addresses.
+    return ["%s layer %d, SRC_CON 0x%X" % ("OVL0_2L" if v[0] & 0xF else "OVL0", (v[0] >> 4) & 0xF, v[0] >> 8),
+            "EN " + h(v[1]), "L_CON or L0_ADDR " + h(v[2]), "L_PITCH or L1_ADDR " + h(v[3])]
+
+
+def scan_irq(w, v):
+    ev = {1: "FRAME_DONE enabled", 2: "FRAME_DONE arrives: 2b", 3: "FRAME_DONE never arrived: 2a",
+          4: "FRAME_DONE stopped: 2a"}.get(v[0], "event %d" % v[0])
+    last = "probe ticks %d" % v[3] if v[0] == 3 else "%d.%03d Hz" % (v[3] // 1000, v[3] % 1000)
+    return [ev, "frame done %d" % v[1], "INTEN/INTSTA " + h(v[2]), last]
+
+
+def color_set(w, v):
+    return ["%s, %s, in blank %d, DITHER set %d" % (RAMP_TYPE.get(v[0] & 0xFF, "?"), RAMP_KIND.get((v[0] >> 8) & 0xFF, "?"),
+                                                  (v[0] >> 16) & 1, (v[0] >> 17) & 1),
+            "R %d G %d of 2048" % (v[1] & 0xFFFF, v[1] >> 16), "B %d of 2048" % v[2], "sets %d" % v[3]]
 
 # maliwddm: DEVICE_POWER_STATE; malikm: WDF_POWER_DEVICE_STATE.
 DSTATE_W = {0: "unspecified", 1: "D0", 2: "D1", 3: "D2", 4: "D3"}
@@ -409,6 +459,42 @@ STEPS = {
                                       "JS_STATUS " + exception(v[2]), "MMU fault " + mmu_fault(v[3])]),
     0x70: ("DSTATE", dstate),
     0x71: ("STOP", stop),
+    0x80: ("SCAN_RESOURCES", lambda w, v: ["blocks %s (%s)" % (h(v[0]), bits(v[0], DISP_BLOCKS)),
+                                           "interrupts %d, GSIV 333 %d" % (v[1] & 0xFFFF, v[1] >> 16),
+                                           "first vector %d" % v[2], "last vector %d" % v[3]]),
+    0x81: ("SCAN_FIND", scan_find),
+    0x82: ("SCAN_CHECK", lambda w, v: ["why " + why(SCAN_WHY)(v[0]), "RDMA0 GLOBAL_CON " + h(v[1]),
+                                       "DSI0 MODE_CTRL " + h(v[2]),
+                                       "OVL states %s, last row %d" % (bits(v[3] & 0xFFFF, OVL_FSM), v[3] >> 16)]),
+    0x83: ("SCAN_BUFFERS", lambda w, v: ["back buffers %d" % v[0], "bytes %d" % v[1], "first " + h(v[2]),
+                                         "last " + h(v[3])]),
+    0x84: ("SCAN_MODE", lambda w, v: ["mode " + SCAN_MODE.get(v[0], str(v[0])), "why " + why(SCAN_WHY)(v[1]),
+                                      "ScanOut %d, blocks %s" % (v[2] & 0xFF, bits(v[2] >> 8, DISP_BLOCKS)),
+                                      "lines %d, active %d" % (v[3] & 0xFFFF, v[3] >> 16)]),
+    0x85: ("SCAN_LOCK", lambda w, v: ["%d.%03d Hz" % (v[0] // 1000, v[0] % 1000),
+                                      "largest residual %.1f us" % (v[1] / 10.0), "samples %d" % v[2],
+                                      "relearned %d, skipped %d" % (v[3] & 0xFFFF, v[3] >> 16)]),
+    0x86: ("SCAN_IRQ", scan_irq),
+    0x87: ("SCAN_FALLBACK", lambda w, v: ["why " + why(SCAN_WHY)(v[0]), "from " + SCAN_MODE.get(v[1], str(v[1])),
+                                          "latches %d" % v[2], "deferred %d" % v[3]]),
+    0x88: ("SCAN_ROTATE", lambda w, v: ["turned %d" % v[0],
+                                        {1: "copied as it is", 2: "copied turned"}.get(v[1], str(v[1])),
+                                        "primary %dx%d" % (v[2] >> 16, v[2] & 0xFFFF), "path %d" % v[3]]),
+    0x89: ("SCAN_POWER", lambda w, v: ["D0" if v[0] else "leaving D0", "mode " + SCAN_MODE.get(v[1], str(v[1])),
+                                       "FRAME_DONE to re-enable %d" % v[2], "why " + why(SCAN_WHY)(v[3])]),
+    0x8A: ("SCAN_STOP", lambda w, v: ["latches %d" % v[0], "copies %d" % v[1],
+                                      "deferred %d, late %d" % (v[2] & 0xFFFF, v[2] >> 16),
+                                      "in place %d, stale %d" % (v[3] & 0xFFFF, v[3] >> 16)]),
+    0x8B: ("COLOR_PATH", lambda w, v: ["RDMA0_SOUT %d DITHER0_MOUT %d RDMA0_SEL_IN %d DSI0_SEL_IN %d" % (
+                                           v[0] & 0xFF, (v[0] >> 8) & 0xFF, (v[0] >> 16) & 0xFF, v[0] >> 24),
+                                       "CG_CON0 " + h(v[1]),
+                                       "in path %d, %s" % (v[2] & 1, COLOR_WHY.get(v[2] >> 8, "?")),
+                                       "blocks %s" % bits(v[3], DISP_BLOCKS)]),
+    0x8C: ("COLOR_STATE", lambda w, v: [en_cfg("CCORR0", v[0]), "CCORR0 SIZE " + h(v[1]), en_cfg("GAMMA0", v[2]),
+                                        en_cfg("DITHER0", v[3])]),
+    0x8D: ("COLOR_STATE2", lambda w, v: ["COLOR0 CFG_MAIN " + h(v[0]), en_cfg("AAL0", v[1]),
+                                         en_cfg("POSTMASK0", v[2]), "DITHER0 REG15 " + h(v[3])]),
+    0x8E: ("COLOR_SET", color_set),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)

@@ -25,11 +25,16 @@
 #define MT_GPU_SIZE             0x4000u
 #define MT_MFGTOP_PA            0x13FBF000ULL   /* mfg_top_config */
 #define MT_MFGTOP_SIZE          0x1000u
-/* The display's blocks, which GPU0 also lists for later use: told from the
- * two above and otherwise left alone. */
+/* The display's blocks GPU0 may also list: told from the two above here,
+ * mapped by address by maliwddm's scan-out and colour (scanout_mt6789.c,
+ * docs/MT6789-DISPLAY.md). */
 #define MT_OVL_PA               0x14005000ULL   /* OVL0 and OVL0_2L */
 #define MT_DSI_PA               0x14013000ULL
 #define MT_PWM_PA               0x1100E000ULL   /* DISP_PWM0 */
+#define MT_RDMA_PA              0x14007000ULL   /* RDMA0 */
+#define MT_MMSYS_PA             0x14000000ULL   /* mmsys_config: routing and clock gates */
+#define MT_PQ_PA                0x14009000ULL   /* COLOR0 to DITHER0 */
+#define MT_PQ_SIZE              0x7000u
 
 typedef struct _MT_RES {
     ULONG64 Start;
@@ -41,6 +46,9 @@ typedef struct _MT_RES {
 #define MT_HAVE_OVL             0x04u
 #define MT_HAVE_DSI             0x08u
 #define MT_HAVE_PWM             0x10u
+#define MT_HAVE_RDMA            0x20u
+#define MT_HAVE_MMSYS           0x40u
+#define MT_HAVE_PQ              0x80u
 
 typedef struct _MT_RES_PICK {
     ULONG Have;                 /* MT_HAVE_* */
@@ -219,6 +227,23 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 
 #define MT_STEP_DSTATE          0x70u           /* maliwddm SetPowerState / malikm D0 entry and exit */
 #define MT_STEP_STOP            0x71u
+
+/* 0x80..0x8F: maliwddm's scan-out and colour (scanout_mt6789.c, color_mt6789.c) */
+#define MT_STEP_SCAN_RESOURCES  0x80u
+#define MT_STEP_SCAN_FIND       0x81u
+#define MT_STEP_SCAN_CHECK      0x82u
+#define MT_STEP_SCAN_BUFFERS    0x83u
+#define MT_STEP_SCAN_MODE       0x84u
+#define MT_STEP_SCAN_LOCK       0x85u
+#define MT_STEP_SCAN_IRQ        0x86u
+#define MT_STEP_SCAN_FALLBACK   0x87u
+#define MT_STEP_SCAN_ROTATE     0x88u
+#define MT_STEP_SCAN_POWER      0x89u
+#define MT_STEP_SCAN_STOP       0x8Au
+#define MT_STEP_COLOR_PATH      0x8Bu
+#define MT_STEP_COLOR_STATE     0x8Cu
+#define MT_STEP_COLOR_STATE2    0x8Du
+#define MT_STEP_COLOR_SET       0x8Eu
 
 /* ---- the power sequence ---- */
 
