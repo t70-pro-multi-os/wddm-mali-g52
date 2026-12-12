@@ -62,6 +62,10 @@
 #define GPU_FAULT_STATUS        0x03C
 #define GPU_FAULT_ADDRESS_LO    0x040
 #define GPU_AFBC_FEATURES       0x04C
+#define GPU_CYCLE_COUNT_LO      0x090
+#define GPU_CYCLE_COUNT_HI      0x094
+#define GPU_TIMESTAMP_LO        0x098
+#define GPU_TIMESTAMP_HI        0x09C
 #define GPU_THREAD_MAX_THREADS  0x0A0
 #define GPU_THREAD_MAX_WORKGROUP_SIZE 0x0A4
 #define GPU_THREAD_MAX_BARRIER_SIZE 0x0A8
@@ -101,6 +105,9 @@
 
 #define GPU_CMD_SOFT_RESET      0x01
 #define GPU_CMD_HARD_RESET      0x02
+#define GPU_CMD_CYCLE_COUNT_START 0x05    /* the cycle counter, and the system timestamp's propagation */
+#define GPU_CMD_CYCLE_COUNT_STOP 0x06
+#define GPU_STATUS_CYCLE_COUNT_ACTIVE (1u << 6)
 #define GPU_IRQ_FAULT           (1u << 0)
 #define GPU_IRQ_MULTIPLE_FAULT  (1u << 7)
 #define GPU_IRQ_RESET_COMPLETED (1u << 8)
@@ -244,6 +251,7 @@ typedef struct _MK_GPU {
     void *RecOwner;
     BOOLEAN Powered;            /* MT6789: the driver has the GPU's power domains on */
     BOOLEAN JobNoted;           /* the first job since MkGpuInit is in the record */
+    ULONG CycleRefs;            /* users of the cycle counter (MkCycleGet), caller-serialised */
 } MK_GPU;
 
 #define MK_RD(g, o)     READ_REGISTER_ULONG((PULONG)((PUCHAR)(g)->Regs + (o)))
@@ -294,6 +302,24 @@ void MkJobHardStop(MK_GPU *Gpu, ULONG Slot);
 void MkJobSoftStop(MK_GPU *Gpu, ULONG Slot, BOOLEAN ChainFlag);
 ULONG64 MkJobHead(MK_GPU *Gpu, ULONG Slot);
 ULONG64 MkJobTail(MK_GPU *Gpu, ULONG Slot);
+
+/* The GPU's cycle counter and its timestamp (GPU_CYCLE_COUNT,
+ * GPU_TIMESTAMP), which a job reads for a timestamp write or the shader
+ * clock. Neither moves outside CYCLE_COUNT_START..STOP. The timestamp is
+ * the SoC's system counter as the GPU receives it, at the generic timer's
+ * CNTFRQ_EL0, plus TIMESTAMP_OFFSET, which stays at its reset value 0 here
+ * as in kbase for a job-manager GPU. Users are counted, as kbase
+ * (kbase_pm_request_gpu_cycle_counter) and Linux panfrost
+ * (panfrost_cycle_counter_get) count them: the first starts the counter,
+ * the last stops it, a reset stops it and MkGpuBringup starts it again
+ * while it has users. The caller serialises all four (maliwddm: at the
+ * interrupt's level); any IRQL. MkCycleActive waits up to Us microseconds
+ * for GPU_STATUS to say the counter runs. MkTimestamp reads HI, LO and HI
+ * again, and once more if a carry came between. */
+void MkCycleGet(MK_GPU *Gpu);
+void MkCyclePut(MK_GPU *Gpu);
+BOOLEAN MkCycleActive(MK_GPU *Gpu, ULONG Us);
+ULONG64 MkTimestamp(MK_GPU *Gpu);
 
 /* One handler for all three lines; claims whatever is pending. */
 BOOLEAN MkIsr(MK_GPU *Gpu);

@@ -156,6 +156,60 @@ static void AsEnable(MK_GPU *Gpu)
            (ULONG)(memattr >> 32));
 }
 
+/* ---- the cycle counter and the timestamp ---- */
+
+static void CycleStart(MK_GPU *Gpu)
+{
+    MK_WR(Gpu, GPU_CMD, GPU_CMD_CYCLE_COUNT_START);
+}
+
+/* After a reset, which stops the counter: started again for its users. */
+static void CycleRestart(MK_GPU *Gpu)
+{
+    if (Gpu->CycleRefs != 0)
+        CycleStart(Gpu);
+}
+
+void MkCycleGet(MK_GPU *Gpu)
+{
+    if (++Gpu->CycleRefs == 1) {
+        if (Gpu->Ready)
+            CycleStart(Gpu);
+    } else if (Gpu->Ready && !(MK_RD(Gpu, GPU_STATUS) & GPU_STATUS_CYCLE_COUNT_ACTIVE)) {
+        /* kbase's kick: users, yet the counter is not running. */
+        CycleStart(Gpu);
+    }
+}
+
+void MkCyclePut(MK_GPU *Gpu)
+{
+    if (Gpu->CycleRefs == 0)
+        return;
+    if (--Gpu->CycleRefs == 0 && Gpu->Ready)
+        MK_WR(Gpu, GPU_CMD, GPU_CMD_CYCLE_COUNT_STOP);
+}
+
+BOOLEAN MkCycleActive(MK_GPU *Gpu, ULONG Us)
+{
+    return (BOOLEAN)(Gpu->Ready && Poll(Gpu, GPU_STATUS, GPU_STATUS_CYCLE_COUNT_ACTIVE, GPU_STATUS_CYCLE_COUNT_ACTIVE, Us));
+}
+
+ULONG64 MkTimestamp(MK_GPU *Gpu)
+{
+    ULONG hi = MK_RD(Gpu, GPU_TIMESTAMP_HI), lo = 0;
+
+    for (ULONG i = 0; i < 4; i++) {
+        ULONG again;
+
+        lo = MK_RD(Gpu, GPU_TIMESTAMP_LO);
+        again = MK_RD(Gpu, GPU_TIMESTAMP_HI);
+        if (again == hi)
+            break;
+        hi = again;
+    }
+    return (ULONG64)hi << 32 | lo;
+}
+
 BOOLEAN MkGpuBringup(MK_GPU *Gpu)
 {
 #ifdef MALI_SOC_MT6789
@@ -168,6 +222,7 @@ BOOLEAN MkGpuBringup(MK_GPU *Gpu)
         AsEnable(Gpu);
         MK_WR(Gpu, JOB_INT_CLEAR, 0xffffffff);
         MK_WR(Gpu, JOB_INT_MASK, 0x00070007);   /* done and error, slots 0-2 */
+        CycleRestart(Gpu);
     }
     MK_REC(Gpu, MK_STEP_GPU_AGAIN, ok ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY, Gpu->Resets, 0, 0, 0);
     return ok;
@@ -227,6 +282,7 @@ NTSTATUS MkGpuInit(MK_GPU *Gpu)
     AsEnable(Gpu);
     MK_WR(Gpu, JOB_INT_CLEAR, 0xffffffff);
     MK_WR(Gpu, JOB_INT_MASK, 0x00070007);
+    CycleRestart(Gpu);
 
     Gpu->Ready = TRUE;
     MK_LOG(Gpu, L"Step", STEP_READY);
