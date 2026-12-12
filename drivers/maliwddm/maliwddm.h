@@ -515,6 +515,7 @@ struct _MW_ADAPTER {
     volatile ULONG QCount;
     BOOLEAN Running;            /* a job chain of Queue[QHead] is on the GPU */
     BOOLEAN NeedDpc;            /* a fence completed: queue the DPC */
+    BOOLEAN RunningCycles;      /* the running chain is a user of the cycle counter (MW_CMD_CYCLE_COUNT) */
     ULONG RunningSlot;
     ULONG64 JobStart;           /* interrupt time the running chain started */
     ULONG LastSubmittedFence, LastCompletedFence;
@@ -994,6 +995,35 @@ void MwDcCleanInvalidate(PVOID Va, SIZE_T Length);
 void MwCommandStop(MW_ADAPTER *A);
 void MwCommandFree(MW_ADAPTER *A);     /* RemoveDevice: the vsync timer */
 void MwCommandGpuStop(MW_ADAPTER *A);  /* PASSIVE: MkGpuStop against the ISR and MMU flushes */
+NTSTATUS MwEscapeGpuTimestamp(MW_ADAPTER *A, MW_ESCAPE_GPU_TIMESTAMP_DATA *D);   /* PASSIVE */
+
+/* The start's look at the GPU's timestamp against the generic timer
+ * (MT_STEP_GPU_TIME and MT_STEP_GPU_TIME_BASE on the MT6789): PASSIVE,
+ * before any submission, about 4 ms. Done FALSE: the GPU is not up. */
+typedef struct _MW_GPU_TIME {
+    BOOLEAN Done, Running;      /* measured; GPU_STATUS showed the counter running */
+    ULONG64 CntFrq, QpcFrq;
+    ULONG64 GpuWindow, CntWindow;   /* ticks over a window with the counter running */
+    LONG64 GapLag;              /* over a gap with it stopped: GPU ticks less CNTVCT ticks */
+    ULONG64 CntGap;
+    LONG64 Offset;              /* TIMESTAMP less CNTVCT, read together */
+} MW_GPU_TIME;
+void MwGpuTimeProbe(MW_ADAPTER *A, MW_GPU_TIME *T);
+
+/* The generic timer: its frequency (CNTFRQ_EL0, which the firmware sets;
+ * the upper half is RES0) and its virtual count (CNTVCT_EL0, after an ISB
+ * so that it is not read early). The encoding is the WDK's ARM64_SYSREG. */
+#define MW_SYSREG(op0, op1, crn, crm, op2) \
+    ((((op0) & 1) << 14) | (((op1) & 7) << 11) | (((crn) & 15) << 7) | (((crm) & 15) << 3) | ((op2) & 7))
+static __forceinline ULONG64 MwCntFrq(void)
+{
+    return (ULONG64)(ULONG)_ReadStatusReg(MW_SYSREG(3, 3, 14, 0, 0));
+}
+static __forceinline ULONG64 MwCntVct(void)
+{
+    __isb(_ARM64_BARRIER_SY);
+    return (ULONG64)_ReadStatusReg(MW_SYSREG(3, 3, 14, 0, 2));
+}
 void MwArmPoll(MW_ADAPTER *A);
 void MwCommandSettings(MW_ADAPTER *A);
 NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D);   /* PASSIVE; the queue's part */

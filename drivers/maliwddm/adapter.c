@@ -1316,11 +1316,18 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
     for (ULONG i = 0; i < 16; i++)
         v[22 + i] = f->JsFeatures[i];
     v[38] = f->NrCoreGroups; v[39] = f->ThreadTlsAlloc; v[40] = f->AfbcFeatures;
+    /* SYSTEM_TIMESTAMP_FREQUENCY: the timestamp is the system counter
+     * (maligpu.h), so the generic timer's frequency, as panfrost and kbase
+     * take it (arch_timer_get_cntfrq). The timestamp itself (41) is read
+     * when asked: MW_ESCAPE_GPU_TIMESTAMP. */
+    v[42] = MwCntFrq();
     v[44] = 31;                                  /* SELECTED_COHERENCY: none */
     RtlCopyMemory(D->Value, v, sizeof(v));
     D->Count = MW_GPU_PARAMS;
     D->Valid = (1ULL << 41) - 1;                 /* 0..40 */
     D->Valid |= 1ULL << 44;
+    if (v[42] != 0)
+        D->Valid |= 1ULL << 42;
     if (!A->GpuUp)
         D->Valid = 0;
 }
@@ -1963,6 +1970,10 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             return STATUS_INVALID_PARAMETER;
         GpuInfo(a, (MW_ESCAPE_GPU_INFO_DATA *)Esc->pPrivateDriverData);
         return STATUS_SUCCESS;
+    case MW_ESCAPE_GPU_TIMESTAMP:
+        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_GPU_TIMESTAMP_DATA))
+            return STATUS_INVALID_PARAMETER;
+        return MwEscapeGpuTimestamp(a, (MW_ESCAPE_GPU_TIMESTAMP_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_WDDM: {
         MW_ESCAPE_WDDM_DATA *w = (MW_ESCAPE_WDDM_DATA *)Esc->pPrivateDriverData;
         if (Esc->PrivateDriverDataSize < sizeof(*w))
