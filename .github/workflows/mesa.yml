@@ -401,8 +401,14 @@ jobs:
           if ($LASTEXITCODE) { throw 'gsso build failed' }
           cl /nologo /EHsc /O2 /MD tools\windows\copytest.cpp /Fe:copytest.exe
           if ($LASTEXITCODE) { throw 'copytest build failed' }
+          cl /nologo /EHsc /O2 /MD tests\d3d11-path\path.cpp /Fe:path.exe
+          if ($LASTEXITCODE) { throw 'tests/d3d11-path build failed' }
           .\triangle.exe $dll
           if ($LASTEXITCODE) { throw "softpipe smoke test failed ($LASTEXITCODE)" }
+          # The queries, maps and back buffer of tests/d3d11-path on a driver
+          # that runs the jobs: the answers only, no times.
+          .\path.exe $dll
+          if ($LASTEXITCODE) { throw "tests/d3d11-path on softpipe failed ($LASTEXITCODE)" }
           # The copy orders of mesa-patches/0075 on a driver that runs them:
           # the expected pixels are right (the same program checks the Mali).
           .\copytest.exe $dll
@@ -419,7 +425,7 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           .\present.exe $dll
           if ($LASTEXITCODE) { throw "softpipe present test failed ($LASTEXITCODE)" }
-          Copy-Item $dll, triangle.exe, present.exe, gsso.exe, copytest.exe out\
+          Copy-Item $dll, triangle.exe, present.exe, gsso.exe, copytest.exe, path.exe out\
 
       - name: Panfrost on the emulated driver (MALIKM_FAKE)
         timeout-minutes: 15
@@ -554,6 +560,38 @@ jobs:
           if ($all -notmatch 'malikm-fake: submit') { throw 'no job was submitted on the G57' }
           if ($res['g57-triangle'] -ne 0 -and $res['g57-triangle'] -ne 2) { throw "triangle.exe died on the G57 ($($res['g57-triangle']))" }
           if ($res['g57-present'] -ne 0) { throw "present.exe failed on the G57 ($($res['g57-present']))" }
+
+      - name: The D3D11 path's waits and layouts on the G57 with timed jobs (tests/d3d11-path)
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          # The emulated malikm as the G57, each job completing 100 ms after
+          # the one before it (MALIKM_FAKE_LATENCY_MS). path.exe checks that
+          # event and occlusion queries answer without blocking and finish
+          # with their own jobs (mesa-patches/0920, 0921, the shim's
+          # fences), that TIMESTAMP_DISJOINT is 1 GHz, that a WRITE_DISCARD
+          # map does not wait and that a staging read waits for its copy
+          # only (0923). The UMD log says what layout the blt model back
+          # buffer of its window got: not linear (0922).
+          $env:GALLIUM_DRIVER = 'panfrost'
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g57'
+          $env:MALIKM_FAKE_LATENCY_MS = '100'
+          if (Test-Path C:\mali\log) { Remove-Item -Recurse -Force C:\mali\log }
+          New-Item -ItemType Directory -Force C:\mali\log | Out-Null
+          $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
+          $p = Start-Process -FilePath (Resolve-Path out\path.exe).Path -ArgumentList "`"$dll`" 100" -NoNewWindow -PassThru `
+                 -RedirectStandardOutput path.out -RedirectStandardError path.err
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; $code = 'hang' } else { $code = $p.ExitCode }
+          Get-Content path.out | Out-Host
+          Get-Content path.err -ErrorAction SilentlyContinue | Select-String 'malikm-fake: a job|FAIL|assert' | Select-Object -First 20 | ForEach-Object { "stderr: $_" } | Out-Host
+          $log = @(Get-ChildItem C:\mali\log -Filter 'path*' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName })
+          $log | Select-String 'window back buffer|MiscFlags|BindFlags|Present:' | Select-Object -First 20 | ForEach-Object { "umd log: $($_.Line)" } | Out-Host
+          Remove-Item -Recurse -Force C:\mali\log
+          if ($code -ne 0) { throw "path.exe failed ($code)" }
+          $bb = @($log | Select-String 'window back buffer \d+x\d+, misc flags 0x[0-9a-f]+: modifier 0x([0-9a-f]+)')
+          if ($bb.Count -eq 0) { throw 'no window back buffer in the UMD log' }
+          if ([Convert]::ToUInt64($bb[0].Matches[0].Groups[1].Value, 16) -eq 0) { throw 'the window back buffer is linear' }
 
       - name: D3D11 video decode through the D3D11.1 interface (vdectest, fake decoder)
         timeout-minutes: 15

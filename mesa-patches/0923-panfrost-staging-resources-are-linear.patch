@@ -1,0 +1,58 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: staging resources are linear
+
+A texture with PIPE_USAGE_STAGING had no bind flags that rule out AFBC
+or tiling, so it got either. Such a texture is there to be mapped: a
+Direct3D staging texture is the destination of a copy that the
+application then maps for reading, and the transfer textures of the
+state trackers are the same. A read map of an AFBC one blitted it to a
+linear staging resource, submitted that and waited for it, after the copy
+that filled it had compressed it; a tiled one was detiled by the CPU out
+of write-combined memory. Give staging resources the linear layout, as
+for PIPE_USAGE_STREAM, so the map reads the buffer the copy wrote.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/panfrost/pan_resource.c | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 80c7697..e56b6d4 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -690,8 +690,11 @@ panfrost_should_afbc(struct panfrost_device *dev,
+    if (!dev->has_afbc)
+       return false;
+ 
+-   /* AFBC<-->staging is expensive */
+-   if (pres->base.usage == PIPE_USAGE_STREAM)
++   /* AFBC<-->staging is expensive. A staging resource is there to be
++    * mapped: a read map of an AFBC one blits it to a linear one first,
++    * after the copy that filled it had compressed it. */
++   if (pres->base.usage == PIPE_USAGE_STREAM ||
++       pres->base.usage == PIPE_USAGE_STAGING)
+       return false;
+ 
+    /* If constant (non-data-dependent) format is requested, don't AFBC: */
+@@ -820,7 +823,10 @@ panfrost_should_tile(struct panfrost_device *dev,
+    bool can_tile = (pres->base.target != PIPE_BUFFER) &&
+                    ((pres->base.bind & ~valid_binding) == 0);
+ 
+-   return can_tile && (pres->base.usage != PIPE_USAGE_STREAM);
++   /* A staging resource is mapped, and a map of a tiled one is
++    * (de)tiled by the CPU. */
++   return can_tile && (pres->base.usage != PIPE_USAGE_STREAM) &&
++          (pres->base.usage != PIPE_USAGE_STAGING);
+ }
+ 
+ static bool
+@@ -839,7 +845,8 @@ panfrost_should_afrc(struct panfrost_device *dev,
+       return false;
+ 
+    /* AFRC<-->staging is expensive */
+-   if (pres->base.usage == PIPE_USAGE_STREAM)
++   if (pres->base.usage == PIPE_USAGE_STREAM ||
++       pres->base.usage == PIPE_USAGE_STAGING)
+       return false;
+ 
+    /* Only a small selection of formats are AFRC'able */
