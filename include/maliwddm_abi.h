@@ -51,6 +51,13 @@ typedef struct _MW_ALLOCATION_INFO {
 
 /* A render's command buffer is a sequence of these. */
 #define MW_CMD_JOB              1       /* run one job chain, wait for it */
+/* ORed into MW_CMD_JOB: the GPU's cycle counter and timestamp run while the
+ * chain does (Panfrost's PANFROST_JD_REQ_CYCLE_COUNT: a chain that writes a
+ * timestamp or reads the shader clock). The KMD counts the chains that ask,
+ * and starts the counter before the first and stops it after the last. A
+ * KMD that gives DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY in
+ * MW_ESCAPE_GPU_INFO takes it; an older one refuses the render. */
+#define MW_CMD_CYCLE_COUNT      0x100
 
 typedef struct _MW_COMMAND {
     mw_u32 Type;                        /* MW_CMD_* */
@@ -70,6 +77,7 @@ typedef struct _MW_COMMAND {
 #define MW_ESCAPE_VDEC_EXPORT   9
 #define MW_ESCAPE_VDEC_CALL     10      /* the decoder's calls through maliwddm: video/vdec_kmd.h */
 #define MW_ESCAPE_SYNC_BO       11      /* cache maintenance on cached allocations, below */
+#define MW_ESCAPE_GPU_TIMESTAMP 12      /* the GPU's timestamp now, below */
 
 /* The WDDM version the KMD reported at this start (DXGK_DRIVERCAPS), and
  * what that asks of the UMD. A KMD that does not know the code refuses it:
@@ -152,7 +160,12 @@ typedef struct _MW_ESCAPE_VDEC_EXPORT_DATA {
     mw_u32 Reserved;
 } MW_ESCAPE_VDEC_EXPORT_DATA;
 
-/* GET_PARAM's values for the UMD, by Panfrost parameter number. */
+/* GET_PARAM's values for the UMD, by Panfrost parameter number. 42,
+ * DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY, is the frequency of the
+ * GPU's timestamp: the SoC's system counter, so CNTFRQ_EL0, as Linux
+ * panfrost and kbase give it; it is valid from a KMD that takes
+ * MW_CMD_CYCLE_COUNT and MW_ESCAPE_GPU_TIMESTAMP. 41, the timestamp
+ * itself, is read when asked, with MW_ESCAPE_GPU_TIMESTAMP. */
 #define MW_GPU_PARAMS           45
 typedef struct _MW_ESCAPE_GPU_INFO_DATA {
     mw_u32 Code;                        /* MW_ESCAPE_GPU_INFO */
@@ -160,6 +173,24 @@ typedef struct _MW_ESCAPE_GPU_INFO_DATA {
     mw_u64 Value[MW_GPU_PARAMS];        /* out; index = DRM_PANFROST_PARAM_* */
     mw_u64 Valid;                       /* out: bit n = Value[n] is meaningful */
 } MW_ESCAPE_GPU_INFO_DATA;
+
+/* DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP: the GPU's TIMESTAMP register, in
+ * ticks of the frequency MW_ESCAPE_GPU_INFO gives (parameter 42), read with
+ * the cycle counter running (started for the read if no chain has it), HI,
+ * LO and HI again. CpuBefore and CpuAfter are the performance counter
+ * (QueryPerformanceCounter) just before and just after the read, at
+ * CpuFrequency, for a calibration against the CPU's clock. Flags says
+ * whether GPU_STATUS showed the counter running before the read. Refused
+ * (STATUS_DEVICE_NOT_READY) while the GPU is not up. */
+#define MW_GPU_TS_RUNNING       0x1
+
+typedef struct _MW_ESCAPE_GPU_TIMESTAMP_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_GPU_TIMESTAMP */
+    mw_u32 Flags;                       /* out: MW_GPU_TS_* */
+    mw_u64 Timestamp;                   /* out */
+    mw_u64 CpuBefore, CpuAfter;         /* out */
+    mw_u64 CpuFrequency;                /* out */
+} MW_ESCAPE_GPU_TIMESTAMP_DATA;
 
 /* What the user-mode driver does on the CPU and on the GPU, by kind: each
  * process's UMD counts these and hands the KMD what it counted since the
@@ -200,6 +231,12 @@ typedef struct _MW_UMD_COUNT {
 #define MW_UMD_FLAG_COPY_BATCH  0x8     /* UmdCopyBatch (on unless 0): a GPU copy is a draw in
                                          * the batches the UMD has open, not two flushes and
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
+#define MW_UMD_FLAG_PRESENT_IN_ORDER 0x10    /* UmdPresentInOrder (on unless 0): a blt or colour-fill
+                                         * present (pfnPresentCb, not a flip) is carried out after
+                                         * the chains submitted before it have ended, and its fence
+                                         * completes after it, so the UMD need not wait for the GPU
+                                         * before one. Not handed out by a KMD that cannot (no copy
+                                         * thread), nor by one that predates it */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {
@@ -255,7 +292,9 @@ typedef struct _MW_UMD_ADAPTER_INFO {
                                          * domain or compute shaders (Mesa patch 0080,
                                          * docs/CHROMIUM-VIDEO.md C1); 0 nothing
                                          * changes (default 0) */
-    mw_u32 Reserved[4];
+    mw_u32 UmdFlags;                    /* MW_UMD_FLAG_* as MW_ESCAPE_UMD hands them out at
+                                         * this query; 0 from a KMD that predates it */
+    mw_u32 Reserved[3];
 } MW_UMD_ADAPTER_INFO;
 
 /* MW_UMD_ADAPTER_INFO.Video: UmdVideo in the low byte; when it is not 0

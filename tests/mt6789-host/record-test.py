@@ -299,8 +299,8 @@ def main():
 
     # The ring as TestRecordFile made it.
     r = rec.Ring(data)
-    check(r.next == 695 and r.session == 4, "Next %d, Session %d" % (r.next, r.session))
-    check(len(r.entries) == 511 and r.lost == 184 and r.entries[0]["seq"] == 185 and r.entries[-1]["seq"] == 695,
+    check(r.next == 699 and r.session == 4, "Next %d, Session %d" % (r.next, r.session))
+    check(len(r.entries) == 511 and r.lost == 188 and r.entries[0]["seq"] == 189 and r.entries[-1]["seq"] == 699,
           "kept %d, lost %d" % (len(r.entries), r.lost))
     check(not r.misplaced and r.writing == 0, "misplaced or half-written entries")
     runs = r.starts()
@@ -316,24 +316,24 @@ def main():
               "start 2 failures: %s" % [rec.step_name(e["step"]) for e in bad])
         unwind = [e for e in k1 if e["step"] == 0x40]
         check(len(unwind) == 1 and unwind[0]["v"][0] == 0x25 and unwind[0]["status"] == 0, "start 2: UNWIND")
-        check(k2[-1]["step"] == 0x8050 and k2[-1]["seq"] == 695, "start 4 ends at BEGIN GPU_ID")
+        check(k2[-1]["step"] == 0x8050 and k2[-1]["seq"] == 699, "start 4 ends at BEGIN GPU_ID")
         for run_ in (k1, w2, k2):
             check(run_[1]["step"] == rec.GUARD and run_[1]["status"] == 0 and run_[1]["v"][3] == 0,
                   "start %d: GUARD going on after START" % run_[0]["session"])
         on = [e for e in w if e["step"] == 0x2F][0]
         check(on["v"][3] == 390000000 and on["v"][0] & 0x3C == 0x3C, "ON_DONE: 390 MHz, MFG0 to MFG3")
-    check(r.guard()[:4] == (True, 0x50, 695, ord("K") | 4 << 8), "the decoder's guard: %s" % (r.guard()[:4],))
+    check(r.guard()[:4] == (True, 0x50, 699, ord("K") | 4 << 8), "the decoder's guard: %s" % (r.guard()[:4],))
 
     # The printed text, from the raw value.
     code, raw_out = run(ring_path)
     check(code == 0, "exit %d on the raw value" % code)
-    for want in ("695 entries written since the ring was made (Next), 4 starts (Session); 511 kept, "
-                 "the 184 oldest overwritten",
-                 "start guard: THE NEXT START REFUSES: seq 695 GPU_ID by malikm, session byte 4 did not come back",
+    for want in ("699 entries written since the ring was made (Next), 4 starts (Session); 511 kept, "
+                 "the 188 oldest overwritten",
+                 "start guard: THE NEXT START REFUSES: seq 699 GPU_ID by malikm, session byte 4 did not come back",
                  "Mt6789GuardOverride = 1 (REG_DWORD) under the driver's service Parameters key",
                  "its beginning is not kept",
-                 "failed: seq 527 MFG_ON(2) STATUS_IO_TIMEOUT",
-                 "ENDS AT A BEGIN: seq 695 GPU_ID did not come back (the newest entry",
+                 "failed: seq 529 MFG_ON(2) STATUS_IO_TIMEOUT",
+                 "ENDS AT A BEGIN: seq 699 GPU_ID did not come back (the newest entry",
                  "read 0x90930010 (product 0x9093: arch 9.0.9, r0p1, status 0); expected 0x9093",
                  "PWR_STATUS 0x0000003F (MFG0+MFG1+MFG2+MFG3)",
                  "CON1 0x020F0000 (posdiv 4, PCW 0x0F0000, 390.0 MHz)",
@@ -346,7 +346,12 @@ def main():
                  "differs: 0x00000000 (none); region 0xC00000 bytes; ready 1, revision 1, format 1",
                  "slot 1; bits 0x00000002 (done); JS_STATUS 0x00000001 (DONE); MMU fault 0 (none)",
                  "jobs done 96; jobs failed 0; GPU resets 0",
-                 "maliwddm build 14"):
+                 "maliwddm build 14",
+                 "CNTFRQ_EL0 13000000 Hz (13.0 MHz); over the window GPU_TIMESTAMP 26004 ticks, CNTVCT 26001: "
+                 "the timestamp at 13001499 Hz (13.0 MHz); across a gap with the counter stopped +3 ticks "
+                 "against the timer",
+                 "GPU_TIMESTAMP - CNTVCT 4294967360 ticks; QueryPerformanceFrequency 13000000 Hz (13.0 MHz); "
+                 "the gap 26010 CNTVCT ticks"):
         check(want in raw_out, "not in the output: " + want)
     code, summ = run(ring_path, "--summary")
     check(code == 0 and "   seq      time" not in summ and "ENDS AT A BEGIN" in summ, "--summary")

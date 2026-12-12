@@ -27,6 +27,12 @@ lint:
 	@grep -q 'Mw2xRotationSupport(&upd.ContentTransformation.RotationSupport)' $(SRC)/hpd.c || { echo "FAIL: hpd.c paths without Offset0 at 2.x"; exit 1; }
 	@! grep -n 'DxgkCbGetHandleData(' $(SRC)/*.c | grep -v 'MwAllocFromHandle\|return (MW_ALLOCATION \*)A->Dxgk.DxgkCbGetHandleData' || { echo "FAIL: DxgkCbGetHandleData called outside MwAllocFromHandle"; exit 1; }
 	@grep -q 'Mw2BudgetMode(MwWddm2Budget, MwWddm2LocalBudget)' $(SRC)/version.c || { echo "FAIL: the budget group is not Mw2BudgetMode's"; exit 1; }
+	@# The cycle counter: a chain takes it in Kick and every end of a chain
+	@# goes through ChainOff, which drops it.
+	@sed -n '/^static void ChainOff(/,/^}/p' $(SRC)/command.c | awk '/MkCyclePut/{n++} END{exit n != 1}' || { echo "FAIL: ChainOff does not drop the cycle counter"; exit 1; }
+	@awk '/Running = FALSE;/{n++} END{exit n != 1}' $(SRC)/command.c || { echo "FAIL: a chain ends without ChainOff"; exit 1; }
+	@sed -n '/^static void Kick(/,/^}/p' $(SRC)/command.c | awk '/MW_CMD_CYCLE_COUNT/{f++} /MkCycleGet/{g++} END{exit !(f && g)}' || { echo "FAIL: Kick does not take the cycle counter"; exit 1; }
+	@grep -q 'MW_CMD_CYCLE_COUNT) != MW_CMD_JOB' $(SRC)/command.c || { echo "FAIL: Render refuses MW_CMD_CYCLE_COUNT"; exit 1; }
 	@grep -q 'd->Flags.LocalBudgetGroup = p->SegLocalBudget;' $(SRC)/memory.c || { echo "FAIL: QUERYSEGMENT4 local budget group not from MwPlan"; exit 1; }
 	@! sed -n '/^NTSTATUS MwQuerySegment(/,/^}/p' $(SRC)/memory.c | grep -n 'BudgetGroup\|ApplicationTarget' || { echo "FAIL: the 1.3 segment (QUERYSEGMENT3) gained a budget flag"; exit 1; }
 	@grep -q 'in.Default = MW2_WDDM_DEFAULT;' $(SRC)/version.c || { echo "FAIL: version.c does not use the default version"; exit 1; }
@@ -41,6 +47,13 @@ lint:
 	@! sed -n '/^static void SyncBoOp(/,/^}/p;/^NTSTATUS MwEscapeSyncBo(/,/^}/p' $(SRC)/memory.c | grep -n 'MwAllocFromHandle' || { echo "FAIL: SYNC_BO uses an allocation it has not pinned"; exit 1; }
 	@sed -n '/^static void SyncBoOp(/,/^}/p' $(SRC)/memory.c | awk '/ExAcquireFastMutex/{l=1} /ExReleaseFastMutex/{l=0} l && /MwDc/{bad=1} /MwAllocPinHandle/{pin=1} END{exit bad || !pin}' || { echo "FAIL: SYNC_BO cleans under MmuLock, or without a pin"; exit 1; }
 	@sed -n '/case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT/,/^    default:/p' $(SRC)/memory.c | awk '/MwDcCleanInvalidate/{n++} END{exit n != 1}' || { echo "FAIL: UNMAP_APERTURE_SEGMENT leaves a cached allocation's lines"; exit 1; }
+	@# Blt presents in queue order (present_calc.h): Kick decides the head with
+	@# MwHeadNext, a present being carried out holds the preemption answer,
+	@# and SubmitCommand carries one out itself only without the copy thread.
+	@sed -n '/^static void Kick(/,/^}/p' $(SRC)/command.c | awk '/MwHeadNext\(/{n++} END{exit n != 1}' || { echo "FAIL: Kick does not decide the head with MwHeadNext"; exit 1; }
+	@grep -q 'if (!A->Running && !held && A->PreemptPending)' $(SRC)/command.c || { echo "FAIL: a present being carried out does not hold the preemption answer"; exit 1; }
+	@sed -n '/^NTSTATUS APIENTRY MwSubmitCommand(/,/^}/p' $(SRC)/command.c | awk '/MwPresentInOrder\(a\)/{p++} /DoPresent\(/{d++} END{exit !(p == 1 && d == 1)}' || { echo "FAIL: SubmitCommand carries out presents out of order"; exit 1; }
+	@sed -n '/^static BOOLEAN SyncPresentEnd(/,/^}/p' $(SRC)/command.c | awk '/MwPresentEnd\(/{n++} END{exit n != 1}' || { echo "FAIL: the copy thread's end does not check the head (MwPresentEnd)"; exit 1; }
 	@echo "lint: ok"
 
 run: wddm2-host lint

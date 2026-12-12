@@ -476,6 +476,24 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
     return seq;
 }
 
+NTSTATUS MtGpuTimeCheck(BOOLEAN Running, ULONG64 GpuWindow, ULONG64 CntWindow, LONG64 GapLag, ULONG64 CntGap)
+{
+    ULONG64 skew = GpuWindow > CntWindow ? GpuWindow - CntWindow : CntWindow - GpuWindow;
+    ULONG64 lag = GapLag < 0 ? (ULONG64)-GapLag : (ULONG64)GapLag;
+
+    if (!Running)
+        return STATUS_IO_TIMEOUT;
+    if (CntWindow == 0)
+        return STATUS_INVALID_PARAMETER;
+    if (GpuWindow == 0)
+        return STATUS_DEVICE_NOT_READY;
+    if (skew > CntWindow / 100)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (lag > CntGap / 100 + 16)
+        return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
+
 BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status)
 {
     ULONG s = Step & ~MT_STEP_BEGIN;

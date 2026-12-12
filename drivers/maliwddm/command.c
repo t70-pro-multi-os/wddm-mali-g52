@@ -35,6 +35,7 @@
 #include "maliwddm.h"
 #include "wddm2.h"
 #include "vsync_calc.h"
+#include "present_calc.h"
 
 #define MW_DMA_MAGIC            0x4D57444Du /* 'MWDM' in the private data */
 #define MW_DMA_BUFFER_SIZE      (16 * 1024)
@@ -218,7 +219,7 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
     __try {
         for (ULONG i = 0; i < count; i++) {
             MW_COMMAND c = ((const MW_COMMAND *)Arg->pCommand)[i];
-            if (c.Type != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
+            if ((c.Type & ~(mw_u32)MW_CMD_CYCLE_COUNT) != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
                 return STATUS_INVALID_PARAMETER;
             priv->Commands[i] = c;
         }
@@ -711,13 +712,27 @@ static void FinishPreempt(MW_ADAPTER *A)
     A->NeedDpc = TRUE;
 }
 
+/* The running chain is off the GPU, whichever way it ended: its use of the
+ * cycle counter ends with it. At the interrupt's level, as Kick. */
+static void ChainOff(MW_ADAPTER *A)
+{
+    A->Running = FALSE;
+    if (A->RunningCycles) {
+        A->RunningCycles = FALSE;
+        MkCyclePut(&A->Gpu);
+    }
+}
+
 /* Start the next job chain, completing every submission that has none left
  * and answering a preemption request when nothing is running. Called with
  * the queue owned (interrupt level). */
 static void Kick(MW_ADAPTER *A)
 {
+    BOOLEAN held = FALSE;
+
     while (!A->Running && A->QCount != 0) {
         MW_SUBMISSION *s = &A->Queue[A->QHead];
+        ULONG next = MwHeadNext(A->GpuUp && A->Gpu.Ready && s->Next < s->Count, s->PresentState);
 
         /* The GPU off between uses (fstate_calc.h): work waits for the
          * power-on, which the DPC asks for; what has no work completes. A
@@ -727,7 +742,19 @@ static void Kick(MW_ADAPTER *A)
             A->NeedDpc = TRUE;
             break;
         }
-        if (!A->GpuUp || !A->Gpu.Ready || s->Next >= s->Count) {
+        if (next == MW_HEAD_PRESENT) {
+            /* Every chain before it has ended: the copy thread carries it
+             * out (PresentsInOrder), woken from the DPC (MwPresentWake). */
+            s->PresentState = MW_PS_HANDED;
+            s->Next = s->Count;
+            InterlockedExchange(&A->PresentWake, 1);
+            A->NeedDpc = TRUE;
+        }
+        if (next == MW_HEAD_PRESENT || next == MW_HEAD_HOLD) {
+            held = TRUE;
+            break;
+        }
+        if (next == MW_HEAD_COMPLETE) {
             if (s->Count != 0 && s->SubmitTick != 0)
                 Sample(A, MwTick() - s->SubmitTick, &A->FenceCount, &A->FenceTicks, &A->FenceMaxTicks,
                        A->FenceHist);
@@ -776,6 +803,12 @@ static void Kick(MW_ADAPTER *A)
             Sample(A, A->JobStartTick - A->LastJobEndTick, &A->GapCount, &A->GapTicks, &A->GapMaxTicks,
                    A->GapHist);
         A->LastJobEndTick = 0;
+        /* A chain that writes timestamps or reads the shader clock: the
+         * counter runs from before it starts until after it ends
+         * (ChainOff), as panfrost_job_hw_submit does it. */
+        A->RunningCycles = (c->Type & MW_CMD_CYCLE_COUNT) != 0;
+        if (A->RunningCycles)
+            MkCycleGet(&A->Gpu);
         (void)MkJobTakeStatus(&A->Gpu, c->Slot);
         InterlockedExchange(&A->Gpu.MmuIrqStatus, 0);
         MkJobStart(&A->Gpu, c->Slot, jc, A->RunningFlag);
@@ -783,8 +816,10 @@ static void Kick(MW_ADAPTER *A)
     /* TimeSlice 0 answers here only: the queue has drained, every DMA
      * buffer ran to its end and was notified complete, so the answer hands
      * nothing back and nothing is resubmitted (dxgkrnl submits nothing on
-     * the node while its preemption packet waits). */
-    if (!A->Running && A->PreemptPending)
+     * the node while its preemption packet waits). Not while a present is
+     * being carried out: it cannot be handed back part done, and its end
+     * comes back here. */
+    if (!A->Running && !held && A->PreemptPending)
         FinishPreempt(A);
     if (!A->Running)
         MwGpuClkBetweenChains(A);
@@ -834,7 +869,7 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
         /* The GPU went down under a chain (MwCommandGpuStop): ended and
          * failed, its registers not touched. */
         JobEnded(A, MW_PERF_JOB_FAILED, CheckTimeout);
-        A->Running = FALSE;
+        ChainOff(A);
         A->StopAsked = FALSE;
         A->JobsFailed++;
         A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
@@ -858,7 +893,7 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
                 } else {
                     MW_SUBMISSION *s = &A->Queue[A->QHead];
                     JobEnded(A, MW_PERF_JOB_STOPPED | JS_STATUS_STOPPED, CheckTimeout);
-                    A->Running = FALSE;
+                    ChainOff(A);
                     A->StopAsked = FALSE;
                     MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->JobStartTick);
                     A->StopsTaken++;
@@ -884,7 +919,7 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
     /* The first chain's outcome, once per start (the MT6789's record). */
     MkGpuNoteJob(gpu, slot, bits);
     JobEnded(A, failed ? MW_PERF_JOB_FAILED | (A->LastJsStatus & 0xFF) : JS_STATUS_DONE, CheckTimeout);
-    A->Running = FALSE;
+    ChainOff(A);
     A->StopAsked = FALSE;
     MwTickAdd(&A->JobTicks, &A->JobMaxTicks, A->JobStartTick);
     if (!failed) {
@@ -1339,6 +1374,88 @@ static VOID VsyncExCallback(PEX_TIMER Timer, PVOID Context)
     InterlockedDecrement(&a->VsyncInCb);
 }
 
+/* ---- blt presents in queue order (present_calc.h) ---- */
+
+typedef struct {
+    MW_ADAPTER *A;
+    BOOLEAN Got;
+    ULONG Fence, Gen;
+    MW_PRESENT_OP Op;
+} MW_PRESENT_TAKE;
+
+/* The head's present, if Kick handed it over. */
+static BOOLEAN SyncPresentTake(PVOID Context)
+{
+    MW_PRESENT_TAKE *t = (MW_PRESENT_TAKE *)Context;
+    MW_ADAPTER *a = t->A;
+    MW_SUBMISSION *s;
+
+    t->Got = FALSE;
+    if (a->QCount == 0)
+        return TRUE;
+    s = &a->Queue[a->QHead];
+    if (!MwPresentTake(&s->PresentState))
+        return TRUE;
+    t->Got = TRUE;
+    t->Fence = s->FenceId;
+    t->Gen = a->ResetGen;
+    t->Op = s->Present;
+    return TRUE;
+}
+
+/* Carried out: its fence completes, and what waited behind it goes on.
+ * After a reset (the queue emptied, ResetGen moved on) nothing is the
+ * present's any more. */
+static BOOLEAN SyncPresentEnd(PVOID Context)
+{
+    MW_PRESENT_TAKE *t = (MW_PRESENT_TAKE *)Context;
+    MW_ADAPTER *a = t->A;
+    MW_SUBMISSION *s = &a->Queue[a->QHead];
+
+    if (MwPresentEnd(a->QCount != 0 && a->ResetGen == t->Gen && s->FenceId == t->Fence, &s->PresentState)) {
+        a->PresentsInOrder++;
+        Kick(a);
+        MaybeStop(a);
+    }
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/* The copy thread, PASSIVE_LEVEL: every present Kick handed over, one at a
+ * time (the end of one may hand over the next). The allocations are found
+ * again by their serials (DoPresent): dxgkrnl may have destroyed one. */
+static void PresentsInOrder(MW_ADAPTER *A)
+{
+    MW_PRESENT_TAKE t;
+
+    for (;;) {
+        RtlZeroMemory(&t, sizeof(t));
+        t.A = A;
+        if (!Synchronize(A, SyncPresentTake, &t) || !t.Got)
+            return;
+        /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
+        if (MwHpdFbEnter(A)) {
+            DoPresent(A, &t.Op);
+            MwHpdFbLeave(A);
+        }
+        (void)Synchronize(A, SyncPresentEnd, &t);
+    }
+}
+
+void MwPresentWake(MW_ADAPTER *A)
+{
+    if (InterlockedExchange(&A->PresentWake, 0) != 0)
+        KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
+}
+
+BOOLEAN MwPresentInOrder(const MW_ADAPTER *A)
+{
+    return A->CopyThread != NULL && !A->CopyStop;
+}
+
 /* Copies the current primary to the framebuffer when the vsync DPC asks,
  * and then lets the next vsync report that flip. It reads which primary
  * under CopyLock, so an allocation freed meanwhile is not touched. */
@@ -1352,7 +1469,7 @@ static VOID CopyThread(PVOID Context)
     /* The Cortex-A72 cores are 4 to 7 on the RK3576. */
     KAFFINITY big = (KAFFINITY)0xF0 & KeQueryActiveProcessors();
 #endif
-    BOOLEAN own;
+    BOOLEAN own, copy0, copy1;
 
     if (big != 0)
         KeSetSystemAffinityThreadEx(big);
@@ -1361,17 +1478,20 @@ static VOID CopyThread(PVOID Context)
         KeWaitForSingleObject(&a->CopyEvent, Executive, KernelMode, FALSE, NULL);
         if (a->CopyStop)
             break;
+        PresentsInOrder(a);
         ExAcquireFastMutex(&a->CopyLock);
-        /* HdmiExtend wakes this thread for source 1 too: source 0's copy only
-         * when the vsync DPC asked for it (CopyBusy). Without HdmiExtend
-         * every wake is source 0's, as it always was. */
+        /* A queued present can wake us without a flip. Only consume
+         * requests seen here so a later DPC retains its own wake. */
+        copy0 = a->CopyBusy != 0;
+        copy1 = MwDualOn(a) && a->Hdmi.S2.CopyBusy;
         own = FALSE;
 #ifdef MALI_SOC_MT6789
         /* Scan modes 2a and 2b copy into their own back buffers
          * (scanout_mt6789.c). */
-        own = MwScanCopy(a);
+        if (copy0)
+            own = MwScanCopy(a);
 #endif
-        if (!own && (!MwDualOn(a) || a->CopyBusy)) {
+        if (copy0 && !own) {
             LONG seq = a->FlipSeq;
             MW_ALLOCATION *p = a->ScanAlloc;
             PHYSICAL_ADDRESS addr = a->ScanAddr;
@@ -1395,11 +1515,12 @@ static VOID CopyThread(PVOID Context)
             if (flipped != 0)
                 MwTickAdd(&a->FlipWaitTicks, &a->FlipWaitMaxTicks, flipped);
         }
-        if (MwDualOn(a) && a->Hdmi.S2.CopyBusy)
+        if (copy1)
             MwDualCopy(a);
         ExReleaseFastMutex(&a->CopyLock);
-        InterlockedExchange(&a->CopyBusy, 0);
-        if (MwDualOn(a))
+        if (copy0)
+            InterlockedExchange(&a->CopyBusy, 0);
+        if (copy1)
             InterlockedExchange(&a->Hdmi.S2.CopyBusy, 0);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -1586,15 +1707,22 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
      * and written to with TimeSlice set. Paging submissions have none. */
     if (!Arg->Flags.Paging)
         sub.Ctx = (MW_CONTEXT *)Arg->hContext;
-    /* A present: done here, on the CPU; the submission then carries no
-     * job and completes at once. */
+    /* A present waits in the queue behind the chains submitted before it,
+     * and the copy thread carries it out on the CPU when it reaches the
+     * head (present_calc.h); its fence completes after it. Without the
+     * copy thread it is done here, at once, and the UMD is not told it may
+     * skip its wait for the GPU (MW_UMD_FLAG_PRESENT_IN_ORDER). */
     if (!Arg->Flags.Paging && priv != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(*priv) &&
-        priv->Reserved == MW_DMA_MAGIC && priv->Present.Kind != MW_PRESENT_NONE)
-        /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
-        if (MwHpdFbEnter(a)) {
+        priv->Reserved == MW_DMA_MAGIC && priv->Present.Kind != MW_PRESENT_NONE) {
+        if (MwPresentInOrder(a)) {
+            sub.Present = priv->Present;
+            sub.PresentState = MW_PS_WAITING;
+        } else if (MwHpdFbEnter(a)) {
+            /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
             DoPresent(a, &priv->Present);
             MwHpdFbLeave(a);
         }
+    }
     /* Paging buffers (empty: map/unmap happen on the CPU), presents and
      * anything without our private data carry no jobs. */
     if (!Arg->Flags.Paging && priv != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(*priv) &&
@@ -1806,7 +1934,7 @@ static BOOLEAN SyncReset(PVOID Context)
 #ifdef MALI_SOC_MT6789
     MwMt6789Load(a, FALSE, MwTick());
 #endif
-    a->Running = FALSE;
+    ChainOff(a);
     /* A TDR above 600 MHz: 594 MHz now, counted for the fault policy. */
     MwGpuClkResetFault(a);
     a->QHead = a->QCount = 0;
@@ -2058,4 +2186,114 @@ NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
     D->PollMs = A->PollMs;
     ExFreePoolWithTag(tmp, MW_TAG);
     return STATUS_SUCCESS;
+}
+
+/* ---- the GPU's timestamp ----
+ * GPU_TIMESTAMP moves only while the cycle counter runs, and the chains
+ * take and drop the counter at the interrupt's level (Kick, ChainOff), so a
+ * read does too: it takes the counter for itself, as panfrost's
+ * panfrost_ioctl_query_timestamp and kbase's kbase_backend_get_gpu_time do,
+ * waits for GPU_STATUS to say it runs (kbase waits up to 100 ms; here, at
+ * the interrupt's level, 100 us), and reads. */
+
+#define MW_TS_GET               0x1
+#define MW_TS_READ              0x2
+#define MW_TS_PUT               0x4
+#define MW_TS_ACTIVE_US         100
+
+typedef struct {
+    MW_ADAPTER *A;
+    ULONG Op;                   /* MW_TS_* */
+    BOOLEAN Running;            /* GPU_STATUS said so (MW_TS_GET) */
+    ULONG64 Ts, Cnt, QpcBefore, QpcAfter;
+} MW_TS_OP;
+
+static BOOLEAN SyncTs(PVOID Context)
+{
+    MW_TS_OP *t = (MW_TS_OP *)Context;
+    MW_ADAPTER *a = t->A;
+    BOOLEAN up = (BOOLEAN)(a->Gpu.Regs != NULL && a->GpuUp && a->Gpu.Ready);
+
+    if ((t->Op & MW_TS_GET) && !up)
+        return FALSE;
+    if (t->Op & MW_TS_GET) {
+        MkCycleGet(&a->Gpu);
+        t->Running = MkCycleActive(&a->Gpu, MW_TS_ACTIVE_US);
+    }
+    if ((t->Op & MW_TS_READ) && up) {
+        t->QpcBefore = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
+        t->Cnt = MwCntVct();
+        t->Ts = MkTimestamp(&a->Gpu);
+        t->QpcAfter = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
+    }
+    if (t->Op & MW_TS_PUT)
+        MkCyclePut(&a->Gpu);
+    return up;
+}
+
+/* Inside the interrupt's lock. Directly only for the start's probe, if
+ * dxgkrnl will not run it there: nothing has been submitted yet, so no
+ * chain holds the counter and the ISR does not touch it. */
+static BOOLEAN SyncTsRun(MW_TS_OP *T, BOOLEAN AtStart)
+{
+    BOOLEAN ret = FALSE;
+
+    if (NT_SUCCESS(T->A->Dxgk.DxgkCbSynchronizeExecution(T->A->Dxgk.DeviceHandle, SyncTs, T, 0, &ret)))
+        return ret;
+    return AtStart ? SyncTs(T) : FALSE;
+}
+
+NTSTATUS MwEscapeGpuTimestamp(MW_ADAPTER *A, MW_ESCAPE_GPU_TIMESTAMP_DATA *D)
+{
+    MW_TS_OP t = {0};
+    LARGE_INTEGER hz;
+
+    t.A = A;
+    t.Op = MW_TS_GET | MW_TS_READ | MW_TS_PUT;
+    if (!SyncTsRun(&t, FALSE))
+        return STATUS_DEVICE_NOT_READY;
+    (void)KeQueryPerformanceCounter(&hz);
+    D->Flags = t.Running ? MW_GPU_TS_RUNNING : 0;
+    D->Timestamp = t.Ts;
+    D->CpuBefore = t.QpcBefore;
+    D->CpuAfter = t.QpcAfter;
+    D->CpuFrequency = (mw_u64)hz.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+/* A window of 2 ms with the counter running, then a gap of 2 ms with it
+ * stopped: does TIMESTAMP move at the generic timer's rate, and is it the
+ * system count itself (it has kept up across the gap) or a count of its
+ * own that stands still while stopped? panvk compares timestamps of
+ * different chains, between which the counter may stop. */
+#define MW_TS_PROBE_US          2000
+
+void MwGpuTimeProbe(MW_ADAPTER *A, MW_GPU_TIME *T)
+{
+    MW_TS_OP a = {0}, b = {0}, c = {0};
+    LARGE_INTEGER hz;
+
+    RtlZeroMemory(T, sizeof(*T));
+    T->CntFrq = MwCntFrq();
+    (void)KeQueryPerformanceCounter(&hz);
+    T->QpcFrq = (ULONG64)hz.QuadPart;
+    a.A = b.A = c.A = A;
+    a.Op = MW_TS_GET | MW_TS_READ;
+    if (!SyncTsRun(&a, TRUE))
+        return;
+    KeStallExecutionProcessor(MW_TS_PROBE_US);
+    b.Op = MW_TS_READ | MW_TS_PUT;
+    if (!SyncTsRun(&b, TRUE))
+        return;
+    KeStallExecutionProcessor(MW_TS_PROBE_US);
+    c.Op = MW_TS_GET | MW_TS_READ | MW_TS_PUT;
+    if (!SyncTsRun(&c, TRUE))
+        return;
+    T->Done = TRUE;
+    T->Running = (BOOLEAN)(a.Running && c.Running);
+    T->GpuWindow = b.Ts - a.Ts;
+    T->CntWindow = b.Cnt - a.Cnt;
+    T->CntGap = c.Cnt - b.Cnt;
+    T->GapLag = (LONG64)(c.Ts - b.Ts) - (LONG64)T->CntGap;
+    T->Offset = (LONG64)(c.Ts - c.Cnt);
 }

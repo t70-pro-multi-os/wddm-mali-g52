@@ -374,6 +374,8 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_STOP            0x71u
 #define MT_STEP_GUARD           0x72u           /* the start guard's verdict (MtGuardDecide) */
 #define MT_STEP_PROBATION       0x73u           /* the probation's count of this start (MtProbationCount) */
+#define MT_STEP_GPU_TIME        0x74u           /* maliwddm's look at the GPU's timestamp (MtGpuTimeCheck) */
+#define MT_STEP_GPU_TIME_BASE   0x75u           /* the same look: where the timestamp stands */
 
 /* 0xD0..0xDF: the operating point (MtPowerSetOpp, the governor, the cap).
  * Not steps of the sequences: no BEGIN, nothing the start guard scans. */
@@ -399,6 +401,20 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
  * disk is a BEGIN means a hang there, not a crash elsewhere before the
  * lazy flush. */
 BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status);
+
+/* The GPU's timestamp at a start (maliwddm's MwGpuTimeProbe): over a window
+ * with the cycle counter running, GpuWindow ticks of GPU_TIMESTAMP against
+ * CntWindow of the generic timer (CNTVCT_EL0); over a gap with it stopped,
+ * the GPU's ticks less the CntGap ticks of the timer. The verdict for
+ * MT_STEP_GPU_TIME: SUCCESS when GPU_STATUS showed the counter running, the
+ * timestamp moved at the timer's rate (within 1%) and it kept up with the
+ * timer across the gap (within 1% of the gap and 16 ticks), which is what
+ * DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY = CNTFRQ_EL0 promises.
+ * Else IO_TIMEOUT (never seen running), INVALID_PARAMETER (the timer did
+ * not move), DEVICE_NOT_READY (the timestamp did not move),
+ * DEVICE_CONFIGURATION_ERROR (another rate), NOT_SUPPORTED (a count of its
+ * own that stands still while the counter is stopped). */
+NTSTATUS MtGpuTimeCheck(BOOLEAN Running, ULONG64 GpuWindow, ULONG64 CntWindow, LONG64 GapLag, ULONG64 CntGap);
 
 /* ---- the start guard ----
  * maliwddm starts at every boot, malikm at every boot it is enabled. If a

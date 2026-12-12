@@ -954,6 +954,9 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
 #ifdef MALI_SOC_MT6789
+    /* The GPU's timestamp against the generic timer, into the record. */
+    if (a->GpuUp)
+        MwMt6789GpuTime(a);
     /* The GPU off between uses and outside D0 from here (fstate_mt6789.c). */
     MwFsStart(a);
 #endif
@@ -1267,6 +1270,8 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
             a->DpcMaxTicks = d;
     }
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+    /* A present Kick handed to the copy thread (command.c). */
+    MwPresentWake(a);
 #ifdef MALI_SOC_MT6789
     /* Record entries made at interrupt level (a job's result, a reset). */
     MtRecKick(&a->Mt.Rec);
@@ -1405,11 +1410,18 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
     for (ULONG i = 0; i < 16; i++)
         v[22 + i] = f->JsFeatures[i];
     v[38] = f->NrCoreGroups; v[39] = f->ThreadTlsAlloc; v[40] = f->AfbcFeatures;
+    /* SYSTEM_TIMESTAMP_FREQUENCY: the timestamp is the system counter
+     * (maligpu.h), so the generic timer's frequency, as panfrost and kbase
+     * take it (arch_timer_get_cntfrq). The timestamp itself (41) is read
+     * when asked: MW_ESCAPE_GPU_TIMESTAMP. */
+    v[42] = MwCntFrq();
     v[44] = 31;                                  /* SELECTED_COHERENCY: none */
     RtlCopyMemory(D->Value, v, sizeof(v));
     D->Count = MW_GPU_PARAMS;
     D->Valid = (1ULL << 41) - 1;                 /* 0..40 */
     D->Valid |= 1ULL << 44;
+    if (v[42] != 0)
+        D->Valid |= 1ULL << 42;
     if (!A->GpuUp)
         D->Valid = 0;
 }
@@ -1417,6 +1429,8 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
 /* KMTQAITYPE_UMDRIVERPRIVATE: what the UMD may offer (MW_UMD_ADAPTER_INFO,
  * docs/D3D11-UMD.md). Read from the settings at each query, PASSIVE.
  * The UMD's input, if any, is not looked at. */
+static ULONG UmdFlags(MW_ADAPTER *A);
+
 static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
 {
     MW_UMD_ADAPTER_INFO u;
@@ -1459,6 +1473,9 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * docs/CHROMIUM-VIDEO.md). 0 turns it off. Read at each query like
      * UmdRedirect. */
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11", 1) == 1 ? 1 : 0;
+    /* The switches MW_ESCAPE_UMD hands out, for the UMD's first frames,
+     * before its first report. */
+    u.UmdFlags = UmdFlags(A);
     if (n > sizeof(u))
         n = sizeof(u);
     u.Size = n;
@@ -1773,6 +1790,10 @@ static ULONG UmdFlags(MW_ADAPTER *A)
      * no stale or ghost rectangles were seen. */
     if (MwSetting(A, L"UmdCopyBatch", 1) != 0)
         f |= MW_UMD_FLAG_COPY_BATCH;
+    /* On unless 0, where the KMD carries out blt presents in queue order
+     * (command.c): the UMD drops its wait for the GPU before them. */
+    if (MwPresentInOrder(A) && MwSetting(A, L"UmdPresentInOrder", 1) != 0)
+        f |= MW_UMD_FLAG_PRESENT_IN_ORDER;
     return f;
 }
 
@@ -2067,6 +2088,10 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             return STATUS_INVALID_PARAMETER;
         GpuInfo(a, (MW_ESCAPE_GPU_INFO_DATA *)Esc->pPrivateDriverData);
         return STATUS_SUCCESS;
+    case MW_ESCAPE_GPU_TIMESTAMP:
+        if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_GPU_TIMESTAMP_DATA))
+            return STATUS_INVALID_PARAMETER;
+        return MwEscapeGpuTimestamp(a, (MW_ESCAPE_GPU_TIMESTAMP_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_WDDM: {
         MW_ESCAPE_WDDM_DATA *w = (MW_ESCAPE_WDDM_DATA *)Esc->pPrivateDriverData;
         if (Esc->PrivateDriverDataSize < sizeof(*w))
@@ -2239,6 +2264,7 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
             ExReleaseFastMutex(&a->UmdLock);
             MwLog(a, L"T_UmdReports", a->UmdReports);
             MwLog(a, L"T_UmdFlags", UmdFlags(a));
+            MwLog(a, L"T_PresentsInOrder", a->PresentsInOrder);
             for (ULONG k = 0; k < MW_UMD_KINDS; k++) {
                 WCHAR n[48];
                 UNICODE_STRING us;

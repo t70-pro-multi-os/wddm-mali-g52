@@ -20,11 +20,18 @@
  * textures: its GPU address, how submissions list it, and its close.
  * Built with MALIKM_CLIENT_MINOR=6, as the Vulkan driver's kmod builds the
  * shim: the version it reports with and without the KMD's sync escape, a
- * cached BO, its flags, its syncs and its label.
+ * cached BO, its flags, its syncs and its label. Built without it, as the
+ * Direct3D UMD and the OpenGL ICD build it: 1.1, or 1.3 with the GPU's
+ * timestamps. Either way, the timestamps: the frequency and the timestamp
+ * through MW_ESCAPE_GPU_TIMESTAMP (carried forward while the KMD cannot
+ * read it), and MW_CMD_CYCLE_COUNT on the chains that ask, a vertex/tiler
+ * chain kept to be merged with its fragment chain too.
  *
- *   test.exe            with completion events; the checks must hold
- *   test.exe noevents   the D3DKMT functions without the signal call, as
- *                       before: every answer waits for the whole queue
+ *   test.exe            with completion events and the GPU's timestamps;
+ *                       the checks must hold
+ *   test.exe noevents   a KMD from before both: no signal call, so every
+ *                       answer waits for the whole queue, and no
+ *                       timestamps, so no MW_CMD_CYCLE_COUNT is sent
  *
  * It prints a line of counts per part: WaitForIdle calls, fence polls (the
  * KMD's STATS escape), and the time the "is it busy" questions and the
@@ -51,6 +58,7 @@ typedef NTSTATUS (APIENTRY *KMT_FN)(void *);
 #define M_INVALID ((NTSTATUS)0xC000000DL)       /* STATUS_INVALID_PARAMETER */
 #define M_NO_MEMORY ((NTSTATUS)0xC0000017L)     /* STATUS_NO_MEMORY */
 #define M_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL) /* STATUS_NOT_SUPPORTED */
+#define M_NOT_READY ((NTSTATUS)0xC00000A3L)     /* STATUS_DEVICE_NOT_READY */
 
 int malikm_open(void);
 
@@ -122,6 +130,28 @@ static uint32_t nevents;
 
 static volatile LONG n_renders, n_wait_for_idle, n_fence_polls, n_signals;
 
+/* The GPU's timestamps: given (frequency 42 in GPU_INFO, the timestamp
+ * escape, MW_CMD_CYCLE_COUNT taken) unless a KMD from before them is
+ * played; the escape refused while the GPU is "down". */
+#define MOCK_TS_HZ 13000000ull
+static int mock_timestamps = 1, mock_gpu_up = 1;
+static LONG n_ts_reads;
+
+/* The performance counter in MOCK_TS_HZ ticks: the system counter. */
+static uint64_t
+mock_ts(void)
+{
+   LARGE_INTEGER c, f;
+   QueryPerformanceCounter(&c);
+   QueryPerformanceFrequency(&f);
+   uint64_t q = (uint64_t)c.QuadPart, hz = (uint64_t)f.QuadPart;
+   return q / hz * MOCK_TS_HZ + q % hz * MOCK_TS_HZ / hz;
+}
+
+/* The commands of the last Render. */
+static MW_COMMAND last_cmds[8];
+static UINT last_cmd_n;
+
 /* The allocation list of the last Render. */
 static D3DDDI_ALLOCATIONLIST last_list[256];
 static UINT last_list_n;
@@ -189,6 +219,39 @@ m_escape(void *p)
       g->Value[DRM_PANFROST_PARAM_GPU_PROD_ID] = 0x9093;
       g->Count = 1;
       g->Valid = 1ull << DRM_PANFROST_PARAM_GPU_PROD_ID;
+      if (mock_timestamps) {
+         g->Count = MW_GPU_PARAMS;
+         g->Value[DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY] = MOCK_TS_HZ;
+         g->Valid |= 1ull << DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY;
+      }
+      return 0;
+   }
+   case MW_ESCAPE_GPU_TIMESTAMP: {
+      MW_ESCAPE_GPU_TIMESTAMP_DATA *d = e->pPrivateDriverData;
+      LARGE_INTEGER c, f;
+      if (!mock_timestamps)
+         return M_NOT_SUPPORTED;
+      if (e->PrivateDriverDataSize < sizeof(*d))
+         return M_INVALID;
+      if (!mock_gpu_up)
+         return M_NOT_READY;
+      QueryPerformanceFrequency(&f);
+      QueryPerformanceCounter(&c);
+      d->CpuBefore = (uint64_t)c.QuadPart;
+      d->Timestamp = mock_ts();
+      QueryPerformanceCounter(&c);
+      d->CpuAfter = (uint64_t)c.QuadPart;
+      d->CpuFrequency = (uint64_t)f.QuadPart;
+      d->Flags = MW_GPU_TS_RUNNING;
+      InterlockedIncrement(&n_ts_reads);
+      return 0;
+   }
+   case MW_ESCAPE_UMD: {
+      /* The switches: a batch's two chains as one render. */
+      MW_ESCAPE_UMD_DATA *d = e->pPrivateDriverData;
+      if (e->PrivateDriverDataSize < sizeof(*d))
+         return M_INVALID;
+      d->Flags = MW_UMD_FLAG_VALID | MW_UMD_FLAG_MERGE_SUBMIT;
       return 0;
    }
    case MW_ESCAPE_ALLOC_INFO: {
@@ -366,6 +429,12 @@ m_render(void *p)
    if (r->hContext != CONTEXT || r->CommandLength == 0)
       return M_INVALID;
    InterlockedIncrement(&n_renders);
+   last_cmd_n = r->CommandLength / sizeof(MW_COMMAND);
+   memcpy(last_cmds, cmdbuf,
+          (last_cmd_n < 8 ? last_cmd_n : 8) * sizeof(MW_COMMAND));
+   for (UINT i = 0; i < last_cmd_n && i < 8; i++)
+      if ((last_cmds[i].Type & MW_CMD_CYCLE_COUNT) && !mock_timestamps)
+         return M_INVALID;   /* a KMD from before the counter refuses it */
    last_list_n = r->AllocationCount;
    memcpy(last_list, alist, r->AllocationCount * sizeof(alist[0]));
    AcquireSRWLockExclusive(&q_lock);
@@ -539,6 +608,22 @@ submit(uint32_t bo, uint32_t out_sync)
    }
 }
 
+static void
+submit_req(uint32_t bo, uint32_t out_sync, uint32_t req)
+{
+   struct drm_panfrost_submit s = {
+      .jc = 0x1000,
+      .bo_handles = (uintptr_t)&bo,
+      .bo_handle_count = 1,
+      .out_sync = out_sync,
+      .requirements = req,
+   };
+   if (drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s)) {
+      printf("FAIL submit: errno %d\n", errno);
+      exit(1);
+   }
+}
+
 /* 1 ready, 0 busy. Timeout relative, in ns; the ioctl takes it absolute. */
 static int
 bo_ready(uint32_t bo, int64_t rel_ns, double *blocked_ms)
@@ -700,6 +785,98 @@ fence_phase(uint32_t a, uint32_t b)
       CHECK(bo_ms < 2.5 * JOB_MS, "the BO's wait took %.1f ms: it waited for the %d jobs"
             " after its own", bo_ms, after);
    }
+}
+
+/* The GPU's timestamps, uAPI 1.3: the version each client is told, the
+ * frequency, the timestamp now (and carried forward while the KMD cannot
+ * read it), and the cycle counter on the chains that ask for it, merged or
+ * not. Without them, none of it, and no chain carries the flag. */
+static int
+get_param(uint32_t param, uint64_t *value)
+{
+   struct drm_panfrost_get_param g = {.param = param};
+   int r = drmIoctl(fd, DRM_IOCTL_PANFROST_GET_PARAM, &g);
+   *value = g.value;
+   return r;
+}
+
+static void
+timestamp_phase(uint32_t a, uint32_t b)
+{
+#ifdef MALIKM_CLIENT_MINOR
+   const int client = MALIKM_CLIENT_MINOR;
+#else
+   const int client = 1;
+#endif
+   const int want_minor = client >= 3 ? client : mock_timestamps ? 3 : 1;
+   const uint32_t cyc = mock_timestamps ? MW_CMD_CYCLE_COUNT : 0;
+   drmVersionPtr v;
+   int minor = -1;
+   uint64_t hz = 0, t1 = 0, t2 = 0, t3 = 0;
+   uint32_t s = 0;
+
+   if ((v = drmGetVersion(fd))) {
+      minor = v->version_minor;
+      drmFreeVersion(v);
+   }
+   CHECK(minor == want_minor, "a client built for 1.%d is told 1.%d, not 1.%d", client, minor,
+         want_minor);
+
+   int rf = get_param(DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY, &hz);
+   LONG reads0 = n_ts_reads;
+   int r1 = get_param(DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP, &t1);
+   Sleep(30);
+   int r2 = get_param(DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP, &t2);
+   mock_gpu_up = 0;
+   Sleep(30);
+   int r3 = get_param(DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP, &t3);
+   mock_gpu_up = 1;
+   double ms12 = r1 || r2 ? 0 : (double)(t2 - t1) * 1000.0 / MOCK_TS_HZ;
+   double ms23 = r2 || r3 ? 0 : (double)(t3 - t2) * 1000.0 / MOCK_TS_HZ;
+   if (mock_timestamps) {
+      CHECK(rf == 0 && hz == MOCK_TS_HZ, "the timestamp frequency: %d, %llu", rf,
+            (unsigned long long)hz);
+      CHECK(r1 == 0 && r2 == 0 && n_ts_reads - reads0 == 2,
+            "the timestamp was not read through the KMD (%d, %d, %ld reads)", r1, r2,
+            n_ts_reads - reads0);
+      CHECK(ms12 > 20 && ms12 < 1000, "30 ms apart, the timestamps are %.1f ms apart", ms12);
+      CHECK(r3 == 0 && ms23 > 20 && ms23 < 1000,
+            "with the GPU down the timestamp was not carried forward: %d, %.1f ms", r3, ms23);
+   } else {
+      CHECK(rf != 0 && r1 != 0, "a KMD without the counter gave a timestamp frequency (%d) or a"
+            " timestamp (%d)", rf, r1);
+   }
+
+   /* One chain that asks, alone. */
+   drmSyncobjCreate(fd, 0, &s);
+   submit_req(a, s, PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT);
+   CHECK(last_cmd_n == 1 && last_cmds[0].Type == (MW_CMD_JOB | cyc),
+         "a fragment chain that asks for the counter went as %u command(s), type 0x%x",
+         last_cmd_n, last_cmds[0].Type);
+   /* A batch whose vertex/tiler chain asks: kept, then merged with its
+    * fragment chain, and still asking. Then the other way round. */
+   LONG renders0 = n_renders;
+   submit_req(b, 0, PANFROST_JD_REQ_CYCLE_COUNT);
+   submit_req(a, s, PANFROST_JD_REQ_FS);
+   CHECK(n_renders - renders0 == 1 && last_cmd_n == 2 &&
+            last_cmds[0].Type == (MW_CMD_JOB | cyc) && last_cmds[0].Slot == 1 &&
+            last_cmds[1].Type == MW_CMD_JOB && last_cmds[1].Slot == 0,
+         "a merged batch whose vertex/tiler chain asks: %ld render(s), %u command(s), types 0x%x"
+         " 0x%x", n_renders - renders0, last_cmd_n, last_cmds[0].Type, last_cmds[1].Type);
+   renders0 = n_renders;
+   submit_req(b, 0, 0);
+   submit_req(a, s, PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT);
+   CHECK(n_renders - renders0 == 1 && last_cmd_n == 2 && last_cmds[0].Type == MW_CMD_JOB &&
+            last_cmds[1].Type == (MW_CMD_JOB | cyc),
+         "a merged batch whose fragment chain asks: %ld render(s), %u command(s), types 0x%x"
+         " 0x%x", n_renders - renders0, last_cmd_n, last_cmds[0].Type, last_cmds[1].Type);
+   CHECK(sync_wait(s, 5000000000ll) == 0, "the counter's chains did not finish");
+   drmSyncobjDestroy(fd, s);
+
+   printf("%s, timestamps: client 1.%d told 1.%d; frequency %llu; 30 ms apart %.1f ms, carried"
+          " forward %.1f ms; chains that ask sent with 0x%x\n",
+          mock_timestamps ? "a KMD with the counter" : "a KMD without it", client, minor,
+          (unsigned long long)hz, ms12, ms23, cyc);
 }
 
 /* The write flag the last Render gave an allocation; -1 if not listed. */
@@ -895,6 +1072,7 @@ main(int argc, char **argv)
    double busy_ms = 0, first_ms = 0;
 
    with_events = !(argc > 1 && !strcmp(argv[1], "noevents"));
+   mock_timestamps = with_events;
    CreateThread(NULL, 0, gpu_thread, NULL, 0, NULL);
 
    fd = malikm_open();
@@ -954,6 +1132,7 @@ main(int argc, char **argv)
 
    syncobj_state_phase(a);
    fence_phase(a, b);
+   timestamp_phase(a, b);
    import_phase(a);
    cached_phase(b);
 

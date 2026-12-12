@@ -443,6 +443,10 @@ typedef struct _MW_SUBMISSION {
     ULONG64 SubmitTick;
     BOOLEAN Started, BehindOther;
     ULONG Info;                 /* MW_SUB_*, for the TDR snapshot */
+    /* A blt or fill present carried out in queue order (present_calc.h):
+     * where it is (MW_PS_*), and what it is. */
+    unsigned PresentState;      /* unsigned, as present_calc.h takes it */
+    MW_PRESENT_OP Present;
 } MW_SUBMISSION;
 
 /* One TDR as the job layer saw it (command.c, TdrSnap). Times in ms
@@ -577,6 +581,7 @@ struct _MW_ADAPTER {
     volatile ULONG QCount;
     BOOLEAN Running;            /* a job chain of Queue[QHead] is on the GPU */
     BOOLEAN NeedDpc;            /* a fence completed: queue the DPC */
+    BOOLEAN RunningCycles;      /* the running chain is a user of the cycle counter (MW_CMD_CYCLE_COUNT) */
     ULONG RunningSlot;
     ULONG64 JobStart;           /* interrupt time the running chain started */
     ULONG LastSubmittedFence, LastCompletedFence;
@@ -741,6 +746,10 @@ struct _MW_ADAPTER {
     ULONG PresentGone;          /* presents dropped: an allocation was destroyed first */
     volatile LONG CopyBusy;
     volatile BOOLEAN CopyStop;
+    /* Kick handed the copy thread a present (MW_PS_HANDED); the DPC wakes
+     * it (MwPresentWake). The presents it carried out in queue order. */
+    volatile LONG PresentWake;
+    ULONG PresentsInOrder;
     PHYSICAL_ADDRESS ShownAddr;
     ULONG CopyDeferred;
     ULONG Vsyncs, Flips, FlipCopies, FlipCopySkips;
@@ -1048,6 +1057,11 @@ void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG P
 void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D);
 void MwCommandInit(MW_ADAPTER *A);
+/* From the DPC: wake the copy thread for a present Kick handed it. */
+void MwPresentWake(MW_ADAPTER *A);
+/* The copy thread carries out blt presents in queue order (present_calc.h);
+ * the UMD then need not wait for the GPU before one. */
+BOOLEAN MwPresentInOrder(const MW_ADAPTER *A);
 void MwCopyForget(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Freed);
 void MwAllocLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocDead(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
@@ -1064,6 +1078,35 @@ void MwCommandGpuStop(MW_ADAPTER *A);  /* PASSIVE: MkGpuStop against the ISR and
  * while a chain runs or anything is queued. Release: held no longer. */
 BOOLEAN MwCommandGpuQuiesce(MW_ADAPTER *A, BOOLEAN Force, PULONG Running, PULONG Queued);
 void MwCommandGpuRelease(MW_ADAPTER *A);
+NTSTATUS MwEscapeGpuTimestamp(MW_ADAPTER *A, MW_ESCAPE_GPU_TIMESTAMP_DATA *D);   /* PASSIVE */
+
+/* The start's look at the GPU's timestamp against the generic timer
+ * (MT_STEP_GPU_TIME and MT_STEP_GPU_TIME_BASE on the MT6789): PASSIVE,
+ * before any submission, about 4 ms. Done FALSE: the GPU is not up. */
+typedef struct _MW_GPU_TIME {
+    BOOLEAN Done, Running;      /* measured; GPU_STATUS showed the counter running */
+    ULONG64 CntFrq, QpcFrq;
+    ULONG64 GpuWindow, CntWindow;   /* ticks over a window with the counter running */
+    LONG64 GapLag;              /* over a gap with it stopped: GPU ticks less CNTVCT ticks */
+    ULONG64 CntGap;
+    LONG64 Offset;              /* TIMESTAMP less CNTVCT, read together */
+} MW_GPU_TIME;
+void MwGpuTimeProbe(MW_ADAPTER *A, MW_GPU_TIME *T);
+
+/* The generic timer: its frequency (CNTFRQ_EL0, which the firmware sets;
+ * the upper half is RES0) and its virtual count (CNTVCT_EL0, after an ISB
+ * so that it is not read early). The encoding is the WDK's ARM64_SYSREG. */
+#define MW_SYSREG(op0, op1, crn, crm, op2) \
+    ((((op0) & 1) << 14) | (((op1) & 7) << 11) | (((crn) & 15) << 7) | (((crm) & 15) << 3) | ((op2) & 7))
+static __forceinline ULONG64 MwCntFrq(void)
+{
+    return (ULONG64)(ULONG)_ReadStatusReg(MW_SYSREG(3, 3, 14, 0, 0));
+}
+static __forceinline ULONG64 MwCntVct(void)
+{
+    __isb(_ARM64_BARRIER_SY);
+    return (ULONG64)_ReadStatusReg(MW_SYSREG(3, 3, 14, 0, 2));
+}
 void MwArmPoll(MW_ADAPTER *A);
 void MwCommandSettings(MW_ADAPTER *A);
 NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D);   /* PASSIVE; the queue's part */
@@ -1087,6 +1130,7 @@ NTSTATUS MwMt6789GpuCap(MW_ADAPTER *A, ULONG Percent);  /* cap, PASSIVE: passive
 ULONG MwMt6789RailUv(MW_ADAPTER *A);    /* VGPU now, 0 off */
 void MwMt6789Close(MW_ADAPTER *A);     /* the stop's end and RemoveDevice; safe to repeat */
 void MwMt6789Rec(MW_ADAPTER *A, ULONG Step, NTSTATUS Status, ULONG V0, ULONG V1, ULONG V2, ULONG V3);
+void MwMt6789GpuTime(MW_ADAPTER *A);  /* PASSIVE, at the start: MT_STEP_GPU_TIME */
 /* scanout_mt6789.c: scan modes 2a and 2b (docs/MT6789-DISPLAY.md) */
 BOOLEAN MwScanQueue(MW_ADAPTER *A, struct _MW_ALLOCATION *P, LONG Seq);  /* SetVidPnSourceAddress, DIRQL */
 ULONG MwScanTick(MW_ADAPTER *A);       /* the vsync tick: 0 mode 0, 1 report the vsync, 2 the interrupt reports it */

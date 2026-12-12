@@ -173,6 +173,69 @@ static void check_as0(void)
 #endif
 }
 
+/* The cycle counter and the timestamp (maligpu.c), as maliwddm uses them
+ * around a chain that asks for them and for a timestamp read. */
+static void cycle_counter(void)
+{
+    MK_GPU *g = &dev.Gpu;
+    unsigned starts = sim.cycle_starts, stops = sim.cycle_stops;
+    ULONG64 t0, t1;
+
+    CHECK(g->CycleRefs == 0 && !sim_cycle_on && !MkCycleActive(g, 20), "counter off at first");
+    sim_ts = 1000;
+    t0 = MkTimestamp(g);
+    t1 = MkTimestamp(g);
+    CHECK(t0 == 1000 && t1 == 1000, "a stopped timestamp stands: %llu %llu", (unsigned long long)t0,
+          (unsigned long long)t1);
+    MkCycleGet(g);
+    CHECK(sim_cycle_on && sim.cycle_starts == starts + 1 && MkCycleActive(g, 100), "the first user starts it");
+    MkCycleGet(g);
+    CHECK(sim.cycle_starts == starts + 1 && g->CycleRefs == 2, "a second user starts nothing");
+    t0 = MkTimestamp(g);
+    t1 = MkTimestamp(g);
+    CHECK(t1 > t0, "a running timestamp moves: %llu %llu", (unsigned long long)t0, (unsigned long long)t1);
+    MkCyclePut(g);
+    CHECK(sim_cycle_on && sim.cycle_stops == stops, "one user left: still running");
+
+    /* A reset stops it; MkGpuBringup starts it again for its user. */
+    CHECK(MkGpuBringup(g) && sim_cycle_on && sim.cycle_starts == starts + 2, "started again after a reset: %u",
+          sim.cycle_starts - starts);
+    /* Stopped without the driver knowing: the next user starts it. */
+    sim_cycle_on = 0;
+    MkCycleGet(g);
+    CHECK(sim_cycle_on && sim.cycle_starts == starts + 3, "a user finding it stopped starts it");
+    MkCyclePut(g);
+    MkCyclePut(g);
+    CHECK(!sim_cycle_on && sim.cycle_stops == stops + 1 && g->CycleRefs == 0, "the last user stops it");
+    MkCyclePut(g);
+    CHECK(sim.cycle_stops == stops + 1 && g->CycleRefs == 0, "a put too many writes nothing");
+    CHECK(MkGpuBringup(g) && !sim_cycle_on && sim.cycle_starts == starts + 3, "no users: not started after a reset");
+
+    /* A carry between the reads (each read moves the simulated counter by
+     * one): HI 1, LO 0xFFFFFFFF, HI 2, so LO and HI again, 0x2_00000001;
+     * LO then HI once would have given 0x2_FFFFFFFF. Then HI 2, LO 0,
+     * HI 3: 0x3_00000002, not 0x2_00000000. */
+    MkCycleGet(g);
+    sim_ts = 0x1FFFFFFFDull;
+    t0 = MkTimestamp(g);
+    CHECK(t0 == 0x200000001ull, "a carry between LO and HI: 0x%llx", (unsigned long long)t0);
+    sim_ts = 0x2FFFFFFFEull;
+    t0 = MkTimestamp(g);
+    CHECK(t0 == 0x300000002ull, "a carry between HI and LO: 0x%llx", (unsigned long long)t0);
+    MkCyclePut(g);
+    CHECK(!sim_cycle_on && g->CycleRefs == 0, "off at last");
+
+    /* Not ready (the GPU going down): counted, no register written, and
+     * started by the bringup that makes it ready again. */
+    g->Ready = FALSE;
+    MkCycleGet(g);
+    CHECK(!sim_cycle_on && g->CycleRefs == 1 && sim.cycle_starts == starts + 4, "counted while not ready");
+    g->Ready = TRUE;
+    CHECK(MkGpuBringup(g) && sim_cycle_on && sim.cycle_starts == starts + 5, "started by the bringup");
+    MkCyclePut(g);
+    CHECK(!sim_cycle_on && g->CycleRefs == 0, "off again");
+}
+
 int main(void)
 {
     int r;
@@ -264,6 +327,7 @@ int main(void)
             bad++;
     }
     CHECK(bad == 0, "%d of 1000 jobs wrong", bad);
+    cycle_counter();
 
     /* Executable BOs stay inside one 16 MB window; NOEXEC ones get XN. */
     for (int i = 0; i < 24; i++) {

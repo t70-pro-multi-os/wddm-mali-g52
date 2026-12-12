@@ -355,7 +355,13 @@ jobs:
           # the line each prints counts WaitForIdle calls, fence polls and
           # the time "is it busy" questions blocked. Both also open a D3D
           # shared resource as a BO, as panvk's D3D11 swap chain does, and
-          # check uAPI 1.6: cached BOs, BO syncs and labels.
+          # check uAPI 1.6: cached BOs, BO syncs and labels. The GPU's
+          # timestamps with a KMD that runs the counter (and none from one
+          # that does not, the noevents run): the frequency, the timestamp,
+          # MW_CMD_CYCLE_COUNT on the chains that ask, merged or not. A
+          # second build is the shim as the Direct3D UMD and the OpenGL ICD
+          # build it (no MALIKM_CLIENT_MINOR): 1.3 with the counter, 1.1
+          # without.
           $db = Get-Content build\compile_commands.json -Raw | ConvertFrom-Json
           $e = $db | Where-Object { $_.file -match 'malikm_drm\.c$' } | Select-Object -First 1
           if (-not $e) { throw 'no compile command for malikm_drm.c' }
@@ -368,25 +374,32 @@ jobs:
           }
           # MALIKM_CLIENT_MINOR=6: uAPI 1.6, as the Vulkan driver's kmod has it.
           Set-Content -Encoding ascii build\kmt-flags.rsp "$flags -DMALIKM_KMT_TEST -DMALIKM_CLIENT_MINOR=6"
+          Set-Content -Encoding ascii build\kmt-flags-11.rsp "$flags -DMALIKM_KMT_TEST"
           $libs = @(Get-ChildItem build\src\util, build\src\c11\impl -File | Where-Object { $_.Name -match '^(lib)?mesa_util(_c11)?\.(a|lib)$' } | ForEach-Object { $_.FullName })
           New-Item -ItemType Directory -Force kmt | Out-Null
           Push-Location build
           & $cc '@kmt-flags.rsp' $e.file ..\tests\kmt-events\test.c /Fe:..\kmt\kmt-events.exe /link /SUBSYSTEM:CONSOLE @libs advapi32.lib ole32.lib shell32.lib dbghelp.lib ws2_32.lib synchronization.lib
           $built = $LASTEXITCODE
+          & $cc '@kmt-flags-11.rsp' $e.file ..\tests\kmt-events\test.c /Fe:..\kmt\kmt-events-11.exe /link /SUBSYSTEM:CONSOLE @libs advapi32.lib ole32.lib shell32.lib dbghelp.lib ws2_32.lib synchronization.lib
+          $built11 = $LASTEXITCODE
           Pop-Location
           if ($built) { throw 'tests/kmt-events did not build' }
+          if ($built11) { throw 'tests/kmt-events did not build as the Gallium clients build the shim' }
           $codes = @{}
-          foreach ($mode in 'events', 'noevents') {
-            $a = @{ FilePath = (Resolve-Path kmt\kmt-events.exe).Path; NoNewWindow = $true; PassThru = $true
-                    RedirectStandardOutput = "kmt\$mode.out"; RedirectStandardError = "kmt\$mode.err" }
-            if ($mode -eq 'noevents') { $a.ArgumentList = 'noevents' }
-            $p = Start-Process @a
-            if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; $codes[$mode] = 'hang' } else { $codes[$mode] = $p.ExitCode }
-            Get-Content "kmt\$mode.out" | Out-Host
-            Get-Content "kmt\$mode.err" -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { "stderr: $_" } | Out-Host
+          foreach ($exe in 'kmt-events', 'kmt-events-11') {
+            foreach ($mode in 'events', 'noevents') {
+              $tag = "$exe-$mode"
+              $a = @{ FilePath = (Resolve-Path "kmt\$exe.exe").Path; NoNewWindow = $true; PassThru = $true
+                      RedirectStandardOutput = "kmt\$tag.out"; RedirectStandardError = "kmt\$tag.err" }
+              if ($mode -eq 'noevents') { $a.ArgumentList = 'noevents' }
+              $p = Start-Process @a
+              if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; $codes[$tag] = 'hang' } else { $codes[$tag] = $p.ExitCode }
+              Write-Host "== $tag"
+              Get-Content "kmt\$tag.out" | Out-Host
+              Get-Content "kmt\$tag.err" -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { "stderr: $_" } | Out-Host
+            }
           }
-          if ($codes['events'] -ne 0) { throw "with completion events: $($codes['events'])" }
-          if ($codes['noevents'] -ne 0) { throw "without completion events: $($codes['noevents'])" }
+          foreach ($tag in $codes.Keys) { if ($codes[$tag] -ne 0) { throw "${tag}: $($codes[$tag])" } }
 
       - name: Smoke test (softpipe, then GALLIUM_DRIVER=panfrost)
         shell: pwsh
@@ -584,11 +597,14 @@ jobs:
                  -RedirectStandardOutput path.out -RedirectStandardError path.err
           if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; $code = 'hang' } else { $code = $p.ExitCode }
           Get-Content path.out | Out-Host
-          Get-Content path.err -ErrorAction SilentlyContinue | Select-String 'malikm-fake: a job|FAIL|assert' | Select-Object -First 20 | ForEach-Object { "stderr: $_" } | Out-Host
+          Get-Content path.err -ErrorAction SilentlyContinue | Select-String 'malikm-fake: a job|malikm-fake: the first job|FAIL|assert' | Select-Object -First 20 | ForEach-Object { "stderr: $_" } | Out-Host
           $log = @(Get-ChildItem C:\mali\log -Filter 'path*' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName })
           $log | Select-String 'window back buffer|MiscFlags|BindFlags|Present:' | Select-Object -First 20 | ForEach-Object { "umd log: $($_.Line)" } | Out-Host
           Remove-Item -Recurse -Force C:\mali\log
           if ($code -ne 0) { throw "path.exe failed ($code)" }
+          # A timestamp query's job runs the GPU's cycle counter: the D3D
+          # UMD was told 1.3 and the requirement reached the kernel driver.
+          if (-not (Select-String -Path path.err -Pattern 'malikm-fake: the first job that runs the cycle counter' -Quiet)) { throw 'no job of the D3D UMD asked for the cycle counter' }
           $bb = @($log | Select-String 'window back buffer \d+x\d+, misc flags 0x[0-9a-f]+: modifier 0x([0-9a-f]+)')
           if ($bb.Count -eq 0) { throw 'no window back buffer in the UMD log' }
           if ([Convert]::ToUInt64($bb[0].Matches[0].Groups[1].Value, 16) -eq 0) { throw 'the window back buffer is linear' }
@@ -1527,7 +1543,7 @@ jobs:
           # 1. The ICD on softpipe: the frontend, the Drv* entry points and
           # the software present, with nothing of ours in the way.
           $env:GALLIUM_DRIVER = 'softpipe'
-          $s = Run-Gl 'soft' '--expect softpipe'
+          $s = Run-Gl 'soft' '--expect softpipe --timers'
           Remove-Item Env:GALLIUM_DRIVER
 
           # 2. No GALLIUM_DRIVER, as on the board: Panfrost first; with no
@@ -1541,7 +1557,7 @@ jobs:
           # so the pixels are arbitrary (exit code 1).
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '1'
-          $k = Run-Gl 'fake' '--expect Panfrost'
+          $k = Run-Gl 'fake' '--expect Panfrost --timers'
           Remove-Item Env:MALIKM_FAKE, Env:GALLIUM_DRIVER
           $kout = (Get-Content fake.out -ErrorAction SilentlyContinue) -join "`n"
           $kerr = (Get-Content fake.err -ErrorAction SilentlyContinue) -join "`n"
@@ -1553,6 +1569,9 @@ jobs:
           if ($k -ne 0 -and $k -ne 1) { throw "gltri on Panfrost failed ($k)" }
           if ($kerr -match 'using softpipe') { throw 'Panfrost fell back to softpipe' }
           if ($kerr -notmatch 'malikm-fake: submit') { throw 'Panfrost submitted no job' }
+          # GL_ARB_timer_query on the emulated kernel driver's timestamps
+          # (uAPI 1.3): glQueryCounter's job runs the GPU's cycle counter.
+          if ($kerr -notmatch 'malikm-fake: the first job that runs the cycle counter') { throw 'no job of the OpenGL ICD asked for the cycle counter' }
           if ($kout -notmatch '(?m)^presents: ') { throw 'gltri on Panfrost did not get through its presents' }
 
       - uses: actions/upload-artifact@v4
@@ -1755,6 +1774,9 @@ jobs:
             # its flush and invalidate reach the kernel driver as BO syncs.
             if ($o -notmatch 'host-cached readback:') { throw "no host-cached memory on the $gpu" }
             if ($e -notmatch 'malikm-fake: first BO sync') { throw "no BO sync reached the emulated kernel driver on the $gpu" }
+            # The GPU's timestamps (vulkan/0008): the emulated kernel driver
+            # gives the counter's frequency, so the queue has timestamp bits.
+            if ($gpu -eq 'Mali-G57' -and $o -notmatch 'timestamp bits [1-9]') { throw "no timestamps on the $gpu" }
           }
 
       - uses: actions/upload-artifact@v4

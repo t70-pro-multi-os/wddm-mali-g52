@@ -16,7 +16,11 @@
 // - events finish in order and one at a time: the first of five frames is
 //   done while the last is still running (the shim's fences, malikm_drm.c);
 // - GetData on an occlusion query never blocks (0920, 0921);
-// - TIMESTAMP_DISJOINT gives 1 GHz, the unit of the timestamps (0921);
+// - TIMESTAMP_DISJOINT gives 1 GHz, the unit of the timestamps (0921),
+//   and is not disjoint: the emulated kernel driver gives the counter's
+//   frequency, so the UMD is told uAPI 1.3 (the shim's wddm_minor); two
+//   timestamp queries around a frame finish (their values are not
+//   checked: no job runs);
 // - a WRITE_DISCARD map of a dynamic vertex buffer that a pending job reads
 //   does not wait;
 // - a read map of a staging texture waits for the copy into it, not for
@@ -321,21 +325,35 @@ int main(int argc, char **argv)
     printf("occlusion: %u GetData calls, the longest %.2f ms, done after %.1f ms\n", polls, worst,
            now_ms() - t0);
 
-    /* Timestamps: their frequency. */
+    /* Timestamps: their frequency, and two around a frame. */
     D3D11_QUERY_DESC dd = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
-    ID3D11Query *dj = NULL;
+    D3D11_QUERY_DESC td2 = {D3D11_QUERY_TIMESTAMP, 0};
+    ID3D11Query *dj = NULL, *ts[2] = {NULL, NULL};
     CHECK(dev->CreateQuery(&dd, &dj), "CreateQuery(disjoint)");
+    CHECK(dev->CreateQuery(&td2, &ts[0]), "CreateQuery(timestamp)");
+    CHECK(dev->CreateQuery(&td2, &ts[1]), "CreateQuery(timestamp)");
     ctx->Begin(dj);
+    ctx->End(ts[0]);
     frame(0);
+    ctx->End(ts[1]);
     ctx->End(dj);
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT djd = {};
+    UINT64 tv[2] = {0, 0};
     EXPECT(poll_until_done(dj, &djd, sizeof djd, 0, now_ms(), 10000, NULL) >= 0,
            "TIMESTAMP_DISJOINT did not finish");
-    if (timed)
+    for (int i = 0; i < 2; i++)
+        EXPECT(poll_until_done(ts[i], &tv[i], sizeof tv[i], 0, now_ms(), 10000, NULL) >= 0,
+               "timestamp query %d did not finish", i);
+    if (timed) {
         EXPECT(djd.Frequency == 1000000000ull, "TIMESTAMP_DISJOINT frequency %llu, not 1 GHz",
                (unsigned long long)djd.Frequency);
-    printf("timestamps: frequency %llu, disjoint %d\n", (unsigned long long)djd.Frequency,
-           djd.Disjoint);
+        EXPECT(!djd.Disjoint, "TIMESTAMP_DISJOINT is disjoint: no timestamp frequency");
+    }
+    printf("timestamps: frequency %llu, disjoint %d; two around a frame: %llu, %llu\n",
+           (unsigned long long)djd.Frequency, djd.Disjoint, (unsigned long long)tv[0],
+           (unsigned long long)tv[1]);
+    ts[0]->Release();
+    ts[1]->Release();
 
     /* A dynamic buffer that pending jobs read: WRITE_DISCARD does not wait. */
     D3D11_MAPPED_SUBRESOURCE m;

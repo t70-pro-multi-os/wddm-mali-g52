@@ -76,7 +76,8 @@ started afterwards without a reboot or reinstall.
 | `Msaa` | `UmdMsaa` | who gets multisample answers ([EDGE-CREATEDEVICE.md](EDGE-CREATEDEVICE.md)) |
 | `Redirect` | `UmdRedirect` | who gets DXGI redirection: 1 none, 2 browsers, 3 all; default 3 at WDDM 2.x and 2 at 1.3; 0 from an older KMD ([EDGE-PRESENT.md](EDGE-PRESENT.md)) |
 | `ReportFl11` | `UmdReportFL11` | 1: feature level 11_0 for Chromium's GPU process |
-| `Reserved[4]` | | zero |
+| `UmdFlags` | the switches of `MW_ESCAPE_UMD` | `MW_UMD_FLAG_*` as at this query, so the first frames need not wait for the first report; 0 from an older KMD |
+| `Reserved[3]` | | zero |
 
 A KMD that does not answer the query means `UmdDdi` 100, so a new UMD on
 an old KMD offers the D3D10.0 DDI. On the CI runner, with no maliwddm,

@@ -9,7 +9,7 @@ index 62ca5a67544..5e394ef579a 100644
 +  # The shim reports uAPI 1.6 to this tree's kmod (1.5 from a KMD without
 +  # its BO sync escape): BO labels, cached mappings kept coherent by
 +  # SYNC_BO, and QUERY_BO_INFO. The Direct3D UMD and the OpenGL ICD build
-+  # it with 1.1.
++  # it with 1.1 (told 1.3 with the GPU's timestamps).
 +  libpankmod_lib_args += '-DMALIKM_CLIENT_MINOR=6'
  endif
  

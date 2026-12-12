@@ -7,6 +7,7 @@ struct sim_stats {
     /* Each of these should stay 0. */
     unsigned bad_config, flush_without_lock, started_while_locked, started_unpowered;
     unsigned started_while_active, bad_power_off;
+    unsigned cycle_starts, cycle_stops;
 };
 
 extern ULONG sim_regs[0x20000 / 4];
@@ -22,4 +23,10 @@ extern ULONG sim_tile_budget;
 void sim_run(unsigned slot, ULONG tiles);
 extern struct sim_stats sim;
 void sim_reset(void);
+/* The cycle counter and the system timestamp: GPU_STATUS bit 6 while
+ * started; the timestamp advances by sim_ts_step at each read of either
+ * word while the counter runs (so a carry can fall between two reads),
+ * and stands still while it is stopped. */
+extern int sim_cycle_on;
+extern ULONG64 sim_ts, sim_ts_step;
 void *sim_translate(ULONG64 va, int write, ULONG64 *leaf);

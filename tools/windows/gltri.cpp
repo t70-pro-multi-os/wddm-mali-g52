@@ -3,7 +3,7 @@
 // gltri: an OpenGL context in a window, one triangle, and the pixel under
 // it read back. The same source is built for ARM64, x64 and x86.
 //
-//   gltri.exe [system | <path to an opengl32.dll>] [--expect <text>] [--frames <n>]
+//   gltri.exe [system | <path to an opengl32.dll>] [--expect <text>] [--frames <n>] [--timers]
 //
 // system (the default) is what a real program does: Windows' own
 // opengl32.dll, which loads the ICD the display adapter names
@@ -32,11 +32,17 @@
 //
 // --expect <text>: GL_RENDERER must contain it (case does not matter).
 //
+// --timers: GL_ARB_timer_query must work: GL_TIMESTAMP has counter bits,
+// glGetInteger64v(GL_TIMESTAMP) moves by about the time slept between two
+// reads, and two glQueryCounter results around a frame become available.
+// Their values are printed, not checked: where nothing executes the jobs
+// they are whatever the buffer held.
+//
 // Exit code: 0 the pixels are right; 1 a pixel is wrong (expected where
 // nothing executes the GPU's jobs, as with MALIKM_FAKE); 2 no pixel format
 // or no context; 3 the shaders did not compile or link; 4 GL_RENDERER is
-// not what --expect says; 5 the GL version is below 2.0; 100 any other
-// failure.
+// not what --expect says; 5 the GL version is below 2.0; 6 --timers and
+// the timer queries do not work; 100 any other failure.
 //
 #include <windows.h>
 #include <winternl.h>
@@ -61,6 +67,8 @@ typedef unsigned int GLbitfield;
 typedef char GLchar;
 typedef ptrdiff_t GLsizeiptr;
 typedef unsigned char GLboolean;
+typedef long long GLint64;
+typedef unsigned long long GLuint64;
 
 #define GL_VENDOR 0x1F00
 #define GL_RENDERER 0x1F01
@@ -81,6 +89,10 @@ typedef unsigned char GLboolean;
 #define GL_LINK_STATUS 0x8B82
 #define GL_BACK 0x0405
 #define GL_NO_ERROR 0
+#define GL_TIMESTAMP 0x8E28
+#define GL_QUERY_COUNTER_BITS 0x8864
+#define GL_QUERY_RESULT 0x8866
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
 
 #define WGL_CONTEXT_MAJOR_VERSION_ARB 0x2091
 #define WGL_CONTEXT_MINOR_VERSION_ARB 0x2092
@@ -118,6 +130,13 @@ typedef void(GLAPI_ *PFN_glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean
 typedef void(GLAPI_ *PFN_glEnableVertexAttribArray)(GLuint);
 typedef void(GLAPI_ *PFN_glGenVertexArrays)(GLsizei, GLuint *);
 typedef void(GLAPI_ *PFN_glBindVertexArray)(GLuint);
+typedef void(GLAPI_ *PFN_glGetInteger64v)(GLenum, GLint64 *);
+typedef void(GLAPI_ *PFN_glGenQueries)(GLsizei, GLuint *);
+typedef void(GLAPI_ *PFN_glDeleteQueries)(GLsizei, const GLuint *);
+typedef void(GLAPI_ *PFN_glQueryCounter)(GLuint, GLenum);
+typedef void(GLAPI_ *PFN_glGetQueryiv)(GLenum, GLenum, GLint *);
+typedef void(GLAPI_ *PFN_glGetQueryObjectiv)(GLuint, GLenum, GLint *);
+typedef void(GLAPI_ *PFN_glGetQueryObjectui64v)(GLuint, GLenum, GLuint64 *);
 
 typedef HGLRC(WINAPI *PFN_wglCreateContext)(HDC);
 typedef BOOL(WINAPI *PFN_wglDeleteContext)(HGLRC);
@@ -274,6 +293,7 @@ int main(int argc, char **argv)
 {
     const char *which = "system", *expect = NULL;
     int frames = 10;
+    bool timers = false;
 
     setvbuf(stdout, NULL, _IONBF, 0);
     _set_error_mode(_OUT_TO_STDERR);
@@ -284,6 +304,8 @@ int main(int argc, char **argv)
             expect = argv[++i];
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
             frames = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--timers") == 0)
+            timers = true;
         else
             which = argv[i];
     }
@@ -413,7 +435,8 @@ int main(int argc, char **argv)
     GLF(glBindAttribLocation); GLF(glLinkProgram); GLF(glGetProgramiv); GLF(glGetProgramInfoLog);
     GLF(glUseProgram); GLF(glGenBuffers); GLF(glBindBuffer); GLF(glBufferData);
     GLF(glVertexAttribPointer); GLF(glEnableVertexAttribArray); GLF(glGenVertexArrays);
-    GLF(glBindVertexArray);
+    GLF(glBindVertexArray); GLF(glGetInteger64v); GLF(glGenQueries); GLF(glDeleteQueries);
+    GLF(glQueryCounter); GLF(glGetQueryiv); GLF(glGetQueryObjectiv); GLF(glGetQueryObjectui64v);
 #undef GLF
     if (!p_glGetString) {
         printf("FAIL no glGetString\n");
@@ -540,6 +563,47 @@ int main(int argc, char **argv)
            secs > 0 ? frames / secs : 0.0, W, H, err);
     print_modules();
 
+    bool timers_ok = true;
+    if (timers) {
+        GLint bits = 0, avail = 0;
+        GLint64 a = 0, b = 0;
+        GLuint64 r[2] = {0, 0};
+        GLuint q[2] = {0, 0};
+        double slept_ms = 0;
+        if (!p_glGetInteger64v || !p_glGenQueries || !p_glQueryCounter || !p_glGetQueryiv ||
+            !p_glGetQueryObjectiv || !p_glGetQueryObjectui64v || !p_glDeleteQueries) {
+            printf("timers: FAIL no glQueryCounter, glGetInteger64v or the query calls\n");
+            timers_ok = false;
+        } else {
+            p_glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
+            p_glGetInteger64v(GL_TIMESTAMP, &a);
+            Sleep(50);
+            p_glGetInteger64v(GL_TIMESTAMP, &b);
+            slept_ms = (double)(b - a) / 1e6;
+            p_glGenQueries(2, q);
+            p_glQueryCounter(q[0], GL_TIMESTAMP);
+            p_glClear(GL_COLOR_BUFFER_BIT);
+            p_glDrawArrays(GL_TRIANGLES, 0, 3);
+            p_glQueryCounter(q[1], GL_TIMESTAMP);
+            p_glFinish();
+            for (int i = 0; i < 2000 && !avail; i++) {
+                p_glGetQueryObjectiv(q[1], GL_QUERY_RESULT_AVAILABLE, &avail);
+                if (!avail)
+                    Sleep(1);
+            }
+            if (avail) {
+                p_glGetQueryObjectui64v(q[0], GL_QUERY_RESULT, &r[0]);
+                p_glGetQueryObjectui64v(q[1], GL_QUERY_RESULT, &r[1]);
+            }
+            p_glDeleteQueries(2, q);
+            timers_ok = bits > 0 && slept_ms >= 40 && slept_ms < 1000 && avail &&
+                        p_glGetError() == GL_NO_ERROR;
+            printf("timers: GL_TIMESTAMP %d bits; %.1f ms across a 50 ms sleep; queries %s"
+                   " (%llu, %llu)%s\n", bits, slept_ms, avail ? "available" : "not available",
+                   r[0], r[1], timers_ok ? "" : ": FAIL");
+        }
+    }
+
     bool red = centre[0] > 200 && centre[1] < 50 && centre[2] < 50;
     bool blue = corner[0] < 50 && corner[1] < 50 && corner[2] > 200;
     printf("centre %u,%u,%u,%u (%s), corner %u,%u,%u,%u (%s)\n", centre[0], centre[1], centre[2],
@@ -550,6 +614,10 @@ int main(int argc, char **argv)
     p_wglDeleteContext(rc);
     ReleaseDC(hwnd, dc);
     DestroyWindow(hwnd);
+    if (!timers_ok) {
+        printf("FAIL timers\n");
+        return 6;
+    }
     printf("%s\n", red && blue ? "PASS" : "FAIL pixels");
     return red && blue ? 0 : 1;
 }

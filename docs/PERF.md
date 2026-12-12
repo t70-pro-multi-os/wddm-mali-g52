@@ -334,8 +334,9 @@ on 26.2 in `mesa-patches/`, for the OpenGL ICD and the D3D UMD alike:
 
 0911 reads the old BO with Mesa's streaming-load copy, which on ARM64 is
 built for GCC only, so on Windows it is a plain `memcpy`. Left out: the BO
-labels and the skip of repeated ones (the shim reports uAPI 1.1 to the
-Gallium driver, which then sends no labels), and the Linux DRM shim's
+labels and the skip of repeated ones (the shim tells the Gallium driver
+uAPI 1.3 at most, below the labels' 1.4, so it sends none), and the Linux
+DRM shim's
 label call. The writers of a texture are submitted before it turns
 linear, and the written range of SSBOs and transform feedback targets is
 whole, in 0904 and 0908 already.
@@ -353,24 +354,25 @@ UMD's present copy.
 |---|---|---|---|
 | DWM's flip of a rendered-into primary | a flush; no copy, no wait | nothing to do | done |
 | DWM's copies before a present | batched (0075) | nothing to do | done |
-| A window's blt model present | a GPU copy into the present surface, a wait for the whole GPU, then maliwddm's CPU blt of that surface at submit | the present op carried out after the job chains before it; then the UMD drops the wait | KMD core, below |
+| A window's blt model present | a GPU copy into the present surface, a wait for the whole GPU, then maliwddm's CPU blt of that surface at submit | the present op carried out after the job chains before it (KMD, done: `MW_UMD_FLAG_PRESENT_IN_ORDER`); then the UMD drops the wait | UMD, next |
 | A window's blt model back buffer | linear: PIPE_BIND_DISPLAY_TARGET is in Panfrost's shared mask, so every frame was written uncompressed | not a display target on Panfrost: AFBC like any render target | UMD, 0922 |
 | Primaries | linear, 12.5 MB written and scanned out uncompressed a frame | AFBC primaries scanned out by OVL | display, below |
 | Shared surfaces (flip model buffers, redirection, DComp) | linear | the modifier in `SharedResourceDesc` and the opener creating with it; only once nothing reads them on the CPU or scans them out linear | later, below |
 | Event queries | S_OK whether or not the GPU had finished: frame limiters and ANGLE's fences let the CPU run ahead | the fence of the flush after End, polled | UMD, 0920 |
 | Fences and syncobj waits (Gallium) | a wait on a fence waited for the whole queue | the fence's own submission (`wfence`) | shim |
 | GetData on occlusion and timestamp queries | blocked until the GPU finished the query's frame (the wait flag was inverted, and Panfrost waited regardless) | never waits; DO_NOT_FLUSH honoured | UMD, 0920 and 0921 |
-| TIMESTAMP_DISJOINT | the counter's frequency (0 here) for values in nanoseconds | 1 GHz, disjoint while the frequency is unknown | UMD, 0921; real timestamps: KMD core, below |
+| TIMESTAMP_DISJOINT | the counter's frequency (0 here) for values in nanoseconds | 1 GHz, disjoint while the frequency is unknown | UMD, 0921 |
+| Timestamp queries, `GL_TIMESTAMP` | none: the shim told the Gallium drivers uAPI 1.1 | 1.3 with a maliwddm that runs the GPU's cycle counter; the counter on the chains that write a timestamp | shim, with maliwddm ([VULKAN.md](VULKAN.md) section 11) |
 | A read map of a staging texture | AFBC or tiled: a blit to linear, a submission and a wait at map time, or a CPU detile | staging textures linear | UMD, 0923 |
 | WAIT_BO with no limit (a read map, a query result) | a wait for everything submitted, not for the BO's last job | the BO's own submission, at most 10 s | shim |
-| The CPU's read of a staging texture | write-combined memory, read a word at a time | CPU-cached staging BOs with `MW_ESCAPE_SYNC_BO`, as panvk has (the shim reports uAPI 1.1 to the Gallium drivers, so they ask for none) | UMD, next |
+| The CPU's read of a staging texture | write-combined memory, read a word at a time | CPU-cached staging BOs with `MW_ESCAPE_SYNC_BO`, as panvk has (the shim tells the Gallium drivers uAPI 1.3 at most, so they ask for none) | UMD, next |
 | Copies between buffers | on the CPU (`util_resource_copy_region`): a wait for the source's writer and a copy out of write-combined memory | a compute copy (upstream Mesa 29e0483cc4f, a libpan kernel), above a size measured here, since each costs two submissions | UMD, next |
 | WRITE_DISCARD and NO_OVERWRITE maps of dynamic buffers | a fresh BO from the cache, or none; no wait | nothing to do | done |
 | Dynamic textures | the first 8 WRITE_DISCARD maps of an AFBC texture go through a staging blit, then Panfrost makes it linear | nothing to do | done |
 | `UpdateSubresource` on a texture a pending batch reads | a wait, a new BO, a CPU copy | [Known issues](#known-issues-and-not-done) | open |
 | `Discard` (D3D11.1 DDI processes only) | a no-op: discarded targets are still written back at the end of the pass | `invalidate_resource` for whole resources and views; Panfrost's invalidate must also mark blend and depth state dirty, or draws after it in the same batch are lost; needs a pixel check on the tablet | UMD, next |
 | `ResolveSubresource`, DXGI's `pfnBlt` | GPU blits | nothing to do | done |
-| Every render | lists every live BO (about 250), about 420 us | the D3DWDDM2_0 interface in virtual mode | KMD |
+| Every render | lists every live BO (about 250), about 420 us | the D3DWDDM2_0 interface in virtual mode ([WDDM2.md](WDDM2.md) section 5) | KMD |
 
 Checks in CI: `tests/kmt-events` waits on a Gallium fence and on a BO
 with no time limit while four more jobs queue behind its own;
@@ -382,18 +384,27 @@ back buffer's modifier in the UMD log is not linear.
 
 ### What the KMD and the display need for the rest
 
-**The blt model present in queue order** (KMD core). `MwSubmitCommand`
-carries out an `MW_PRESENT_OP` at submit, on the CPU (`DoPresent`,
-`drivers/maliwddm/command.c`), without waiting for the job chains
-submitted before it. The UMD therefore waits for the whole GPU before
-each blt model present (`d3d10_wait_idle` in `PresentImpl`), which stops
-the CPU from preparing the next frame while the GPU draws this one.
-Needed: the present op carried out once the chains submitted before it on
-that context have completed (behind the last one's fence, on the copy
-thread), with the cache clean and invalidate of the cached source as now,
-and its own fence completed after the blt. A new `MW_UMD_FLAG_*` bit,
-handed out by `MW_ESCAPE_UMD` and the adapter query as the others are,
-tells the UMD to drop the wait.
+**The blt model present in queue order** (KMD core, done; the UMD's
+side is next). `MwSubmitCommand` carried out an `MW_PRESENT_OP` at submit,
+on the CPU, without waiting for the job chains submitted before it, so the
+UMD waits for the whole GPU before each blt model present
+(`d3d10_wait_idle` in `PresentImpl`), which stops the CPU from preparing
+the next frame while the GPU draws this one. Now the present waits in the
+node's queue like any submission (`drivers/maliwddm/present_calc.h`):
+when every chain submitted before it has ended, Kick hands it to the copy
+thread, which carries it out (`DoPresent`, with the cache clean and
+invalidate of a cached source as before); no chain submitted after it
+starts meanwhile, since one may write what it reads, and its fence
+completes after it, in order. The node's queue holds every context's
+submissions in order, so "before it" covers the context's own chains. A
+preemption hands back a present that has not reached the head, and waits
+for one being carried out; after a reset its end completes nothing.
+`MW_UMD_FLAG_PRESENT_IN_ORDER` (0x10, setting `UmdPresentInOrder`, on
+unless 0) says so, through `MW_ESCAPE_UMD` and, for the first frames,
+`MW_UMD_ADAPTER_INFO.UmdFlags`; the UMD drops `d3d10_wait_idle` before a
+blt model present when it is set. `tests/present-host` checks the order
+against a model of the queue: chains, presents, faults, the GPU going
+down, preemption and resets at random.
 
 **AFBC primaries** (display). The MT6789's OVL reads AFBC
 (`AFBC_V1_2_MTK_1` in `mtk_drm_6789.c` of the stock 6.12 kernel modules,
@@ -426,10 +437,9 @@ texture, a direct flip of the buffer.
 
 **Direct flip** (display): [VULKAN.md](VULKAN.md) section 4.2.
 
-**GPU timestamps** (KMD core): the list in [VULKAN.md](VULKAN.md)
-section 11. The Gallium drivers read the counter's frequency only at uAPI
-1.3 or later, so the shim would also report 1.3 to them once maliwddm
-gives it.
+**GPU timestamps**: given by maliwddm and passed on by the shim
+([VULKAN.md](VULKAN.md) section 11). Only the tablet shows whether the
+timestamp runs at `CNTFRQ_EL0` there (maliwddm's GPU_TIME record).
 
 ## Tools
 
