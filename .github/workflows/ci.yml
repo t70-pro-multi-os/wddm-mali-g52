@@ -259,6 +259,57 @@ jobs:
           if ($h -notmatch 'clean') { throw 'a hive from reg save is not clean' }
           if ($h -notmatch 'ENDS AT A BEGIN') { throw 'the hung start was not found in the hive' }
 
+  device-round:
+    # tools/device-round on a runner with no GPU0: each script parses in
+    # PowerShell 7 and in Windows PowerShell 5.1 (the tablet's), and runs
+    # through to its own stop: a-malikm, b-prepare and b-recover stop at
+    # their checks before changing anything (exit 2), b-check collects
+    # what it can and fails on the missing programs (exit 1). No step may
+    # end in a PowerShell error.
+    name: device-round scripts (Windows PowerShell 5.1, no tablet)
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse, then run each script to its stop
+        shell: pwsh
+        run: |
+          $parse = Join-Path $env:RUNNER_TEMP 'parse.ps1'
+          Set-Content -Encoding ascii $parse @'
+          $bad = 0
+          foreach ($f in Get-ChildItem tools\device-round\*.ps1) {
+            $t = $null; $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$t, [ref]$e)
+            foreach ($x in $e) { Write-Host "$($f.Name):$($x.Extent.StartLineNumber): $($x.Message)"; $bad++ }
+          }
+          Write-Host "PowerShell $($PSVersionTable.PSVersion): $bad parse error(s)"
+          exit $bad
+          '@
+          pwsh -NoProfile -File $parse
+          if ($LASTEXITCODE) { throw 'a device-round script does not parse in PowerShell 7' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File $parse
+          if ($LASTEXITCODE) { throw 'a device-round script does not parse in Windows PowerShell 5.1' }
+
+          $b = Join-Path $env:RUNNER_TEMP 'bundle'
+          New-Item -ItemType Directory -Force $b | Out-Null
+          Copy-Item -Recurse tools\device-round $b
+          $want = [ordered]@{ 'a-malikm' = 2; 'b-prepare' = 2; 'b-recover' = 2; 'b-check' = 1 }
+          foreach ($n in $want.Keys) {
+            Write-Host "===== $n"
+            $extra = if ($n -eq 'b-recover' -or $n -eq 'b-prepare') { @('-NoReboot') } else { @() }
+            powershell -NoProfile -ExecutionPolicy Bypass -File "$b\device-round\$n.ps1" @extra
+            $code = $LASTEXITCODE
+            $prefix = @{ 'a-malikm' = 'A'; 'b-prepare' = 'B1'; 'b-check' = 'B2'; 'b-recover' = 'R' }[$n]
+            $dir = Get-ChildItem "$b\results" -Directory -Filter "$prefix-*" | Sort-Object Name | Select-Object -Last 1
+            if (-not $dir) { throw "${n}: no results folder" }
+            if (-not (Test-Path "$($dir.FullName).zip")) { throw "${n}: no zip of the results" }
+            Get-Content "$($dir.FullName)\summary.txt" | Out-Host
+            $steps = @(Get-Content "$($dir.FullName)\summary.json" -Raw | ConvertFrom-Json)
+            $err = @($steps | Where-Object { "$($_.Result)" -match '^error:' })
+            if ($err) { $err | Format-Table | Out-Host; throw "${n}: a step ended in a PowerShell error" }
+            if ($code -ne $want[$n]) { Get-Content "$($dir.FullName)\round.log" | Out-Host; throw "${n}: exit $code, expected $($want[$n])" }
+          }
+          if (Test-Path C:\mali\keep) { throw 'b-prepare or b-recover changed C:\mali\keep on a runner with nothing to keep' }
+
   umd:
     # The UMD for the package: mesa.yml's Panfrost build of the same inputs.
     # mesa.yml runs only when those change, so the build to use is the

@@ -1,0 +1,147 @@
+# Device round: malikm, then maliwddm, on the T70 Pro's GPU0
+
+Scripts for the first runs of the drivers on the MT6789 (docs:
+[MT6789.md](../../docs/MT6789.md), [MT6789-POWER.md](../../docs/MT6789-POWER.md),
+[MT6789-RECORD.md](../../docs/MT6789-RECORD.md)). They run on the tablet as
+Administrator, over SSH or in a console, in Windows PowerShell 5.1 or
+PowerShell 7:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File <bundle>\device-round\a-malikm.ps1
+```
+
+Every step writes its name to `round.log` before it runs (written through
+to the disk), so a run that hangs the tablet still shows which step it was
+in, and the driver's own record shows how far inside the step it got.
+
+## What has to be there first
+
+- The firmware with the MT6789 GPU0: `_DEP` on SPM0, the Mali and MFG_TOP
+  ranges in `_CRS`, `DFBI` and `EDID`; Mu-Silicium's MtkSpm running on SPM0.
+- No `mtkmali.inf` or `mtkmaliboard.inf` in the driver store (round A stops
+  when one is there).
+- Test signing on (the packages are test-signed).
+- The bundle, one folder anywhere on the tablet:
+
+| Folder | |
+|---|---|
+| `device-round` | these scripts |
+| `malikm` | the signed malikm package (`malikm.inf`, `malikm.sys`, `malikm.cat`) |
+| `maliwddm` | the signed maliwddm package |
+| `tools\arm64` | `m3test.exe`, `m5test.exe`, `d3dprobe.exe`, `fl11test.exe`, `indirecttest.exe`, `emucheck.exe`, `gltri.exe`, `vkprobe.exe` |
+| `tools\mesa` | Mesa's `libgallium_d3d10.dll` (Panfrost and softpipe), `triangle.exe`, `present.exe`, `copytest.exe`, `gsso.exe` |
+| `tools\x64`, `tools\x86` | `emucheck.exe` and that architecture's `libgallium_d3d10.dll` |
+| `tools\vcredist` | `vc_redist.arm64.exe`, installed by round A when the VC++ runtime is missing |
+| `results` | made by the scripts: one folder per run and a zip of it |
+
+## Order
+
+| # | Script | Time | Then |
+|---|---|---|---|
+| 1 | `a-malikm.ps1` | 5 to 10 min | send back `results\A-*.zip` |
+| 2 | `b-prepare.ps1` | 2 min, then it reboots | wait for the boot |
+| 3 | `b-check.ps1` | 5 to 10 min | send back `results\B1-*.zip` and `results\B2-*.zip` |
+| - | `b-recover.ps1` | 1 min, then it reboots | only when round B has to be undone |
+
+Round B needs a round A that passed (`m3test` and the synced triangle);
+`b-prepare.ps1` reads the last `results\A-*` and stops otherwise (`-Force`
+skips that).
+
+## Round A: `a-malikm.ps1`
+
+malikm alone on GPU0. Nothing is installed when a check fails (exit 2).
+
+| Step | What it shows |
+|---|---|
+| driver packages | every package of ours or for GPU0/DISP, with oemN, DriverVer and CatalogFile; stops on `mtkmali*.inf` or `maliwddm.inf` |
+| GPU0, resources, SPM0 | the firmware's GPU0 is there with the Mali (`0x13000000`) and MFG_TOP (`0x13FBF000`) ranges, and exactly one enabled SPM0 MFG power interface |
+| install malikm | the package binds GPU0 and the start (SPM0 lease, power on at 390 MHz, GPU_ID 0x9093, reset, MMU) completes: GPU0 is OK with the `malikm` service |
+| service Start 4 | from here, a hang does not come back at every boot: Windows does not load malikm again until it is reinstalled |
+| m3test | one job on the G57 through malikm alone, the value read back |
+| triangle | softpipe (the tools work, no GPU), Panfrost, Panfrost with `PAN_MESA_DEBUG=sync` (every job waited for, GPU faults reported); with `MALIKM_TRACE=1` when the synced one fails |
+| present | the GDI present path (no desktop over SSH: for information) |
+| m4-trace | the triangle's image (`m4-trace\panfrost.ppm`, `softpipe.ppm`) and pandecode's dump of the job chains |
+| copytest, gsso | GPU copies with the pixels checked; geometry shaders and stream output refused cleanly |
+| fl11test, indirecttest | as Chromium's GPU process (a copy named `msedge.exe`, `--type=gpu-process`): shader model 5 and indirect draws at 11_0 |
+| emucheck | ARM64, x64 and x86 processes, each with its own DLL (x64 and x86: for information) |
+| stop | GPU0 disabled: malikm's stop and power-off run and are recorded; then malikm leaves the store |
+
+The Mesa tests are skipped when GPU0 did not start or `m3test` failed
+(`-Force` runs them). `-KeepInstalled` leaves malikm installed and running,
+with its service back to Start 3.
+
+## Round B: `b-prepare.ps1`, the reboot, `b-check.ps1`
+
+maliwddm takes GPU0 and the display. MtkDisplay must not be installed next
+to it, so `b-prepare.ps1`:
+
+1. checks round A, the store, GPU0, SPM0, and finds MtkDisplay (the package
+   DISP is installed with);
+2. disables GPU0 and takes malikm out of the store;
+3. exports MtkDisplay's package to `C:\mali\keep\mtkdisplay`, with its oemN,
+   CatalogFile, DriverVer and every file's hash in `C:\mali\keep\mtkdisplay.txt`,
+   and stops (MtkDisplay untouched) if the copy is not complete;
+4. takes MtkDisplay out of the store (the panel is expected to stay on the
+   firmware's framebuffer through Windows' basic display driver);
+5. turns the UMD log on (`C:\mali\log`), installs maliwddm, enables GPU0 and
+   saves its first start;
+6. reboots in 20 seconds (`-NoReboot` leaves that to you).
+
+`b-check.ps1` after the boot:
+
+| Step | What it shows |
+|---|---|
+| the boot | the boot time, and an unexpected shutdown before it |
+| GPU0, DISP, adapters | problem codes, the adapters dxgkrnl made, the current mode, the monitor, dxdiag, the display class keys (UMD, OpenGL and Vulkan names) |
+| record, UMD logs | the record of the boot's start, and the UMD's log of every process since the boot (`dwm.exe`, `LogonUI.exe`) |
+| m5test | one job through the D3DKMT calls alone (the m5-wddm-check); `m5test wddm`: the WDDM version the driver chose |
+| d3dprobe | what DXGI and D3D11 give on each adapter |
+| drawing | emucheck (ARM64, x64; x86 for information), triangle, copytest, gsso on the Mali adapter; fl11test, indirecttest, gltri (OpenGL), vkprobe (Vulkan) for information |
+
+The drawing tests are skipped when `m5test` failed (`-Force` runs them).
+`dwm.exe` keeps writing its UMD log until the next boot; after that,
+`C:\mali\log` can be deleted.
+
+## Undoing round B: `b-recover.ps1`
+
+Over SSH, when the screen stays dark or round B is done: disables GPU0,
+takes maliwddm (and malikm) out of the store, adds the kept MtkDisplay
+package back, checks that DISP is installed with it, reboots in 20 seconds.
+MtkDisplay is never added while maliwddm is still in the store. GPU0 is
+left disabled, without a driver. `-Package <folder>` uses another copy.
+
+## When the tablet hangs
+
+`round.log` ends at `STEP nn begin: ...`. A driver that hangs while it
+starts starts again at every boot (malikm only until round A's
+"service Start 4" step; maliwddm always). Then, from WinPE or with the SD
+in another computer, in the offline `SYSTEM` hive:
+
+```
+reg load HKLM\T70 X:\Windows\System32\config\SYSTEM
+reg query HKLM\T70\Select /v Current
+reg add HKLM\T70\ControlSet001\Services\maliwddm /v Start /t REG_DWORD /d 4 /f
+reg export "HKLM\T70\ControlSet001\Enum\ACPI\HANA678E\0\Device Parameters" X:\mali\record-offline.reg
+reg unload HKLM\T70
+```
+
+(the control set `Select\Current` names; `malikm` instead of `maliwddm`
+for round A). `reg load` replays the hive's logs, so the export has the
+record's last entries. Windows then boots without the driver (problem code
+32), and `b-recover.ps1` or a new round A can run over SSH.
+
+## What to send back
+
+The zip of each run in `results` (`A-*.zip`, `B1-*.zip`, `B2-*.zip`,
+`R-*.zip`): `round.log`, `summary.txt`, each program's output, the record
+(`record-*.bin` and `record-*.reg`), device and driver state, events,
+the end of `setupapi.dev.log`, minidumps. After a hang, also the record
+taken offline as above, or the `SYSTEM` hive with its `.LOG1` and `.LOG2`.
+
+The record decodes on any computer with Python:
+
+```
+python3 tools/mt6789-record.py record-m3test.bin
+python3 tools/mt6789-record.py record-offline.reg --summary
+python3 tools/mt6789-record.py SYSTEM --apply-logs
+```
