@@ -13,11 +13,12 @@ mt6789-host: $(DEPS)
 run: mt6789-host
 	./mt6789-host
 
-# The record as the drivers write it (ring.bin), and tools/mt6789-record.py
-# reading it back.
+# The record as the drivers write it (ring.bin), the same ring after starts
+# the start guard refused (guard.bin), and tools/mt6789-record.py reading
+# them back.
 record: mt6789-host
-	./mt6789-host --record ring.bin
-	python3 record-test.py ring.bin
+	./mt6789-host --record ring.bin guard.bin
+	python3 record-test.py ring.bin guard.bin
 
 clean:
-	rm -f mt6789-host ring.bin
+	rm -f mt6789-host ring.bin guard.bin

@@ -98,6 +98,8 @@ void MtRecOpen(MT_REC *R, PDEVICE_OBJECT Pdo, PVOID IoObject, UCHAR Writer)
     }
     ExFreePoolWithTag(info, MT_TAG);
     MtRecAdopt(R->Buf, got);
+    /* Before this start appends anything: what the last one left. */
+    MtGuardScan(R->Buf, &R->Guard);
 }
 
 void MtRecPut(MT_REC *R, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D)
@@ -108,7 +110,7 @@ void MtRecPut(MT_REC *R, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C,
         return;
     (void)MtRecAppend(R->Buf, R->Writer, Step, Status, (ULONG)(KeQueryInterruptTime() / 10000), A, B, C, D);
     if (irql == PASSIVE_LEVEL)
-        RecFlush(R, (Step & MT_STEP_BEGIN) != 0 || !NT_SUCCESS(Status));
+        RecFlush(R, MtRecHard(Step, Status));
     else if (irql <= DISPATCH_LEVEL)
         RecQueue(R);
     else
@@ -143,6 +145,57 @@ void MtRecClose(MT_REC *R)
     ExFreePoolWithTag(R->Buf, MT_TAG);
     R->Item = NULL;
     R->Buf = R->Copy = NULL;
+}
+
+/* ---- the start guard ---- */
+
+static BOOLEAN GuardRead(void *Ctx, ULONG *Value)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(MT_GUARD_VALUE);
+    struct { KEY_VALUE_PARTIAL_INFORMATION Info; ULONG Pad; } v;
+    ULONG len;
+
+    if (!NT_SUCCESS(ZwQueryValueKey((HANDLE)Ctx, &name, KeyValuePartialInformation, &v, sizeof(v), &len)) ||
+        v.Info.Type != REG_DWORD || v.Info.DataLength != sizeof(ULONG))
+        return FALSE;
+    *Value = *(ULONG UNALIGNED *)v.Info.Data;
+    return TRUE;
+}
+
+static NTSTATUS GuardClear(void *Ctx)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(MT_GUARD_VALUE);
+    NTSTATUS st = ZwDeleteValueKey((HANDLE)Ctx, &name);
+
+    if (NT_SUCCESS(st))
+        st = ZwFlushKey((HANDLE)Ctx);
+    return st;
+}
+
+NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params)
+{
+    MT_GUARD_IO io;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    ULONG v[4];
+    NTSTATUS st;
+
+    /* Without memory for the record nothing was read: nothing to go by. */
+    if (R == NULL || R->Buf == NULL)
+        return STATUS_SUCCESS;
+    if (Params != NULL && Params->Length != 0) {
+        InitializeObjectAttributes(&oa, Params, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ | KEY_WRITE, &oa)))
+            key = NULL;
+    }
+    io.Ctx = key;
+    io.Read = GuardRead;
+    io.Clear = GuardClear;
+    st = MtGuardDecide(&R->Guard, key != NULL ? &io : NULL, v);
+    if (key != NULL)
+        ZwClose(key);
+    MtRecPut(R, MT_STEP_GUARD, st, v[0], v[1], v[2], v[3]);
+    return st;
 }
 
 /* ---- the MFG power lease ---- */
