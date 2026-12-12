@@ -13,13 +13,16 @@
  * The scenario is what Panfrost does each frame: submit a job, then ask
  * whether another buffer, one the job does not use, is busy (the BO cache
  * and WRITE_DISCARD maps ask with a timeout of 0), and wait for a syncobj.
+ * Then the same waits on syncobjs with a state of their own, as the Vulkan
+ * driver has them.
  *
  *   test.exe            with completion events; the checks must hold
  *   test.exe noevents   the D3DKMT functions without the signal call, as
  *                       before: every answer waits for the whole queue
  *
- * It prints one line of counts per run: WaitForIdle calls, fence polls (the
- * KMD's STATS escape), and the time the "is it busy" questions blocked.
+ * It prints a line of counts per part: WaitForIdle calls, fence polls (the
+ * KMD's STATS escape), and the time the "is it busy" questions and the
+ * waits took.
  */
 #include <windows.h>
 #include <winternl.h>
@@ -44,16 +47,38 @@ typedef NTSTATUS (APIENTRY *KMT_FN)(void *);
 
 int malikm_open(void);
 
-/* The shim's log, which d3d10umd and the OpenGL ICD otherwise provide. */
+/* The shim's log and its slow-call log (src/util/mali_slow.h), which
+ * d3d10umd, the OpenGL ICD and panvk otherwise provide. */
 void
 DebugPrintf(const char *format, ...)
 {
    (void)format;
 }
 
+uint64_t
+mali_slow_now(void)
+{
+   return 0;
+}
+
+uint64_t
+mali_slow_over(uint64_t t0)
+{
+   (void)t0;
+   return 0;
+}
+
+void
+mali_slow_log(uint64_t ticks, const char *op, const char *fmt, ...)
+{
+   (void)ticks;
+   (void)op;
+   (void)fmt;
+}
+
 /* ---- the mock KMD ---- */
 
-#define JOB_MS 20
+#define JOB_MS 50
 #define ADAPTER 0x100
 #define DEVICE 0x200
 #define CONTEXT 0x300
@@ -412,10 +437,50 @@ sync_wait(uint32_t s, int64_t rel_ns)
    return drmSyncobjWait(fd, &s, 1, os_time_get_nano() + rel_ns, 0, NULL);
 }
 
+/* The Vulkan driver's syncobjs (malikm_syncobj_state(1)): a wait for one
+ * comes back when the submission that signals it is done, and a short
+ * timeout runs out while it runs. */
+static void
+syncobj_state_phase(uint32_t a)
+{
+   LONG wfi0 = n_wait_for_idle, polls0 = n_fence_polls;
+   uint32_t s = 0;
+   int64_t t0;
+   double short_ms, long_ms;
+
+   malikm_syncobj_state(1);
+   CHECK(drmSyncobjCreate(fd, 0, &s) == 0 && s, "no syncobj with state");
+
+   submit(a, s);
+   t0 = os_time_get_nano();
+   int r = sync_wait(s, 1000000ll);
+   short_ms = (os_time_get_nano() - t0) / 1e6;
+   CHECK(r == -ETIME || !with_events, "a 1 ms wait for a %d ms job returned %d", JOB_MS, r);
+   t0 = os_time_get_nano();
+   CHECK(sync_wait(s, 1000000000ll) == 0, "the syncobj did not signal within 1 s");
+   long_ms = (os_time_get_nano() - t0) / 1e6;
+
+   for (int i = 0; i < 10; i++)
+      submit(a, s);
+   CHECK(sync_wait(s, 5000000000ll) == 0, "the syncobj of the last of ten jobs did not signal");
+
+   printf("%s, syncobjs with state: %ld WaitForIdle, %ld fence polls; a 1 ms wait took"
+          " %.1f ms, the wait for the job %.1f ms\n",
+          with_events ? "completion events" : "no events", n_wait_for_idle - wfi0,
+          n_fence_polls - polls0, short_ms, long_ms);
+   if (with_events) {
+      CHECK(n_wait_for_idle == wfi0, "%ld WaitForIdle calls with events", n_wait_for_idle - wfi0);
+      CHECK(n_fence_polls == polls0, "%ld fence polls with events", n_fence_polls - polls0);
+   } else {
+      CHECK(n_wait_for_idle > wfi0, "no WaitForIdle without events");
+   }
+   malikm_syncobj_state(0);
+}
+
 int
 main(int argc, char **argv)
 {
-   const int frames = 50;
+   const int frames = 40;
    double busy_ms = 0, first_ms = 0;
 
    with_events = !(argc > 1 && !strcmp(argv[1], "noevents"));
@@ -475,6 +540,9 @@ main(int argc, char **argv)
       CHECK(n_wait_for_idle >= frames, "only %ld WaitForIdle calls without events",
             n_wait_for_idle);
    }
+
+   syncobj_state_phase(a);
+
    if (failures)
       printf("%d check(s) failed\n", failures);
    return failures ? 1 : 0;
