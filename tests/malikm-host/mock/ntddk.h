@@ -113,7 +113,19 @@ LONG KeSetEvent(PKEVENT e, LONG incr, BOOLEAN wait);
 void KeClearEvent(PKEVENT e);
 NTSTATUS KeWaitForSingleObject(PVOID obj, int reason, int mode, BOOLEAN alertable, PLARGE_INTEGER timeout);
 #define ExInitializeFastMutex(m) pthread_mutex_init((m), NULL)
-#define ExAcquireFastMutex(m) pthread_mutex_lock(m)
+/* A thread that finds the mutex MockLockWatch points at taken sets
+ * MockLockWaited before it waits: a test holding that lock learns that
+ * another thread has come to it, with no timeout to guess. */
+extern FAST_MUTEX *MockLockWatch;
+extern KEVENT MockLockWaited;
+static inline void ExAcquireFastMutex(FAST_MUTEX *m)
+{
+    if (pthread_mutex_trylock(m) == 0)
+        return;
+    if (m == __atomic_load_n(&MockLockWatch, __ATOMIC_SEQ_CST))
+        KeSetEvent(&MockLockWaited, 0, FALSE);
+    pthread_mutex_lock(m);
+}
 #define ExReleaseFastMutex(m) pthread_mutex_unlock(m)
 #define KeInitializeSpinLock(l) pthread_mutex_init((l), NULL)
 #define KeAcquireSpinLock(l, irql) (*(irql) = 0, pthread_mutex_lock(l))

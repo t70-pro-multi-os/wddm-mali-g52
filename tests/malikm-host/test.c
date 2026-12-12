@@ -111,6 +111,32 @@ static mk_u64 param(ULONG p, int *r)
 }
 
 #define SEC 1000000000LL
+
+/* Once the job is held on the GPU (sim_hold), and so the worker is done
+ * with the job before it, hold the device lock, let the job end, and come
+ * back once the worker waits for the lock to complete it. The job's fence
+ * (Seq) must not be seen yet: the closed BOs it was the last to use are
+ * freed under the lock before its end is published. With Rehold, the next
+ * job is held too before the lock is let go. */
+static void end_held_job(ULONG64 Seq, int Rehold, const char *What)
+{
+    LARGE_INTEGER guard;
+
+    guard.QuadPart = -10LL * 10000000;          /* 10 s: only if the worker is lost */
+    CHECK(sim_wait_held(10), "%s: never held on the GPU", What);
+    ExAcquireFastMutex(&dev.Lock);
+    KeClearEvent(&MockLockWaited);
+    __atomic_store_n(&MockLockWatch, &dev.Lock, __ATOMIC_SEQ_CST);
+    sim_release();
+    CHECK(KeWaitForSingleObject(&MockLockWaited, Executive, KernelMode, FALSE, &guard) == STATUS_SUCCESS,
+          "%s: the worker never came to the device lock", What);
+    CHECK((ULONG64)__atomic_load_n(&dev.CompletedSeq, __ATOMIC_SEQ_CST) < Seq,
+          "%s: its fence was seen before its closed BOs were freed", What);
+    __atomic_store_n(&MockLockWatch, NULL, __ATOMIC_SEQ_CST);
+    if (Rehold)
+        sim_hold();
+    ExReleaseFastMutex(&dev.Lock);
+}
 #ifndef SIM_GPU_ID
 #define SIM_GPU_ID 0x74021000u
 #endif
@@ -271,23 +297,29 @@ int main(void)
         CHECK(drm(MALIKM_NR_PANFROST_MMAP_BO, &m, sizeof(m), NULL, 0) == -MK_EINVAL, "heap mmap");
     }
 
-    /* A BO closed while a queued job still uses it lives until the job ran:
-     * the job ahead of it is slow, so the second is still queued at close. */
+    /* A BO closed while a queued job still uses it lives until the job ran,
+     * and is gone before the job's fence is seen. The job ahead of it is
+     * held on the GPU, so the second is still queued at the close. */
     {
-        mk_u32 x, sx = sync_create(0);
+        mk_u32 x, sh = sync_create(0), sx = sync_create(0);
         mk_u64 vx;
         CHECK(create_bo(4096, 0, &x, &vx) == 0, "zombie bo");
         volatile ULONG *cx = map_bo(x, 4096);
         write_job(cx, vx + 0x100, 0x5A5A5A5A);
-        sim_delay_us = 50000;
         write_job(cpu, va + 0x100, 1);
-        CHECK(submit(va, &bo, 1, 0, 0) == 0, "slow job");
+        sim_hold();
+        CHECK(submit(va, &bo, 1, sh, 0) == 0, "held job");
+        ULONG64 held = (ULONG64)dev.SubmittedSeq;
         CHECK(submit(vx, &x, 1, sx, 0) == 0, "zombie job");
+        ULONG64 zombie = (ULONG64)dev.SubmittedSeq;
         CHECK(MkUnmap(&dev, &file, (PVOID)cx) == 0, "unmap");
         CHECK(gem_close(x) == 0, "close while queued");
         CHECK(!IsListEmpty(&dev.Zombies), "BO freed while a queued job uses it");
+        end_held_job(held, 1, "the job ahead");
+        CHECK(sync_wait(sh, 2 * SEC, 1) == 0, "held job wait");
+        CHECK(!IsListEmpty(&dev.Zombies), "BO freed when the job ahead of its own ended");
+        end_held_job(zombie, 0, "the zombie job");
         CHECK(sync_wait(sx, 2 * SEC, 1) == 0, "zombie job wait");
-        sim_delay_us = 0;
         CHECK(IsListEmpty(&dev.Zombies), "zombie never reaped");
     }
 

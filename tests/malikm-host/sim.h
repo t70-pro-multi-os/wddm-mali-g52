@@ -10,7 +10,13 @@ struct sim_stats {
 };
 
 extern ULONG sim_regs[0x20000 / 4];
-extern unsigned sim_delay_us;
+/* After sim_hold(), a WRITE_VALUE job stops before its write, its slot
+ * active, until sim_release(): a job that runs exactly as long as a test
+ * needs, however fast or loaded the machine is. sim_wait_held() waits, up
+ * to Seconds, for a job to be stopped there, and says whether one is. */
+void sim_hold(void);
+void sim_release(void);
+int sim_wait_held(unsigned Seconds);
 /* Tiles a fragment job may run per start (0: all); sim_run gives more. */
 extern ULONG sim_tile_budget;
 void sim_run(unsigned slot, ULONG tiles);

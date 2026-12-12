@@ -111,13 +111,17 @@ static void RunJob(PDEVICE_CONTEXT Dev, MK_JOB *Job)
     MkLog(Dev, L"Resets", gpu->Resets);
 }
 
+/* The closed BOs the job was the last to use are freed before its end is
+ * published: a waiter that sees CompletedSeq reach the job (a fence or a BO
+ * wait) finds them gone. Both under Lock, so a BO closed meanwhile is either
+ * reaped here or finds the new CompletedSeq when it is closed. */
 static void Complete(PDEVICE_CONTEXT Dev, MK_JOB *Job)
 {
-    InterlockedExchange64(&Dev->CompletedSeq, (LONG64)Job->Seq);
-    KeSetEvent(&Dev->ProgressEvent, 0, FALSE);
     ExAcquireFastMutex(&Dev->Lock);
-    MkReapZombies(Dev);
+    MkReapZombiesTo(Dev, Job->Seq);
+    InterlockedExchange64(&Dev->CompletedSeq, (LONG64)Job->Seq);
     ExReleaseFastMutex(&Dev->Lock);
+    KeSetEvent(&Dev->ProgressEvent, 0, FALSE);
     ExFreePoolWithTag(Job, 'jmlM');
 }
 
