@@ -281,6 +281,10 @@ How type 2 stays coherent:
   instructions `MAP_APERTURE_SEGMENT` uses for a cached allocation when
   VidMm pages it in. The CPU's lines are by physical address, so cleaning
   through that mapping covers the program's view of the same pages.
+- An allocation that is not mapped has no pages for the escape, but the
+  program's mapping still reads them, so `UNMAP_APERTURE_SEGMENT` cleans
+  and invalidates a cached allocation as VidMm evicts it: a read after an
+  eviction does not find lines from before the GPU wrote.
 - Exported memory and the tiler heap are never cached: panvk does not ask
   for `WB_MMAP` on memory that can be exported, and the shim refuses it on
   a shared allocation or a heap.

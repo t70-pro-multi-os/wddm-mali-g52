@@ -591,17 +591,35 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
     }
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT: {
         MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
+        PMDL mdl = NULL;
+        ULONG mdlPage = 0, mdlPages = 0;
         if (alloc == NULL || !a->GpuUp)
             return STATUS_SUCCESS;
         a->Unmaps++;
         ExAcquireFastMutex(&a->MmuLock);
         MwScanUnmap(a, alloc);
-        if (alloc->Mapped)
+        if (alloc->Mapped) {
             MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
+            mdl = alloc->Mdl;
+            mdlPage = alloc->MdlPage;
+            mdlPages = alloc->MdlPages;
+        }
         alloc->Mapped = FALSE;
         alloc->MdlPages = 0;
         MemResident(a, alloc, FALSE);
         ExReleaseFastMutex(&a->MmuLock);
+        /* Cached pages: what the GPU wrote is in memory, but the CPU's
+         * caches may hold lines read before it did. While the allocation
+         * is not mapped MW_ESCAPE_SYNC_BO has no pages to clean and
+         * invalidate, yet the UMD's mapping still reads them: the lines go
+         * now, while the pages are still the allocation's, as
+         * MAP_APERTURE_SEGMENT drops them when they come back. The GPU is
+         * done with the allocation, as for the page tables above. */
+        if (mdl != NULL && mdlPages != 0 && (alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED) {
+            PUCHAR va = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+            if (va != NULL)
+                MwDcCleanInvalidate(va + (SIZE_T)mdlPage * PAGE_SIZE, (SIZE_T)mdlPages << PAGE_SHIFT);
+        }
         /* VidMm keeps the pages until this returns: the video decoder lets
          * go of them now (vdecexport.c) */
         MwVdecGone(a, alloc, MW_VDEC_GONE_UNMAP);
