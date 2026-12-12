@@ -246,6 +246,9 @@ IOMMU_WINDOW = {0: "ok", 1: "too small", 2: "past 4 GiB", 3: "over the framebuff
 IOMMU_PORTS = {1: "OVL not on the framebuffer or a frame waits", 2: "no blank", 3: "Ports failed"}
 IOMMU_BIND = {1: "the owner's interface (none, or more than one)", 2: "its open",
               3: "IRP_MN_QUERY_INTERFACE", 4: "the interface's size, version or calls", 5: "Acquire"}
+IOMMU_AT = {0: "at a fallback", 1: "at the stop", 2: "the owner going", 3: "a late bind undone"}
+IOMMU_LIFE = {0: "off", 1: "waiting", 2: "queued", 3: "deferred to D0", 4: "bound"}
+IOMMU_GOING = {1: "query-remove", 2: "removal complete", 3: "removal cancelled"}
 
 
 def scan_iommu(w, v):
@@ -272,7 +275,7 @@ def scan_iommu(w, v):
         return ["fault on OVL's ports", "faults %d" % v[1], "last IO address " + h(v[2])]
     if e == 7:
         return ["ports bypass again", "why " + why(SCAN_WHY)(v[1]), "after a fault" if v[2] else "no fault",
-                "at the stop" if v[3] else "at a fallback"]
+                IOMMU_AT.get(v[3], "at %d" % v[3])]
     if e == 8:
         return ["a primary's entries failed", "slot %d" % v[1], "failures %d" % v[2]]
     if e == 9:
@@ -282,6 +285,19 @@ def scan_iommu(w, v):
         return ["slot %d kept: OVL still read it" % v[1], "kept %d" % v[2]]
     if e == 11:
         return ["D0: ports not set again"]
+    if e == 12:
+        return ["the owner's interface arrived", "was " + IOMMU_LIFE.get(v[1], str(v[1])), "arrivals %d" % v[2],
+                "bind queued" if v[3] else "nothing queued"]
+    if e == 13:
+        return ["bound late: ports translate", "window " + h(v[1]), "size " + h(v[2]),
+                "%d slots, %d back buffers, %d primaries in place" % (v[3] & 0xFF, (v[3] >> 8) & 0xFF, v[3] >> 16)]
+    if e == 14:
+        last = "binds again" if v[1] == 3 else "lease handed back" if v[3] else "no lease held"
+        return ["the owner's " + IOMMU_GOING.get(v[1], str(v[1])), "was " + IOMMU_LIFE.get(v[2], str(v[2])), last]
+    if e == 15:
+        return ["arrived out of D0: binds in D0", "deferred %d" % v[1]]
+    if e == 16:
+        return ["not registered: " + ("the owner's arrivals" if v[1] == 0 else "the owner's removal")]
     return ["event %d" % e]
 
 

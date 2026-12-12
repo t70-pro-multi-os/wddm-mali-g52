@@ -192,6 +192,22 @@ typedef struct _MW_MTDISP {
     ULONG IoFaults, IoFaultAddr;        /* as the lease last reported them */
     ULONG IoMapFails, IoRefused, IoUnsafe;  /* entries failed, flips refused, slots kept */
 
+    /* the lease's life: the owner arriving after the start, going, coming
+     * back (MTI_LIFE in mtiova_calc.h). Lock order: IoLock, then CopyLock,
+     * then MmuLock, then the interrupt's lock. Lease, IoBound and Io as a
+     * whole change only with IoLock, CopyLock and MmuLock all held. */
+    struct _MW_ADAPTER *IoA;
+    KMUTEX IoLock;                      /* a bind, a hand-back, a power change: one at a time */
+    KSPIN_LOCK IoLifeLock;              /* IoLife, IoQueued */
+    MTI_LIFE IoLife;
+    BOOLEAN IoQueued;                   /* the worker is queued or running */
+    PIO_WORKITEM IoWork;
+    PVOID IoArrival;                    /* the owner's interface arriving */
+    PVOID volatile IoTarget;            /* the owner's device: query-remove, removal, cancel */
+    EX_RUNDOWN_REF IoCalls;             /* the notifications' callbacks and the worker, until the stop */
+    EX_RUNDOWN_REF IoUse;               /* Faults at DISPATCH_LEVEL, until a hand-back */
+    ULONG IoStartPaths;                 /* the owner's interfaces the start's bind found */
+
     /* colour (color_mt6789.c) */
     MTD_COLOR_FOUND Found;
     MTC_CCORR CcorrFound;
@@ -236,20 +252,28 @@ typedef struct _MW_MTDISP {
 #define MTD_COLOR_WHY_PATH      3       /* the colour blocks are not between RDMA0 and DSI0 */
 #define MTD_COLOR_WHY_CLOCKS    4       /* a colour block's clock is gated */
 
-/* scanout_mt6789.c, for color_mt6789.c */
+/* scanout_mt6789.c, for color_mt6789.c and iommu_mt6789.c */
 BOOLEAN MtdSync(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context);
 BOOLEAN MtdWaitBlank(MW_ADAPTER *A, MW_MTDISP *D, ULONG MaxUs);
-
-/* color_mt6789.c */
+void MtdToFb(MW_ADAPTER *A, MW_MTDISP *D);
 ULONG64 MtdNow(void);
 BOOLEAN MtdInBlank(MW_MTDISP *D);
+
+/* iommu_mt6789.c */
+void MtdIoInit(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdIoStart(MW_ADAPTER *A, MW_MTDISP *D);
+void MtdIoWatch(MW_ADAPTER *A, MW_MTDISP *D);
+void MtdIoQuiet(MW_ADAPTER *A, MW_MTDISP *D);
+void MtdIoHold(MW_MTDISP *D);
+void MtdIoLet(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN D0);
 BOOLEAN MtdIoMap(MW_ADAPTER *A, MW_MTDISP *D, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Count);
 BOOLEAN MtdIoUnmap(MW_ADAPTER *A, MW_MTDISP *D, ULONG I);
 ULONG MtdIoCheck(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdIoFallback(MW_ADAPTER *A, MW_MTDISP *D);
 ULONG MtdIoPower(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdIoStop(MW_ADAPTER *A, MW_MTDISP *D);
+
+/* color_mt6789.c */
 void MtdColorStart(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdColorResume(MW_ADAPTER *A, MW_MTDISP *D);
 void MtdColorStop(MW_ADAPTER *A, MW_MTDISP *D);

@@ -255,7 +255,8 @@ time is `T_FlipCopyUsAvg` and `T_FlipCopyUsMax` ([PERF.md](PERF.md));
 
 ### How the driver uses it
 
-1. **Start** (2a or 2b chosen, before anything is published):
+1. **Start** (2a or 2b chosen, before anything is published; or later,
+   when mtkvcu arrives: [Arrival and departure](#arrival-and-departure)):
    - The lease is acquired. Its window is cut into slots of the
      framebuffer's size rounded to 64 KiB (12 MiB each, ten in 128 MiB).
    - Each back buffer gets a slot, entered and invalidated.
@@ -290,8 +291,9 @@ time is `T_FlipCopyUsAvg` and `T_FlipCopyUsMax` ([PERF.md](PERF.md));
 6. **D3 and D0**: OVL goes to the framebuffer before D3, as now. In D0 the
    ports' setting is asked for again; the owner restores the IOMMU at the
    power-on itself.
-7. **Stop**: OVL goes to the framebuffer, the ports to bypass in a blank,
-   every entry comes out, and the lease is given back.
+7. **Stop**, or the owner going: OVL goes to the framebuffer, the ports
+   to bypass in a blank, every entry comes out, and the lease is given
+   back.
 8. **Bugcheck**: OVL goes to the framebuffer at once, with no call to the
    lease. The framebuffer's entry is there in either port state.
 
@@ -372,10 +374,68 @@ it took in the owner's order: `Release`, `InterfaceDereference`, the file
 object. `MtiBind` in `mtiova_calc.h` is that sequence, with the kernel
 calls passed in, so the host test fails each step.
 
-The lease is looked for once, at the adapter's start. If mtkvcu has not
-started by then, or does not own the IOMMU because the firmware left a
-table in use (`STATUS_DEVICE_NOT_READY`), that start copies as before;
-`SCAN_IOMMU` 1 records the step and the status.
+The lease is looked for at the adapter's start. If mtkvcu has not started
+by then, or does not own the IOMMU because the firmware left a table in
+use (`STATUS_DEVICE_NOT_READY`), the display copies as before until a
+lease is bound; `SCAN_IOMMU` 1 records the step and the status.
+
+#### Arrival and departure
+
+GPU0 and VCU0 both depend on SPM0 alone, so either may start first, and
+mtkvcu may be stopped, disabled or updated while the display runs.
+
+- **Watching.** Once the scan-out is published, the display registers for
+  `GUID_DEVINTERFACE_MTK_MM_IOMMU`'s arrivals
+  (`IoRegisterPlugPlayNotification`, `EventCategoryDeviceInterfaceChange`).
+  If the start found no interface and one is there once the registration
+  is in place, that counts as an arrival.
+- **Arrival.** The callback opens nothing; it queues a work item. The work
+  item, at `PASSIVE_LEVEL` under `IoLock`, binds as the start does
+  (`MtiBind`, the window, the back buffers' slots) and moves the scan-out
+  from the copy to the IOMMU at the next flip boundary:
+  1. The gate shuts (`MTI_SPACE.Moving`): `MtiReadable` refuses all but
+     the framebuffer, so every flip goes to the copy thread, which waits
+     on `CopyLock` until the change is done.
+  2. A frame already waiting is let latch (up to 80 ms).
+  3. The picture on the screen goes into the framebuffer and OVL there in
+     a blank, as at a fallback.
+  4. The ports go to translation in a blank. The framebuffer is entered at
+     its own address, so this is one register write per port and the
+     picture does not change.
+  5. Primaries mapped before get slots and are entered; then the gate
+     opens and their flips are read in place again.
+
+  An arrival in D3 waits for D0. One while the display copies on purpose
+  (`ScanIommu` 0, after a fault or a fallback) binds nothing.
+- **Departure.** Once bound, the display registers for the owner's own
+  removal (`EventCategoryTargetDeviceChange` on the lease's file object).
+  At `GUID_TARGET_DEVICE_QUERY_REMOVE`, or at
+  `GUID_TARGET_DEVICE_REMOVE_COMPLETE` after a surprise removal, it hands
+  the lease back before the callback returns: the gate shuts, a waiting
+  frame latches, the picture goes to the framebuffer, the ports to bypass
+  in a blank, every slot's entries come out, the primaries' slot addresses
+  are cleared, then `Release`, `InterfaceDereference` and the file object.
+  The owner can then go; the display copies, or reads contiguous
+  primaries in place, from then on. A query-remove that comes during a
+  change, before this registration, is refused by mtkvcu as any is while
+  the interface is referenced.
+- **Cancelled.** `GUID_TARGET_DEVICE_REMOVE_CANCELLED` ends that
+  registration and binds again, as an arrival. So does a removal that
+  completes with another owner's interface already there; otherwise the
+  next arrival binds. An arrival during the last owner's removal waits for
+  it.
+- **Stop.** Both registrations end (`IoUnregisterPlugPlayNotificationEx`,
+  after which no callback runs), and the stop waits for a callback or work
+  item under way before the lease is given back.
+
+**Locks**, in the order taken: `IoLock` (a mutex, `PASSIVE_LEVEL`: binds,
+hand-backs, power changes, the stop), `CopyLock`, `MmuLock`, the
+interrupt's lock. The lease, `IoBound` and the window as a whole change
+only with the first three held. `MtdIoCheck` (`DISPATCH_LEVEL`, every eighth vsync)
+reads the lease under a run-down reference the hand-back waits for. The
+lease's state (`MTI_LIFE` in `mtiova_calc.h`: off, waiting, queued,
+deferred to D0, bound) decides what each event does; the host test drives
+it.
 
 **The calls**, in the order the display uses them:
 
@@ -625,6 +685,24 @@ The record steps 0xA0 to 0xAF are in [MT6789-RECORD.md](MT6789-RECORD.md).
   leave nothing held; a bind that succeeds must hold the file object, the
   reference and the lease, give them back as `Release`, dereference,
   close, and bind again;
+- the lease's state (`MTI_LIFE`) against the same owner: there before the
+  start, arriving after it, arriving between the start's look and the
+  registration, arriving in D3 (bound in D0, and not when D3 comes back
+  first), going while scanning (handed back at the query-remove, so
+  nothing is held when the callback returns), a cancelled removal, a
+  surprise removal, the next owner arriving before the last one's removal
+  completes, a failed bind, and 50 arrive-and-remove cycles: never queued
+  twice, every bind given back once. Then 200 random runs of 400 such
+  events;
+- the late bind and the hand-back with the flips going on: 40 random runs
+  of 40,000 events, each step of a change an event of its own among maps,
+  unmaps, flips, copies, vsyncs, D3 and D0. After every event what OVL
+  reads, may still read and will read has entries behind it; no primary
+  is read in place while the gate is shut; outside a change every
+  primary's address is one OVL can read with the ports as they are; the
+  screen never goes back to an older flip; at the end the newest flip is
+  shown. The same runs leaving the primaries' slot addresses at the
+  hand-back, or changing with a frame waiting, must find a violation;
 - every window mtkvcu's rule can hand out (128 MiB at the first 256 MiB
   step from `0x10000000` clear of the framebuffer), with the framebuffer
   at each MiB below 4 GiB, accepted by `MtiInit` with ten slots;
@@ -643,8 +721,13 @@ expected; the cost of the copies.
 
 For the IOMMU path only the tablet shows:
 
-- that mtkvcu has started by the time GPU0 starts, and owns the IOMMU
-  (`SCAN_IOMMU` 4 at the start, not 1);
+- that mtkvcu owns the IOMMU (`SCAN_IOMMU` 4 at the start, or 12 and 13
+  when it starts later; not 1 alone);
+- that the arrival is delivered, and the late change to translation does
+  not disturb the picture;
+- that disabling VCU0 in Device Manager hands the lease back
+  (`SCAN_IOMMU` 14 and 7) with no fault and no stall, and enabling it
+  binds again;
 - that the owner's entries, invalidation and port switch work, and that
   the switch to translation does not disturb the picture;
 - that OVL keeps up at 60 Hz through the IOMMU without underflow;
