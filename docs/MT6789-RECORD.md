@@ -15,6 +15,10 @@ Parameters key:
 HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\<instance>\Device Parameters
 ```
 
+The video driver keeps a record of the same layout in its own key, with
+writer `V` and steps 0xE0 to 0xEF ([MT6789-VIDEO.md](MT6789-VIDEO.md)
+section 5).
+
 It can be read from the running Windows (`reg query ... /v Mt6789Record`)
 or offline from the `SYSTEM` hive (`reg load`, or any hive reader) after a
 hang.
