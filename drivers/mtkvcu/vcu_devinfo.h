@@ -4,8 +4,9 @@
  * "The eFuse words"): the bytes of the boot device tree's /chosen
  * atag,devinfo, a little-endian word count and then that many words. The
  * firmware republishes them as \_SB.DVIF and VCU0's DVIN method returns
- * them, or an empty buffer when there are none; mtkvcu evaluates DVIN and
- * vcuhost serves the bytes as /proc/device-tree/chosen/atag,devinfo.
+ * them, or an empty buffer when there are none; mtkvcu evaluates DVIN,
+ * keeps the bytes and gives them to the service (IOCTL_MTKVCU_DEVINFO),
+ * and vcuhost serves them as /proc/device-tree/chosen/atag,devinfo.
  *
  * No operating system in here: mtkvcu.sys, vcuhost and tests/mtkvcu-host
  * use the same checks.
@@ -94,6 +95,46 @@ static inline int vcu_acpi_buffer(const uint8_t *out, uint32_t n, const uint8_t 
 	*data = out + VCU_ACPI_OUT_ARG_DATA;
 	*len = dlen;
 	return 0;
+}
+
+/* DVIN's answer (n bytes of IOCTL_ACPI_EVAL_METHOD's output) as mtkvcu
+ * keeps it: LK's devinfo into kept (VCU_DEVINFO_MAX_BYTES), *kept_len its
+ * length, 0 when there is none or the answer is not LK's devinfo. Returns
+ * which it was (VCU_DEVINFO_*). */
+static inline uint32_t vcu_devinfo_take(const uint8_t *out, uint32_t n, uint8_t *kept, uint32_t *kept_len)
+{
+	const uint8_t *data;
+	uint32_t len, i;
+	int32_t size;
+
+	*kept_len = 0;
+	if (vcu_acpi_buffer(out, n, &data, &len))
+		return VCU_DEVINFO_BAD;
+	size = vcu_devinfo_size(data, len);
+	if (size < 0)
+		return VCU_DEVINFO_BAD;
+	for (i = 0; i < (uint32_t)size; i++)
+		kept[i] = data[i];
+	*kept_len = (uint32_t)size;
+	return size ? VCU_DEVINFO_SERVED : VCU_DEVINFO_NONE;
+}
+
+/* IOCTL_MTKVCU_DEVINFO's answer (vcodec/include/mtkvcu_ioctl.h) from what
+ * mtkvcu kept: the len bytes into the caller's out_len-byte buffer.
+ * Returns the request's information, 0 when there is none (no file), or
+ * -1 when the buffer cannot hold them (STATUS_BUFFER_TOO_SMALL, nothing
+ * copied). */
+static inline int32_t vcu_devinfo_answer(const uint8_t *kept, uint32_t len, uint8_t *out, uint64_t out_len)
+{
+	uint32_t i;
+
+	if (!len)
+		return 0;
+	if (!out || out_len < len)
+		return -1;
+	for (i = 0; i < len; i++)
+		out[i] = kept[i];
+	return (int32_t)len;
 }
 
 #endif

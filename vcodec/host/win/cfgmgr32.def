@@ -1,0 +1,5 @@
+; The cfgmgr32 functions plat_win.c calls, to find mtkvcu's interface.
+LIBRARY cfgmgr32.dll
+EXPORTS
+CM_Get_Device_Interface_ListW
+CM_Get_Device_Interface_List_SizeW

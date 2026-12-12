@@ -9,13 +9,17 @@
  * checked against docs/MT6789-DISPLAY.md, "The IOMMU lease".
  *
  * Also the checks on VCU0's DVIN answer (vcu_devinfo.h) that mtkvcu and
- * vcuhost share.
+ * vcuhost share, and vcuhost's IOCTL_MTKVCU_DEVINFO client
+ * (vcodec/host/vcu_driver.c) against mtkvcu's answer to it, through the
+ * I/O manager's METHOD_BUFFERED copies.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "mmu_core.h"
 #include "vcu_devinfo.h"
+#include "mtkvcu_ioctl.h"
+#include "vcu_driver.h"
 
 static int failures;
 #define CHECK(c)                                                                 \
@@ -697,6 +701,112 @@ static void test_devinfo(void)
 	CHECK(vcu_acpi_buffer(out, n, &data, &len) == 0 && len == sizeof(big) && vcu_devinfo_size(data, len) == -1);
 }
 
+/* mtkvcu with what it kept of DVIN (DevinfoLen, Devinfo), and whether the
+ * handle is the service's. */
+struct kmd {
+	uint8_t kept[VCU_DEVINFO_MAX_BYTES];
+	uint32_t len;
+	int service;
+	unsigned calls;
+};
+
+/* DeviceIoControl to mtkvcu as plat_vcu_ioctl sees it. METHOD_BUFFERED:
+ * the driver writes a system buffer of the larger length, and only on
+ * success does its information's worth go back to the caller; a failure
+ * is the status's Win32 error, which plat_win.c makes an errno. The
+ * driver's part is EvtIoInCallerContext's: the service check, then
+ * WdfRequestRetrieveOutputBuffer(request, 1) when it has bytes, then
+ * vcu_devinfo_answer. */
+static int kmd_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, void *out, uint32_t out_len,
+		     uint32_t *got)
+{
+	struct kmd *k = (struct kmd *)h;
+	uint8_t sys[2 * VCU_DEVINFO_MAX_BYTES];
+	int32_t n = 0;
+
+	*got = 0;
+	k->calls++;
+	if (in_len > sizeof(sys) || out_len > sizeof(sys))
+		return -22;
+	memset(sys, 0xa5, sizeof(sys));
+	if (in_len)
+		memcpy(sys, in, in_len);
+	if (!k->service)
+		return -13;			/* STATUS_ACCESS_DENIED */
+	if (code != IOCTL_MTKVCU_DEVINFO)
+		return -22;
+	if (k->len) {
+		if (!out_len)
+			return -28;		/* no output buffer: STATUS_BUFFER_TOO_SMALL */
+		n = vcu_devinfo_answer(k->kept, k->len, sys, out_len);
+		if (n < 0)
+			return -28;		/* STATUS_BUFFER_TOO_SMALL */
+	}
+	memcpy(out, sys, (size_t)n);
+	*got = (uint32_t)n;
+	return 0;
+}
+
+static void test_devinfo_driver(void)
+{
+	static uint8_t lk[4 + 4 * 220], most[VCU_DEVINFO_MAX_BYTES], out[VCU_ACPI_OUT_ARG_DATA + 2048];
+	static uint8_t buf[MTKVCU_DEVINFO_MAX], sys[VCU_DEVINFO_MAX_BYTES];
+	struct kmd k;
+	uint32_t i, n;
+
+	put32(lk, 220);
+	for (i = 0; i < 220; i++)
+		put32(lk + 4 + 4 * i, 0x11c10020u + 4 * i);
+	put32(most, VCU_DEVINFO_MAX_WORDS);
+	for (i = 0; i < VCU_DEVINFO_MAX_WORDS; i++)
+		put32(most + 4 + 4 * i, 0x5a000000u + i);
+
+	/* LK's devinfo: DVIN's answer to what mtkvcu keeps to what the
+	 * service reads, the same bytes, served. */
+	memset(&k, 0, sizeof(k));
+	k.service = 1;
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
+	CHECK(vcu_devinfo_take(out, n, k.kept, &k.len) == VCU_DEVINFO_SERVED && k.len == sizeof(lk));
+	memset(buf, 0, sizeof(buf));
+	CHECK(vcu_driver_devinfo(kmd_ioctl, (intptr_t)&k, buf) == (int32_t)sizeof(lk) && k.calls == 1);
+	CHECK(!memcmp(buf, lk, sizeof(lk)) && vcu_devinfo_size(buf, sizeof(lk)) == (int32_t)sizeof(lk));
+	CHECK(vcu_devinfo_le32(buf + 4 + 4 * VCU_DEVINFO_CODEC_WORD) == 0x11c1002cu);
+
+	/* The most mtkvcu keeps fits what the service asks for. */
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, most, sizeof(most));
+	CHECK(vcu_devinfo_take(out, n, k.kept, &k.len) == VCU_DEVINFO_SERVED && k.len == VCU_DEVINFO_MAX_BYTES);
+	CHECK(vcu_driver_devinfo(kmd_ioctl, (intptr_t)&k, buf) == (int32_t)VCU_DEVINFO_MAX_BYTES);
+	CHECK(!memcmp(buf, most, sizeof(most)));
+
+	/* An empty buffer (no \_SB.DVIF), bytes that are not LK's devinfo, a
+	 * malformed answer: nothing kept, and the service reads none. */
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, NULL, 0);
+	CHECK(vcu_devinfo_take(out, n, k.kept, &k.len) == VCU_DEVINFO_NONE && k.len == 0);
+	CHECK(vcu_driver_devinfo(kmd_ioctl, (intptr_t)&k, buf) == 0);
+	put32(most, VCU_DEVINFO_MAX_WORDS + 1);
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, most, sizeof(most));
+	CHECK(vcu_devinfo_take(out, n, k.kept, &k.len) == VCU_DEVINFO_BAD && k.len == 0);
+	CHECK(vcu_driver_devinfo(kmd_ioctl, (intptr_t)&k, buf) == 0);
+	n = acpi_answer(out, 0 /* integer */, lk, 4);
+	CHECK(vcu_devinfo_take(out, n, k.kept, &k.len) == VCU_DEVINFO_BAD && k.len == 0);
+	CHECK(vcu_devinfo_take(NULL, 0, k.kept, &k.len) == VCU_DEVINFO_BAD && k.len == 0);
+
+	/* A handle that is not the service's is refused. */
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
+	CHECK(vcu_devinfo_take(out, n, k.kept, &k.len) == VCU_DEVINFO_SERVED);
+	k.service = 0;
+	CHECK(vcu_driver_devinfo(kmd_ioctl, (intptr_t)&k, buf) == -13);
+	k.service = 1;
+
+	/* A caller's buffer that cannot hold the bytes gets none of them. */
+	memset(sys, 0x77, sizeof(sys));
+	CHECK(vcu_devinfo_answer(k.kept, k.len, sys, k.len - 1) == -1 && sys[0] == 0x77);
+	CHECK(vcu_devinfo_answer(k.kept, k.len, NULL, 4096) == -1);
+	CHECK(vcu_devinfo_answer(k.kept, k.len, sys, k.len) == (int32_t)k.len && !memcmp(sys, lk, sizeof(lk)));
+	CHECK(vcu_devinfo_answer(k.kept, 0, NULL, 0) == 0);
+	CHECK(kmd_ioctl((intptr_t)&k, IOCTL_MTKVCU_DEVINFO, NULL, 0, buf, 100, &n) == -28 && n == 0);
+}
+
 int main(void)
 {
 	l1_mem = aligned_alloc(MMU_L1_BYTES, MMU_L1_BYTES);
@@ -716,6 +826,7 @@ int main(void)
 	test_release_and_drop();
 	test_random();
 	test_devinfo();
+	test_devinfo_driver();
 	free(l1_mem);
 	free(l2_mem);
 	if (failures) {

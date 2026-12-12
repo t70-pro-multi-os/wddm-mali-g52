@@ -12,7 +12,8 @@ constructors run; the daemon's hello carries the library's self-test
 result (no failures) and the QUERY_CAP answers come back from the shared
 memory as the library wrote them; LK's devinfo (--devinfo) reaches the
 daemon as /proc/device-tree/chosen/atag,devinfo, and none, an empty file
-or bytes that are not LK's devinfo leave no file.
+or bytes that are not LK's devinfo leave no file; --devinfo-driver
+without mtkvcu fails cleanly.
 
 With --plans (tests/mtkvdec-host `make plans`): every plan decodes
 through the decoder's AP side (vcuhost --decode) and the made-up
@@ -130,6 +131,9 @@ def main():
         step('devinfo-bad', query + ['--devinfo', files['devinfo-bad']], 0, EXPECTED + [
             "devinfo: 884 bytes from %s are not LK's devinfo, no file" % files['devinfo-bad'], NO_DEVINFO])
         step('devinfo-missing', query + ['--devinfo', os.path.join(tmp, 'none.bin')], 2, [])
+        # No mtkvcu on a CI runner: the Windows build finds no device with
+        # its interface, the Linux build has none.
+        step('devinfo-driver', query + ['--devinfo-driver'], 2, ['devinfo: cannot open mtkvcu (-19)'])
 
         if a.plans:
             decode = ['--root', root, '--fake', '--strict', '--timeout-ms', '10000', '--decode']

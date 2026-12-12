@@ -717,10 +717,16 @@ static VOID EvtIoInCallerContext(WDFDEVICE device, WDFREQUEST request)
 	case IOCTL_MTKVCU_DEVINFO:
 		s = STATUS_SUCCESS;
 		if (c->DevinfoLen) {
-			s = WdfRequestRetrieveOutputBuffer(request, c->DevinfoLen, &out, NULL);
+			size_t outLen = 0;
+			int32_t n;
+
+			s = WdfRequestRetrieveOutputBuffer(request, 1, &out, &outLen);
 			if (NT_SUCCESS(s)) {
-				RtlCopyMemory(out, c->Devinfo, c->DevinfoLen);
-				info = c->DevinfoLen;
+				n = vcu_devinfo_answer(c->Devinfo, c->DevinfoLen, out, outLen);
+				if (n < 0)
+					s = STATUS_BUFFER_TOO_SMALL;
+				else
+					info = (size_t)n;
 			}
 		}
 		break;
@@ -792,9 +798,7 @@ static void DevinfoRead(DEVICE_CONTEXT *c)
 	WDF_MEMORY_DESCRIPTOR inDesc, outDesc;
 	ULONG_PTR got = 0;
 	PUCHAR out;
-	const uint8_t *data;
-	uint32_t len;
-	int32_t size;
+	uint32_t len = 0;
 	ULONG kind = VCU_DEVINFO_BAD, word = 0;
 	NTSTATUS s;
 
@@ -813,20 +817,10 @@ static void DevinfoRead(DEVICE_CONTEXT *c)
 		if (s == STATUS_OBJECT_NAME_NOT_FOUND) {
 			kind = VCU_DEVINFO_NONE;
 		} else if (NT_SUCCESS(s)) {
-			if (vcu_acpi_buffer(out, (uint32_t)got, &data, &len)) {
+			kind = vcu_devinfo_take(out, (uint32_t)got, c->Devinfo, &len);
+			c->DevinfoLen = len;
+			if (kind == VCU_DEVINFO_BAD)
 				s = STATUS_INVALID_PARAMETER;
-			} else {
-				size = vcu_devinfo_size(data, len);
-				if (size < 0) {
-					s = STATUS_INVALID_PARAMETER;
-				} else if (size == 0) {
-					kind = VCU_DEVINFO_NONE;
-				} else {
-					RtlCopyMemory(c->Devinfo, data, (size_t)size);
-					c->DevinfoLen = (ULONG)size;
-					kind = VCU_DEVINFO_SERVED;
-				}
-			}
 		}
 		ExFreePoolWithTag(out, TAG);
 	}

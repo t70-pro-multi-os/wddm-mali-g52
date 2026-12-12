@@ -73,6 +73,15 @@ int64_t plat_seek(intptr_t h, int64_t off, int whence);
 int plat_close(intptr_t h);
 int64_t plat_file_size(intptr_t h);
 
+/* mtkvcu.sys's service interface (vcodec/include/mtkvcu_ioctl.h): the
+ * first device that has it, opened as the codec service; plat_close closes
+ * it. -ENODEV without one; -EBUSY while another service holds it; -EACCES
+ * when not run as SYSTEM. */
+intptr_t plat_vcu_open(void);
+/* One DeviceIoControl: 0 and *got the bytes returned, or -errno. */
+int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, void *out, uint32_t out_len,
+		   uint32_t *got);
+
 /* Crash reports: the handler gets the faulting pc, lr, sp, address and a
  * short description, and decides what to print; then the process ends. */
 typedef void (*plat_crash_fn)(uint64_t pc, uint64_t lr, uint64_t sp,
