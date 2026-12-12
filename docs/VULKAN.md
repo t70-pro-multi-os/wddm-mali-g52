@@ -322,11 +322,12 @@ the report of a failed job names the BO and label its fault address fell
 in; `QUERY_BO_INFO` gives a BO's creation flags, and "imported" for a D3D
 shared resource opened as a BO.
 
-Timestamps stay off. The kmod (1.3 and later) would take the GPU's
-timestamps as working and advertise them; `vulkan/0008` makes it ask for
+Timestamps are on with a maliwddm that runs the GPU's cycle counter. The
+kmod (1.3 and later) would take the GPU's timestamps as working and
+advertise them; `vulkan/0008` makes it ask for
 `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY` instead and turn them on
-only with a frequency. maliwddm gives none yet, so `timestampValidBits`
-is 0, as before.
+only with a frequency, which the shim gives when maliwddm does (section
+11). With an older maliwddm `timestampValidBits` is 0, as before.
 
 Two limits panvk does not know about:
 
@@ -582,7 +583,7 @@ labels its BOs (1.4), maps host-cached memory cached and syncs it (1.6),
 and asks `QUERY_BO_INFO` of what it imports. Whatever the version, it asks
 which JM context priorities it may use; the shim does not know that
 parameter, so it takes medium only. The GPU's timestamps, which the kmod
-takes from 1.3 on, wait for the kernel driver (section 5 and below).
+takes from 1.3 on, come with a maliwddm that runs the counter (below).
 
 CI: the job "libpan SPIR-V for panvk's tree" makes that tree's libpan
 kernels (v6 to v14) and libpoly (the geometry and tessellation kernels,
@@ -653,23 +654,35 @@ Given, on this branch: `MW_ESCAPE_SYNC_BO` (escape code 11,
 presents take (`MwAllocPinHandle`, `MwAllocUnpin`). A maliwddm without it
 refuses the code, and panvk then gets 1.5 and no cached type.
 
-Still needed, for the GPU's timestamps (`vkCmdWriteTimestamp`, timestamp
-queries, `VK_KHR_calibrated_timestamps`, `VK_KHR_shader_clock`):
+Given too, for the GPU's timestamps (`vkCmdWriteTimestamp`, timestamp
+queries, `VK_KHR_calibrated_timestamps`, `VK_KHR_shader_clock`; the
+kernel side is in [M5.2-PLAN.md](M5.2-PLAN.md), "The GPU's timestamps"),
+and what the shim makes of it (`win32-compat/malikm_drm.c`):
 
-- a running counter while a job that reads it is on the GPU: panvk sets
-  `PANFROST_JD_REQ_CYCLE_COUNT` on such a job chain, and Linux's panfrost
-  sends `GPU_COMMAND` `CYCLE_COUNT_START` before it and `CYCLE_COUNT_STOP`
-  after the last such job (counted). The shim would pass the flag in the
-  chain's `MW_COMMAND`; maliwddm would do the counting;
-- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY` in `MW_ESCAPE_GPU_INFO`:
-  the GPU's `TIMESTAMP` runs on the system counter, so the value is
-  `CNTFRQ_EL0`;
-- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP`, read when asked (counter started,
-  `TIMESTAMP_LO`/`HI` read, counter stopped): the GPU side of a calibrated
-  timestamp. It is a read at the time of the call, so it needs its own
-  escape rather than the one-time `MW_ESCAPE_GPU_INFO` table.
+- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY` (42): `CNTFRQ_EL0`, in
+  `MW_ESCAPE_GPU_INFO` with its `Valid` bit. That bit is the one sign of a
+  maliwddm that runs the counter (`wtimestamps`).
+- `PANFROST_JD_REQ_CYCLE_COUNT` on a chain: `MW_CMD_CYCLE_COUNT` (0x100)
+  ORed into its `MW_COMMAND`, a vertex/tiler chain kept to be merged with
+  its fragment chain too, and only with bit 42: an older maliwddm refuses
+  the render, so the flag is dropped there as before.
+- `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP` (41): `MW_ESCAPE_GPU_TIMESTAMP`
+  (12). While the GPU is not up maliwddm refuses the read; the timestamp
+  is the system counter, so the shim answers with the last read carried
+  forward by the performance counter's time since, and never goes back.
+- The version: panvk's kmod is told 1.6 (or 1.5) as before. The Direct3D
+  UMD and the OpenGL ICD, built for 1.1, are told 1.3 with bit 42, under a
+  D3D runtime device too, so Gallium Panfrost turns on timestamp queries,
+  `GL_TIMESTAMP` and the shader clock; 1.1 without it. Not 1.4: that
+  would have Gallium label every BO, one more call into the shim each.
 
 With the frequency given, `vulkan/0008` turns timestamps on by itself.
+
+CI: `tests/kmt-events`, as both builds of the shim on the mock KMD, with
+the counter and without; the emulated kernel driver gives a 13 MHz
+timestamp (`MALIKM_FAKE_TIMESTAMPS=0` plays a maliwddm without it), and
+`tests/d3d11-path`, `gltri --timers` and `vkprobe` check that each client
+has timestamps there and that its timestamp jobs ask for the counter.
 
 Wanted, not needed: an escape that hands maliwddm a BO's label, so that
 its own fault report names the BO as the shim's does.

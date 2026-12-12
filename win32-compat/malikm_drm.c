@@ -1016,6 +1016,9 @@ static UINT walloc_size;
 static D3DDDI_PATCHLOCATIONLIST *wpatch;
 static UINT wpatch_size;
 static MW_ESCAPE_GPU_INFO_DATA wgpu;
+/* Chains sent with MW_CMD_CYCLE_COUNT, timestamps the KMD read and
+ * timestamps carried forward while it could not (wddm_timestamp). */
+static uint64_t wcycle_chains, wts_reads, wts_carried;
 static LUID wluid;              /* the adapter's, for Vulkan's deviceLUID */
 static uint64_t wseq;
 static int wddm = -1;
@@ -2025,6 +2028,7 @@ static struct {
    int pending;
    struct wdev *dev;            /* the device it belongs to: always wactive while pending */
    uint64_t jc;
+   unsigned cycle;              /* its MW_CMD_CYCLE_COUNT, kept with it */
    uint32_t n, cap;
    uint32_t *bos;
    uint32_t merged, alone;      /* for the log: merged pairs, kept chains sent alone */
@@ -2042,6 +2046,7 @@ merge_on(void)
 struct wchain {
    uint64_t jc;
    unsigned slot;               /* 0 fragment, 1 vertex/tiler/compute */
+   unsigned cycle;              /* MW_CMD_CYCLE_COUNT: the chain reads the GPU's counter */
    const uint32_t *bos;
    uint32_t n;
 };
@@ -2151,9 +2156,11 @@ wsubmit(const struct wchain *c, unsigned chains)
               named, n - named);
    MW_COMMAND *cmd = wcmd;
    for (unsigned k = 0; k < chains; k++) {
-      cmd[k].Type = MW_CMD_JOB;
+      cmd[k].Type = MW_CMD_JOB | (c[k].cycle ? MW_CMD_CYCLE_COUNT : 0);
       cmd[k].Slot = c[k].slot;
       cmd[k].Jc = c[k].jc;
+      if (c[k].cycle && ++wcycle_chains == 1 && trace_on())
+         fprintf(stderr, "malikm-wddm: the first chain that runs the GPU's cycle counter\n");
    }
    slow_t0 = mali_slow_now();
    st = w_render((UINT)(chains * sizeof(MW_COMMAND)), n);
@@ -2195,6 +2202,7 @@ wmerge_flush(void)
    wmerge.pending = 0;
    c.jc = wmerge.jc;
    c.slot = 1;
+   c.cycle = wmerge.cycle;
    c.bos = wmerge.bos;
    c.n = wmerge.n;
    r = wsubmit(&c, 1);
@@ -3368,6 +3376,91 @@ wsync_supported(void)
    return wsync_ok;
 }
 
+/* The GPU's timestamps, uAPI 1.3: DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP and
+ * its frequency, and PANFROST_JD_REQ_CYCLE_COUNT. A KMD that gives the
+ * frequency (42) in MW_ESCAPE_GPU_INFO also runs the GPU's cycle counter
+ * for the chains that ask (MW_CMD_CYCLE_COUNT) and reads the timestamp
+ * when asked (MW_ESCAPE_GPU_TIMESTAMP); an older one refuses both and does
+ * not give it (maliwddm_abi.h). */
+static int
+wtimestamps(void)
+{
+   return (wgpu.Valid >> DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY) & 1;
+}
+
+/*
+ * The uAPI minor the client is told.
+ *
+ * A client built for more than 1.1 (the Vulkan driver's kmod, 1.6) gets it
+ * on the D3DKMT path, where the shim answers the later calls itself; 1.6's
+ * cached mappings only with a KMD that keeps them coherent, else 1.5. Not
+ * under a D3D runtime device, whose allocations are the runtime's.
+ *
+ * The Direct3D UMD and the OpenGL ICD, built for 1.1, get 1.3 when the KMD
+ * runs the GPU's timestamps, under a runtime device too: Panfrost then
+ * reads the frequency and the timestamp and sets PANFROST_JD_REQ_CYCLE_COUNT
+ * on the chains that write one, and a D3D timestamp query or GL_TIMESTAMP
+ * has real values. Not 1.4: Panfrost would then label every BO it makes,
+ * one more call into the shim each, for a name only the shim's fault
+ * report uses.
+ */
+static uint32_t
+wddm_minor(void)
+{
+   uint32_t m = MALIKM_DRM_MINOR;
+   if (!ddi.on && MALIKM_CLIENT_MINOR > MALIKM_DRM_MINOR)
+      m = MALIKM_CLIENT_MINOR >= 6 && !wsync_supported() ? 5 : MALIKM_CLIENT_MINOR;
+   if (m < 3 && wtimestamps())
+      m = 3;
+   return m;
+}
+
+/*
+ * DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP: the GPU's timestamp now, in ticks of
+ * the frequency the KMD gives (screen->get_timestamp, GL_TIMESTAMP, Vulkan's
+ * calibrated timestamps). The KMD reads it with MW_ESCAPE_GPU_TIMESTAMP and
+ * refuses while the GPU is not up, where Linux panfrost powers the GPU up
+ * for the read. The timestamp is the SoC's system counter, which runs
+ * while the GPU is off (docs/M5.2-PLAN.md, "The GPU's timestamps"), so the
+ * answer then is the last read carried forward by the performance
+ * counter's time since, which runs on the same counter. Answers never go
+ * back. Under wddm_lock.
+ */
+static int
+wddm_timestamp(uint64_t *value)
+{
+   static uint64_t last_ts, last_qpc, qpc_hz, last_out;
+   const uint64_t hz = wgpu.Value[DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY];
+   MW_ESCAPE_GPU_TIMESTAMP_DATA d;
+   uint64_t ts;
+
+   if (!wtimestamps() || !hz)
+      return -MK_EINVAL;
+   memset(&d, 0, sizeof(d));
+   d.Code = MW_ESCAPE_GPU_TIMESTAMP;
+   if (w_escape(&d, sizeof(d)) >= 0 && d.CpuFrequency && d.CpuAfter >= d.CpuBefore) {
+      ts = d.Timestamp;
+      last_ts = ts;
+      last_qpc = d.CpuBefore + (d.CpuAfter - d.CpuBefore) / 2;
+      qpc_hz = d.CpuFrequency;
+      wts_reads++;
+   } else if (qpc_hz) {
+      LARGE_INTEGER now;
+      QueryPerformanceCounter(&now);
+      uint64_t dq = (uint64_t)now.QuadPart > last_qpc ? (uint64_t)now.QuadPart - last_qpc : 0;
+      ts = last_ts + dq / qpc_hz * hz + dq % qpc_hz * hz / qpc_hz;
+      if (++wts_carried == 1 && trace_on())
+         fprintf(stderr, "malikm-wddm: the GPU is not up for a timestamp; carried forward\n");
+   } else {
+      return -MK_EIO;
+   }
+   if (ts < last_out)
+      ts = last_out;
+   last_out = ts;
+   *value = ts;
+   return 0;
+}
+
 /* SYNC_BO: every op checked first, as the kernel driver does; then those
  * on cached BOs go to the KMD, MW_SYNC_BO_MAX to an escape. The others
  * have nothing to do: an uncached mapping holds no lines. */
@@ -3414,6 +3507,8 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
    switch (nr) {
    case MALIKM_NR_PANFROST_GET_PARAM: {
       struct drm_panfrost_get_param *a = (void *)b;
+      if (a->param == DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP)
+         return wddm_timestamp(&a->value);
       if (a->param >= MW_GPU_PARAMS || !(wgpu.Valid & (1ull << a->param))) {
          /* 1.6 asks this; without the KMD's answer: not coherent, the
           * CPU's caches are cleaned and invalidated by hand (SYNC_BO). */
@@ -3682,6 +3777,11 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       wfence_forget(a->out_sync);
       c[1].jc = a->jc;
       c[1].slot = (a->requirements & PANFROST_JD_REQ_FS) ? 0 : 1;
+      /* A chain that writes a timestamp or reads the shader clock. Only a
+       * client told 1.3 or later sets it, and only a KMD that runs the
+       * counter tells it so (wddm_minor); an older KMD would refuse the
+       * render. */
+      c[1].cycle = (a->requirements & PANFROST_JD_REQ_CYCLE_COUNT) && wtimestamps();
       c[1].bos = bos;
       c[1].n = a->bo_handle_count;
       if (wmerge.pending) {
@@ -3690,6 +3790,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             int r;
             c[0].jc = wmerge.jc;
             c[0].slot = 1;
+            c[0].cycle = wmerge.cycle;
             c[0].bos = wmerge.bos;
             c[0].n = wmerge.n;
             wmerge.pending = 0;
@@ -3727,6 +3828,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             memcpy(wmerge.bos, bos, a->bo_handle_count * sizeof(*bos));
          wmerge.n = a->bo_handle_count;
          wmerge.jc = a->jc;
+         wmerge.cycle = c[1].cycle;
          wmerge.dev = wactive;
          wmerge.pending = 1;
          return 0;
@@ -3849,13 +3951,7 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
       MALIKM_VERSION *v = buf;
       memset(v, 0, sizeof(*v));
       v->Major = MALIKM_DRM_MAJOR;
-      v->Minor = MALIKM_DRM_MINOR;
-      /* A client built for more gets it on the D3DKMT path, where the shim
-       * answers the later calls itself; 1.6's cached mappings only with a
-       * KMD that keeps them coherent, else 1.5. Not under a D3D runtime
-       * device, whose allocations are the runtime's. */
-      if (!ddi.on && MALIKM_CLIENT_MINOR > MALIKM_DRM_MINOR)
-         v->Minor = MALIKM_CLIENT_MINOR >= 6 && !wsync_supported() ? 5 : MALIKM_CLIENT_MINOR;
+      v->Minor = wddm_minor();
       strcpy(v->Name, "panfrost");
       break;
    }
@@ -3910,7 +4006,15 @@ wddm_ioctl(int fd, DWORD code, void *buf, DWORD len)
  * syncobj, for everything submitted), with their timeouts kept, so a test
  * can tell a wait for one job from a wait for the queue and a map that
  * blocks from one that does not. The Vulkan driver's syncobjs with state
- * (sync_layer) still complete at once. */
+ * (sync_layer) still complete at once.
+ *
+ * The GPU's timestamps, as the KMD that runs the cycle counter gives them:
+ * uAPI 1.3 at least, the MT6789's generic timer frequency (13 MHz) for
+ * SYSTEM_TIMESTAMP_FREQUENCY, the performance counter in those ticks for
+ * SYSTEM_TIMESTAMP, and PANFROST_JD_REQ_CYCLE_COUNT taken and counted.
+ * MALIKM_FAKE_TIMESTAMPS=0 plays a KMD from before them: 1.1 to the
+ * Gallium drivers, no frequency, the requirement refused. Nothing writes a
+ * timestamp into a query's buffer: no job runs. */
 
 struct fake_bo {
    void *cpu;
@@ -3920,6 +4024,7 @@ struct fake_bo {
 };
 static struct fake_bo *fbo;
 static uint32_t fbo_cap, fsync_next = 1;
+static uint64_t fcycle_jobs;    /* jobs that asked for the cycle counter */
 static uint64_t fva = 0x2000000, fseq, fsubmits, fcached, fsync_ops;
 static SRWLOCK fake_lock = SRWLOCK_INIT;
 static int fake = -1;
@@ -3946,6 +4051,31 @@ static struct fake_bo *
 fake_bo(uint32_t h)
 {
    return h && h <= fbo_cap && fbo[h - 1].cpu ? &fbo[h - 1] : NULL;
+}
+
+#define FAKE_TS_HZ 13000000ull
+
+/* 1 unless MALIKM_FAKE_TIMESTAMPS=0. */
+static int
+fake_timestamps(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("MALIKM_FAKE_TIMESTAMPS");
+      on = !(e && *e == '0');
+   }
+   return on;
+}
+
+/* The performance counter in ticks of FAKE_TS_HZ. */
+static uint64_t
+fake_timestamp(void)
+{
+   LARGE_INTEGER c, f;
+   QueryPerformanceCounter(&c);
+   QueryPerformanceFrequency(&f);
+   uint64_t q = (uint64_t)c.QuadPart, hz = (uint64_t)f.QuadPart;
+   return q / hz * FAKE_TS_HZ + q % hz * FAKE_TS_HZ / hz;
 }
 
 /* MALIKM_FAKE_LATENCY_MS in ns; 0: jobs complete when submitted. */
@@ -4057,6 +4187,13 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
          [DRM_PANFROST_PARAM_SELECTED_COHERENCY] = DRM_PANFROST_GPU_COHERENCY_NONE,
       };
       const char *gpu = getenv("MALIKM_FAKE_GPU");
+      if (a->param == DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP ||
+          a->param == DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY) {
+         if (!fake_timestamps())
+            return -MK_EINVAL;
+         a->value = a->param == DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP ? fake_timestamp() : FAKE_TS_HZ;
+         return 0;
+      }
       if (a->param > DRM_PANFROST_PARAM_AFBC_FEATURES &&
           a->param != DRM_PANFROST_PARAM_SELECTED_COHERENCY)
          return -MK_EINVAL;
@@ -4164,8 +4301,15 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
             return -MK_ENOENT;
       if (!a->jc)
          return -MK_EINVAL;
+      /* An older KMD refuses MW_CMD_CYCLE_COUNT; the shim never sends it
+       * one (wtimestamps). */
+      if ((a->requirements & PANFROST_JD_REQ_CYCLE_COUNT) && !fake_timestamps())
+         return -MK_EINVAL;
       fseq++;
       fake_queue(fseq);
+      if ((a->requirements & PANFROST_JD_REQ_CYCLE_COUNT) && ++fcycle_jobs == 1)
+         fprintf(stderr, "malikm-fake: the first job that runs the cycle counter (submit %llu)\n",
+                 (unsigned long long)fseq);
       for (uint32_t i = 0; i < a->bo_handle_count; i++)
          fake_bo(bos[i])->used = fseq;
       wfence_forget(a->out_sync);
@@ -4231,11 +4375,12 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
               code == IOCTL_MALIKM_DRM ? h->Nr : 0, code == IOCTL_MALIKM_DRM ? h->Size : 0);
    switch (code) {
    case IOCTL_MALIKM_VERSION: {
-      /* The emulated kernel driver answers every later call itself. */
+      /* The emulated kernel driver answers every later call itself. With
+       * the timestamps, 1.3 at least, as wddm_minor gives it. */
       MALIKM_VERSION *v = buf;
       memset(v, 0, sizeof(*v));
       v->Major = MALIKM_DRM_MAJOR;
-      v->Minor = MALIKM_CLIENT_MINOR;
+      v->Minor = MALIKM_CLIENT_MINOR < 3 && fake_timestamps() ? 3 : MALIKM_CLIENT_MINOR;
       strcpy(v->Name, "panfrost");
       break;
    }

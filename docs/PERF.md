@@ -334,8 +334,9 @@ on 26.2 in `mesa-patches/`, for the OpenGL ICD and the D3D UMD alike:
 
 0911 reads the old BO with Mesa's streaming-load copy, which on ARM64 is
 built for GCC only, so on Windows it is a plain `memcpy`. Left out: the BO
-labels and the skip of repeated ones (the shim reports uAPI 1.1 to the
-Gallium driver, which then sends no labels), and the Linux DRM shim's
+labels and the skip of repeated ones (the shim tells the Gallium driver
+uAPI 1.3 at most, below the labels' 1.4, so it sends none), and the Linux
+DRM shim's
 label call. The writers of a texture are submitted before it turns
 linear, and the written range of SSBOs and transform feedback targets is
 whole, in 0904 and 0908 already.
@@ -360,10 +361,11 @@ UMD's present copy.
 | Event queries | S_OK whether or not the GPU had finished: frame limiters and ANGLE's fences let the CPU run ahead | the fence of the flush after End, polled | UMD, 0920 |
 | Fences and syncobj waits (Gallium) | a wait on a fence waited for the whole queue | the fence's own submission (`wfence`) | shim |
 | GetData on occlusion and timestamp queries | blocked until the GPU finished the query's frame (the wait flag was inverted, and Panfrost waited regardless) | never waits; DO_NOT_FLUSH honoured | UMD, 0920 and 0921 |
-| TIMESTAMP_DISJOINT | the counter's frequency (0 here) for values in nanoseconds | 1 GHz, disjoint while the frequency is unknown | UMD, 0921; real timestamps: KMD core, below |
+| TIMESTAMP_DISJOINT | the counter's frequency (0 here) for values in nanoseconds | 1 GHz, disjoint while the frequency is unknown | UMD, 0921 |
+| Timestamp queries, `GL_TIMESTAMP` | none: the shim told the Gallium drivers uAPI 1.1 | 1.3 with a maliwddm that runs the GPU's cycle counter; the counter on the chains that write a timestamp | shim, with maliwddm ([VULKAN.md](VULKAN.md) section 11) |
 | A read map of a staging texture | AFBC or tiled: a blit to linear, a submission and a wait at map time, or a CPU detile | staging textures linear | UMD, 0923 |
 | WAIT_BO with no limit (a read map, a query result) | a wait for everything submitted, not for the BO's last job | the BO's own submission, at most 10 s | shim |
-| The CPU's read of a staging texture | write-combined memory, read a word at a time | CPU-cached staging BOs with `MW_ESCAPE_SYNC_BO`, as panvk has (the shim reports uAPI 1.1 to the Gallium drivers, so they ask for none) | UMD, next |
+| The CPU's read of a staging texture | write-combined memory, read a word at a time | CPU-cached staging BOs with `MW_ESCAPE_SYNC_BO`, as panvk has (the shim tells the Gallium drivers uAPI 1.3 at most, so they ask for none) | UMD, next |
 | Copies between buffers | on the CPU (`util_resource_copy_region`): a wait for the source's writer and a copy out of write-combined memory | a compute copy (upstream Mesa 29e0483cc4f, a libpan kernel), above a size measured here, since each costs two submissions | UMD, next |
 | WRITE_DISCARD and NO_OVERWRITE maps of dynamic buffers | a fresh BO from the cache, or none; no wait | nothing to do | done |
 | Dynamic textures | the first 8 WRITE_DISCARD maps of an AFBC texture go through a staging blit, then Panfrost makes it linear | nothing to do | done |
@@ -435,10 +437,9 @@ texture, a direct flip of the buffer.
 
 **Direct flip** (display): [VULKAN.md](VULKAN.md) section 4.2.
 
-**GPU timestamps** (KMD core): the list in [VULKAN.md](VULKAN.md)
-section 11. The Gallium drivers read the counter's frequency only at uAPI
-1.3 or later, so the shim would also report 1.3 to them once maliwddm
-gives it.
+**GPU timestamps**: given by maliwddm and passed on by the shim
+([VULKAN.md](VULKAN.md) section 11). Only the tablet shows whether the
+timestamp runs at `CNTFRQ_EL0` there (maliwddm's GPU_TIME record).
 
 ## Tools
 
