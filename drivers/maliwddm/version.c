@@ -120,6 +120,12 @@ static volatile LONG ProbeConfirmed;
 static WCHAR ParamsBuf[512];
 static UNICODE_STRING ParamsPath;
 
+/* The same key for the MT6789's start guard (mt6789.c). */
+PUNICODE_STRING MwParamsKey(void)
+{
+    return &ParamsPath;
+}
+
 static NTSTATUS OpenParams(ACCESS_MASK Access, HANDLE *Key)
 {
     OBJECT_ATTRIBUTES oa;

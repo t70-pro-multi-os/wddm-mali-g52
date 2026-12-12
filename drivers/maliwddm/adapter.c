@@ -912,11 +912,12 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
 #ifdef MALI_SOC_MT6789
-    /* GPU0's resources by address; without the Mali's or MFG_TOP's range
-     * the start fails here, before the display is taken over. */
+    /* The start guard, then GPU0's resources by address. A guard that
+     * refuses, or no Mali or MFG_TOP range, fails the start here, before
+     * the display is taken over (mt6789.c). */
     st = MwMt6789Open(a);
     if (!NT_SUCCESS(st))
-        return MwRet(a, L"Fail_Resources", st);
+        return MwRet(a, a->Mt.Refused ? L"Fail_Guard" : L"Fail_Resources", st);
 #endif
 #if !MW_RENDER_ONLY
     st = MwDisplayStart(a);

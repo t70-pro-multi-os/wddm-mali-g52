@@ -50,6 +50,11 @@ typedef struct _MK_MT6789 {
 
 #define MK_MT_TAG               '9tkM'
 
+/* "<service key>\Parameters", from DriverEntry: where the start guard's
+ * override is (mt6789.h). Empty if it did not fit. */
+static WCHAR MkParamsBuf[256];
+static UNICODE_STRING MkParamsPath;
+
 static NTSTATUS MtPrepare(WDFDEVICE Device, PDEVICE_CONTEXT Dev, WDFCMRESLIST Translated)
 {
     MT_RES res[16];
@@ -63,6 +68,13 @@ static NTSTATUS MtPrepare(WDFDEVICE Device, PDEVICE_CONTEXT Dev, WDFCMRESLIST Tr
         return STATUS_INSUFFICIENT_RESOURCES;
     MtRecOpen(&Dev->Mt->Rec, WdfDeviceWdmGetPhysicalDevice(Device), WdfDeviceWdmGetDeviceObject(Device), 'K');
     MtRecPut(&Dev->Mt->Rec, MT_STEP_START, STATUS_SUCCESS, count, 0, 0, 0);
+    /* A power sequence that hung the SoC at an earlier start is not run
+     * again unless asked: the start fails here, before SPM0 or MFG_TOP is
+     * touched (mt6789.h, the start guard). */
+    st = MtGuardStart(&Dev->Mt->Rec, &MkParamsPath);
+    MkLog(Dev, L"Mt6789Guard", NT_SUCCESS(st) ? 0 : (ULONG)st);
+    if (!NT_SUCCESS(st))
+        return st;
 
     for (ULONG i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
@@ -387,6 +399,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
 
+#ifdef MALI_SOC_MT6789
+    RtlInitEmptyUnicodeString(&MkParamsPath, MkParamsBuf, sizeof(MkParamsBuf));
+    if (RegistryPath == NULL || !NT_SUCCESS(RtlAppendUnicodeStringToString(&MkParamsPath, RegistryPath)) ||
+        !NT_SUCCESS(RtlAppendUnicodeToString(&MkParamsPath, L"\\Parameters")))
+        MkParamsPath.Length = 0;
+#endif
     WDF_DRIVER_CONFIG_INIT(&config, MkEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }
