@@ -157,7 +157,9 @@ if ($script:m5ok -or $Force) {
       }
     }
     Write-Log "  VulkanDriverName $icd"
-    Result 'vkprobe' (Run-Tool 'vkprobe' (Join-Path $arm 'vkprobe.exe') $arg -Timeout 180) -Info
+    # As a program sees it (no PAN_I_WANT_A_BROKEN_VULKAN_DRIVER), with five
+    # seconds of frames through the swap chain.
+    Result 'vkprobe' (Run-Tool 'vkprobe' (Join-Path $arm 'vkprobe.exe') "$arg --as-app --window 5" -Timeout 180) -Info
   }
   Step 'record after the drawing tests' { Save-Record 'tests' }
 } else {
