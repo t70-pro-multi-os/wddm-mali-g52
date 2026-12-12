@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: MIT
+/*
+ * The shim's D3DKMT path (an OpenGL or Vulkan process) on a mock KMD, with
+ * and without completion events (D3DKMTSignalSynchronizationObject2 with a
+ * CPU event after each Render).
+ *
+ * Built with win32-compat/malikm_drm.c and MALIKM_KMT_TEST, which makes the
+ * shim take its D3DKMT functions from malikm_kmt_test_resolve() below. The
+ * mock runs one in-order queue: each Render completes JOB_MS after the one
+ * before it, on a thread of its own, and an enqueued CPU event is set when
+ * the queue gets to it.
+ *
+ * The scenario is what Panfrost does each frame: submit a job, then ask
+ * whether another buffer, one the job does not use, is busy (the BO cache
+ * and WRITE_DISCARD maps ask with a timeout of 0), and wait for a syncobj.
+ *
+ *   test.exe            with completion events; the checks must hold
+ *   test.exe noevents   the D3DKMT functions without the signal call, as
+ *                       before: every answer waits for the whole queue
+ *
+ * It prints one line of counts per run: WaitForIdle calls, fence polls (the
+ * KMD's STATS escape), and the time the "is it busy" questions blocked.
+ */
+#include <windows.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "util/os_time.h"
+#include "drm-uapi/drm.h"
+#include "drm-uapi/panfrost_drm.h"
+#include "maliwddm_abi.h"
+#include "xf86drm.h"
+
+typedef NTSTATUS (APIENTRY *KMT_FN)(void *);
+
+#define M_INVALID ((NTSTATUS)0xC000000DL)       /* STATUS_INVALID_PARAMETER */
+#define M_NO_MEMORY ((NTSTATUS)0xC0000017L)     /* STATUS_NO_MEMORY */
+#define M_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL) /* STATUS_NOT_SUPPORTED */
+
+int malikm_open(void);
+
+/* The shim's log, which d3d10umd and the OpenGL ICD otherwise provide. */
+void
+DebugPrintf(const char *format, ...)
+{
+   (void)format;
+}
+
+/* ---- the mock KMD ---- */
+
+#define JOB_MS 20
+#define ADAPTER 0x100
+#define DEVICE 0x200
+#define CONTEXT 0x300
+#define MAX_ALLOCS 64
+#define MAX_EVENTS 256
+
+static uint8_t cmdbuf[4096];
+static D3DDDI_ALLOCATIONLIST alist[256];
+static D3DDDI_PATCHLOCATIONLIST plist[256];
+
+static struct {
+   D3DKMT_HANDLE h;
+   void *cpu;
+   uint64_t va, size;
+} allocs[MAX_ALLOCS];
+static uint64_t next_va = 0x10000000;
+
+static SRWLOCK q_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE q_cv = CONDITION_VARIABLE_INIT;
+static uint32_t submitted, completed;
+static struct {
+   uint32_t seq;
+   HANDLE ev;
+} events[MAX_EVENTS];
+static uint32_t nevents;
+
+static volatile LONG n_renders, n_wait_for_idle, n_fence_polls, n_signals;
+
+/* The queue: one job at a time, JOB_MS each, in order. */
+static DWORD WINAPI
+gpu_thread(void *arg)
+{
+   (void)arg;
+   AcquireSRWLockExclusive(&q_lock);
+   for (;;) {
+      while (completed == submitted)
+         SleepConditionVariableSRW(&q_cv, &q_lock, INFINITE, 0);
+      ReleaseSRWLockExclusive(&q_lock);
+      Sleep(JOB_MS);
+      AcquireSRWLockExclusive(&q_lock);
+      completed++;
+      for (uint32_t i = 0; i < nevents;) {
+         if (events[i].seq <= completed) {
+            SetEvent(events[i].ev);
+            CloseHandle(events[i].ev);
+            events[i] = events[--nevents];
+         } else {
+            i++;
+         }
+      }
+      WakeAllConditionVariable(&q_cv);
+   }
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_enum_adapters2(void *p)
+{
+   D3DKMT_ENUMADAPTERS2 *e = p;
+   if (!e->pAdapters || e->NumAdapters < 1)
+      return M_INVALID;
+   memset(&e->pAdapters[0], 0, sizeof(e->pAdapters[0]));
+   e->pAdapters[0].hAdapter = ADAPTER;
+   e->pAdapters[0].AdapterLuid.LowPart = 1;
+   e->NumAdapters = 1;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_escape(void *p)
+{
+   D3DKMT_ESCAPE *e = p;
+   uint32_t code;
+   if (!e->pPrivateDriverData || e->PrivateDriverDataSize < sizeof(code))
+      return M_INVALID;
+   memcpy(&code, e->pPrivateDriverData, sizeof(code));
+   switch (code) {
+   case MW_ESCAPE_GPU_INFO: {
+      MW_ESCAPE_GPU_INFO_DATA *g = e->pPrivateDriverData;
+      if (e->PrivateDriverDataSize < sizeof(*g))
+         return M_INVALID;
+      g->Value[DRM_PANFROST_PARAM_GPU_PROD_ID] = 0x9093;
+      g->Count = 1;
+      g->Valid = 1ull << DRM_PANFROST_PARAM_GPU_PROD_ID;
+      return 0;
+   }
+   case MW_ESCAPE_ALLOC_INFO: {
+      MW_ESCAPE_ALLOC_INFO_DATA *a = e->pPrivateDriverData;
+      for (int i = 0; i < MAX_ALLOCS; i++) {
+         if (allocs[i].h && allocs[i].h == a->hAllocation) {
+            a->GpuVa = allocs[i].va;
+            a->Size = allocs[i].size;
+            return 0;
+         }
+      }
+      return M_INVALID;
+   }
+   case MW_ESCAPE_STATS: {
+      MW_ESCAPE_STATS_DATA *s = e->pPrivateDriverData;
+      if (e->PrivateDriverDataSize < offsetof(MW_ESCAPE_STATS_DATA, Running) + sizeof(s->Running))
+         return M_INVALID;
+      InterlockedIncrement(&n_fence_polls);
+      AcquireSRWLockShared(&q_lock);
+      s->LastSubmittedFence = submitted;
+      s->LastCompletedFence = completed;
+      s->Queued = submitted - completed;
+      s->Running = 0;
+      ReleaseSRWLockShared(&q_lock);
+      return 0;
+   }
+   default:
+      /* MW_ESCAPE_WDDM refused: a WDDM 1.3 KMD, no residency calls. */
+      return M_NOT_SUPPORTED;
+   }
+}
+
+static NTSTATUS APIENTRY
+m_create_device(void *p)
+{
+   ((D3DKMT_CREATEDEVICE *)p)->hDevice = DEVICE;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_destroy_device(void *p)
+{
+   (void)p;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_create_context(void *p)
+{
+   D3DKMT_CREATECONTEXT *c = p;
+   c->hContext = CONTEXT;
+   c->pCommandBuffer = cmdbuf;
+   c->CommandBufferSize = sizeof(cmdbuf);
+   c->pAllocationList = alist;
+   c->AllocationListSize = sizeof(alist) / sizeof(alist[0]);
+   c->pPatchLocationList = plist;
+   c->PatchLocationListSize = sizeof(plist) / sizeof(plist[0]);
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_create_allocation(void *p)
+{
+   D3DKMT_CREATEALLOCATION *ca = p;
+   for (UINT k = 0; k < ca->NumAllocations; k++) {
+      D3DDDI_ALLOCATIONINFO *ai = &ca->pAllocationInfo[k];
+      MW_ALLOCATION_INFO pi;
+      int i;
+      if (!ai->pPrivateDriverData || ai->PrivateDriverDataSize < sizeof(pi))
+         return M_INVALID;
+      memcpy(&pi, ai->pPrivateDriverData, sizeof(pi));
+      for (i = 0; i < MAX_ALLOCS && allocs[i].h; i++)
+         ;
+      if (i == MAX_ALLOCS)
+         return M_NO_MEMORY;
+      allocs[i].cpu = VirtualAlloc(NULL, (SIZE_T)pi.Size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+      if (!allocs[i].cpu)
+         return M_NO_MEMORY;
+      allocs[i].h = 0x1000 + i;
+      allocs[i].size = pi.Size;
+      allocs[i].va = next_va;
+      next_va += (pi.Size + 0xffff) & ~0xffffull;
+      ai->hAllocation = allocs[i].h;
+   }
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_destroy_allocation(void *p)
+{
+   D3DKMT_DESTROYALLOCATION *d = p;
+   for (UINT k = 0; k < d->AllocationCount; k++) {
+      for (int i = 0; i < MAX_ALLOCS; i++) {
+         if (allocs[i].h && allocs[i].h == d->phAllocationList[k]) {
+            VirtualFree(allocs[i].cpu, 0, MEM_RELEASE);
+            memset(&allocs[i], 0, sizeof(allocs[i]));
+         }
+      }
+   }
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_lock(void *p)
+{
+   D3DKMT_LOCK *l = p;
+   for (int i = 0; i < MAX_ALLOCS; i++) {
+      if (allocs[i].h && allocs[i].h == l->hAllocation) {
+         l->pData = allocs[i].cpu;
+         return 0;
+      }
+   }
+   return M_INVALID;
+}
+
+static NTSTATUS APIENTRY
+m_unlock(void *p)
+{
+   (void)p;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_render(void *p)
+{
+   D3DKMT_RENDER *r = p;
+   if (r->hContext != CONTEXT || r->CommandLength == 0)
+      return M_INVALID;
+   InterlockedIncrement(&n_renders);
+   AcquireSRWLockExclusive(&q_lock);
+   submitted++;
+   WakeAllConditionVariable(&q_cv);
+   ReleaseSRWLockExclusive(&q_lock);
+   r->pNewCommandBuffer = cmdbuf;
+   r->NewCommandBufferSize = sizeof(cmdbuf);
+   r->pNewAllocationList = alist;
+   r->NewAllocationListSize = sizeof(alist) / sizeof(alist[0]);
+   r->pNewPatchLocationList = plist;
+   r->NewPatchLocationListSize = sizeof(plist) / sizeof(plist[0]);
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+m_wait_for_idle(void *p)
+{
+   (void)p;
+   InterlockedIncrement(&n_wait_for_idle);
+   AcquireSRWLockExclusive(&q_lock);
+   while (completed != submitted)
+      SleepConditionVariableSRW(&q_cv, &q_lock, INFINITE, 0);
+   ReleaseSRWLockExclusive(&q_lock);
+   return 0;
+}
+
+/* The scheduler sets the event when the context gets here: after every
+ * Render made so far. It holds its own reference to the event. */
+static NTSTATUS APIENTRY
+m_signal2(void *p)
+{
+   D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 *s = p;
+   HANDLE dup;
+   if (s->hContext != CONTEXT || !s->Flags.EnqueueCpuEvent || !s->CpuEventHandle)
+      return M_INVALID;
+   if (!DuplicateHandle(GetCurrentProcess(), s->CpuEventHandle, GetCurrentProcess(), &dup, 0,
+                        FALSE, DUPLICATE_SAME_ACCESS))
+      return M_INVALID;
+   InterlockedIncrement(&n_signals);
+   AcquireSRWLockExclusive(&q_lock);
+   if (completed == submitted) {
+      SetEvent(dup);
+      CloseHandle(dup);
+   } else if (nevents < MAX_EVENTS) {
+      events[nevents].seq = submitted;
+      events[nevents].ev = dup;
+      nevents++;
+   } else {
+      ReleaseSRWLockExclusive(&q_lock);
+      CloseHandle(dup);
+      return M_NO_MEMORY;
+   }
+   ReleaseSRWLockExclusive(&q_lock);
+   return 0;
+}
+
+static int with_events = 1;
+
+KMT_FN
+malikm_kmt_test_resolve(const char *name)
+{
+   static const struct {
+      const char *name;
+      KMT_FN fn;
+   } fns[] = {
+      {"EnumAdapters2", m_enum_adapters2},
+      {"Escape", m_escape},
+      {"CreateDevice", m_create_device},
+      {"DestroyDevice", m_destroy_device},
+      {"CreateContext", m_create_context},
+      {"CreateAllocation", m_create_allocation},
+      {"DestroyAllocation", m_destroy_allocation},
+      {"Lock", m_lock},
+      {"Unlock", m_unlock},
+      {"Render", m_render},
+      {"WaitForIdle", m_wait_for_idle},
+      {"SignalSynchronizationObject2", m_signal2},
+   };
+   if (!with_events && !strcmp(name, "SignalSynchronizationObject2"))
+      return NULL;
+   for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++)
+      if (!strcmp(fns[i].name, name))
+         return fns[i].fn;
+   return NULL;
+}
+
+/* ---- the scenario ---- */
+
+static int fd;
+static int failures;
+
+#define CHECK(cond, ...)                                                       \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         printf("FAIL %s:%d: ", __FILE__, __LINE__);                           \
+         printf(__VA_ARGS__);                                                  \
+         printf("\n");                                                         \
+         failures++;                                                           \
+      }                                                                        \
+   } while (0)
+
+static uint32_t
+create_bo(void)
+{
+   struct drm_panfrost_create_bo c = {.size = 65536};
+   if (drmIoctl(fd, DRM_IOCTL_PANFROST_CREATE_BO, &c)) {
+      printf("FAIL create_bo: errno %d\n", errno);
+      exit(1);
+   }
+   return c.handle;
+}
+
+static void
+submit(uint32_t bo, uint32_t out_sync)
+{
+   struct drm_panfrost_submit s = {
+      .jc = 0x1000,
+      .bo_handles = (uintptr_t)&bo,
+      .bo_handle_count = 1,
+      .out_sync = out_sync,
+      .requirements = PANFROST_JD_REQ_FS,
+   };
+   if (drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s)) {
+      printf("FAIL submit: errno %d\n", errno);
+      exit(1);
+   }
+}
+
+/* 1 ready, 0 busy. Timeout relative, in ns; the ioctl takes it absolute. */
+static int
+bo_ready(uint32_t bo, int64_t rel_ns, double *blocked_ms)
+{
+   struct drm_panfrost_wait_bo w = {.handle = bo, .timeout_ns = os_time_get_nano() + rel_ns};
+   int64_t t0 = os_time_get_nano();
+   int r = drmIoctl(fd, DRM_IOCTL_PANFROST_WAIT_BO, &w);
+   if (blocked_ms)
+      *blocked_ms += (os_time_get_nano() - t0) / 1e6;
+   return r == 0;
+}
+
+static int
+sync_wait(uint32_t s, int64_t rel_ns)
+{
+   return drmSyncobjWait(fd, &s, 1, os_time_get_nano() + rel_ns, 0, NULL);
+}
+
+int
+main(int argc, char **argv)
+{
+   const int frames = 50;
+   double busy_ms = 0, first_ms = 0;
+
+   with_events = !(argc > 1 && !strcmp(argv[1], "noevents"));
+   CreateThread(NULL, 0, gpu_thread, NULL, 0, NULL);
+
+   fd = malikm_open();
+   if (fd < 0) {
+      printf("FAIL malikm_open: %d (the mock adapter was not taken)\n", fd);
+      return 1;
+   }
+   uint32_t a = create_bo(), b = create_bo(), s1 = 0, s2 = 0;
+   drmSyncobjCreate(fd, 0, &s1);
+   drmSyncobjCreate(fd, 0, &s2);
+
+   int64_t t0 = os_time_get_nano();
+
+   /* Answers: a busy BO is busy, an unused one is not, and a syncobj
+    * wait comes back with its job done. */
+   submit(a, s1);
+   /* Without events a timeout of 0 waited for the whole queue, and so
+    * answered "ready" a job's time later. */
+   CHECK(!bo_ready(a, 0, NULL) || !with_events, "a BO its job is still using was reported ready");
+   CHECK(bo_ready(b, 0, &first_ms), "a BO no job uses was reported busy");
+   CHECK(sync_wait(s1, 1000000000ll) == 0, "the syncobj of a finished job did not signal");
+   CHECK(bo_ready(a, 0, NULL), "a BO whose job is done was reported busy");
+
+   /* A short timeout runs out while the job runs. */
+   submit(a, s1);
+   CHECK(sync_wait(s1, 1000000ll) != 0 || !with_events,
+         "a 1 ms wait for a %d ms job did not time out", JOB_MS);
+   CHECK(sync_wait(s1, 1000000000ll) == 0, "the syncobj did not signal within 1 s");
+
+   /* The frames: a job on A, then "is B free" as the BO cache asks. */
+   for (int i = 0; i < frames; i++) {
+      submit(a, i == frames - 1 ? s2 : 0);
+      CHECK(bo_ready(b, 0, &busy_ms), "frame %d: B, which no job uses, was reported busy", i);
+   }
+   CHECK(sync_wait(s2, 5000000000ll) == 0, "the last frame's syncobj did not signal");
+   CHECK(bo_ready(a, 0, NULL), "A was busy after its last job was done");
+
+   double total_ms = (os_time_get_nano() - t0) / 1e6;
+   printf("%s: %ld renders, %ld WaitForIdle, %ld fence polls, %ld events enqueued;"
+          " \"is it busy\" on an unused BO blocked %.1f ms over %d frames (first %.1f ms);"
+          " %.0f ms in all, %d ms a job\n",
+          with_events ? "completion events" : "no events", n_renders, n_wait_for_idle,
+          n_fence_polls, n_signals, busy_ms, frames, first_ms, total_ms, JOB_MS);
+
+   if (with_events) {
+      CHECK(n_signals == n_renders, "%ld events for %ld renders", n_signals, n_renders);
+      CHECK(n_wait_for_idle == 0, "%ld WaitForIdle calls with events", n_wait_for_idle);
+      CHECK(n_fence_polls == 0, "%ld fence polls with events", n_fence_polls);
+      CHECK(busy_ms < frames * JOB_MS / 10.0,
+            "busy checks on an unused BO blocked %.1f ms, as long as the jobs", busy_ms);
+   } else {
+      /* What the events remove: each of those questions waited for the
+       * whole queue. */
+      CHECK(n_wait_for_idle >= frames, "only %ld WaitForIdle calls without events",
+            n_wait_for_idle);
+   }
+   if (failures)
+      printf("%d check(s) failed\n", failures);
+   return failures ? 1 : 0;
+}

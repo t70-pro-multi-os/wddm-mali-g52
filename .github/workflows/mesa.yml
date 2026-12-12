@@ -274,6 +274,45 @@ jobs:
           Write-Host $deps
           if ($deps -match '(?im)^\s*(vcruntime|msvcp|concrt)\S*\.dll') { throw "libgallium_d3d10.dll imports the Visual C++ runtime ($($Matches[0].Trim())): build it with -Db_vscrt=mt" }
 
+      - name: The shim's completion events on the D3DKMT path (tests/kmt-events)
+        shell: pwsh
+        run: |
+          # win32-compat/malikm_drm.c with the flags the build gives it and
+          # MALIKM_KMT_TEST, which hands it the test's mock KMD in place of
+          # win32u's D3DKMT calls. Run with completion events and without:
+          # the line each prints counts WaitForIdle calls, fence polls and
+          # the time "is it busy" questions blocked.
+          $db = Get-Content build\compile_commands.json -Raw | ConvertFrom-Json
+          $e = $db | Where-Object { $_.file -match 'malikm_drm\.c$' } | Select-Object -First 1
+          if (-not $e) { throw 'no compile command for malikm_drm.c' }
+          if ($e.command -notmatch '^\s*("[^"]+"|\S+)\s+(.*)$') { throw "cannot split: $($e.command)" }
+          $cc = $Matches[1].Trim('"')
+          $flags = ' ' + $Matches[2]
+          foreach ($pat in '\s"?/Fo[^"\s]*"?', '\s"?/Fd[^"\s]*"?', '\s"?/c"?(?=\s|$)', '\s"?/showIncludes"?',
+                           '\s"?[^"\s]*malikm_drm\.c"?\s*$') {
+            $flags = $flags -replace $pat, ''
+          }
+          Set-Content -Encoding ascii build\kmt-flags.rsp "$flags -DMALIKM_KMT_TEST"
+          $libs = @(Get-ChildItem build\src\util, build\src\c11\impl -File | Where-Object { $_.Name -match '^(lib)?mesa_util(_c11)?\.(a|lib)$' } | ForEach-Object { $_.FullName })
+          New-Item -ItemType Directory -Force kmt | Out-Null
+          Push-Location build
+          & $cc '@kmt-flags.rsp' $e.file ..\tests\kmt-events\test.c /Fe:..\kmt\kmt-events.exe /link /SUBSYSTEM:CONSOLE @libs advapi32.lib ole32.lib shell32.lib dbghelp.lib ws2_32.lib synchronization.lib
+          $built = $LASTEXITCODE
+          Pop-Location
+          if ($built) { throw 'tests/kmt-events did not build' }
+          $codes = @{}
+          foreach ($mode in 'events', 'noevents') {
+            $a = @{ FilePath = (Resolve-Path kmt\kmt-events.exe).Path; NoNewWindow = $true; PassThru = $true
+                    RedirectStandardOutput = "kmt\$mode.out"; RedirectStandardError = "kmt\$mode.err" }
+            if ($mode -eq 'noevents') { $a.ArgumentList = 'noevents' }
+            $p = Start-Process @a
+            if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; $codes[$mode] = 'hang' } else { $codes[$mode] = $p.ExitCode }
+            Get-Content "kmt\$mode.out" | Out-Host
+            Get-Content "kmt\$mode.err" -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { "stderr: $_" } | Out-Host
+          }
+          if ($codes['events'] -ne 0) { throw "with completion events: $($codes['events'])" }
+          if ($codes['noevents'] -ne 0) { throw "without completion events: $($codes['noevents'])" }
+
       - name: Smoke test (softpipe, then GALLIUM_DRIVER=panfrost)
         shell: pwsh
         run: |
