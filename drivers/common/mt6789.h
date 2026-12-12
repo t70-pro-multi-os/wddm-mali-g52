@@ -57,7 +57,8 @@ NTSTATUS MtResPick(const MT_RES *Res, ULONG Count, MT_RES_PICK *Pick);
 
 /* ---- the operating points ----
  * The T70 Pro's mtk_gpufreq_mt6789.ko g_default_gpu table: frequency, the
- * two rails, the MFGPLL post-divider. No other voltage is ever written. */
+ * two rails, the MFGPLL post-divider. A rail is only ever set to a voltage
+ * of its column. Index 0 is the fastest, as in the stock module. */
 typedef struct _MT_OPP {
     ULONG Khz;
     ULONG VgpuUv, VsramUv;
@@ -68,9 +69,17 @@ typedef struct _MT_OPP {
 #define MT_OPP_FIXED            44u             /* 390 MHz, VGPU 675 mV, VSRAM_GPU 750 mV */
 extern const MT_OPP MtOpp[MT_OPP_COUNT];
 
-/* MFGPLL_CON1's post-divider and PCW for a rate (Linux clk-pll's
- * calculation for a 26 MHz reference and a 22-bit, 14-fraction-bit PCW),
- * and the rate a CON1 gives. 0 if the rate cannot be made. */
+/* The fastest row a chip may use: the stock module keeps rows 0..44 for
+ * the MT6789T segment (efuse segment id 2) and 7..44 for the MT6789 one
+ * (id 1, and any other id); MtOppTopFor below. Without the efuse (the
+ * lease's version 1 has no reader) the driver takes MT_OPP_TOP. */
+#define MT_OPP_TOP_T            0u              /* 1100 MHz */
+#define MT_OPP_TOP              7u              /* 1003 MHz */
+
+/* MFGPLL_CON1's post-divider and PCW for a rate (the stock module's and
+ * Linux clk-pll's calculation for a 26 MHz reference and a 22-bit,
+ * 14-fraction-bit PCW, rounded to the nearest), and the rate a CON1 gives.
+ * 0 if the rate cannot be made. */
 ULONG MtPllCon1(ULONG Khz, ULONG Posdiv);
 ULONG MtPllHz(ULONG Con1);
 /* Both rails select in 6.25 mV steps from 0.5 V, 7 bits. FALSE off a step. */
@@ -79,6 +88,121 @@ BOOLEAN MtRailSel(ULONG Uv, ULONG *Sel);
 BOOLEAN MtRailPairInTable(ULONG VgpuUv, ULONG VsramUv);
 /* TRUE if the voltage is one the table gives the rail (0 VGPU, 1 VSRAM). */
 BOOLEAN MtRailInTable(ULONG Rail, ULONG Uv);
+
+/* The stock rules the operating-point changes keep (gpufreq_mt6789.c):
+ * VSRAM_GPU follows VGPU above 750 mV and stays at 750 mV below
+ * (__gpufreq_get_vsram_by_vgpu); VSRAM_GPU is never below VGPU nor more
+ * than MT_BUCK_DIFF_UV above it, also between the two writes of a step
+ * (__gpufreq_set_springboard). */
+#define MT_VSRAM_FLOOR_UV       750000u
+#define MT_BUCK_DIFF_UV         200000u
+ULONG MtVsramFor(ULONG VgpuUv);
+/* The table against those rules and its own order: rows by falling
+ * frequency, rails that never rise as the frequency falls, VSRAM_GPU by
+ * MtVsramFor, each rate makeable with its post-divider (2 from 962 MHz
+ * up, 4 below). */
+BOOLEAN MtOppTableValid(void);
+/* The voltage steps of a change, as the stock module's springboard table
+ * (working rows Top..44): going up, the fastest row whose VSRAM_GPU is
+ * within MT_BUCK_DIFF_UV of row Cur's VGPU; going down, the slowest row
+ * whose VGPU is within it of row Cur's VSRAM_GPU. */
+ULONG MtOppSpringUp(ULONG Cur, ULONG Top);
+ULONG MtOppSpringDown(ULONG Cur, ULONG Top);
+/* The stock settle time after a rail moves (__gpufreq_settle_time_vgpu
+ * and _vsram, MT6358): 8 mV/us rising, 4 mV/us falling, plus 9 us for
+ * VGPU (Rail 0) and 8 us for VSRAM_GPU (1). 0 when it does not move. */
+ULONG MtSettleUs(ULONG Rail, ULONG FromUv, ULONG ToUv);
+/* The stock power model (__gpufreq_get_dyn_pgpu): 977 mW at 1100 MHz and
+ * 850 mV, scaled by f V^2 with the module's integer steps, in mW. */
+ULONG MtOppPowerMw(ULONG Opp);
+/* The ceiling a power budget gives (__gpufreq_get_idx_by_pgpu): from the
+ * slowest row up, the first whose power reaches Mw; Top if none does. */
+ULONG MtOppForPower(ULONG Mw, ULONG Top);
+/* The ceiling for a cooling percentage (Windows' PassiveCooling, 100 no
+ * limit): the budget is that share of row Top's power. */
+ULONG MtOppCapPercent(ULONG Percent, ULONG Top);
+
+/* ---- the governor ----
+ * The stock one for this chip: GED's loading-based policy (ged_dvfs.c
+ * ged_dvfs_policy, ged_kpi.c), as it runs without frame information,
+ * which Windows does not give. Every MT_GOV_PERIOD_US the GPU's busy share
+ * of the time since the last sample is taken (kbase's metrics on a job
+ * manager GPU: busy while a job chain is on a slot); the load is the
+ * time-weighted mean of the samples of the last MT_GOV_WINDOW_US. With the
+ * margin at its default of 30, the up threshold is 70, the down threshold
+ * of row i is 70 f(i+1) / f(i) but not below 20; a load of 95 or more
+ * moves up three rows, 70 or more one, below 20 or at the down threshold
+ * or below down one. Plain C, no WDK call. */
+#define MT_GOV_PERIOD_US        2000u           /* GED_DEFAULT_SLIDE_STRIDE_SIZE ms */
+#define MT_GOV_WINDOW_US        8000u           /* GED_DEFAULT_SLIDE_WINDOW_SIZE ms */
+#define MT_GOV_HISTORY          64u             /* MAX_SLIDE_WINDOW_SIZE samples */
+#define MT_GOV_MARGIN           30u             /* GED_DVFS_TIMER_BASED_DVFS_MARGIN */
+#define MT_GOV_ULTRA_HIGH       95u
+#define MT_GOV_ULTRA_LOW        20u
+#define MT_GOV_ULTRA_HIGH_STEP  3u              /* DEFAULT_DVFS_STEP_MODE 0x103 */
+#define MT_GOV_ULTRA_LOW_STEP   1u
+
+typedef struct _MT_GOV {
+    UCHAR Util[MT_GOV_HISTORY];                 /* busy percent of each sample */
+    ULONG SpanUs[MT_GOV_HISTORY];               /* the time it covers */
+    ULONG Taken;                                /* samples taken; the newest is at (Taken - 1) % MT_GOV_HISTORY */
+} MT_GOV;
+
+/* One sample: busy time out of Span, both in us. */
+void MtGovSample(MT_GOV *G, ULONG64 BusyUs, ULONG64 SpanUs);
+/* The window's load, 0..100. */
+ULONG MtGovLoad(const MT_GOV *G);
+/* The row the governor asks for from row Cur, kept within Ceiling (the
+ * fastest allowed) and Floor (the slowest). Load gets the load used. */
+ULONG MtGovDecide(const MT_GOV *G, ULONG Cur, ULONG Ceiling, ULONG Floor, ULONG *Load);
+
+/* The GPU's busy time, as kbase counts it on a job manager GPU: from a job
+ * chain's start on a slot to its end. Run and Idle come from one place at
+ * a time (the driver's interrupt-synchronised job path); Busy from any
+ * thread at any IRQL. Times in the caller's unit (the driver's performance
+ * counter). */
+typedef struct _MT_LOAD {
+    volatile LONG Seq;          /* odd while Run or Idle changes the three below */
+    BOOLEAN Running;            /* a chain runs, since Since */
+    ULONG64 Since;
+    ULONG64 Done;               /* busy time of the chains that ended */
+} MT_LOAD;
+void MtLoadRun(MT_LOAD *L, ULONG64 Now);
+void MtLoadIdle(MT_LOAD *L, ULONG64 Now);
+/* The busy time up to Now. FALSE if Run or Idle kept changing it for
+ * MT_LOAD_TRIES reads: a writer this reader interrupted (one that ran
+ * outside the interrupt's lock) cannot finish until it returns. */
+#define MT_LOAD_TRIES           64u
+BOOLEAN MtLoadBusy(MT_LOAD *L, ULONG64 Now, ULONG64 *Busy);
+
+/* The switch, a DWORD in GPU0's Device Parameters, read at adapter start:
+ * 0 (or not set) the fixed point, MT_OPP_FIXED, as before DVFS; 1 DVFS;
+ * 2 the governor runs and its decisions are recorded, nothing is changed.
+ * The default stays 0 until the tablet has shown DVFS working
+ * (docs/MT6789-POWER.md). */
+#define MT_DVFS_VALUE           L"Mt6789Dvfs"
+#define MT_DVFS_OFF             0u
+#define MT_DVFS_ON              1u
+#define MT_DVFS_SHADOW          2u
+/* The fastest row DVFS may use, a DWORD beside it: only ever lowers what
+ * the chip's segment allows (MtOppTopFor); not set, the segment's. */
+#define MT_DVFS_TOP_VALUE       L"Mt6789DvfsTop"
+
+/* The chip's segment, the low byte of efuse 0x11C10000 + 0x78 (the stock
+ * module's efuse_segment_cell): 2 is MT6789T, whose table starts at row
+ * 0; any other value is MT6789, from row MT_OPP_TOP. Without the efuse
+ * (no reader, or the read failed) MT_OPP_TOP: stock takes its engineering
+ * segment then, row 0, which this chip may not run. */
+#define MT_EFUSE_SEGMENT        0x78u
+#define MT_SEGMENT_MT6789T      2u
+ULONG MtOppTopFor(BOOLEAN Read, ULONG Efuse);
+
+/* MT_STEP_DVFS_START's V2: where the fastest row came from. */
+#define MT_TOP_NO_EFUSE         0u      /* no efuse reader: MT_OPP_TOP */
+#define MT_TOP_SEGMENT          1u      /* the segment, bits 15..8 the efuse's low byte */
+#define MT_TOP_EFUSE_FAILED     2u      /* the read failed: MT_OPP_TOP */
+#define MT_TOP_SOURCE(Kind, Efuse, Setting)                                                         \
+    ((Kind) | ((Efuse) & 0xFFu) << 8 | ((Setting) > 0xFFu ? 0xFFu : (Setting)) << 24)
 
 /* ---- the firmware framebuffer ---- */
 
@@ -221,6 +345,23 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_STOP            0x71u
 #define MT_STEP_GUARD           0x72u           /* the start guard's verdict (MtGuardDecide) */
 
+/* 0xD0..0xDF: the operating point (MtPowerSetOpp, the governor, the cap).
+ * Not steps of the sequences: no BEGIN, nothing the start guard scans. */
+#define MT_STEP_DVFS_START      0xD0u           /* what the switch asked and what runs */
+#define MT_STEP_OPP             0xD1u           /* one change, done or failed */
+#define MT_STEP_OPP_REFUSED     0xD2u           /* a change asked for and not made */
+#define MT_STEP_OPP_CAP         0xD3u           /* the thermal cap moved */
+#define MT_STEP_OPP_SUMMARY     0xD4u           /* a minute of the governor */
+#define MT_STEP_DVFS_STOP       0xD5u
+
+/* MT_STEP_OPP's V0 bits 31..24: the part of the change that failed. */
+#define MT_OPP_PART_NONE        0u
+#define MT_OPP_PART_STATE       1u      /* the rails or MFGPLL were not at the row the driver had */
+#define MT_OPP_PART_VOLT        2u      /* a selector write, or its readback */
+#define MT_OPP_PART_POSDIV      3u      /* MFGPLL's post-divider */
+#define MT_OPP_PART_HOP         4u      /* the frequency hop */
+#define MT_OPP_PART_RATE        5u      /* MFGPLL not at the new rate after it */
+
 /* TRUE for an entry that is flushed to disk before the driver goes on: a
  * BEGIN, a failure, and the end of each sequence (the power sequences, the
  * GPU's start and stop, a driver start and stop, the guard), so that a
@@ -304,6 +445,12 @@ typedef struct _MT_IO {
     void (*DelayUs)(void *Ctx, ULONG Us);
     /* One entry of the record. May be NULL. */
     void (*Rec)(void *Ctx, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D);
+    /* MFGPLL's PCW to Pcw by frequency hopping (FHCTL), the post-divider
+     * and the PLL's lock left as they are; STATUS_SUCCESS once MFGPLL_CON1
+     * holds Pcw. The stock kernel has the MCUPM do it (clk-fhctl-mcupm.c);
+     * on Windows it is the SoC power driver's, and NULL until its lease
+     * offers it (docs/MT6789-POWER.md, "What the lease needs"). */
+    NTSTATUS (*Hop)(void *Ctx, ULONG Pcw);
 } MT_IO;
 
 typedef struct _MT_POWER {
@@ -313,6 +460,16 @@ typedef struct _MT_POWER {
     ULONG Hz;                   /* the GPU clock while On, else 0 */
     ULONG FailStep;             /* the step of the last failure, 0 none */
     NTSTATUS IoErr;             /* the first failed access of the step running */
+    /* The operating point. Opp is the row the GPU runs at while On and,
+     * with OppKept, the one the next MtPowerOn starts at (the stock driver
+     * comes back at the last row it committed); without OppKept power-on
+     * takes MT_OPP_FIXED. */
+    ULONG Opp;
+    BOOLEAN OppKept;
+    BOOLEAN OppFault;           /* a change failed: none is made again until the next start */
+    BOOLEAN OppQuiet;           /* the caller's: a change that succeeds is not recorded */
+    ULONG OppPart;              /* MT_OPP_PART_* of the last failure */
+    ULONG OppChanges;           /* changes made since the start */
 } MT_POWER;
 
 /* Both run with the MFG power lease entered, at PASSIVE_LEVEL.
@@ -333,10 +490,105 @@ typedef struct _MT_POWER {
 NTSTATUS MtPowerOn(MT_POWER *P);
 NTSTATUS MtPowerOff(MT_POWER *P);
 
+/* PASSIVE_LEVEL, with the lease entered if the GPU is On: from row P->Opp
+ * to row Target, as the stock __gpufreq_generic_commit_gpu. Going up the
+ * rails first, in springboard steps (VSRAM_GPU then VGPU in each), then
+ * the frequency; going down the frequency first, then the rails (VGPU then
+ * VSRAM_GPU). Each step waits the stock settle time and reads the rails
+ * back. The frequency moves by Io.Hop; where the post-divider changes
+ * (rows 10 and 11) it is written as stock does, after the hop going up and
+ * before it going down, so the clock never passes the faster of the two
+ * rows on the way. Before anything is written the PLL and the selectors
+ * are read: they have to be at row P->Opp.
+ *
+ * With the GPU off nothing is touched: the row is kept for the next
+ * MtPowerOn. Refused, with nothing touched (MT_STEP_OPP_REFUSED): a Target
+ * outside Top..MT_OPP_FIXED (STATUS_INVALID_PARAMETER), Uncertain or an
+ * earlier change failed (STATUS_INVALID_DEVICE_STATE), the GPU on and no
+ * Io.Hop (STATUS_NOT_SUPPORTED). A failure stops the change where it is: by
+ * the order above the rails then still hold at least what the clock running
+ * needs, and VSRAM_GPU is within MT_BUCK_DIFF_UV above VGPU. OppFault is
+ * set, OppKept cleared (the next power-on is at MT_OPP_FIXED), and the
+ * record says which part failed and where the PLL and the rails are. */
+NTSTATUS MtPowerSetOpp(MT_POWER *P, ULONG Target, ULONG Top);
+
+/* ---- DVFS: the governor, the cap and the switch around MtPowerSetOpp ----
+ * Plain C over MT_POWER, its record included; the Windows side (mt6789_host.c)
+ * adds the timer, the thread, the lease and the lock. */
+#define MT_DVFS_REC_FIRST       32u     /* changes and caps recorded one by one per start */
+#define MT_DVFS_REFUSED_FIRST   4u      /* refusals recorded one by one per start */
+#define MT_DVFS_SUMMARY_MS      60000u  /* at most one MT_STEP_OPP_SUMMARY a minute */
+
+typedef struct _MT_DVFS {
+    ULONG Asked;                /* the switch as read */
+    ULONG Mode;                 /* MT_DVFS_* in effect */
+    ULONG Top;                  /* the fastest row */
+    ULONG Cap;                  /* the thermal ceiling, Top..MT_OPP_FIXED */
+    ULONG CapPercent;
+    volatile ULONG Shadow;      /* MT_DVFS_SHADOW: the row the governor is at */
+    MT_GOV Gov;                 /* MtDvfsTick's own */
+    volatile LONG LoadSum;      /* MtDvfsTick's loads since the last summary */
+    volatile LONG Samples;
+    ULONG Changes, Refused, Failed, Caps;       /* since the start */
+    ULONG Written, CapsWritten;                 /* of those, recorded one by one */
+    BOOLEAN PeriodOpen;
+    ULONG PeriodChanges, PeriodFast, PeriodSlow, PeriodStartMs;
+} MT_DVFS;
+
+/* The switch, the fastest row and whether Io.Hop exists: the mode in
+ * effect (MT_DVFS_ON without a hop runs as MT_DVFS_SHADOW), recorded
+ * (MT_STEP_DVFS_START, with the caller's Source, MT_TOP_SOURCE: where Top
+ * came from, and the efuse read's status). A table that fails
+ * MtOppTableValid turns DVFS off. */
+void MtDvfsStart(MT_DVFS *D, MT_POWER *P, ULONG Asked, ULONG Top, ULONG Source, NTSTATUS Efuse);
+/* set_opp: row Level, kept within the cap (MT_DVFS_ON: MtPowerSetOpp, so
+ * with the lease entered if the GPU is on; MT_DVFS_SHADOW: only noted).
+ * Refused outside Top..MT_OPP_FIXED, with DVFS off, or after a failed
+ * change; a failed change turns DVFS off until the next start. */
+NTSTATUS MtDvfsSetOpp(MT_DVFS *D, MT_POWER *P, ULONG Level);
+/* current_opp: the row the GPU runs at, or starts at when it is off. */
+ULONG MtDvfsCurrent(const MT_DVFS *D, const MT_POWER *P);
+/* cap: Windows' passive cooling percentage (100 none) as a ceiling by the
+ * stock power model, recorded when the ceiling moves; a faster row is left
+ * at once. */
+NTSTATUS MtDvfsCap(MT_DVFS *D, MT_POWER *P, ULONG Percent);
+/* The governor's sample, any IRQL, from one caller at a time: the row it
+ * asks for from row Cur (the same row when there is nothing to change). */
+ULONG MtDvfsTick(MT_DVFS *D, ULONG Cur, ULONG64 BusyUs, ULONG64 SpanUs);
+/* MT_STEP_OPP_SUMMARY when MT_DVFS_SUMMARY_MS have passed since the last
+ * (or Force) and something happened. NowMs is any millisecond clock. */
+void MtDvfsSummary(MT_DVFS *D, MT_POWER *P, ULONG NowMs, BOOLEAN Force);
+void MtDvfsStop(MT_DVFS *D, MT_POWER *P);
+
 /* ---- the Windows side (mt6789_host.c) ---- */
 #ifndef MT6789_NO_HOST
 
 #include "MfgPowerInterface.h"
+
+/* SPM0's MFG power interface, version 2: version 1 and the two operations
+ * DVFS needs that the lease's register access cannot do safely
+ * (docs/MT6789-POWER.md, "What SPM0 has to add"). Defined here, with the
+ * GUID and layout asked of MtkSpm, until MfgPowerInterface.h carries it.
+ *
+ * MfgPllHop: inside Enter and Leave, MFGPLL running. MFGPLL's PCW to Pcw
+ * by frequency hopping (no relock, no mux change, the post-divider and
+ * MFGPLL_CON0 left alone), returning once MFGPLL_CON1's PCW reads Pcw.
+ * STATUS_INVALID_PARAMETER for a Pcw whose VCO, at the post-divider in
+ * MFGPLL_CON1, is outside 1.5 to 3.8 GHz.
+ *
+ * EfuseRead32: inside Enter and Leave. One read of the efuse block at
+ * 0x11C10000: offset 0x78 (the segment) and 0x5C0, 0x5C4, 0x5C8 (the
+ * GPU's PTP values) only. */
+#ifndef MTK_MFG_POWER_INTERFACE_VERSION_2
+static const GUID GUID_MTK_MFG_POWER_INTERFACE_V2 =
+    {0x1feeb8e3,0x7008,0x4350,{0x9f,0x81,0x7d,0xbe,0x63,0xe1,0xd9,0xa9}};
+#define MTK_MFG_POWER_INTERFACE_VERSION_2 2U
+typedef struct {
+    MTK_MFG_POWER_INTERFACE V1;
+    NTSTATUS (NTAPI *MfgPllHop)(PVOID Context,ULONGLONG Token,ULONG Pcw);
+    NTSTATUS (NTAPI *EfuseRead32)(PVOID Context,ULONGLONG Token,ULONG Offset,PULONG Value);
+} MTK_MFG_POWER_INTERFACE_V2;
+#endif
 
 typedef struct _MT_REC {
     PUCHAR Buf;                 /* MT_REC_BYTES, non-paged */
@@ -372,27 +624,75 @@ void MtRecClose(MT_REC *R);
  * flushed. STATUS_SUCCESS to go on, MT_GUARD_STATUS to fail the start. */
 NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params);
 
+#define MT_DVFS_ENTER_FAILS     8u      /* Enter refused this many times in a row: DVFS off */
+
 typedef struct _MT_HOST {
     MT_REC *Rec;
     PFILE_OBJECT SpmFile;       /* SPM0, open while the lease is held */
     MTK_MFG_POWER_INTERFACE Spm;
+    /* Version 2's (NULL with version 1): the hop and the efuse */
+    NTSTATUS (NTAPI *SpmHop)(PVOID Context, ULONGLONG Token, ULONG Pcw);
+    NTSTATUS (NTAPI *SpmEfuse)(PVOID Context, ULONGLONG Token, ULONG Offset, PULONG Value);
     BOOLEAN SpmHave;            /* the interface is referenced */
     BOOLEAN Leased;             /* Token is ours */
     BOOLEAN Poisoned;           /* left with Quarantine: not released */
     ULONGLONG Token;
     volatile ULONG *MfgTop;     /* mapped */
     MT_POWER Power;
+    /* One at a time: the power sequences, the operating point's changes,
+     * the cap. A KMUTEX: the lease needs PASSIVE_LEVEL inside it. */
+    KMUTEX Gate;
+    /* DVFS (maliwddm only; MtHostDvfsStart). The governor samples MT_LOAD
+     * on a high-resolution timer at DISPATCH_LEVEL and hands the row it
+     * wants to the worker thread, which makes the change at PASSIVE_LEVEL. */
+    MT_DVFS Dvfs;
+    MT_LOAD Load;               /* the job path's: MtLoadRun and MtLoadIdle */
+    BOOLEAN DvfsStarted;
+    PEX_TIMER Timer;
+    PKTHREAD Worker;
+    KEVENT Wake;
+    volatile LONG End;          /* the worker returns */
+    volatile LONG Live;         /* the GPU on and the timer in use */
+    volatile LONG Parked;       /* stopped at idle: MtHostDvfsWake arms it again */
+    volatile LONG Ticking;      /* a tick runs */
+    volatile LONG Rebase;       /* the next tick starts a new span */
+    volatile LONG Want;         /* the row the governor asked for, -1 none */
+    ULONG EnterFails;
+    ULONG64 LastBusy, LastNow, QpcHz;
 } MT_HOST;
 
 /* PASSIVE_LEVEL. Maps MFG_TOP, finds the SoC power driver by its device
- * interface, queries the MFG power interface and takes the lease. On
- * failure nothing is held. */
+ * interface, queries the MFG power interface (version 2, else 1) and takes
+ * the lease. On failure nothing is held. */
 NTSTATUS MtHostAttach(MT_HOST *H, MT_REC *Rec, PHYSICAL_ADDRESS MfgTop);
-/* PASSIVE_LEVEL. The lease given back (kept if poisoned), the interface,
- * SPM0 and the mapping let go. The GPU is powered off first if it is on. */
+/* PASSIVE_LEVEL. DVFS stopped, the lease given back (kept if poisoned),
+ * the interface, SPM0 and the mapping let go. The GPU is powered off first
+ * if it is on. */
 void MtHostDetach(MT_HOST *H);
-/* PASSIVE_LEVEL. MtPowerOn and MtPowerOff inside the lease. */
+/* PASSIVE_LEVEL. MtPowerOn and MtPowerOff inside the lease; with DVFS the
+ * governor's timer runs while the GPU is on. */
 NTSTATUS MtHostPowerOn(MT_HOST *H);
 NTSTATUS MtHostPowerOff(MT_HOST *H);
+
+/* PASSIVE_LEVEL, after MtHostAttach, once: DVFS as Asked (MT_DVFS_*, the
+ * Mt6789Dvfs setting), from the fastest row the chip's segment allows
+ * (read through version 2's efuse), or TopSetting if that is slower
+ * (MT_OPP_COUNT or more: not set). Recorded (MT_STEP_DVFS_START). The
+ * timer and the worker exist only while DVFS or its shadow runs. */
+void MtHostDvfsStart(MT_HOST *H, ULONG Asked, ULONG TopSetting);
+/* The operating point's entry points for the rest of the driver (thermal,
+ * runtime power), all usable from a PASSIVE_LEVEL worker that may itself
+ * be inside MtHostPowerOn or MtHostPowerOff on the same thread:
+ * set_opp, PASSIVE_LEVEL: row Level (MtDvfsSetOpp), the lease entered if
+ * the GPU is on; */
+NTSTATUS MtHostSetOpp(MT_HOST *H, ULONG Level);
+/* current_opp, any IRQL: the row the GPU runs at, or starts at; */
+ULONG MtHostCurrentOpp(MT_HOST *H);
+/* cap, PASSIVE_LEVEL: Windows' passive cooling percentage (100 none),
+ * MtDvfsCap. */
+NTSTATUS MtHostSetCap(MT_HOST *H, ULONG Percent);
+/* DISPATCH_LEVEL or below, after work was queued for the GPU: the timer
+ * again if it stopped at idle. */
+void MtHostDvfsWake(MT_HOST *H);
 
 #endif /* MT6789_NO_HOST */

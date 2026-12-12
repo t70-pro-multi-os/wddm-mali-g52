@@ -36,8 +36,19 @@ static int Fail(void)
     return ++Soc.Calls == Soc.FailAt;
 }
 
+static void Ev(int Kind, ULONG A, ULONG B)
+{
+    if (Soc.Evs < 512) {
+        Soc.Ev[Soc.Evs].Kind = Kind;
+        Soc.Ev[Soc.Evs].A = A;
+        Soc.Ev[Soc.Evs].B = B;
+    }
+    Soc.Evs++;
+}
+
 static int RailsOn(void) { return Soc.On[0] && Soc.On[1]; }
 static int PllOn(void) { return (Soc.Pll0 & 1) && (Soc.Pll3 & 3) == 1; }
+static ULONG Uv(int R);
 static int DomainLive(int N) { return Soc.Powered[N] && (Soc.Con[N] & CON_BITS) == CON_ON && !Soc.Ack[N]; }
 
 static int TopClocked(void)
@@ -64,6 +75,50 @@ static int Mfg1Protected(void)
 {
     return (Soc.ProtA & 0x600000) == 0x600000 && (Soc.ProtB & 0x200000) == 0x200000 &&
            (Soc.ProtC & 0xE0) == 0xE0;
+}
+
+static ULONG Uv(int R)
+{
+    return 500000u + 6250u * (Soc.Sel[R] & 0x7F);
+}
+
+/* The slowest row at least as fast as Hz (the PCW's rounding allowed):
+ * what the rails must hold for the clock to run at Hz. -1 above the table. */
+static int RowFor(ULONG Hz)
+{
+    for (int i = MT_OPP_COUNT - 1; i >= 0; i--)
+        if ((unsigned long long)MtOpp[i].Khz * 1000u + 2000u >= Hz)
+            return i;
+    return -1;
+}
+
+/* The rails against each other and against Hz, the fastest the GPU's
+ * clock is or passes through. */
+static void Safe(const char *What, ULONG Hz)
+{
+    ULONG v = Uv(0), s = Uv(1);
+    int r;
+
+    if (!Soc.On[0] || !Soc.On[1])
+        return;
+    if (s < v || s - v > MT_BUCK_DIFF_UV)
+        Bad("%s: VSRAM_GPU %u uV against VGPU %u uV", What, s, v);
+    if (Hz == 0)
+        return;
+    r = RowFor(Hz);
+    if (r < 0)
+        Bad("%s: the GPU clock at %u Hz, above the table", What, Hz);
+    else if (v < MtOpp[r].VgpuUv || s < MtOpp[r].VsramUv)
+        Bad("%s: the GPU clock at %u Hz needs %u/%u uV, the rails hold %u/%u", What, Hz, MtOpp[r].VgpuUv,
+            MtOpp[r].VsramUv, v, s);
+}
+
+static int PllOn(void);
+
+/* The GPU's clock while MFGPLL feeds it, else 0. */
+static ULONG GpuHz(void)
+{
+    return PllOn() && (Soc.Clk & 0x040000u) ? MtPllHz(Soc.Pll1) : 0;
 }
 
 /* ---- SPM ---- */
@@ -203,6 +258,7 @@ static void TopckWrite(ULONG Off, ULONG V, int *Ok)
                 Bad("mfg_pll_sel to MFGPLL with MFGPLL off");
             if (!Stuck(STUCK_MUX, 0))
                 Soc.Clk |= PLL_SEL;
+            Safe("mfg_pll_sel to MFGPLL", GpuHz());
         }
         if ((V & REF_PDN) && !(Soc.Clk & REF_PDN)) {
             if (Soc.Powered[2] || Soc.Powered[3])
@@ -248,9 +304,18 @@ static void ApWrite(ULONG Off, ULONG V, int *Ok)
         Soc.Pll0 = Stuck(STUCK_PLL, 0) ? (V & ~1u) : V;
         return;
     case 0x26C:
-        if ((Soc.Pll0 & 1) && ((V ^ Soc.Pll1) & 0x073FFFFFu))
-            Bad("MFGPLL rate changed while it runs");
+        /* Running, only the post-divider may be written (the stock
+         * module's way across 962/948 MHz); the PCW moves by hopping. */
+        if ((Soc.Pll0 & 1) && ((V ^ Soc.Pll1) & 0x003FFFFFu))
+            Bad("MFGPLL's PCW written while it runs");
+        if ((Soc.Pll0 & 1) && ((V ^ Soc.Pll1) & 0x07000000u)) {
+            ULONG pd = (V >> 24) & 7;
+            if (pd != 1 && pd != 2)
+                Bad("MFGPLL's post-divider to %u", pd);
+            Ev(EV_CON1, V & 0x073FFFFFu, 0);
+        }
         Soc.Pll1 = V & ~0x80000000u;            /* the change bit does not stay */
+        Safe("MFGPLL_CON1", GpuHz());
         return;
     case 0x274:
         if ((Soc.Pll0 & 1) && (!(V & 1) || (V & 2)))
@@ -327,9 +392,10 @@ static NTSTATUS Rd(void *Ctx, ULONG Region, ULONG Off, ULONG *Value)
 
 static NTSTATUS Wr(void *Ctx, ULONG Region, ULONG Off, ULONG Value)
 {
-    int ok = 1;
+    int ok = 1, failed;
     (void)Ctx;
-    if (Fail())
+    failed = Fail();
+    if (failed && !Soc.FailApplies)
         return Soc.FailStatus;
     if (Off > 0xFFC || (Off & 3)) {
         Bad("write out of contract: region %u 0x%x", Region, Off);
@@ -345,17 +411,12 @@ static NTSTATUS Wr(void *Ctx, ULONG Region, ULONG Off, ULONG Value)
     }
     if (!ok)
         Bad("write of a register the sequence has no business with: region %u 0x%x", Region, Off);
-    return STATUS_SUCCESS;
+    return failed ? Soc.FailStatus : STATUS_SUCCESS;
 }
 
 /* ---- the PMIC, through the executor's policy ---- */
 
 static const USHORT EnReg[2] = { 0x1508, 0x1BC8 }, StaReg[2] = { 0x1520, 0x1BE4 }, SelReg[2] = { 0x1526, 0x1BF4 };
-
-static ULONG Uv(int R)
-{
-    return 500000u + 6250u * (Soc.Sel[R] & 0x7F);
-}
 
 static NTSTATUS PmicRd(void *Ctx, ULONG A, USHORT *V)
 {
@@ -393,9 +454,11 @@ static void RailState(int R)
 
 static NTSTATUS PmicWr(void *Ctx, ULONG A, USHORT V)
 {
+    NTSTATUS ok;
     (void)Ctx;
-    if (Fail())
-        return Soc.FailStatus;
+    ok = Fail() ? Soc.FailStatus : STATUS_SUCCESS;
+    if (!NT_SUCCESS(ok) && !Soc.FailApplies)
+        return ok;
     for (int r = 0; r < 2; r++) {
         if (A == EnReg[r]) {
             if ((V & ~1u) != (Soc.En[r] & ~1u)) {
@@ -419,7 +482,7 @@ static NTSTATUS PmicWr(void *Ctx, ULONG A, USHORT V)
             }
             Soc.En[r] = V;
             RailState(r);
-            return STATUS_SUCCESS;
+            return ok;
         }
         if (A == SelReg[r]) {
             if ((V & ~0x7Fu) != (Soc.Sel[r] & ~0x7Fu)) {
@@ -428,14 +491,45 @@ static NTSTATUS PmicWr(void *Ctx, ULONG A, USHORT V)
             }
             if (!MtRailInTable(r, 500000u + 6250u * (V & 0x7F)))
                 Bad("rail %d set to %u uV, not in the table", r, 500000u + 6250u * (V & 0x7F));
-            if (Soc.En[r] & 1)
-                Bad("rail %d selector changed while on", r);
             Soc.Sel[r] = V;
-            return STATUS_SUCCESS;
+            if (Soc.En[r] & 1) {
+                Ev(EV_SEL, (ULONG)r, V & 0x7Fu);
+                Safe(r == 0 ? "VGPU" : "VSRAM_GPU", GpuHz());
+            }
+            return ok;
         }
     }
     Bad("PMIC write 0x%x outside the executor's policy", A);
     return STATUS_INVALID_PARAMETER;
+}
+
+/* SPM0's hop (docs/MT6789-POWER.md): MFGPLL running, the PCW within the
+ * VCO's range, the rails holding what the faster end needs. */
+static NTSTATUS Hop(void *Ctx, ULONG Pcw)
+{
+    ULONG from = GpuHz(), to, pd = (Soc.Pll1 >> 24) & 7;
+    unsigned long long vco = (26000000ULL * Pcw) >> 14;
+    int failed;
+
+    (void)Ctx;
+    failed = Fail();
+    if (failed && !Soc.FailApplies)
+        return Soc.FailStatus;
+    if (!PllOn()) {
+        Bad("hop with MFGPLL off");
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (Pcw > 0x3FFFFF || vco < 1500000000ULL || vco > 3800000000ULL) {
+        Bad("hop to PCW 0x%x, VCO %llu Hz", Pcw, vco);
+        return STATUS_INVALID_PARAMETER;
+    }
+    to = (ULONG)(vco >> pd);
+    Ev(EV_HOP, Pcw, 0);
+    if (!Stuck(STUCK_HOP, 0))
+        Soc.Pll1 = (Soc.Pll1 & ~0x3FFFFFu) | Pcw;
+    if (Soc.Clk & 0x040000u)
+        Safe("hop", to > from ? to : from);
+    return failed ? Soc.FailStatus : STATUS_SUCCESS;
 }
 
 static void DelayUs(void *Ctx, ULONG Us)
@@ -467,6 +561,7 @@ void SocIo(MT_IO *Io)
     Io->PmicWr = PmicWr;
     Io->DelayUs = DelayUs;
     Io->Rec = Rec;
+    Io->Hop = Hop;
 }
 
 void SocReset(int State)
@@ -551,12 +646,30 @@ int SocAllOff(void)
     return SocOnSet() == 0;
 }
 
-int SocAllOn(void)
+int SocRailsRow(void)
 {
+    for (int i = 0; i < (int)MT_OPP_COUNT; i++)
+        if (MtOpp[i].VgpuUv == Uv(0) && MtOpp[i].VsramUv == Uv(1))
+            return i;
+    return -1;
+}
+
+int SocAllOnAt(ULONG Opp)
+{
+    ULONG sel[2];
+
+    if (Opp >= MT_OPP_COUNT || !MtRailSel(MtOpp[Opp].VgpuUv, &sel[0]) || !MtRailSel(MtOpp[Opp].VsramUv, &sel[1]))
+        return 0;
     for (int n = 0; n < 4; n++)
         if (!DomainLive(n))
             return 0;
-    return TopClocked() && Soc.On[0] && Soc.On[1] && (Soc.Sel[0] & 0x7F) == 28 && (Soc.Sel[1] & 0x7F) == 40 &&
-           (Soc.Pll1 & 0x073FFFFFu) == 0x020F0000 && !(Soc.Top[0] & 1) && Soc.Top[0x130 / 4] == 3 &&
-           !(Soc.ProtA & 0x600000) && !(Soc.ProtB & 0x200000) && !(Soc.ProtC & 0xE0);
+    return TopClocked() && Soc.On[0] && Soc.On[1] && (Soc.Sel[0] & 0x7F) == sel[0] &&
+           (Soc.Sel[1] & 0x7F) == sel[1] &&
+           (Soc.Pll1 & 0x073FFFFFu) == MtPllCon1(MtOpp[Opp].Khz, MtOpp[Opp].Posdiv) && !(Soc.Top[0] & 1) &&
+           Soc.Top[0x130 / 4] == 3 && !(Soc.ProtA & 0x600000) && !(Soc.ProtB & 0x200000) && !(Soc.ProtC & 0xE0);
+}
+
+int SocAllOn(void)
+{
+    return SocAllOnAt(MT_OPP_FIXED);
 }

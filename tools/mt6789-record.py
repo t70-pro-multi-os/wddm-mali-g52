@@ -252,6 +252,97 @@ def mask_count(v):
     return "%s (%d)" % (h(v), bin(v).count("1"))
 
 
+# ---- the operating points (drivers/common/mt6789_calc.c MtOpp) ----
+
+OPP_KHZ = [1100000, 1086000, 1072000, 1058000, 1045000, 1031000, 1017000, 1003000, 990000, 976000, 962000,
+           948000, 935000, 921000, 907000, 893000, 880000, 868000, 857000, 846000, 835000, 823000, 812000,
+           801000, 790000, 778000, 767000, 756000, 745000, 733000, 722000, 711000, 700000, 674000, 648000,
+           622000, 596000, 570000, 545000, 519000, 493000, 467000, 441000, 415000, 390000]
+OPP_VGPU = [900000, 893750, 887500, 881250, 875000, 868750, 862500, 856250, 850000, 843750, 831250, 825000,
+            818750, 812500, 806250, 800000, 793750, 787500, 781250, 775000, 768750, 762500, 756250, 756250,
+            750000, 743750, 737500, 731250, 725000, 718750, 712500, 706250, 700000, 700000, 700000, 693750,
+            693750, 693750, 687500, 687500, 687500, 681250, 681250, 681250, 675000]
+DVFS_MODE = {0: "off", 1: "on", 2: "shadow"}
+OPP_PART = {0: "none", 1: "state (the rails or MFGPLL not at the row the driver had)",
+            2: "voltage (a selector write or its readback)", 3: "post-divider", 4: "hop",
+            5: "rate (MFGPLL not at the new rate after the hop)"}
+TOP_SOURCE = {0: "no efuse reader", 1: "the efuse segment", 2: "the efuse read failed"}
+
+
+def opp(r):
+    if r < len(OPP_KHZ):
+        return "row %d (%d MHz, %.2f mV)" % (r, OPP_KHZ[r] // 1000, OPP_VGPU[r] / 1000)
+    return "row %d (not in the table)" % r
+
+
+def mode(v):
+    return "%d (%s)" % (v, DVFS_MODE.get(v, "?"))
+
+
+def dvfs_start(w, v):
+    src = v[2] & 0xFF
+    top = "%s" % TOP_SOURCE.get(src, "source %d" % src)
+    if src == 1:
+        top += " 0x%02X (%s)" % ((v[2] >> 8) & 0xFF, "MT6789T" if (v[2] >> 8) & 0xFF == 2 else "MT6789")
+    if src == 2:
+        top += " (%s)" % status_name(v[3])
+    setting = v[2] >> 24
+    return ["asked " + mode(v[0] & 0xFF), "running " + mode((v[0] >> 8) & 0xFF),
+            "hop %s, table %s" % ("yes" if v[0] & 0x10000 else "no", "valid" if v[0] & 0x20000 else "INVALID"),
+            "top " + opp(v[1]), "from " + top + (", Mt6789DvfsTop %d" % setting if setting != 0xFF else "")]
+
+
+def opp_change(w, v):
+    frm, to, steps, part = v[0] & 0xFF, (v[0] >> 8) & 0xFF, (v[0] >> 16) & 0x7F, v[0] >> 24
+    if v[0] & 0x800000:
+        return ["shadow, nothing changed", "from " + opp(frm), "to " + opp(to)]
+    f = ["from " + opp(frm), "to " + opp(to), "rail steps %d" % steps]
+    if part:
+        f.append("failed in " + OPP_PART.get(part, "part %d" % part))
+    return f + ["MFGPLL_CON1 " + pll_con1(v[1]),
+                "readback vgpu sel %d (%s), vsram_gpu sel %d (%s)" % (v[2] & 0x7F, mv(v[2]), (v[2] >> 8) & 0x7F,
+                                                                       mv(v[2] >> 8)),
+                "rails at " + opp((v[2] >> 16) & 0xFF), "clock at " + opp(v[2] >> 24), "waited %d us" % v[3]]
+
+
+def opp_flags(v):
+    return "GPU %s%s%s, hop %s" % ("on" if v & 1 else "off", ", uncertain" if v & 2 else "",
+                                   ", an earlier change failed" if v & 4 else "", "yes" if v & 8 else "no")
+
+
+def opp_refused(w, v):
+    f = ["at " + opp(v[0] & 0xFF), "asked " + opp((v[0] >> 8) & 0xFF), "top %d" % (v[1] & 0xFF)]
+    if v[3]:
+        f += ["cap %d" % ((v[1] >> 8) & 0xFF), "DVFS " + mode((v[1] >> 16) & 0xFF)]
+    f.append(opp_flags(v[2]))
+    f.append("refusal %d of this start" % v[3] if v[3] else "by the power sequence")
+    return f
+
+
+def shadow_at(m, row):
+    return ["shadow at row %d" % row] if m == 2 else []
+
+
+def opp_cap(w, v):
+    m = (v[3] >> 16) & 0xFF
+    return ["%d%%" % v[0], "ceiling " + opp(v[1] & 0xFF), "was " + opp((v[1] >> 8) & 0xFF),
+            "budget %d mW" % v[2], "at " + opp(v[3] & 0xFF)] + shadow_at(m, (v[3] >> 8) & 0xFF) + ["DVFS " + mode(m)]
+
+
+def opp_summary(w, v):
+    return ["changes %d" % v[0], "fastest row %d, slowest row %d" % (v[1] & 0xFF, (v[1] >> 8) & 0xFF),
+            "now " + opp((v[1] >> 16) & 0xFF), "ceiling row %d" % (v[1] >> 24),
+            "mean load %d%% over %d samples" % (v[2] & 0xFF, v[2] >> 16), "DVFS " + mode((v[2] >> 8) & 0xFF),
+            "over %.1f s" % (v[3] / 1000)]
+
+
+def dvfs_stop(w, v):
+    m = (v[2] >> 16) & 0xFF
+    return ["changes %d" % v[0], "refused %d" % (v[1] & 0xFFFF), "failed %d" % (v[1] >> 16),
+            "at " + opp(v[2] & 0xFF), "ceiling row %d" % ((v[2] >> 8) & 0xFF), "DVFS " + mode(m)] + \
+        shadow_at(m, v[2] >> 24) + ["changes not recorded one by one %d" % v[3]]
+
+
 # ---- the steps ----
 # Each: name, and a function of (writer, values) giving the four fields.
 
@@ -324,6 +415,9 @@ def guard(w, v):
 
 
 def spm_enter(w, v, status=0):
+    if v[0] == 2:
+        return ["for a change of the operating point", "refused %d times in a row" % v[1],
+                "lease held %d" % v[2], "lease poisoned %d" % v[3]]
     if status == 0xC00000A3:
         return ["lease held %d" % v[0], "lease poisoned %d" % v[1]]
     return ["power %s" % ("on" if v[0] else "off")]
@@ -439,6 +533,15 @@ STEPS = {
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)
     STEPS[0x34 + _n] = ("MFG_OFF(%d)" % _n, mfg_on_off)
+# 0xD0..0xDF: the operating point
+STEPS.update({
+    0xD0: ("DVFS_START", dvfs_start),
+    0xD1: ("OPP", opp_change),
+    0xD2: ("OPP_REFUSED", opp_refused),
+    0xD3: ("OPP_CAP", opp_cap),
+    0xD4: ("OPP_SUMMARY", opp_summary),
+    0xD5: ("DVFS_STOP", dvfs_stop),
+})
 
 
 GUARD = 0x72

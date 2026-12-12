@@ -14,7 +14,10 @@
  *   - the clocks and MFG_TOP: the stock mtk_gpufreq_mt6789.ko
  *     __gpufreq_power_control and __gpufreq_clock_control, and Linux
  *     clk-pll and clk-mux for MFGPLL and the two muxes;
- *   - the operating point: the module's table, row MT_OPP_FIXED.
+ *   - the operating point: the module's table, row MT_OPP_FIXED until a
+ *     change (MtPowerSetOpp) has run; the changes as the module's
+ *     __gpufreq_generic_commit_gpu, __gpufreq_volt_scale_gpu and
+ *     __gpufreq_freq_scale_gpu do them.
  */
 #define MT6789_NO_HOST
 #include "mt6789.h"
@@ -745,7 +748,11 @@ NTSTATUS MtPowerOff(MT_POWER *P)
 
 NTSTATUS MtPowerOn(MT_POWER *P)
 {
-    const MT_OPP *o = &MtOpp[MT_OPP_FIXED];
+    /* The row of the last change, as the stock driver comes back at the
+     * last row it committed; MT_OPP_FIXED when none was made or one
+     * failed. */
+    ULONG row = P->OppKept && !P->OppFault && P->Opp < MT_OPP_COUNT ? P->Opp : MT_OPP_FIXED;
+    const MT_OPP *o = &MtOpp[row];
     ULONG sel[2], con1 = MtPllCon1(o->Khz, o->Posdiv), failed;
     SURVEY s;
     NTSTATUS st;
@@ -755,6 +762,7 @@ NTSTATUS MtPowerOn(MT_POWER *P)
     P->FailStep = 0;
     if (P->Uncertain)
         return STATUS_INVALID_DEVICE_STATE;
+    P->Opp = row;
     if (!MtRailSel(o->VgpuUv, &sel[0]) || !MtRailSel(o->VsramUv, &sel[1]) ||
         !MtRailPairInTable(o->VgpuUv, o->VsramUv) || con1 == 0)
         return STATUS_INTERNAL_ERROR;
@@ -813,5 +821,415 @@ NTSTATUS MtPowerOn(MT_POWER *P)
         Rec(P, MT_STEP_UNWIND, off, failed, P->FailStep, P->Uncertain, 0);
     }
     P->FailStep = failed;
+    /* Not at another row again before a start has shown it works. */
+    P->OppKept = FALSE;
+    P->Opp = MT_OPP_FIXED;
     return st;
+}
+
+/* ---- the operating point ---- */
+
+typedef struct {
+    ULONG From, To;
+    ULONG Rails;                /* the row whose voltages the rails hold */
+    ULONG Clock;                /* the row whose rate MFGPLL runs at */
+    ULONG Steps, Part, WaitedUs, Con1;
+    USHORT Sel[2];              /* the selector registers, bits above [6:0] included */
+    USHORT Da[2];               /* the rails' readback, [6:0] */
+} OPP_RUN;
+
+static void OppRec(MT_POWER *P, NTSTATUS St, const OPP_RUN *R)
+{
+    if (NT_SUCCESS(St) && P->OppQuiet)
+        return;
+    Rec(P, MT_STEP_OPP, St, R->From | R->To << 8 | (R->Steps & 0x7Fu) << 16 | R->Part << 24, R->Con1,
+        R->Da[0] | (ULONG)R->Da[1] << 8 | R->Rails << 16 | R->Clock << 24, R->WaitedUs);
+}
+
+static void OppRefused(MT_POWER *P, NTSTATUS St, ULONG Target, ULONG Top)
+{
+    Rec(P, MT_STEP_OPP_REFUSED, St, P->Opp | Target << 8, Top,
+        (ULONG)P->On | (ULONG)P->Uncertain << 1 | (ULONG)P->OppFault << 2 | (ULONG)(P->Io.Hop != NULL) << 3, 0);
+}
+
+/* One springboard step of both rails, row R->Rails to row To: up
+ * VSRAM_GPU then VGPU, down VGPU then VSRAM_GPU, the longer settle time,
+ * then each rail written read back until it says so. A rail whose
+ * selector does not change is not written. */
+static NTSTATUS OppVolt(MT_POWER *P, OPP_RUN *R, ULONG To)
+{
+    const MT_OPP *a = &MtOpp[R->Rails], *b = &MtOpp[To];
+    BOOLEAN up = b->VgpuUv > a->VgpuUv;
+    ULONG want[2], us, moved = 0;
+
+    R->Part = MT_OPP_PART_VOLT;
+    if (!MtRailSel(b->VgpuUv, &want[0]) || !MtRailSel(b->VsramUv, &want[1]))
+        return STATUS_INTERNAL_ERROR;
+    P->IoErr = STATUS_SUCCESS;
+    for (ULONG k = 0; k < 2; k++) {
+        ULONG r = up ? 1u - k : k;
+        USHORT v = (USHORT)((R->Sel[r] & ~0x7Fu) | want[r]);
+        if (v == R->Sel[r])
+            continue;
+        PWr(P, Rail[r].Sel, v);
+        if (!NT_SUCCESS(P->IoErr))
+            return P->IoErr;
+        R->Sel[r] = v;
+        moved |= 1u << r;
+    }
+    us = MtSettleUs(0, a->VgpuUv, b->VgpuUv);
+    if (MtSettleUs(1, a->VsramUv, b->VsramUv) > us)
+        us = MtSettleUs(1, a->VsramUv, b->VsramUv);
+    Delay(P, us);
+    R->WaitedUs += us;
+    for (ULONG r = 0; r < 2; r++) {
+        if (!(moved & (1u << r)))
+            continue;
+        for (ULONG i = 0;; i++) {
+            R->Da[r] = (USHORT)((PRd(P, Rail[r].Da) >> Rail[r].DaShift) & 0x7Fu);
+            if (!NT_SUCCESS(P->IoErr))
+                return P->IoErr;
+            if (R->Da[r] == want[r])
+                break;
+            if (i == DA_POLLS)
+                return STATUS_IO_TIMEOUT;
+            Delay(P, 10);
+            R->WaitedUs += 10;
+        }
+    }
+    R->Rails = To;
+    R->Steps++;
+    return STATUS_SUCCESS;
+}
+
+/* MFGPLL's post-divider, as the module writes it: CON1 read, [26:24]
+ * replaced, the rest (the PCW, the change bit) written back as read; then
+ * the PLL's 20 us. */
+static NTSTATUS OppPosdiv(MT_POWER *P, OPP_RUN *R, ULONG Posdiv)
+{
+    ULONG c;
+
+    R->Part = MT_OPP_PART_POSDIV;
+    P->IoErr = STATUS_SUCCESS;
+    c = Rd(P, MT_R_APMIXED, MFGPLL_CON1);
+    if (!NT_SUCCESS(P->IoErr))
+        return P->IoErr;
+    Wr(P, MT_R_APMIXED, MFGPLL_CON1, (c & 0xF8FFFFFFu) | Posdiv << 24);
+    Delay(P, 20);
+    R->WaitedUs += 20;
+    return P->IoErr;
+}
+
+/* The frequency, row From to row To, the rails already holding what the
+ * faster of the two needs. */
+static NTSTATUS OppFreq(MT_POWER *P, OPP_RUN *R, ULONG From, ULONG To)
+{
+    const MT_OPP *a = &MtOpp[From], *b = &MtOpp[To];
+    ULONG con1 = MtPllCon1(b->Khz, b->Posdiv), c;
+    BOOLEAN up = b->Khz > a->Khz, posdiv = a->Posdiv != b->Posdiv;
+    NTSTATUS st;
+
+    if (con1 == 0)
+        return STATUS_INTERNAL_ERROR;
+    if (posdiv && !up) {
+        st = OppPosdiv(P, R, b->Posdiv);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+    R->Part = MT_OPP_PART_HOP;
+    st = P->Io.Hop(P->Io.Ctx, con1 & 0x3FFFFFu);
+    if (!NT_SUCCESS(st))
+        return st;
+    if (posdiv && up) {
+        st = OppPosdiv(P, R, b->Posdiv);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+    R->Part = MT_OPP_PART_RATE;
+    P->IoErr = STATUS_SUCCESS;
+    c = Rd(P, MT_R_APMIXED, MFGPLL_CON1);
+    if (!NT_SUCCESS(P->IoErr))
+        return P->IoErr;
+    R->Con1 = c;
+    if ((c & PLL_FIELDS) != con1)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    R->Clock = To;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS OppRails(MT_POWER *P, OPP_RUN *R, ULONG Target, ULONG Top, BOOLEAN Up)
+{
+    while (MtOpp[R->Rails].VgpuUv != MtOpp[Target].VgpuUv) {
+        ULONG sb, next;
+        NTSTATUS st;
+
+        if (Up) {
+            sb = MtOppSpringUp(R->Rails, Top);
+            next = Target > sb ? Target : sb;
+        } else {
+            sb = MtOppSpringDown(R->Rails, Top);
+            next = Target < sb ? Target : sb;
+        }
+        if (next == R->Rails)
+            return STATUS_INTERNAL_ERROR;   /* no step the rules allow */
+        st = OppVolt(P, R, next);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+    R->Rails = Target;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtPowerSetOpp(MT_POWER *P, ULONG Target, ULONG Top)
+{
+    OPP_RUN r;
+    ULONG sel[2], c;
+    NTSTATUS st;
+
+    if (Top > MT_OPP_FIXED || Target < Top || Target > MT_OPP_FIXED || P->Opp > MT_OPP_FIXED) {
+        OppRefused(P, STATUS_INVALID_PARAMETER, Target, Top);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (P->Uncertain || P->OppFault) {
+        OppRefused(P, STATUS_INVALID_DEVICE_STATE, Target, Top);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!P->On) {
+        P->Opp = Target;
+        P->OppKept = TRUE;
+        return STATUS_SUCCESS;
+    }
+    if (P->Io.Hop == NULL) {
+        OppRefused(P, STATUS_NOT_SUPPORTED, Target, Top);
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Target == P->Opp)
+        return STATUS_SUCCESS;
+
+    RtlZeroMemory(&r, sizeof(r));
+    r.From = r.Rails = r.Clock = P->Opp;
+    r.To = Target;
+    (void)MtRailSel(MtOpp[r.From].VgpuUv, &sel[0]);
+    (void)MtRailSel(MtOpp[r.From].VsramUv, &sel[1]);
+
+    /* Where the hardware is: the row this driver last set, or nothing. */
+    r.Part = MT_OPP_PART_STATE;
+    P->IoErr = STATUS_SUCCESS;
+    c = Rd(P, MT_R_APMIXED, MFGPLL_CON1);
+    r.Sel[0] = PRd(P, Rail[0].Sel);
+    r.Sel[1] = PRd(P, Rail[1].Sel);
+    r.Con1 = c;
+    r.Da[0] = (USHORT)(r.Sel[0] & 0x7Fu);
+    r.Da[1] = (USHORT)(r.Sel[1] & 0x7Fu);
+    st = P->IoErr;
+    if (NT_SUCCESS(st) && ((c & PLL_FIELDS) != MtPllCon1(MtOpp[r.From].Khz, MtOpp[r.From].Posdiv) ||
+                           r.Da[0] != sel[0] || r.Da[1] != sel[1]))
+        st = STATUS_DEVICE_HARDWARE_ERROR;
+
+    if (NT_SUCCESS(st)) {
+        if (MtOpp[Target].Khz > MtOpp[r.From].Khz) {
+            st = OppRails(P, &r, Target, Top, TRUE);
+            if (NT_SUCCESS(st))
+                st = OppFreq(P, &r, r.From, Target);
+        } else {
+            st = OppFreq(P, &r, r.From, Target);
+            if (NT_SUCCESS(st))
+                st = OppRails(P, &r, Target, Top, FALSE);
+        }
+    }
+    if (NT_SUCCESS(st)) {
+        r.Part = MT_OPP_PART_NONE;
+        P->Opp = Target;
+        P->OppKept = TRUE;
+        P->Hz = MtPllHz(r.Con1);
+        P->OppChanges++;
+        OppRec(P, st, &r);
+        return st;
+    }
+
+    /* Stopped where it was: what the record needs to say where. */
+    P->OppFault = TRUE;
+    P->OppKept = FALSE;
+    P->OppPart = r.Part;
+    P->Opp = r.Clock;
+    P->IoErr = STATUS_SUCCESS;
+    c = Rd(P, MT_R_APMIXED, MFGPLL_CON1);
+    if (NT_SUCCESS(P->IoErr)) {
+        r.Con1 = c;
+        P->Hz = MtPllHz(c);
+    }
+    for (ULONG k = 0; k < 2; k++) {
+        USHORT v = PRd(P, Rail[k].Da);
+        if (NT_SUCCESS(P->IoErr))
+            r.Da[k] = (USHORT)((v >> Rail[k].DaShift) & 0x7Fu);
+    }
+    OppRec(P, st, &r);
+    return st;
+}
+
+/* ---- DVFS ---- */
+
+void MtDvfsStart(MT_DVFS *D, MT_POWER *P, ULONG Asked, ULONG Top, ULONG Source, NTSTATUS Efuse)
+{
+    BOOLEAN table = MtOppTableValid(), hop = P->Io.Hop != NULL;
+
+    RtlZeroMemory(D, sizeof(*D));
+    D->Asked = Asked;
+    D->Top = Top <= MT_OPP_FIXED ? Top : MT_OPP_TOP;
+    D->Cap = D->Top;
+    D->CapPercent = 100;
+    D->Shadow = MT_OPP_FIXED;
+    if (!P->On && !P->OppKept)
+        P->Opp = MT_OPP_FIXED;
+    if (!table)
+        D->Mode = MT_DVFS_OFF;
+    else if (Asked == MT_DVFS_ON)
+        D->Mode = hop ? MT_DVFS_ON : MT_DVFS_SHADOW;
+    else if (Asked == MT_DVFS_SHADOW)
+        D->Mode = MT_DVFS_SHADOW;
+    else
+        D->Mode = MT_DVFS_OFF;
+    Rec(P, MT_STEP_DVFS_START, table ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR,
+        Asked | D->Mode << 8 | (ULONG)hop << 16 | (ULONG)table << 17, D->Top, Source, (ULONG)Efuse);
+}
+
+static void DvfsRefused(MT_DVFS *D, MT_POWER *P, NTSTATUS St, ULONG Level)
+{
+    D->Refused++;
+    if (D->Refused <= MT_DVFS_REFUSED_FIRST)
+        Rec(P, MT_STEP_OPP_REFUSED, St, P->Opp | Level << 8, D->Top | D->Cap << 8 | D->Mode << 16,
+            (ULONG)P->On | (ULONG)P->Uncertain << 1 | (ULONG)P->OppFault << 2 | (ULONG)(P->Io.Hop != NULL) << 3,
+            D->Refused);
+}
+
+static void DvfsCount(MT_DVFS *D, ULONG From, ULONG To)
+{
+    if (D->PeriodChanges == 0)
+        D->PeriodFast = D->PeriodSlow = From;
+    if (To < D->PeriodFast)
+        D->PeriodFast = To;
+    if (To > D->PeriodSlow)
+        D->PeriodSlow = To;
+    D->PeriodChanges++;
+    D->Changes++;
+}
+
+NTSTATUS MtDvfsSetOpp(MT_DVFS *D, MT_POWER *P, ULONG Level)
+{
+    ULONG from;
+    BOOLEAN quiet;
+    NTSTATUS st;
+
+    if (D->Mode == MT_DVFS_OFF) {
+        DvfsRefused(D, P, STATUS_NOT_SUPPORTED, Level);
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (Level < D->Top || Level > MT_OPP_FIXED) {
+        DvfsRefused(D, P, STATUS_INVALID_PARAMETER, Level);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Level < D->Cap)
+        Level = D->Cap;
+    quiet = D->Written >= MT_DVFS_REC_FIRST;
+    if (D->Mode == MT_DVFS_SHADOW) {
+        from = D->Shadow;
+        if (Level == from)
+            return STATUS_SUCCESS;
+        D->Shadow = Level;
+        DvfsCount(D, from, Level);
+        if (!quiet) {
+            D->Written++;
+            Rec(P, MT_STEP_OPP, STATUS_SUCCESS, from | Level << 8 | 1u << 23, 0, 0, 0);
+        }
+        return STATUS_SUCCESS;
+    }
+    if (P->Uncertain || P->OppFault) {
+        DvfsRefused(D, P, STATUS_INVALID_DEVICE_STATE, Level);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    from = P->Opp;
+    if (Level == from)
+        return STATUS_SUCCESS;
+    P->OppQuiet = quiet;
+    st = MtPowerSetOpp(P, Level, D->Top);
+    P->OppQuiet = FALSE;
+    if (!NT_SUCCESS(st)) {
+        D->Failed++;
+        D->Mode = MT_DVFS_OFF;
+        return st;
+    }
+    DvfsCount(D, from, Level);
+    if (P->On && !quiet)
+        D->Written++;
+    return st;
+}
+
+ULONG MtDvfsCurrent(const MT_DVFS *D, const MT_POWER *P)
+{
+    UNREFERENCED_PARAMETER(D);
+    return P->Opp;
+}
+
+NTSTATUS MtDvfsCap(MT_DVFS *D, MT_POWER *P, ULONG Percent)
+{
+    ULONG pct = Percent > 100 ? 100u : Percent, was = D->Cap, cur;
+
+    D->CapPercent = pct;
+    D->Cap = MtOppCapPercent(pct, D->Top);
+    if (D->Cap != was) {
+        D->Caps++;
+        if (D->CapsWritten < MT_DVFS_REC_FIRST) {
+            D->CapsWritten++;
+            Rec(P, MT_STEP_OPP_CAP, STATUS_SUCCESS, pct, D->Cap | was << 8, MtOppPowerMw(D->Top) * pct / 100u,
+                P->Opp | D->Shadow << 8 | D->Mode << 16);
+        }
+    }
+    if (D->Mode == MT_DVFS_OFF)
+        return STATUS_SUCCESS;
+    cur = D->Mode == MT_DVFS_SHADOW ? D->Shadow : P->Opp;
+    return cur < D->Cap ? MtDvfsSetOpp(D, P, D->Cap) : STATUS_SUCCESS;
+}
+
+ULONG MtDvfsTick(MT_DVFS *D, ULONG Cur, ULONG64 BusyUs, ULONG64 SpanUs)
+{
+    ULONG load = 0, next;
+
+    if (D->Mode == MT_DVFS_OFF)
+        return Cur;
+    MtGovSample(&D->Gov, BusyUs, SpanUs);
+    next = MtGovDecide(&D->Gov, Cur, D->Cap > D->Top ? D->Cap : D->Top, MT_OPP_FIXED, &load);
+    if (D->Samples < 0x1000000) {
+        InterlockedExchangeAdd(&D->LoadSum, (LONG)load);
+        InterlockedIncrement(&D->Samples);
+    }
+    return next;
+}
+
+void MtDvfsSummary(MT_DVFS *D, MT_POWER *P, ULONG NowMs, BOOLEAN Force)
+{
+    LONG n, sum;
+
+    if (!D->PeriodOpen) {
+        D->PeriodOpen = TRUE;
+        D->PeriodStartMs = NowMs;
+        if (!Force)
+            return;
+    }
+    if (!Force && NowMs - D->PeriodStartMs < MT_DVFS_SUMMARY_MS)
+        return;
+    n = InterlockedExchange(&D->Samples, 0);
+    sum = InterlockedExchange(&D->LoadSum, 0);
+    if (D->PeriodChanges != 0 || (Force && n != 0))
+        Rec(P, MT_STEP_OPP_SUMMARY, STATUS_SUCCESS, D->PeriodChanges,
+            D->PeriodFast | D->PeriodSlow << 8 | (D->Mode == MT_DVFS_SHADOW ? D->Shadow : P->Opp) << 16 | D->Cap << 24,
+            (ULONG)(n > 0 ? sum / n : 0) | D->Mode << 8 | (ULONG)(n > 0xFFFF ? 0xFFFF : n) << 16,
+            NowMs - D->PeriodStartMs);
+    D->PeriodChanges = 0;
+    D->PeriodStartMs = NowMs;
+}
+
+void MtDvfsStop(MT_DVFS *D, MT_POWER *P)
+{
+    Rec(P, MT_STEP_DVFS_STOP, STATUS_SUCCESS, D->Changes, D->Refused | D->Failed << 16,
+        P->Opp | D->Cap << 8 | D->Mode << 16 | D->Shadow << 24, D->Changes - D->Written);
 }
