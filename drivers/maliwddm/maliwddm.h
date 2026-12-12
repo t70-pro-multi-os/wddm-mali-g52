@@ -88,6 +88,8 @@ typedef struct _MW_MT6789 {
     BOOLEAN Refused;            /* the start guard failed this start (mt6789.h) */
     BOOLEAN CapSet;             /* MwMt6789GpuCap was called: CapPercent */
     ULONG CapPercent;
+    BOOLEAN FlipCapsRec;        /* the flip caps recorded (SCAN_FLIP 0) */
+    LONG FlipRefused;           /* flips to an allocation the scan-out does not show (MtsFlipWhy) */
     PHYSICAL_ADDRESS GpuPa, MfgTopPa;
     ULONG PostFormat;           /* the framebuffer's format as dxgkrnl handed it over */
     DEVICE_POWER_STATE Dstate;
@@ -1087,6 +1089,7 @@ BOOLEAN MwScanQueue(MW_ADAPTER *A, struct _MW_ALLOCATION *P, LONG Seq);  /* SetV
 ULONG MwScanTick(MW_ADAPTER *A);       /* the vsync tick: 0 mode 0, 1 report the vsync, 2 the interrupt reports it */
 LONGLONG MwScanAim(MW_ADAPTER *A, LONGLONG Period);  /* the next tick, 100 ns from now; 0 the period */
 BOOLEAN MwScanCopy(MW_ADAPTER *A);     /* the copy thread, CopyLock held; FALSE: copy as mode 0 */
+BOOLEAN MwScanShowable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);  /* mode 0's copy: whether to show P at all */
 BOOLEAN MwScanIsr(MW_ADAPTER *A);
 void MwScanDpc(MW_ADAPTER *A);
 /* color_mt6789.c: the gamma ramp */

@@ -91,6 +91,7 @@ typedef struct _MTD_CTX {
     LONG Seq;
     ULONG64 Addr, Tick, T, Owner;
     ULONG Idx, Buf, Flow, Row, Why;
+    ULONG Format, Shape, Pitch;     /* a refused flip's allocation, read under the lock */
     int Result;
     BOOLEAN Shown, Visible;
 } MTD_CTX;
@@ -99,6 +100,13 @@ typedef struct _MTD_CTX {
 #define MTD_SNAP_DONE           1       /* done as it stands, or queued to be read in place */
 #define MTD_SNAP_COPY           2       /* to be copied into back buffer Idx */
 #define MTD_SNAP_NO_BACK        3       /* no back buffer free: after the next blank */
+#define MTD_SNAP_REFUSED        4       /* an allocation the scan-out does not show: done as it stands */
+
+/* SCAN_FLIP (0xB0) V0: the event. */
+#define MTD_FLIP_EV_CAPS        0       /* direct and independent flip offered, or not */
+#define MTD_FLIP_EV_REFUSED     1       /* a flip to an allocation the scan-out does not show */
+#define MTD_FLIP_EV_STOP        2       /* at the stop: the refusals */
+#define MTD_FLIP_REC_FIRST      8       /* refusals recorded one by one, then every 64th */
 
 static ULONG64 Now(void)
 {
@@ -224,7 +232,11 @@ static BOOLEAN SyncShownBuf(PVOID Context)
 }
 
 /* OVL to the framebuffer. A flip that waited is done as it stands. With
- * c->P (a primary losing its pages), only if OVL still reads that one. */
+ * c->P (a primary losing its pages), only if OVL still reads that one, and
+ * a flip waiting stays: SyncForget dropped that primary's, so it is
+ * another primary's (DWM's own, as an application's swap chain shown by
+ * direct flip goes) or a back buffer's, newer than the picture the
+ * framebuffer is given, and the next blank shows it. */
 static BOOLEAN SyncToFb(PVOID Context)
 {
     MTD_CTX *c = (MTD_CTX *)Context;
@@ -232,12 +244,15 @@ static BOOLEAN SyncToFb(PVOID Context)
 
     if (c->P != NULL && !(D->F.Shown.Buf == MTS_BUF_DIRECT && D->F.Shown.Owner == (mts_u64)(ULONG_PTR)c->P))
         return TRUE;
-    if (D->F.Pending.Buf != MTS_BUF_NONE)
+    if (c->P == NULL && D->F.Pending.Buf != MTS_BUF_NONE)
         ReportShown(c->A, &D->F.Pending);
     if (D->F.Shown.Buf != MTS_BUF_FB && D->Ovl != NULL && !D->Paused)
         MtdW(D->Ovl, OVL_L_ADDR(D->Layer), (ULONG)D->F.FbPa);
     MtiShownMoved(&D->Io, D->F.Shown.Pa, D->F.FbPa, Now());
-    MtsToFb(&D->F);
+    if (c->P != NULL)
+        MtsShownGone(&D->F);
+    else
+        MtsToFb(&D->F);
     c->A->ScanShowing = FALSE;
     c->A->ScanToFbs++;
     return TRUE;
@@ -745,6 +760,8 @@ void MwScanStop(MW_ADAPTER *A)
     MtdColorStop(A, D);
     MwMt6789Rec(A, MT_STEP_SCAN_STOP, STATUS_SUCCESS, D->F.Latches, D->Copies,
                 (D->F.Deferred & 0xFFFFu) | D->LateLatch << 16, (D->Direct & 0xFFFFu) | D->CopyStale << 16);
+    if (A->Mt.FlipRefused != 0)
+        MwMt6789Rec(A, MT_STEP_SCAN_FLIP, STATUS_SUCCESS, MTD_FLIP_EV_STOP, (ULONG)A->Mt.FlipRefused, 0, 0);
     (void)MtdSync(A, SyncDetach, A);
     FreeDisp(D);
 }
@@ -808,6 +825,42 @@ BOOLEAN MwScanQueue(MW_ADAPTER *A, MW_ALLOCATION *P, LONG Seq)
     return TRUE;
 }
 
+/* Whether the scan-out shows the flip's allocation at all, in place or
+ * copied (MtsFlipWhy): W, H and Pitch as the copy takes them. */
+static ULONG FlipWhy(const MW_ADAPTER *A, const MW_ALLOCATION *P, UINT *W, UINT *H, ULONG *Pitch)
+{
+    *W = P->Width ? P->Width : A->Fb.Width;
+    *H = P->Height ? P->Height : A->Fb.Height;
+    *Pitch = P->Pitch ? P->Pitch : *W * 4;
+    return MtsFlipWhy((mts_u32)P->Format, *W, *H, *Pitch, (mts_u64)P->Size);
+}
+
+/* A flip not shown: counted, and recorded for the first few and then every
+ * 64th (SCAN_FLIP 1). IRQL up to DISPATCH_LEVEL. */
+static void Refused(MW_ADAPTER *A, ULONG Why, ULONG Format, ULONG Shape, ULONG Pitch)
+{
+    ULONG n = (ULONG)InterlockedIncrement(&A->Mt.FlipRefused);
+
+    A->FlipCopySkips++;
+    if (n <= MTD_FLIP_REC_FIRST || n % 64 == 0)
+        MwMt6789Rec(A, MT_STEP_SCAN_FLIP, STATUS_NOT_SUPPORTED, MTD_FLIP_EV_REFUSED | Why << 8 | (n & 0xFFFFu) << 16,
+                    Format, Shape, Pitch);
+}
+
+/* Mode 0's copy into the framebuffer (command.c ShowPrimary, also for
+ * HDMI): the same allocations are shown as in modes 2a and 2b, and the
+ * rest not at all. Any IRQL up to DISPATCH_LEVEL. */
+BOOLEAN MwScanShowable(MW_ADAPTER *A, MW_ALLOCATION *P)
+{
+    UINT w, h;
+    ULONG pitch, why = FlipWhy(A, P, &w, &h, &pitch);
+
+    if (why == MTS_FLIP_OK)
+        return TRUE;
+    Refused(A, why, (ULONG)P->Format, (w & 0xFFFFu) | h << 16, pitch);
+    return FALSE;
+}
+
 /* The newest flip and what to do with it, in one piece against
  * SetVidPnSourceAddress. */
 static BOOLEAN SyncSnap(PVOID Context)
@@ -816,6 +869,8 @@ static BOOLEAN SyncSnap(PVOID Context)
     MW_ADAPTER *A = c->A;
     MW_MTDISP *D = c->D;
     MTS_FRAME done;
+    UINT w, h;
+    ULONG pitch;
 
     c->Seq = A->FlipSeq;
     c->P = A->ScanAlloc;
@@ -825,8 +880,11 @@ static BOOLEAN SyncSnap(PVOID Context)
         c->Result = MTD_SNAP_NOTHING;
         return TRUE;
     }
-    if (c->P == NULL || !A->SourceVisible || A->Stopping) {
-        /* Nothing to show: the flip is done as it stands. */
+    c->Why = c->P != NULL ? FlipWhy(A, c->P, &w, &h, &pitch) : MTS_FLIP_OK;
+    if (c->P == NULL || !A->SourceVisible || A->Stopping || c->Why != MTS_FLIP_OK) {
+        /* Nothing to show, or nothing the scan-out can show (a direct flip
+         * to an allocation of another format): the flip is done as it
+         * stands, the picture unchanged. */
         RtlZeroMemory(&done, sizeof(done));
         done.Seq = c->Seq;
         done.FlipAddr = c->Addr;
@@ -835,6 +893,12 @@ static BOOLEAN SyncSnap(PVOID Context)
         ReportShown(A, &done);
         D->TakenSeq = c->Seq;
         c->Result = MTD_SNAP_DONE;
+        if (c->P != NULL && c->Why != MTS_FLIP_OK) {
+            c->Format = (ULONG)c->P->Format;
+            c->Shape = (w & 0xFFFFu) | h << 16;
+            c->Pitch = pitch;
+            c->Result = MTD_SNAP_REFUSED;
+        }
         return TRUE;
     }
     if (c->P->ScanIova != 0 && MwFlipDegrees(A, c->P) == 0) {
@@ -941,6 +1005,10 @@ BOOLEAN MwScanCopy(MW_ADAPTER *A)
     (void)MtdSync(A, SyncSnap, &c);
     if (c.Result == MTD_SNAP_NO_BACK)
         D->CopyNoBack++;
+    if (c.Result == MTD_SNAP_REFUSED) {
+        Refused(A, c.Why, c.Format, c.Shape, c.Pitch);
+        return TRUE;
+    }
     if (c.Result != MTD_SNAP_COPY)
         return TRUE;
     p = c.P;

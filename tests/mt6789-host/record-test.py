@@ -257,6 +257,13 @@ def main():
             (0xAF, [14, 3, 1, 0], ["removal cancelled", "binds again"]),
             (0xAF, [15, 2, 0, 0], ["arrived out of D0", "deferred 2"]),
             (0xAF, [16, 1, 0, 0], ["not registered: the owner's removal"]),
+            (0xB0, [0, 1, 1, 1], ["direct flip offered", "independent flip offered", "DirectFlip 1"]),
+            (0xB0, [0, 0, 0, 0], ["direct flip not offered", "independent flip not offered"]),
+            (0xB0, [1 | 1 << 8 | 3 << 16, 32, 2240 | 1400 << 16, 8960],
+             ["a flip not shown: not 32-bit pixels in the framebuffer's byte order", "refusals 3",
+              "format 32 (A8B8G8R8)", "2240x1400, pitch 8960"]),
+            (0xB0, [1 | 4 << 8 | 1 << 16, 21, 2240 | 1400 << 16, 8960], ["rows past the allocation"]),
+            (0xB0, [2, 5, 0, 0], ["at the stop: flips not shown 5"]),
             (0xA7, [22, 2, 0, 0], ["why 22 (IO address not entered)"])):
         got = text(step, v)
         for w_ in want:

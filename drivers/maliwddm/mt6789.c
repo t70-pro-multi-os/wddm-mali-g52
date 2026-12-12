@@ -199,6 +199,8 @@ void MwMt6789Close(MW_ADAPTER *A)
     A->Gpu.RecOwner = NULL;
     MtRecClose(&m->Rec);
     m->Opened = FALSE;
+    m->FlipCapsRec = FALSE;
+    m->FlipRefused = 0;
 }
 
 /* ---- the firmware framebuffer ---- */

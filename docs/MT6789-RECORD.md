@@ -243,12 +243,15 @@ to 0xCF runtime power's, 0xD0 to 0xDF DVFS's and 0xE0 to 0xEF video's.
 | 0xAD | COLOR_STATE2 | COLOR0 `CFG_MAIN` | AAL0 `CFG` \| `EN` << 31 | POSTMASK0 `CFG` \| `EN` << 31 | DITHER0 `REG15` |
 | 0xAE | COLOR_SET | ramp type \| kind << 8 (0 identity, 1 gains, 2 other) \| in a blank << 16 \| DITHER0 set << 17 | red coefficient \| green << 16 (2048 = 1.0) | blue coefficient | sets so far |
 | 0xAF | SCAN_IOMMU | event: 0 `ScanIommu` 0, 1 no lease, 2 window refused, 3 a back buffer's entries failed, 4 ports translate, 5 ports not switched, 6 fault, 7 ports bypass again, 8 a primary's entries failed, 9 lease given back, 10 a slot kept, 11 ports not set again in D0, 12 the owner's interface arrived, 13 bound late, 14 the owner going, 15 an arrival deferred to D0, 16 a notification not registered | 1: the step it stopped at (1 the owner's interface: none, or more than one; 2 its open; 3 `IRP_MN_QUERY_INTERFACE`; 4 the interface's size, version or calls; 5 `Acquire`); 2: why (1 small, 2 past 4 GiB, 3 over the framebuffer, 4 alignment); 3: back buffer; 4: window base; 5: 1 OVL not on the framebuffer, 2 no blank, 3 `Ports` failed; 6: faults; 7: why; 8, 10: slot; 9: slots taken; 12: the lease's state before (0 off, 1 waiting, 2 queued, 3 deferred to D0, 4 bound); 13: window base; 14: 1 query-remove, 2 removal complete, 3 removal cancelled; 15: arrivals deferred so far; 16: 0 the interface's arrivals, 1 the owner's removal | 1: the owner's interfaces found; 2: base; 3: slot; 4: size; 5: to translation; 6: last IO address; 7: after a fault; 8: failures; 9: emptied \| kept << 16; 10: kept; 12: arrivals; 13: size; 14: the lease's state before | 1 (steps 4 and 5): the interface's version \| size << 16; 2: size; 4: slots \| back buffers << 8; 5: ports translate now; 7: 0 at a fallback, 1 at the stop, 2 the owner going, 3 a late bind undone; 9: no slot \| flips refused << 16; 12: 1 a bind queued; 13: slots \| back buffers << 8 \| primaries read in place << 16; 14: 1 the lease handed back |
+| 0xB0 | SCAN_FLIP | event (low byte): 0 the flip caps, 1 a flip not shown, 2 at the stop; event 1: why << 8 (1 not 32-bit pixels in the framebuffer's byte order, 2 no rows or columns, 3 rows shorter than the width, 4 rows past the allocation), refusals so far << 16 | 0: `SupportDirectFlip`; 1: the allocation's `D3DDDIFORMAT`; 2: refusals | 0: `FlipIndependent`; 1: width \| height << 16 | 0: the `DirectFlip` setting; 1: pitch |
 
 SCAN_LOCK is written once per lock. COLOR_SET is written for the first
 eight sets and whenever CCORR0 turns on or off; a refused ramp
 (`STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED`, V[0] its type) for the first
-eight. SCAN_ROTATE is written when the turn changes. SCAN_IOMMU 8 is
-written for the first eight failures.
+eight. SCAN_ROTATE is written when the turn changes. SCAN_FLIP 0 is
+written once per start, at the first caps query; SCAN_FLIP 1 for the first
+eight refusals, then every 64th. SCAN_IOMMU 8 is written for the first
+eight failures.
 
 SCAN_IOMMU 1's status says why there is no lease: `STATUS_NOT_FOUND`
 with no owner started (mtkvcu not installed, or not started yet: 12 and 13

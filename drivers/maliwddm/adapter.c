@@ -1326,6 +1326,28 @@ static NTSTATUS DriverCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
      * all accepted (pfnPresentCb S_OK, three primaries in rotation) and
      * neither Present nor SetVidPnSourceAddress was called for them. */
     caps->FlipCaps.FlipOnVSyncMmIo = 1;
+#if defined(MALI_SOC_MT6789) && !MW_RENDER_ONLY
+    /* Direct and independent flip (docs/MT6789-DISPLAY.md): DWM may flip an
+     * application's primary in place of its own, and the OS may flip it
+     * without DWM. The scan-out reads such a primary in place if it has the
+     * framebuffer's shape, copies it otherwise, and does not show one it
+     * cannot (MtsFlipWhy, scanout_mt6789.c), which is what SupportDirectFlip
+     * asks of the driver. DirectFlip 0 turns both off. */
+    {
+        ULONG on = MwSetting(A, L"DirectFlip", 1);
+        if (on != 0) {
+            if (FITS(size, DXGK_DRIVERCAPS, SupportDirectFlip))
+                caps->SupportDirectFlip = TRUE;
+            caps->FlipCaps.FlipIndependent = 1;
+        }
+        if (A->Mt.Opened && !A->Mt.FlipCapsRec) {
+            A->Mt.FlipCapsRec = TRUE;
+            MwMt6789Rec(A, MT_STEP_SCAN_FLIP, STATUS_SUCCESS, 0,
+                        FITS(size, DXGK_DRIVERCAPS, SupportDirectFlip) ? caps->SupportDirectFlip : 0,
+                        caps->FlipCaps.FlipIndependent, on);
+        }
+    }
+#endif
     /* With TimeSlice set, a running chain can be stopped part way and
      * continued (command.c): a fragment job between tiles, a vertex or
      * tiler chain only at its end. Without it the cap stays as it was. */

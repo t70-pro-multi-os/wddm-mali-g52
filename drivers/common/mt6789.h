@@ -508,6 +508,7 @@ NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4]);
 #define MT_STEP_COLOR_STATE2    0xADu
 #define MT_STEP_COLOR_SET       0xAEu
 #define MT_STEP_SCAN_IOMMU      0xAFu
+#define MT_STEP_SCAN_FLIP       0xB0u
 
 /* ---- the power sequence ---- */
 

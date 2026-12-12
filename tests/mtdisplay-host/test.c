@@ -27,6 +27,9 @@
  *   fail, so the check has teeth;
  * - the lease's discovery (MtiBind) against a fake owner failing each
  *   step, and every window the owner hands out against the slots;
+ * - which flips the scan-out shows at all (MtsFlipWhy), and DWM's and an
+ *   application's primaries of the framebuffer's shape each in a slot,
+ *   flipped in place in turn, the application's swap chain made again;
  * - the lease's state (MTI_LIFE) as the owner arrives before or after the
  *   start, in D3, goes while the display scans, cancels its removal or
  *   disappears, again and again, and in random orders: nothing held once
@@ -414,9 +417,9 @@ static void TestFlipRandom(void)
                 shownSeq = f.Shown.Seq;
             }
         } else if (e < 99) {
-            /* A primary's pages go. */
+            /* A primary's pages go: off the screen, a frame waiting kept. */
             if (MtsForget(&f, 1 + Rand() % 3))
-                MtsToFb(&f);
+                MtsShownGone(&f);
         } else {
             /* Back to the framebuffer (bugcheck, D3, a fallback undone). */
             MtsToFb(&f);
@@ -769,13 +772,14 @@ static unsigned IoRun(unsigned N, mts_u64 Hold, unsigned FaultPer100k, unsigned 
                 }
             }
         } else if (e < 110) {
-            /* VidMm unmaps one: its frame dropped, OVL moved off, the slot closed. */
+            /* VidMm unmaps one: its frame dropped, OVL moved off (another's
+             * frame waiting kept), the slot closed. */
             if (mapped[k]) {
                 mts_u32 i;
                 mapped[k] = 0;
                 scan[k] = 0;
                 if (MtsForget(&m.F, own[k])) {
-                    MtsToFb(&m.F);
+                    MtsShownGone(&m.F);
                     IoWrite(&m, FB);
                 }
                 i = MtiFind(&m.S, own[k]);
@@ -801,9 +805,12 @@ static unsigned IoRun(unsigned N, mts_u64 Hold, unsigned FaultPer100k, unsigned 
                 }
             }
         } else if (e < 450) {
-            /* A flip: in place if its address is readable, else copied. */
+            /* A flip: in place if its address is readable, else copied.
+             * After a fault the scan-out copies every flip (Fallback, mode
+             * 0), whatever the ports do. */
             seq++;
-            if (mapped[k] && scan[k] != 0 && Rand() % 8 != 0 && MtiReadable(&m.S, own[k], scan[k])) {
+            if (!m.S.Failed && mapped[k] && scan[k] != 0 && Rand() % 8 != 0 &&
+                MtiReadable(&m.S, own[k], scan[k])) {
                 MtsQueueDirect(&m.F, scan[k], 0x100 + (mts_u64)seq, seq, own[k], 0);
                 (*Direct)++;
             } else {
@@ -1102,6 +1109,162 @@ static void TestOwnerWindows(void)
     /* A 12 MiB framebuffer overlaps at most two of the fifteen steps. */
     CHECK(given == places && places > 4000 && refused == 0, "%u places, %u windows given, %u refused", places, given,
           refused);
+}
+
+/* ---- direct and independent flip ---- */
+
+/* What a flip's allocation is to the scan-out: shown (in place or copied)
+ * or not at all. */
+static void TestFlipWhy(void)
+{
+    const mts_u64 bytes = (mts_u64)8960 * 1400;
+    static const mts_u32 shown[] = {0, 21, 22};
+    static const mts_u32 refused[] = {20, 23, 24, 25, 31, 32, 33, 35, 113, 0xFFFFFFFFu};
+    unsigned bad = 0, inPlace = 0;
+
+    for (unsigned k = 0; k < sizeof(shown) / sizeof(shown[0]); k++)
+        CHECK(MtsFlipWhy(shown[k], 2240, 1400, 8960, bytes) == MTS_FLIP_OK, "format %u shown", shown[k]);
+    for (unsigned k = 0; k < sizeof(refused) / sizeof(refused[0]); k++)
+        CHECK(MtsFlipWhy(refused[k], 2240, 1400, 8960, bytes) == MTS_FLIP_FORMAT, "format %u refused",
+              refused[k]);
+    CHECK(MtsFlipWhy(21, 0, 1400, 8960, bytes) == MTS_FLIP_EMPTY && MtsFlipWhy(21, 2240, 0, 8960, bytes) ==
+              MTS_FLIP_EMPTY, "no columns, no rows");
+    CHECK(MtsFlipWhy(21, 2240, 1400, 8959, bytes) == MTS_FLIP_PITCH, "rows one byte short");
+    CHECK(MtsFlipWhy(21, 2240, 1400, 9024, (mts_u64)9024 * 1400) == MTS_FLIP_OK, "a wider pitch");
+    CHECK(MtsFlipWhy(21, 2240, 1400, 8960, bytes - 1) == MTS_FLIP_SHORT, "one byte past the allocation");
+    CHECK(MtsFlipWhy(21, 1400, 2240, 5632, (mts_u64)5632 * 2240) == MTS_FLIP_OK, "turned, copied");
+    CHECK(MtsFlipWhy(21, 640, 480, 2560, (mts_u64)2560 * 480) == MTS_FLIP_OK, "smaller, copied");
+    CHECK(MtsFlipWhy(21, 1000, 0xFFFFu, 0xFFFFFFFFu, bytes) == MTS_FLIP_SHORT, "no overflow");
+    /* Whatever OVL may read in place is shown. */
+    for (unsigned n = 0; n < 200000; n++) {
+        mts_u32 w = Rand() % 3000, h = Rand() % 3000, pitch = Rand() % 2 ? w * 4 : Rand() % 16000;
+        mts_u32 fmt = Rand() % 4 ? 21 + Rand() % 2 : Rand() % 120;
+        mts_u32 pages = Rand() % 8000;
+        if (Rand() % 4 == 0) {
+            w = 2240;
+            h = 1400;
+            pitch = 8960;
+            pages = 3063 + Rand() % 4;
+        }
+        if (MtsShapeWhy(pages, w, h, pitch, fmt, 2240, 1400, 8960, 0) == MTS_DIRECT_OK) {
+            inPlace++;
+            bad += MtsFlipWhy(fmt, w, h, pitch, (mts_u64)pages << 12) != MTS_FLIP_OK;
+        }
+    }
+    CHECK(bad == 0 && inPlace > 10000, "%u read in place but refused, of %u", bad, inPlace);
+}
+
+/* DWM's primaries and an application's, all of the framebuffer's shape,
+ * each in a slot of the display IOMMU's window: flipped in place in turn,
+ * the application's swap chain made again, the ones that find no slot
+ * copied, and one of another format not shown. */
+static void TestDirectFlip(void)
+{
+    MTI_SPACE s;
+    MTS_FLIPS f;
+    mts_u64 dwm[3], app[4], extra = 0x50000, pa = 0, now = 1000, shown = FB;
+    mts_u32 i, slot[4];
+    mts_s32 seq = 0;
+    const mts_u32 pages = (mts_u32)(((mts_u64)8960 * 1400 + 4095) >> 12);
+
+    CHECK(MtiInit(&s, IO_BASE, IO_SIZE, FB, IO_FB_BYTES, 3) == MTI_WINDOW_OK && s.Count == 10, "ten slots");
+    MtsFlipsInit(&f, FB, BackPa, 3, 0);
+    for (unsigned b = 0; b < 3; b++) {
+        i = MtiTake(&s, b + 1);
+        MtiMapped(&s, i, 1);
+        f.BackPa[b] = MtiIova(&s, i);
+    }
+    s.FbIn = 1;
+    s.Port = MTI_PORT_TRANSLATE;
+    for (unsigned k = 0; k < 3; k++) {
+        dwm[k] = 0x10000 + 0x100 * (mts_u64)k;
+        CHECK(MtsShapeWhy(pages, 2240, 1400, 8960, 21, 2240, 1400, 8960, 0) == MTS_DIRECT_OK, "DWM's shape");
+        i = MtiTake(&s, dwm[k]);
+        MtiMapped(&s, i, 1);
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        app[k] = 0x20000 + 0x100 * (mts_u64)k;
+        CHECK(MtsShapeWhy(pages, 2240, 1400, 8960, 22, 2240, 1400, 8960, 0) == MTS_DIRECT_OK, "the app's shape");
+        slot[k] = MtiTake(&s, app[k]);
+        MtiMapped(&s, slot[k], 1);
+    }
+    CHECK(slot[3] == 9 && MtiTake(&s, extra) == MTI_NONE, "the tenth slot taken, then none: copied");
+    CHECK(MtsFlipWhy(22, 2240, 1400, 8960, (mts_u64)pages << 12) == MTS_FLIP_OK, "without a slot: copied");
+    CHECK(MtsShapeWhy(pages, 2240, 1400, 8960, 32, 2240, 1400, 8960, 0) == MTS_DIRECT_SHAPE &&
+              MtsFlipWhy(32, 2240, 1400, 8960, (mts_u64)pages << 12) == MTS_FLIP_FORMAT,
+          "A8B8G8R8: neither read in place nor copied");
+
+    /* DWM's frames, then the application's, each read in place. */
+    for (unsigned n = 0; n < 12; n++) {
+        mts_u64 o = n < 6 ? dwm[n % 3] : app[n % 3];
+        mts_u64 a = MtiIova(&s, MtiFind(&s, o));
+        CHECK(MtiReadable(&s, o, a), "flip %u readable", n);
+        MtsQueueDirect(&f, a, 0x100 + (mts_u64)n, ++seq, o, 0);
+        CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE && pa == a, "flip %u shown in place", n);
+        MtiShownMoved(&s, shown, pa, now);
+        shown = pa;
+        now += IO_FRAME;
+    }
+    /* The application's buffer on the screen goes while DWM's next frame
+     * waits (the application left full screen): OVL to the framebuffer
+     * with its picture, and DWM's frame still shown at the next blank. */
+    {
+        mts_u64 a = MtiIova(&s, MtiFind(&s, app[2]));
+        mts_u64 d = MtiIova(&s, MtiFind(&s, dwm[1]));
+        mts_s32 dwmSeq;
+        CHECK(f.Shown.Buf == MTS_BUF_DIRECT && f.Shown.Owner == app[2] && f.Shown.Pa == a, "the app's shown");
+        MtsQueueDirect(&f, d, 0x180, dwmSeq = ++seq, dwm[1], 0);
+        CHECK(MtsForget(&f, app[2]) == 1, "OVL reads the app's buffer");
+        MtsShownGone(&f);
+        MtiShownMoved(&s, shown, FB, now);
+        shown = FB;
+        CHECK(f.Shown.Buf == MTS_BUF_FB && f.Pending.Buf == MTS_BUF_DIRECT && f.Pending.Seq == dwmSeq,
+              "DWM's frame kept");
+        now += IO_FRAME;
+        CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE && pa == d && f.Shown.Seq == dwmSeq, "and shown");
+        MtiShownMoved(&s, shown, pa, now);
+        shown = pa;
+        /* The application's buffer is mapped again for the next frames. */
+        i = MtiFind(&s, app[2]);
+        MtiLeave(&s, i);
+        now += IO_HOLD;
+        CHECK(MtiUnmapWait(&s, i, &f, now, IO_HOLD) == 0, "its slot free to go");
+        MtiLeft(&s, i);
+        slot[2] = MtiTake(&s, app[2]);
+        MtiMapped(&s, slot[2], 1);
+        CHECK(slot[2] == i, "and taken again: %u", slot[2]);
+    }
+
+    /* The application's swap chain goes (a resize): its buffers off the
+     * screen with DWM's next frame, then out of the window. */
+    {
+        mts_u64 a = MtiIova(&s, MtiFind(&s, dwm[0]));
+        MtsQueueDirect(&f, a, 0x200, ++seq, dwm[0], 0);
+        CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE, "DWM again");
+        MtiShownMoved(&s, shown, pa, now);
+        shown = pa;
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        CHECK(MtsForget(&f, app[k]) == 0, "not on the screen");
+        MtiLeave(&s, slot[k]);
+    }
+    CHECK(MtiTake(&s, extra) == MTI_NONE, "no slot while they leave");
+    for (unsigned k = 0; k < 4; k++)
+        CHECK(MtiUnmapWait(&s, slot[k], &f, now, IO_HOLD) != MTI_BUSY, "app buffer %u not busy", k);
+    now += IO_HOLD;
+    for (unsigned k = 0; k < 4; k++) {
+        CHECK(MtiUnmapWait(&s, slot[k], &f, now, IO_HOLD) == 0, "app buffer %u may go", k);
+        MtiLeft(&s, slot[k]);
+    }
+    /* The new swap chain: the same slots. */
+    for (unsigned k = 0; k < 3; k++) {
+        i = MtiTake(&s, app[k] + 0x1000);
+        CHECK(i == slot[k], "new buffer %u in slot %u: %u", k, slot[k], i);
+        MtiMapped(&s, i, 1);
+        CHECK(MtiReadable(&s, app[k] + 0x1000, MtiIova(&s, i)) && !MtiReadable(&s, app[k], MtiIova(&s, i)),
+              "readable as the new buffer only");
+    }
+    CHECK(MtiTake(&s, extra) == slot[3], "the extra one now finds a slot");
 }
 
 /* ---- the lease's life (MTI_LIFE) ---- */
@@ -1640,7 +1803,7 @@ static unsigned LateRun(unsigned N, unsigned Teeth, LATE_COUNT *K)
                     dropped = m.F.Pending.Seq;  /* its pages gone before its blank: done as it stands */
                 if (MtsForget(&m.F, own[k])) {
                     fbPic = pic;
-                    MtsToFb(&m.F);
+                    MtsShownGone(&m.F);
                     IoWrite(&m, FB);
                 }
                 if (i != MTI_NONE) {
@@ -1694,14 +1857,19 @@ static unsigned LateRun(unsigned N, unsigned Teeth, LATE_COUNT *K)
             /* A vsync. */
             if (!r.Paused) {
                 mts_s32 s = m.F.Pending.Seq;
-                if (MtsLatch(&m.F, (int)(Rand() % 2), &pa) == MTS_LATCH_WRITE) {
-                    if (!IoBacked(&m, pa))
+                int l = MtsLatch(&m.F, (int)(Rand() % 2), &pa);
+                if (l == MTS_LATCH_WRITE || l == MTS_LATCH_SAME) {
+                    /* SAME: a flip to the primary OVL reads already, whose
+                     * pixels are the newer flip's. */
+                    if (l == MTS_LATCH_WRITE && !IoBacked(&m, pa))
                         LATE_BAD();
                     if (s < pic)
                         LATE_BAD();
                     pic = s;
-                    K->Pics++;
-                    IoWrite(&m, pa);
+                    if (l == MTS_LATCH_WRITE) {
+                        K->Pics++;
+                        IoWrite(&m, pa);
+                    }
                 }
             }
         } else if (e < 900) {
@@ -1872,11 +2040,13 @@ static unsigned LateRun(unsigned N, unsigned Teeth, LATE_COUNT *K)
     /* Drain: no more changes; the copy thread and the vsyncs catch up. */
     for (unsigned n = 0; n < 100000 && step != LATE_NONE; n++) {
         mts_u64 pa = 0;
+        int l;
         m.Now += IO_FRAME / 4;
-        if (MtsLatch(&m.F, 1, &pa) == MTS_LATCH_WRITE) {
+        l = MtsLatch(&m.F, 1, &pa);
+        if (l == MTS_LATCH_WRITE || l == MTS_LATCH_SAME)
             pic = m.F.Shown.Seq;
+        if (l == MTS_LATCH_WRITE)
             IoWrite(&m, pa);
-        }
         if (step == LATE_LATCHED || step == BACK_LATCHED)
             step = m.F.Pending.Buf == MTS_BUF_NONE ? step + 1 : step;
         else
@@ -1885,6 +2055,7 @@ static unsigned LateRun(unsigned N, unsigned Teeth, LATE_COUNT *K)
     if (step == LATE_NONE && !r.Paused) {
         for (unsigned n = 0; n < 8; n++) {
             mts_u64 pa = 0;
+            int l;
             if (filling != MTS_NO_BACK) {
                 (void)MtsFilled(&m.F, filling, 0x100 + (mts_u64)fillSeq, fillSeq, 0);
                 filling = MTS_NO_BACK;
@@ -1894,10 +2065,11 @@ static unsigned LateRun(unsigned N, unsigned Teeth, LATE_COUNT *K)
                 continue;
             }
             m.Now += IO_FRAME;
-            if (MtsLatch(&m.F, 1, &pa) == MTS_LATCH_WRITE) {
+            l = MtsLatch(&m.F, 1, &pa);
+            if (l == MTS_LATCH_WRITE || l == MTS_LATCH_SAME)
                 pic = m.F.Shown.Seq;
+            if (l == MTS_LATCH_WRITE)
                 IoWrite(&m, pa);
-            }
         }
         if (pic != seq && dropped != seq && Teeth == 0)
             LATE_BAD();                      /* the newest flip never reached the screen */
@@ -2078,6 +2250,8 @@ int main(void)
     TestIovaRandom();
     TestBind();
     TestOwnerWindows();
+    TestFlipWhy();
+    TestDirectFlip();
     TestLife();
     TestLifeRandom();
     TestLateRandom();
