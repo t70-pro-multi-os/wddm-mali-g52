@@ -415,6 +415,12 @@ word 108 from it rather than the eFuse registers. The words come from
 the same place on Windows as on Android, special words included, and
 nothing on Windows reads the eFuse block.
 
+The GPU's DVFS needs eFuse words of the same table: word 78
+(0x11C10078, its segment) and words 66 to 68 (0x11C105C0, 0x11C105C4,
+0x11C105C8), none of them one of LK's special words. So the firmware
+publishes the bytes once, and each device that needs them reads them
+through a method of its own.
+
 The change for the WoA session (firmware and ACPI):
 
 1. A small DXE driver, after `BootStatusDxe`, reads `/chosen`
@@ -427,40 +433,44 @@ The change for the WoA session (firmware and ACPI):
    buffer's contents (found by the template's fill pattern, length
    checked) and the checksum fixed. If any check fails it installs
    nothing.
-3. The DSDT's VCU0 needs no change for it.
+3. In the DSDT, VCU0 and GPU0 each get `DVIN`, which returns the bytes,
+   or an empty buffer when the firmware installed no SSDT.
 
 ```
 DefinitionBlock ("", "SSDT", 2, "HANA", "T70DVINF", 1)
 {
-    External (\_SB.VCU0, DeviceObj)
-
-    Scope (\_SB.VCU0)
+    // LK's /chosen atag,devinfo, byte for byte: count (220), then the
+    // words, little-endian.
+    Scope (\_SB)
     {
-        // LK's /chosen atag,devinfo, byte for byte: count (220), then the
-        // words, little-endian. Buffer Data Extension properties.
-        Name (_DSD, Package ()
-        {
-            ToUUID ("edb12dd0-363d-4085-a3d2-49522ca160c4"),
-            Package ()
-            {
-                Package () { "atag,devinfo", Buffer (884) { /* filled at boot */ } }
-            }
-        })
+        Name (DVIF, Buffer (884) { /* filled at boot */ })
     }
 }
 ```
 
-The Buffer Data Extension UUID is the `_DSD` guide's for properties
-whose values are buffers (Linux reads it as a byte array property).
-`_DSD` rather than a named method keeps to Mu-Silicium's ACPI
-normalisation, which moves leftover values to `_DSD`.
+```
+    // DSDT, once at \_SB scope:
+    External (\_SB.DVIF, BuffObj)
 
-On the Windows side (not written yet): mtkvcu evaluates VCU0's `_DSD`
-(`IOCTL_ACPI_EVAL_METHOD`), takes `atag,devinfo` when its length is 884
-and its count 220, and gives it to the codec service, and vcuhost serves
-it as `/proc/device-tree/chosen/atag,devinfo` (`libvcodec_oal.so` falls
-back to it, as the `dev_info` file does not exist). Without it the file
-does not exist, which the stock files handle as above.
+        // In Device (VCU0) and in Device (GPU0):
+        Method (DVIN, 0, Serialized)
+        {
+            If (CondRefOf (\_SB.DVIF))
+            {
+                Return (\_SB.DVIF)
+            }
+            Return (Buffer (Zero) {})
+        }
+```
+
+On the Windows side (not written yet): mtkvcu evaluates VCU0's `DVIN`
+(`IOCTL_ACPI_EVAL_METHOD`), takes the buffer when its length is 884 and
+its count 220, and gives it to the codec service, and vcuhost serves it
+as `/proc/device-tree/chosen/atag,devinfo` (`libvcodec_oal.so` falls
+back to it, as the `dev_info` file does not exist). An empty buffer
+means no file, which the stock files handle as above. maliwddm reads
+GPU0's `DVIN` the same way for words 66 to 68 and 78 (bytes 268 to 279
+and 316 of the buffer).
 
 Reading the eFuse block from mtkvcu instead would work (the eFuse
 shadow registers are read-only, and NTC0 already lists parts of the
@@ -546,7 +556,7 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
 - The IOMMU: that the firmware leaves no table in use (`VCU_IOMMU`
   events 0 and 1), that taking it does not disturb scanout, and that the
   display's ports translate through the lease.
-- That the firmware's `_DSD` carries the eFuse words, and whether NV12
+- That the firmware's `DVIN` carries the eFuse words, and whether NV12
   output is written by the decoder or needs the MM21 pass.
 - Every profile's output against software decode, and the encoder's
   output in a player.
