@@ -5,8 +5,9 @@
  * (docs/MT6789-VIDEO.md, "DXVA on a bitstream decoder").
  *
  * For each picture: the access unit (the parameter sets rebuilt from DXVA
- * when they changed, h264_ps.h, then the slices as the application gave
- * them), the DXVA surface it goes into (CurrPic) and the surfaces of its
+ * when they changed, h264_ps.h and hevc_ps.h, then the slices: H.264's as
+ * the application gave them, HEVC's with their headers written again),
+ * the DXVA surface it goes into (CurrPic) and the surfaces of its
  * references. The decoder keeps its references as frames: a surface is
  * the decoder's from its decode until the frame comes back on the VSI's
  * free list, and the backend never decodes into a surface the decoder
@@ -22,6 +23,7 @@
 #include <stdint.h>
 
 #include "h264_ps.h"
+#include "hevc_ps.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,7 +36,8 @@ extern "C" {
 #define MTK_VDEC_E_SURFACE      (-12)   /* CurrPic outside 0 to 31 */
 
 typedef struct MtkVdec {
-    MtkH264Ps ps;
+    MtkH264Ps ps;               /* an H.264 decoder's */
+    MtkHevcPs hevc;             /* an HEVC decoder's */
     uint32_t held;              /* bit s: the decoder has surface s's frame */
     unsigned sets_sent;         /* pictures sent with a set before their slices */
 } MtkVdec;
@@ -44,7 +47,7 @@ typedef struct MtkVdecAu {
     uint32_t surface;           /* the frame buffer: CurrPic's surface */
     uint32_t refs;              /* bit s: surface s holds a reference (frames the stream skipped left out) */
     size_t len;                 /* the access unit's bytes, in the caller's buffer */
-    int sets;                   /* MTK_H264_PS_SEND_* sent before the slices */
+    int sets;                   /* MTK_H264_PS_SEND_*, MTK_HEVC_PS_SEND_* sent before the slices */
 } MtkVdecAu;
 
 void mtk_vdec_init(MtkVdec *v);
@@ -60,6 +63,17 @@ int mtk_vdec_h264_au(MtkVdec *v, const V383_DXVA_PicParams_H264 *pp, const V383_
 
 /* The surfaces of pp's references (bit s for surface s). */
 uint32_t mtk_vdec_h264_refs(const V383_DXVA_PicParams_H264 *pp);
+
+/* The same for one HEVC picture: slices are its slice segment NAL units,
+ * each behind a 00 00 01 start code (DXVA_Slice_HEVC_Short's), and each
+ * goes with its header written again (mtk_hevc_slice). Returns 0 and
+ * *au, or MTK_HEVC_E_*, MTK_VDEC_E_*; v is then as before. */
+int mtk_vdec_hevc_au(MtkVdec *v, const V383_DXVA_PicParams_HEVC *pp, const V383_DXVA_Qmatrix_HEVC *qm,
+                     unsigned visible_width, unsigned visible_height, const uint8_t *slices, size_t len,
+                     uint8_t *buf, size_t cap, MtkVdecAu *au);
+
+/* The surfaces of an HEVC picture's references: RefPicList. */
+uint32_t mtk_vdec_hevc_refs(const V383_DXVA_PicParams_HEVC *pp);
 
 /* Whether the decoder still has surface s, so the picture may not go
  * there (the application reuses a surface the decoder holds). */

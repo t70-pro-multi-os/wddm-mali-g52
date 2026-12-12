@@ -71,7 +71,9 @@ states it):
 `av1parse.*` and `md5.*` are vdpu383test's (woa-rockchip
 `tools/vdpu383test`, the same commit), with the include paths changed;
 `h264parse.*` also takes a stream one access unit at a time
-(`h264_feed`, `h264_flush`), for the MT6789 tests' made-up decoder.
+(`h264_feed`, `h264_flush`), for the MT6789 tests' made-up decoder, and
+`hevcparse.*` takes Main 10 streams when asked
+(`max_bit_depth_minus8`), for the MT6789 backend's HEVC tests.
 
 Test streams in `tests/data`, FFmpeg's `testsrc` (FFmpeg 6.1.1), each
 frame's I420 output (`ffmpeg -i F -autoscale 0 -f rawvideo -pix_fmt
@@ -97,6 +99,21 @@ from `ffmpeg -i F -f rawvideo -pix_fmt yuv420p`:
 | `testsrc-176x144-cqm-slices.264` | `d695649e...` | `-c:v libx264 -profile:v high -preset medium -bf 3 -x264-params keyint=16:min-keyint=16:scenecut=0:cqm=jvt:slices=3:b-pyramid=normal:ref=4:weightp=2:weightb=1 -bsf:v h264_mp4toannexb -f h264`, 16 frames (scaling matrices, 3 slices, weighted prediction, referenced B) | `64ef09787b5511ad5b11fe5f0d152e99` |
 | `testsrc-176x144-mbaff.264` | `aeebc8de...` | `-c:v libx264 -profile:v high -preset medium -bf 2 -x264-params keyint=12:min-keyint=12:scenecut=0:interlaced=1:tff=1 -bsf:v h264_mp4toannexb -f h264`, 12 frames (MBAFF) | `04e5cdf6e3069e921f0b59b2b06bf607` |
 | `testsrc-180x100-cavlc-crop.264` | `85477f9b...` | `-c:v libx264 -profile:v main -preset medium -bf 2 -x264-params keyint=12:min-keyint=12:scenecut=0:cabac=0 -bsf:v h264_mp4toannexb -f h264` at 180x100, 12 frames (CAVLC with B, cropping) | `21ae0804a534f2e51b4f14e4e7b787c2` |
+
+For its HEVC parameter sets and slice headers, made the same way with
+FFmpeg 9.0.2 and libx265 4.3 (`-c:v libx265 -preset medium -x265-params
+P -f hevc`, P below; `G` is `scenecut=0:bframes=3:b-adapt=0:b-pyramid=1`),
+output md5 from `ffmpeg -i F -f rawvideo -pix_fmt yuv420p` (`yuv420p10le`
+for Main 10). `testsrc-176x144-main.hevc` above is also used:
+
+| File | sha256 | Made with | Output md5 |
+|---|---|---|---|
+| `testsrc-176x144-cra.hevc` | `8b9ebc80...` | P `keyint=8:min-keyint=8:G:open-gop=1`, 24 frames (CRA with RASL pictures) | `b3d213875a5d4eb936df90cbecdfed76` |
+| `testsrc-176x144-main10.hevc` | `31b90658...` | `-pix_fmt yuv420p10le -profile:v main10`, P `keyint=12:min-keyint=12:G`, 12 frames | `aed44aa3aa9abba6fbb6d255841585ea` |
+| `testsrc-176x144-scaling.hevc` | `472c519b...` | P `keyint=12:min-keyint=12:G:scaling-list=default`, 12 frames (the default scaling lists) | `a91c69c03603af62c4dba2221fe8e10d` |
+| `testsrc-176x144-slices-wp.hevc` | `49963387...` | `-vf fade=in:0:16`, P `keyint=16:min-keyint=16:G:slices=3:ref=4:weightp=1:weightb=1`, 16 frames (3 slices, weighted prediction) | `175261f01b5edfcba8a0a7b506d37769` |
+| `testsrc-176x144-tlayers.hevc` | `d1ced2c0...` | P `keyint=16:min-keyint=16:G:temporal-layers=3`, 16 frames (TSA pictures in 3 temporal layers) | `5382e7ae530e6e3d591be75761fcba03` |
+| `testsrc-180x100-tools-crop.hevc` | `5b9ae919...` | at 180x100, P `keyint=12:min-keyint=12:scenecut=0:bframes=2:b-adapt=0:cbqpoffs=2:crqpoffs=-3:tskip=1:cu-lossless=1:constrained-intra=1:signhide=1:deblock=-2,1:amp=1:rect=1:strong-intra-smoothing=0:no-sao=1`, 12 frames (cropping, chroma QP offsets, transform skip, lossless CUs, constrained intra, deblocking offsets) | `1a99749b7ba874264b37815ca95edf0d` |
 
 ## Register logs
 

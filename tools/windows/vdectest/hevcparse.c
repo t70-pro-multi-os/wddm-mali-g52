@@ -744,7 +744,8 @@ static int start_picture(HevcParser *p, const Slice *s)
     unsigned nb = 0, na = 0, nl = 0, nf = 0;
     int ref_index[HEVC_DPB_SIZE];
 
-    if (sps->chroma_format_idc != 1 || sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8)
+    if (sps->chroma_format_idc != 1 || sps->bit_depth_luma_minus8 > p->max_bit_depth_minus8 ||
+        sps->bit_depth_chroma_minus8 > p->max_bit_depth_minus8)
         return fail(p, "not 8-bit 4:2:0 (chroma format %u, bit depth %u)", sps->chroma_format_idc,
                     sps->bit_depth_luma_minus8 + 8);
 

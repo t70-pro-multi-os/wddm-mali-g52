@@ -9,7 +9,8 @@
  * picture parameters, scaling lists and slices as the original: the stock
  * decoder, reading the rebuilt sets, decodes what the stream's own would
  * have it decode. `make run`; `make ffmpeg-check` also decodes both
- * streams with FFmpeg and compares the pictures.
+ * streams with FFmpeg and compares the pictures. HEVC streams go to
+ * hevc.c, which does the same for HEVC.
  *
  * --perturb: before the sets are built, every picture's values that the
  * slice headers do not depend on are changed (chroma QP offsets, initial
@@ -27,8 +28,9 @@
  * the access unit: the rebuilt sets when they changed, then the slices.
  *
  * Also, with no stream: refusals of the set builder, the backend's
- * tracking of the surfaces the decoder has, and maliwddm's check of the
- * MT6789's decode escapes (video/mtk/mtk_vdec_kmd.h).
+ * tracking of the surfaces the decoder has, maliwddm's check of the
+ * MT6789's decode escapes (video/mtk/mtk_vdec_kmd.h), and hevc.c's
+ * checks of the HEVC sets and slice headers.
  *
  *   mtkvdec-host [STREAM [--out FILE] [--plan FILE] [--perturb]]
  */
@@ -37,10 +39,12 @@
 #include <string.h>
 
 #include "../../tools/windows/vdectest/h264parse.h"
+#include "../../tools/windows/vdectest/hevcparse.h"
 #include "../../video/mtk/mtk_vdec.h"
 #include "../../video/vdpu383/vdpu383_ioctl.h"
 #include "../../video/vdec_kmd.h"
 #include "../../video/mtk/mtk_vdec_kmd.h"
+#include "common.h"
 
 typedef struct Rec {
     V383_DXVA_PicParams_H264 pp;
@@ -54,10 +58,7 @@ typedef struct Ctx {
     MtkVdec v;                  /* the backend's state (video/mtk/mtk_vdec.c) */
     Rec *rec;
     size_t nrec, cap;
-    uint8_t *out;
-    size_t out_len, out_cap;
-    uint8_t *plan;
-    size_t plan_len, plan_cap;
+    Buf out, plan;
     size_t checked;
     unsigned sps_sent, pps_sent;
     int perturb;
@@ -97,48 +98,36 @@ static void perturb(Ctx *c, V383_DXVA_PicParams_H264 *pp, V383_DXVA_Qmatrix_H264
                 qm->bScalingLists8x8[l][j] = (uint8_t)(i % 3 ? 1 + rnd(c, 255) : (j & 1 ? 2 : 130));
 }
 
-static void append(Ctx *c, const uint8_t *d, size_t n)
+void buf_add(Buf *b, const void *d, size_t n)
 {
-    if (c->out_len + n > c->out_cap) {
-        c->out_cap = (c->out_len + n) * 2;
-        c->out = realloc(c->out, c->out_cap);
-        if (!c->out)
+    if (b->len + n > b->cap) {
+        b->cap = (b->len + n) * 2;
+        b->d = realloc(b->d, b->cap);
+        if (!b->d)
             exit(2);
     }
-    memcpy(c->out + c->out_len, d, n);
-    c->out_len += n;
+    memcpy(b->d + b->len, d, n);
+    b->len += n;
 }
 
-static void plan_bytes(Ctx *c, const uint8_t *d, size_t n)
-{
-    if (c->plan_len + n > c->plan_cap) {
-        c->plan_cap = (c->plan_len + n) * 2;
-        c->plan = realloc(c->plan, c->plan_cap);
-        if (!c->plan)
-            exit(2);
-    }
-    memcpy(c->plan + c->plan_len, d, n);
-    c->plan_len += n;
-}
-
-static void plan_u32(Ctx *c, uint32_t v)
+static void plan_u32(Buf *plan, uint32_t v)
 {
     uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
 
-    plan_bytes(c, b, 4);
+    buf_add(plan, b, 4);
 }
 
 /* The picture's record: what the backend sends. */
-static void plan_picture(Ctx *c, const MtkVdecAu *au, const uint8_t *bytes)
+void plan_picture(Buf *plan, const MtkVdecAu *au, const uint8_t *bytes)
 {
-    plan_u32(c, au->surface);
-    plan_u32(c, au->refs);
-    plan_u32(c, (uint32_t)au->len);
-    plan_bytes(c, bytes, au->len);
+    plan_u32(plan, au->surface);
+    plan_u32(plan, au->refs);
+    plan_u32(plan, (uint32_t)au->len);
+    buf_add(plan, bytes, au->len);
 }
 
 /* No 00 00 00, 00 00 01, 00 00 02 or 00 00 03 inside a set (7.4.1). */
-static int emulates(const uint8_t *nal, size_t len)
+int emulates(const uint8_t *nal, size_t len)
 {
     size_t i;
 
@@ -226,8 +215,8 @@ static int rebuild(void *ctx, const H264Picture *pic)
     }
     c->sps_sent += (k & MTK_H264_PS_SEND_SPS) != 0;
     c->pps_sent += (k & MTK_H264_PS_SEND_PPS) != 0;
-    append(c, buf, au.len);
-    plan_picture(c, &au, buf);
+    buf_add(&c->out, buf, au.len);
+    plan_picture(&c->plan, &au, buf);
     free(buf);
 
     if (c->nrec == c->cap) {
@@ -484,7 +473,7 @@ static int put_file(const char *path, const char *mode, const void *d, size_t n)
     return 0;
 }
 
-static int write_file(const char *path, const void *d, size_t n)
+int write_file(const char *path, const void *d, size_t n)
 {
     return put_file(path, "wb", d, n);
 }
@@ -492,6 +481,17 @@ static int write_file(const char *path, const void *d, size_t n)
 static int append_file(const char *path, const void *d, size_t n)
 {
     return put_file(path, "ab", d, n);
+}
+
+int write_plan(const char *path, size_t pictures, const Buf *plan)
+{
+    uint8_t head[12] = "MTKVDEC1";
+
+    head[8] = (uint8_t)pictures;
+    head[9] = (uint8_t)(pictures >> 8);
+    head[10] = (uint8_t)(pictures >> 16);
+    head[11] = (uint8_t)(pictures >> 24);
+    return write_file(path, head, sizeof(head)) || append_file(path, plan->d, plan->len);
 }
 
 int main(int argc, char **argv)
@@ -514,7 +514,7 @@ int main(int argc, char **argv)
         else
             path = argv[a];
     }
-    if (refusals() || tracking() || kmd_check() || sizes())
+    if (refusals() || tracking() || kmd_check() || sizes() || hevc_checks())
         return 1;
     if (!path)
         return 0;
@@ -522,6 +522,11 @@ int main(int argc, char **argv)
     if (!d) {
         fprintf(stderr, "%s: cannot read\n", path);
         return 2;
+    }
+    if (hevc_probe(d, len)) {
+        a = hevc_stream(path, d, len, out, plan, perturb_all);
+        free(d);
+        return a;
     }
     memset(&c, 0, sizeof(c));
     c.perturb = perturb_all;
@@ -534,31 +539,23 @@ int main(int argc, char **argv)
     }
     h264_free(&p);
     h264_init(&p, NULL, NULL);
-    if (h264_run(&p, c.out, c.out_len, 0, compare, &c) || c.failed || c.checked != c.nrec) {
+    if (h264_run(&p, c.out.d, c.out.len, 0, compare, &c) || c.failed || c.checked != c.nrec) {
         fprintf(stderr, "%s: rebuilt stream: %s (%zu of %zu pictures)\n", path, p.err[0] ? p.err : "differs",
                 c.checked, c.nrec);
         return 1;
     }
     h264_free(&p);
-    if (out && write_file(out, c.out, c.out_len))
+    if (out && write_file(out, c.out.d, c.out.len))
         return 2;
-    if (plan) {
-        uint8_t head[12] = "MTKVDEC1";
-
-        head[8] = (uint8_t)c.nrec;
-        head[9] = (uint8_t)(c.nrec >> 8);
-        head[10] = (uint8_t)(c.nrec >> 16);
-        head[11] = (uint8_t)(c.nrec >> 24);
-        if (write_file(plan, head, sizeof(head)) || append_file(plan, c.plan, c.plan_len))
-            return 2;
-    }
+    if (plan && write_plan(plan, c.nrec, &c.plan))
+        return 2;
     printf("%s%s: %zu pictures, %u SPS and %u PPS sent, the same DXVA from the rebuilt sets\n", path,
            c.perturb ? " (perturbed)" : "", c.nrec, c.sps_sent, c.pps_sent);
     for (i = 0; i < c.nrec; i++)
         free(c.rec[i].stream);
     free(c.rec);
-    free(c.out);
-    free(c.plan);
+    free(c.out.d);
+    free(c.plan.d);
     free(d);
     return 0;
 }
