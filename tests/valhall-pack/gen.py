@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 #
-# Writes check.c for one Panfrost architecture (v10: Valhall CSF, the G610).
+# Writes check.c for one Panfrost architecture (mesa.yml runs it for v10,
+# Valhall CSF, the G610, and for v9, Valhall with a job manager, the G57).
 # For every struct of the architecture's genxml that can be packed, it fills
 # each field with a value derived from the struct and field names (three
 # rounds: two hashed, one with every field at its widest legal value),
@@ -14,7 +15,8 @@
 # bitfield or enum ABI. (mesa-patches/0003 made that so for the Bifrost
 # instruction encoders, whose layout did depend on it.)
 #
-#   gen.py <mesa>/src/panfrost/genxml/gen_pack.py <mesa>/src/panfrost/genxml/v10.xml 10 > check.c
+#   gen.py <mesa>/src/panfrost/genxml/gen_pack.py <mesa>/src/panfrost/genxml/v10.xml 10 > check_v10.c
+#   gen.py <mesa>/src/panfrost/genxml/gen_pack.py <mesa>/src/panfrost/genxml/v9.xml 9 > check_v9.c
 import io
 import runpy
 import struct as pystruct

@@ -3577,6 +3577,27 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
          [DRM_PANFROST_PARAM_TILER_FEATURES] = 0x809,
          [DRM_PANFROST_PARAM_MEM_FEATURES] = 0x1,
          [DRM_PANFROST_PARAM_MMU_FEATURES] = 0x2830,
+         /* TEXTURE_FEATURES_0 has one bit per compressed format, numbered
+          * as in the "Format" enum of genxml's v9.xml. No dump of a G57's
+          * TEXTURE_FEATURES or AFBC_FEATURES was found in public sources:
+          * Linux panfrost passes the registers through without a table, and
+          * Mesa's drm-shim answers ~0 for panfrost (its one dump is a
+          * G610's). This is the set Mesa assumed for every Mali before it
+          * read the register, "Factory default for Juno, and should exist on
+          * any Mali configuration" (panfrost_kmod.c, removed by Mesa commit
+          * 73da66706e6): ETC2, EAC and ASTC 2D/3D LDR/HDR, bits 1-4 and
+          * 17-23. No BC1 to BC7: the stock Arm driver of the T70 Pro offers
+          * no BC format. Mesa 26.2 reads only TEXTURE_FEATURES_0.
+          * TODO: the four registers as malikm reads them on the tablet. */
+         [DRM_PANFROST_PARAM_TEXTURE_FEATURES0] = 0x00fe001e,
+         [DRM_PANFROST_PARAM_TEXTURE_FEATURES1] = 0,
+         [DRM_PANFROST_PARAM_TEXTURE_FEATURES2] = 0,
+         [DRM_PANFROST_PARAM_TEXTURE_FEATURES3] = 0,
+         /* 0: AFBC is there. pan_query_afbc() (src/panfrost/lib/pan_props.c)
+          * reads a nonzero AFBC_FEATURES as AFBC left out of the core, so
+          * render targets and textures take the AFBC paths here as on a G57
+          * that has it. TODO: the tablet's value. */
+         [DRM_PANFROST_PARAM_AFBC_FEATURES] = 0,
          [DRM_PANFROST_PARAM_NR_CORE_GROUPS] = 1,
          [DRM_PANFROST_PARAM_SELECTED_COHERENCY] = DRM_PANFROST_GPU_COHERENCY_NONE,
       };

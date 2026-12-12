@@ -1,0 +1,31 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] pan/compiler: keep all the attributes read by a vertex shader
+
+pan_shader_info::attributes_read is a copy of the inputs_read mask of the
+vertex shader, which is 64 bits wide, in 32 bits. The generic attributes
+start at bit VERT_ATTRIB_GENERIC0 (15): from VERT_ATTRIB_GENERIC(17) on,
+they were dropped, from attributes_read and from attributes_read_count.
+Make the field 64 bits wide.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+(cherry picked from commit 26c82f8f9837363ee02a4e15ea5b9cf65daddf7f
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/panfrost/compiler/pan_compiler.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index ae939a2..96e3cfb 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -537,7 +537,8 @@ struct pan_shader_info {
+    unsigned ubo_count;
+    unsigned attributes_read_count;
+    unsigned attribute_count;
+-   unsigned attributes_read;
++   /* nir_shader_info::inputs_read of a vertex shader */
++   uint64_t attributes_read;
+    uint64_t images_used;
+ 
+    struct {

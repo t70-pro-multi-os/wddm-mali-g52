@@ -1,0 +1,109 @@
+From: Lorenzo Rossi <lorenzo.rossi@collabora.com>
+Subject: [PATCH] pan/compiler: Fix missing discard after atest on v9 first gen
+
+On Mali G57/G77 a hardware bug prevented helper thread discards after the
+ATEST instruction.
+
+Signed-off-by: Lorenzo Rossi <lorenzo.rossi@collabora.com>
+Reviewed-by: Faith Ekstrand <faith.ekstrand@collabora.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45761>
+
+Mesa commit 03bc0ff2bc9c04f5181c31dced86e68373b62e1e, backported to 26.2 by
+hand. In 26.2 the compiler knows the GPU by its GPU_ID, not by a struct
+pan_model: pan_nir_lower_fs_outputs() takes the GPU_ID after skip_atest and
+reads the architecture's minor version from it with PAN_ARCH_MINOR(). Upstream
+treats an unknown model as affected; in 26.2 the GPU_ID is always known. The
+bi_quirks.h hunk, which only adds PAN_PROD_ID_ARCH_MINOR() for a product id,
+is not needed here and is left out.
+---
+ src/panfrost/compiler/bifrost/bifrost_nir.c     |  3 ++-
+ src/panfrost/compiler/pan_nir.h                 |  3 ++-
+ .../compiler/pan_nir_lower_fs_outputs.c         | 17 +++++++++++++++--
+ src/panfrost/vulkan/panvk_vX_shader.c           |  2 +-
+ 4 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index 85ebf2a..9de93c6 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -937,7 +937,8 @@ bifrost_postprocess_nir(nir_shader *nir,
+          nir->info.outputs_written & (BITFIELD_BIT(FRAG_RESULT_DEPTH) |
+                                       BITFIELD_BIT(FRAG_RESULT_STENCIL));
+       const bool skip_atest = inputs->is_blit && !emit_zs;
+-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, skip_atest);
++      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, skip_atest,
++               inputs->gpu_id);
+    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
+       NIR_PASS(_, nir, nir_lower_viewport_transform);
+       NIR_PASS(_, nir, nir_lower_point_size, 1.0, 0.0);
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 6ecd78c..37adfe5 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -266,7 +266,8 @@ bool pan_nir_lower_framebuffer(nir_shader *shader,
+                                unsigned blend_shader_nr_samples,
+                                bool broken_ld_special);
+ 
+-bool pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest);
++bool pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
++                              uint64_t gpu_id);
+ 
+ uint32_t pan_nir_collect_noperspective_varyings_fs(nir_shader *s);
+ 
+diff --git a/src/panfrost/compiler/pan_nir_lower_fs_outputs.c b/src/panfrost/compiler/pan_nir_lower_fs_outputs.c
+index 539e5de..27fc2cf 100644
+--- a/src/panfrost/compiler/pan_nir_lower_fs_outputs.c
++++ b/src/panfrost/compiler/pan_nir_lower_fs_outputs.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "panfrost/model/pan_model.h"
+ #include "pan_nir.h"
+ #include "nir_builder.h"
+ 
+@@ -88,7 +89,8 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
+ }
+ 
+ bool
+-pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
++pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
++                         uint64_t gpu_id)
+ {
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+ 
+@@ -146,9 +148,20 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
+     * alpha value is only used for alpha-to-coverage, a stage which is
+     * skipped for pure integer framebuffers, so the issue is moot.
+     */
+-   if (!skip_atest)
++   if (!skip_atest) {
+       coverage = nir_atest_pan(b, coverage, alpha);
+ 
++      /* Mali-G77 has a hardware bug where it does not automatically demote
++       * threads, it instead needs to call DISCARD manually.  The bug has been
++       * fixed in G78
++       */
++      bool needs_manual_discard =
++         pan_arch(gpu_id) == 9 && PAN_ARCH_MINOR(gpu_id) < 2;
++      if (needs_manual_discard) {
++         nir_demote_if(b, nir_ieq_imm(b, nir_u2u16(b, coverage), 0));
++      }
++   }
++
+    /* We discard depth/stencil writes if early fragment tests is forced. */
+    if ((out.depth || out.stencil) && !shader->info.fs.early_fragment_tests) {
+       /* EMIT_ZS requires an ATEST */
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index ddb938e..a558097 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1510,7 +1510,7 @@ panvk_compile_shader(struct panvk_device *dev,
+        * to a driver-provided FAU instead of using the blend descriptors
+        * uploaded by the hardware.  See panvk_vX_blend.c for details.
+        */
+-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false);
++      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false, inputs.gpu_id);
+ 
+       variant->own_bin = true;
+ 

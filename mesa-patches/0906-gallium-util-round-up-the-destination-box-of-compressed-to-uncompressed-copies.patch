@@ -1,0 +1,54 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] gallium/util: round up the destination box of compressed to uncompressed copies
+
+util_resource_copy_region() divides the source box by the block size to get
+the destination box of a copy from a compressed to an uncompressed format,
+rounding down, but copies every block the source box touches. When the source
+box ends with a partial block at the edge of the image, the destination was
+mapped one texel short in that direction and the copy wrote past the mapping:
+copying a whole 7x7 ASTC 4x4 image to a 2x2 RGBA32UI image corrupted the heap
+through the staging buffer of a tiled destination.
+
+Round the partial block up, also in the assertion that both boxes hold the
+same number of bytes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+(cherry picked from commit 0048f710f4ef7f37001553e1446e80ef065f48d9
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/gallium/auxiliary/util/u_surface.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/auxiliary/util/u_surface.c b/src/gallium/auxiliary/util/u_surface.c
+index 300dc3a..71bd295 100644
+--- a/src/gallium/auxiliary/util/u_surface.c
++++ b/src/gallium/auxiliary/util/u_surface.c
+@@ -248,10 +248,11 @@ util_resource_copy_region(struct pipe_context *pipe,
+    /* Note: all box positions and sizes are in pixels */
+    if (src_bw > 1 && dst_bw == 1) {
+       /* Copy from compressed to uncompressed.
+-       * Shrink dest box by the src block size.
++       * Shrink dest box by the src block size. A partial block at the edge
++       * of the source is still one texel of the destination.
+        */
+-      dst_box.width /= src_bw;
+-      dst_box.height /= src_bh;
++      dst_box.width = DIV_ROUND_UP(dst_box.width, src_bw);
++      dst_box.height = DIV_ROUND_UP(dst_box.height, src_bh);
+    }
+    else if (src_bw == 1 && dst_bw > 1) {
+       /* Copy from uncompressed to compressed.
+@@ -287,8 +288,10 @@ util_resource_copy_region(struct pipe_context *pipe,
+    assert(dst_box.y + dst_box.height <= (int)util_align_npot(u_minify(dst->height0, dst_level), dst_bh));
+ 
+    /* check that total number of src, dest bytes match */
+-   assert((src_box.width / src_bw) * (src_box.height / src_bh) * src_bs ==
+-          (dst_box.width / dst_bw) * (dst_box.height / dst_bh) * dst_bs);
++   assert(DIV_ROUND_UP(src_box.width, src_bw) *
++          DIV_ROUND_UP(src_box.height, src_bh) * src_bs ==
++          DIV_ROUND_UP(dst_box.width, dst_bw) *
++          DIV_ROUND_UP(dst_box.height, dst_bh) * dst_bs);
+ 
+    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER) {
+       src_map = pipe->buffer_map(pipe,

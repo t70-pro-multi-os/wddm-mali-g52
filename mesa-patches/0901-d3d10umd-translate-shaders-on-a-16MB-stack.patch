@@ -1,3 +1,19 @@
+From: isaacjamessss <isaac21092@gmail.com>
+Subject: [PATCH] d3d10umd: translate shaders on a 16 MiB stack
+
+Five dwm.exe crash dumps on the Pixel 6 all overflow in
+CreatePixelShader -> Shader_tgsi_translate (about 89 KiB of frame) ->
+tgsi_dump_str -> mali_wassert_impl on DWM composition threads that have
+about 128 KiB of stack. Run the translation on a thrd_create thread
+(16 MiB since 0071) and wait for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+From the gs101 branch of https://github.com/isaacjamessss/wddm-mali-g52,
+commit e0b669be4442869550bb50698f41dba1c67f93de, where it is
+mesa-patches/0072; here it is renumbered past upstream's patches.
+The 0071 in the message above is 0900 here.
+---
 diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
 index 194a00a..9656958 100644
 --- a/src/gallium/frontends/d3d10umd/Shader.cpp

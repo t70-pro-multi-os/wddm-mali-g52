@@ -1,8 +1,8 @@
 diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
-index ac8be25..12c6f56 100644
+index 102dc93..233182f 100644
 --- a/src/panfrost/vulkan/panvk_instance.c
 +++ b/src/panfrost/vulkan/panvk_instance.c
-@@ -10,6 +10,7 @@
+@@ -11,6 +11,7 @@
   */
  
  #include "util/build_id.h"
@@ -10,7 +10,7 @@ index ac8be25..12c6f56 100644
  #include "panvk_drirc.h"
  #include "util/mesa-blake3.h"
  #include "util/os_misc.h"
-@@ -102,6 +103,13 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
+@@ -105,6 +106,13 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
     .KHR_surface_maintenance1 = true,
     .EXT_surface_maintenance1 = true,
  #endif
@@ -24,7 +24,7 @@ index ac8be25..12c6f56 100644
  #ifdef VK_USE_PLATFORM_DISPLAY_KHR
     .KHR_display = true,
     .EXT_acquire_drm_display = true,
-@@ -155,6 +163,36 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -158,6 +166,36 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
     return VK_SUCCESS;
  }
  
@@ -61,15 +61,15 @@ index ac8be25..12c6f56 100644
  static void
  panvk_destroy_physical_device(struct vk_physical_device *device)
  {
-@@ -213,6 +251,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
- 
+@@ -217,6 +255,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     panvk_debug_init();
+    pan_trace_init();
  
 +#ifndef _WIN32
     const struct build_id_note *note =
        build_id_find_nhdr_for_addr(panvk_CreateInstance);
     if (!note) {
-@@ -225,6 +264,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -229,6 +268,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
        return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
                            "build-id too short.  It needs to be a SHA");
     }
@@ -77,7 +77,7 @@ index ac8be25..12c6f56 100644
  
     pAllocator = pAllocator ?: vk_default_allocator();
     instance = vk_zalloc(pAllocator, sizeof(*instance), 8,
-@@ -253,8 +293,12 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -257,8 +297,12 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
        .priv = &instance->vk.alloc,
     };
  
@@ -90,7 +90,7 @@ index ac8be25..12c6f56 100644
     instance->vk.physical_devices.destroy = panvk_destroy_physical_device;
  
     if (PANVK_DEBUG(STARTUP))
-@@ -263,7 +307,17 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -267,7 +311,17 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     VG(VALGRIND_CREATE_MEMPOOL(instance, 0, false));
  
     STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
@@ -109,7 +109,7 @@ index ac8be25..12c6f56 100644
     *pInstance = panvk_instance_to_handle(instance);
  
 diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
-index 8021aa9..d87e518 100644
+index e7e64e2..585ed8e 100644
 --- a/src/panfrost/vulkan/panvk_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_physical_device.c
 @@ -12,6 +12,11 @@
@@ -158,7 +158,7 @@ index 8021aa9..d87e518 100644
     struct stat st;
  
     if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
-@@ -234,9 +258,15 @@ get_device_heaps(struct panvk_physical_device *device,
+@@ -288,9 +312,15 @@ get_device_heaps(struct panvk_physical_device *device,
     int host_coherent_not_cached_idx = -1;
     int host_cached_not_coherent_idx = -1;
  
@@ -175,7 +175,7 @@ index 8021aa9..d87e518 100644
  
     device->memory.heap_count = 1;
     device->memory.heaps[0] = (VkMemoryHeap){
-@@ -487,6 +517,15 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+@@ -548,6 +578,15 @@ panvk_physical_device_init(struct panvk_physical_device *device,
  
     device->vk.supported_sync_types = device->sync_types;
  

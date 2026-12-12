@@ -1,0 +1,52 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: mark the whole written range of SSBOs and XFB targets valid
+
+util_range_add() takes the end of the range, not its size. The range a
+draw or dispatch may write was added as [offset, size) for SSBOs and as
+[offset, size - offset) for transform feedback targets, so with a non-zero
+offset the end of the written range stayed invalid, and a later write map
+of it was turned into an unsynchronized one while the GPU may still write
+there.
+
+Add [offset, offset + size) for SSBOs, and up to the end of the bound
+range for transform feedback targets.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+(cherry picked from commit ee736b58988fddfc244ed4cb88bf5bb7dc968647
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/gallium/drivers/panfrost/pan_cmdstream.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index e24e62d..a54fa88 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1193,7 +1193,7 @@ panfrost_upload_ssbo_sysval(struct panfrost_batch *batch,
+    panfrost_batch_write_rsrc(batch, rsrc, st);
+ 
+    util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                  sb.buffer_size);
++                  sb.buffer_offset + sb.buffer_size);
+ 
+    /* Upload address and size as sysval */
+    uniform->du[0] = bo->ptr.gpu + sb.buffer_offset;
+@@ -1360,7 +1360,7 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
+          unsigned offset = panfrost_xfb_offset(stride, target);
+ 
+          util_range_add(&rsrc->base, &rsrc->valid_buffer_range, offset,
+-                        target->buffer_size - offset);
++                        target->buffer_offset + target->buffer_size);
+ 
+          panfrost_batch_write_rsrc(batch, rsrc, MESA_SHADER_VERTEX);
+ 
+@@ -1482,7 +1482,7 @@ panfrost_emit_ssbos(struct panfrost_batch *batch, mesa_shader_stage st)
+       panfrost_batch_write_rsrc(batch, rsrc, st);
+ 
+       util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                     sb.buffer_size);
++                     sb.buffer_offset + sb.buffer_size);
+       pan_pack(&bufs[ssbo_id], BUFFER, cfg) {
+          cfg.size = sb.buffer_size;
+          cfg.address = bo->ptr.gpu + sb.buffer_offset;
