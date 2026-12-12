@@ -1,3 +1,18 @@
+From: isaacjamessss <isaac21092@gmail.com>
+Subject: [PATCH] mesa: compile shaders on a 16 MiB stack on Windows
+
+dwm.exe reserves 512 KiB of stack per thread and Mesa's Windows threads
+inherited that; with the Valhall compiler (Mali-G78) DWM died with stack
+overflows (0xc00000fd) whenever new shaders were needed, e.g. opening the
+Start menu. thrd_create now reserves 16 MiB, and Panfrost runs shader
+creation and compilation on such a thread and waits for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+From the gs101 branch of https://github.com/isaacjamessss/wddm-mali-g52,
+commit a8f0d1f20923b4d6615616435c9c49eedfe8034c, where it is
+mesa-patches/0071; here it is renumbered past upstream's patches.
+---
 diff --git a/src/c11/impl/threads_win32.c b/src/c11/impl/threads_win32.c
 index 91870ba..7ee849a 100644
 --- a/src/c11/impl/threads_win32.c
