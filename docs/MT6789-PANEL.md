@@ -26,15 +26,15 @@ and the stock firmware's device tree:
 
 | What | Where |
 |---|---|
-| power sequence | `drivers/gpu/drm/panel/panel-along_cyx_cv101wu_lh1038b.c` (b11ed2d): `lcm_power_ctrl`, `jdi_prepare`, `jdi_enable`, `jdi_disable`, `jdi_unprepare` |
-| bridge | `drivers/gpu/drm/panel/lcm_it6151_edp.c`, `gsv1173_update.c` (ceaa72a): `get_edpic_info`, `DDCRead` |
+| power sequence | kernel `drivers/gpu/drm/panel/panel-along_cyx_cv101wu_lh1038b.c` (b11ed2d): `lcm_power_ctrl`, `jdi_prepare`, `jdi_enable`, `jdi_disable`, `jdi_unprepare` |
+| bridge | kernel `drivers/gpu/drm/panel/lcm_it6151_edp.c`, `gsv1173_update.c` (ceaa72a): `get_edpic_info`, `DDCRead` |
 | pins | DT `panel1@0` under `dsi@14013000` |
 | backlight | DT `/mtk-leds/backlight`: `pwms = <&disp_pwm0 0 39385>`, `led-mode = 5`, max-brightness 255, max-hw-brightness 2047 |
-| curve and cap | `drivers/leds/leds-mtk.c` (cfebdf9): `brightness_maptolevel`, `mtk_set_hw_brightness`, `set_max_brightness`; `drivers/leds/leds-mtk-pwm.c` |
-| PWM registers | `drivers/pwm/pwm-mtk-disp.c` (`mt6799_pwm_data`, which mt6789 uses): `mtk_disp_pwm_apply` |
-| PWM clock | `drivers/clk/mediatek/clk-mt6789.c`: `disp_pwm_sel` |
-| thermal cap | `drivers/thermal/mediatek/backlight_cooling.c`: percent = 100 - state, then `setMaxBrightness` |
-| DSI ULPS | `drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c`: `mtk_dsi_stop_vdo_mode`, `mtk_dsi_enter_ulps`, `mtk_dsi_exit_ulps` |
+| curve and cap | kernel `drivers/leds/leds-mtk.c` (cfebdf9): `brightness_maptolevel`, `mtk_set_hw_brightness`, `set_max_brightness`; kernel `drivers/leds/leds-mtk-pwm.c` |
+| PWM registers | kernel `drivers/pwm/pwm-mtk-disp.c` (`mt6799_pwm_data`, which mt6789 uses): `mtk_disp_pwm_apply` |
+| PWM clock | kernel `drivers/clk/mediatek/clk-mt6789.c`: `disp_pwm_sel` |
+| thermal cap | kernel `drivers/thermal/mediatek/backlight_cooling.c`: percent = 100 - state, then `setMaxBrightness` |
+| DSI ULPS | kernel `drivers/gpu/drm/mediatek/mediatek_v2/mtk_dsi.c`: `mtk_dsi_stop_vdo_mode`, `mtk_dsi_enter_ulps`, `mtk_dsi_exit_ulps` |
 | what the firmware does | Mu-Silicium `Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkPanelCore.c` and `MtkDsiCore.c` (LK's own panel and DSI operations, which this follows for the DSI side) |
 
 The panel's pins (all on `\_SB.GPO0`, active high):
