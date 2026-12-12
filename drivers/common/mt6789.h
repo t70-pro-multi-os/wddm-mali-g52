@@ -241,6 +241,20 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_PANEL_FOUND     0x91u           /* the adapter back in D0: the panel as found */
 #define MT_STEP_PANEL_STOP      0x92u
 
+/* 0xC0..0xCF: the GPU's runtime power, from maliwddm (fstate_calc.h,
+ * docs/MT6789-RUNTIME-POWER.md) */
+#define MT_STEP_RPM_DECLARE     0xC0u           /* what dxgkrnl was told */
+#define MT_STEP_RPM_F           0xC1u           /* an F-state request done */
+#define MT_STEP_RPM_OFF         0xC2u           /* the GPU off: F1 and the hold-off over, or D3 */
+#define MT_STEP_RPM_ON          0xC3u           /* the GPU on: F0, D0, or a submission */
+#define MT_STEP_RPM_BUSY        0xC4u           /* an off put back: work in flight */
+#define MT_STEP_RPM_WAKE        0xC5u           /* a submission found the GPU off */
+#define MT_STEP_RPM_SLOW        0xC6u           /* an F0 took longer than declared */
+#define MT_STEP_RPM_TDR         0xC7u           /* a reset with the GPU held: no bringup */
+#define MT_STEP_RPM_CONTROL     0xC8u           /* DxgkDdiPowerRuntimeControlRequest */
+#define MT_STEP_RPM_REFUSED     0xC9u           /* an F-state request no component has */
+#define MT_STEP_RPM_STOP        0xCAu
+
 /* ---- the power sequence ---- */
 
 /* The four regions of the MFG power lease (MTK_MFG_POWER_REGION), and
@@ -304,6 +318,12 @@ typedef struct _MT_REC {
     volatile LONG Pending;      /* appended above DISPATCH_LEVEL: MtRecKick queues it */
     volatile LONG Flushed;      /* Next at the last write to the registry */
     UCHAR Writer;
+    /* While set, this thread's entries that succeeded are left out (and
+     * counted): maliwddm's runtime power after the first transitions of a
+     * start, which would otherwise fill the ring and flush the hive at
+     * every one (docs/MT6789-RUNTIME-POWER.md). */
+    PKTHREAD Quiet;
+    volatile LONG Quieted;
 } MT_REC;
 
 /* PASSIVE_LEVEL. Reads the ring back from the registry and begins this

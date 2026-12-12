@@ -357,6 +357,26 @@ def panel_summary(w, v):
     return [depth(v[0]), panel_state(v[1]), "%d ms" % v[2], "count %d" % v[3]]
 
 
+# The GPU's runtime power (drivers/maliwddm/fstate_calc.h, docs/MT6789-RUNTIME-POWER.md).
+RPM_WHY = {1: "F1, the hold-off over", 2: "D3", 3: "F0", 4: "D0", 5: "a submission"}
+RPM_FAILED = {0: "", 1: ", the power-on failed", 2: ", MkGpuInit failed"}
+RPM_CONTROL = {0xCBA549D4: "PREPARE_TO_START", 0x6C929C1D: "STARTED", 0x0A9D9621: "STOPPED"}
+
+
+def rpm_why(v):
+    return "%d (%s)" % (v & 0xFF, RPM_WHY.get(v & 0xFF, "?"))
+
+
+def rpm_f(w, v):
+    return ["component %d F%d to F%d" % (v[0] & 0xFF, (v[0] >> 8) & 0xFF, (v[0] >> 16) & 0xFF),
+            "GPU on %d then %d" % (v[1] & 1, (v[1] >> 1) & 1), "request %d" % v[2], "%d us since asked" % v[3]]
+
+
+def rpm_on(w, v):
+    return [rpm_why(v[0]) + RPM_FAILED.get(v[0] >> 8, ", failed step %d" % (v[0] >> 8)), "on number %d" % v[1],
+            "%d us" % v[2], "%d us since asked" % v[3]]
+
+
 STEPS = {
     0x01: ("START", start),
     0x02: ("RESOURCES", lambda w, v: ["found %s (%s)" % (h(v[0]), bits(v[0], HAVE)), "memory ranges %d" % v[1],
@@ -492,6 +512,23 @@ STEPS = {
                                             h(v[3] & 0xFF), roles(v[3] >> 8))]),
     0x92: ("PANEL_STOP", lambda w, v: [panel_state(v[0]), "offs %d" % v[1], "ons %d" % v[2],
                                        "unwinds %d" % v[3]]),
+    0xC0: ("RPM_DECLARE", lambda w, v: ["runtime power %d" % v[0], "components %d" % v[1],
+                                        "F1 latency %d us" % v[2], "F1 residency %d ms" % v[3]]),
+    0xC1: ("RPM_F", rpm_f),
+    0xC2: ("RPM_OFF", lambda w, v: [rpm_why(v[0]), "off number %d" % v[1], "%d us" % v[2], "longest %d us" % v[3]]),
+    0xC3: ("RPM_ON", rpm_on),
+    0xC4: ("RPM_BUSY", lambda w, v: ["running %d" % v[0], "queued %d" % v[1], "put back %d times" % v[2],
+                                     rpm_why(v[3])]),
+    0xC5: ("RPM_WAKE", lambda w, v: ["in F%d" % v[0], "wake %d" % v[1], "requests %d" % v[2]]),
+    0xC6: ("RPM_SLOW", lambda w, v: ["%d us" % v[0], "declared %d us" % v[1], "slow %d times" % v[2],
+                                     "on number %d" % v[3]]),
+    0xC7: ("RPM_TDR", lambda w, v: ["resets while held %d" % v[0], "node %s" % (
+        "all" if v[1] == 0xFFFFFFFF else "%d" % v[1]), "GPU powered %d" % v[2]]),
+    0xC8: ("RPM_CONTROL", lambda w, v: ["%s {%08X-...}" % (RPM_CONTROL.get(v[0], "unknown"), v[0]),
+                                        "in %d bytes" % v[1], "out %d bytes" % v[2], "call %d" % v[3]]),
+    0xC9: ("RPM_REFUSED", lambda w, v: ["component %d" % v[0], "F%d" % v[1]]),
+    0xCA: ("RPM_STOP", lambda w, v: ["offs %d" % v[0], "ons %d" % v[1], "longest F0 %d us" % v[2],
+                                     "entries left out %d" % v[3]]),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)
@@ -509,6 +546,8 @@ def fields(e):
             return ["expected 0x%04X" % e["v"][1]]
         if s == 0x40:
             return ["failed step " + named_step(e["v"][0])]
+        if s in (0xC2, 0xC3):
+            return [rpm_why(e["v"][0]), "number %d" % e["v"][1]]
         return [] if not any(e["v"]) else ["V %s" % " ".join(h(x) for x in e["v"])]
     if fn is spm_enter:
         return spm_enter(e["writer"], e["v"], e["status"])

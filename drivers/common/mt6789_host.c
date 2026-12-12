@@ -106,6 +106,10 @@ void MtRecPut(MT_REC *R, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C,
 
     if (R == NULL || R->Buf == NULL)
         return;
+    if (R->Quiet != NULL && NT_SUCCESS(Status) && R->Quiet == KeGetCurrentThread()) {
+        InterlockedIncrement(&R->Quieted);
+        return;
+    }
     (void)MtRecAppend(R->Buf, R->Writer, Step, Status, (ULONG)(KeQueryInterruptTime() / 10000), A, B, C, D);
     if (irql == PASSIVE_LEVEL)
         RecFlush(R, (Step & MT_STEP_BEGIN) != 0 || !NT_SUCCESS(Status));
