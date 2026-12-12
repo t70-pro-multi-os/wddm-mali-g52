@@ -111,6 +111,41 @@ static mk_u64 param(ULONG p, int *r)
 }
 
 #define SEC 1000000000LL
+#ifndef SIM_GPU_ID
+#define SIM_GPU_ID 0x74021000u
+#endif
+
+/* The record hook (MK_GPU.Rec): the steps in order. */
+static struct { ULONG step; NTSTATUS st; ULONG v[4]; } rec[64];
+static unsigned nrec;
+static void rec_hook(void *owner, ULONG step, NTSTATUS st, ULONG a, ULONG b, ULONG c, ULONG d)
+{
+    (void)owner;
+    if (nrec < 64) {
+        rec[nrec].step = step;
+        rec[nrec].st = st;
+        rec[nrec].v[0] = a, rec[nrec].v[1] = b, rec[nrec].v[2] = c, rec[nrec].v[3] = d;
+    }
+    nrec++;
+}
+
+/* AS0 as the format of this build has it (malimmu_calc.h; panfrost's
+ * mmu_cfg_init_mali_lpae and mmu_cfg_init_aarch64_4k, written out). */
+static void check_as0(void)
+{
+    ULONG64 tt = ((ULONG64)sim_regs[(AS0 + AS_TRANSTAB_HI) / 4] << 32) | sim_regs[(AS0 + AS_TRANSTAB_LO) / 4];
+    ULONG64 ma = ((ULONG64)sim_regs[(AS0 + AS_MEMATTR_HI) / 4] << 32) | sim_regs[(AS0 + AS_MEMATTR_LO) / 4];
+    ULONG64 tc = ((ULONG64)sim_regs[(AS0 + AS_TRANSCFG_HI) / 4] << 32) | sim_regs[(AS0 + AS_TRANSCFG_LO) / 4];
+#ifdef MALI_SOC_MT6789
+    CHECK((tt & 0xFFF) == 0 && tt == dev.Gpu.L0Pa, "transtab 0x%llx", (unsigned long long)tt);
+    CHECK(ma == 0x4C4C4C4C8C4C8F4CULL, "memattr 0x%llx", (unsigned long long)ma);
+    CHECK(tc == 0x420001C6ULL, "transcfg 0x%llx", (unsigned long long)tc);
+#else
+    CHECK(tt == (dev.Gpu.L0Pa | 7), "transtab 0x%llx", (unsigned long long)tt);
+    CHECK(ma == 0x00888D88ULL, "memattr 0x%llx", (unsigned long long)ma);
+    CHECK(tc == 0, "transcfg 0x%llx", (unsigned long long)tc);
+#endif
+}
 
 int main(void)
 {
@@ -128,9 +163,33 @@ int main(void)
     KeInitializeEvent(&dev.JobIrqEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&dev.ProgressEvent, NotificationEvent, FALSE);
     InitializeListHead(&file.Mappings);
+    dev.Gpu.Rec = rec_hook;
     CHECK(MkMmuInit(&dev.Gpu) == STATUS_SUCCESS, "MmuInit");
+#ifdef MALI_SOC_MT6789
+    /* Not powered: no GPU register is read. */
+    sim_regs[GPU_ID / 4] = 0xDEADBEEF;
+    CHECK(MkGpuInit(&dev.Gpu) == STATUS_DEVICE_NOT_READY && !dev.Gpu.Ready, "GpuInit unpowered");
+    CHECK(nrec == 1 && rec[0].step == MK_STEP_GPU_ID && rec[0].st == STATUS_DEVICE_NOT_READY, "unpowered record");
+    CHECK(!MkGpuBringup(&dev.Gpu) && sim.resets == 0, "Bringup unpowered");
+    sim_regs[GPU_ID / 4] = SIM_GPU_ID;
+    nrec = 0;
+    dev.Gpu.Powered = TRUE;
+#endif
     CHECK(MkGpuInit(&dev.Gpu) == STATUS_SUCCESS, "GpuInit");
     CHECK(dev.Gpu.Ready, "not ready");
+    check_as0();
+    {
+        static const ULONG want[] = {
+            MK_STEP_GPU_ID | MK_STEP_BEGIN, MK_STEP_GPU_ID, MK_STEP_GPU_RESET, MK_STEP_GPU_PRESENT,
+            MK_STEP_GPU_FEATURES, MK_STEP_GPU_CORES, MK_STEP_GPU_AS, MK_STEP_GPU_READY,
+        };
+        int same = nrec == sizeof(want) / sizeof(want[0]);
+        for (unsigned i = 0; same && i < nrec; i++)
+            same = rec[i].step == want[i] && rec[i].st == STATUS_SUCCESS;
+        CHECK(same, "start record: %u steps", nrec);
+        CHECK(rec[1].v[0] == SIM_GPU_ID && rec[2].v[0] == 1 && rec[3].v[0] == 0x7 && rec[5].v[3] == 0,
+              "record values");
+    }
     CHECK(MkWorkerStart(&dev) == STATUS_SUCCESS, "WorkerStart");
     CHECK(sim.as_updates == 1, "AS0 programmed %u times", sim.as_updates);
 
@@ -142,7 +201,10 @@ int main(void)
     CHECK(param(0, &r) == SIM_PROD && r == 0, "prod id");
     CHECK(param(1, &r) == SIM_REV, "revision");
     CHECK(param(2, &r) == 0x7, "shader present");
-    CHECK(param(12, &r) == 0x2823, "mmu features");
+#ifndef SIM_MMU_FEATURES
+#define SIM_MMU_FEATURES 0x2823u
+#endif
+    CHECK(param(12, &r) == SIM_MMU_FEATURES, "mmu features");
     CHECK(param(38, &r) == 1, "core groups");
     param(41, &r);
     CHECK(r == -MK_EINVAL, "timestamp is past 1.1: %d", r);
@@ -162,6 +224,8 @@ int main(void)
         CHECK(cpu[0] == 1, "exception status %u", cpu[0]);
     }
     CHECK(sim.jobs[0] == 1 && sim.jobs[1] == 1, "slots %u %u (FS must go to 0)", sim.jobs[0], sim.jobs[1]);
+    CHECK(nrec == 9 && rec[8].step == MK_STEP_FIRST_JOB && rec[8].st == STATUS_SUCCESS && rec[8].v[0] == 1 &&
+          rec[8].v[1] == 2, "first job record: %u entries", nrec);
 
     MK_WAIT_BO wb = {bo, 0, 0};
     CHECK(drm(MALIKM_NR_PANFROST_WAIT_BO, &wb, sizeof(wb), NULL, 0) == 0, "WAIT_BO idle");
@@ -184,6 +248,8 @@ int main(void)
               (unsigned long long)v);
         ULONG64 leaf = 0;
         CHECK(sim_translate(v, 0, &leaf) && !(leaf & MK_PTE_XN), "exec leaf 0x%llx", (unsigned long long)leaf);
+        CHECK((leaf & ~MKM_PA_MASK) == (MK_PT_FORMAT == MKM_AARCH64_4K ? 0xF47ULL : 0x2C5ULL), "leaf bits 0x%llx",
+              (unsigned long long)leaf);
     }
     {
         mk_u32 h;
@@ -353,6 +419,13 @@ int main(void)
     MkWorkerStop(&dev);
     CHECK(IsListEmpty(&dev.Zombies), "zombies left after cleanup and idle");
     MkGpuStop(&dev.Gpu);
+#ifdef MALI_SOC_MT6789
+    /* The cores go off top down before the driver takes the power away. */
+    CHECK(MkGpuCoresOff(&dev.Gpu) == STATUS_SUCCESS, "CoresOff");
+    CHECK(sim_regs[SHADER_READY_LO / 4] == 0 && sim_regs[TILER_READY_LO / 4] == 0 && sim_regs[L2_READY_LO / 4] == 0,
+          "cores still ready");
+    CHECK(sim.bad_power_off == 0, "L2 off before its cores");
+#endif
     MkMmuFree(&dev.Gpu);
 
     CHECK(sim.bad_config == 0, "bad JS config/affinity %u", sim.bad_config);

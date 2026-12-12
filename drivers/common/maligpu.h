@@ -11,13 +11,14 @@
  */
 #pragma once
 #include <ntddk.h>
+#include "malimmu_calc.h"
 
 /* ---- the SoC this build is for ----
  * The mt6789 branch builds for the MediaTek MT6789 (Mali-G57 MC2, Valhall v9
  * job manager) in the Teclast T70 Pro unless MALI_SOC_RK3576 is defined, which
  * gives upstream's RK3576 (Mali-G52 MC3, Bifrost) build. The register
- * interface the drivers use is the same on both; what differs is how the
- * driver tells the GPU is powered, the GPU_ID it expects and the core quirks. */
+ * interface the drivers use is the same on both; what differs is who powers
+ * the GPU, the GPU_ID it expects, the core quirks and the page-table format. */
 #if !defined(MALI_SOC_RK3576) && !defined(MALI_SOC_MT6789)
 #define MALI_SOC_MT6789 1
 #endif
@@ -31,14 +32,12 @@
 #define MALI_GPU_ID             0x7402      /* GPU_ID >> 16: Mali-G52 */
 #define MALI_GPU_NAME           L"Mali-G52"
 #define MALI_GPU_ARCH           L"Mali-G52 MC3 (Bifrost)"
+#define MK_PT_FORMAT            MKM_LPAE
 #else
-/* MT6789: the UEFI (Mu-Silicium GpuPowerDxe) powers MFG0..MFG3; the SPM's
- * PWR_STATUS and PWR_STATUS_2ND both carry one bit per domain, bits 2-5,
- * and a domain is on when both bits are set (docs/MT6789-POWER.md). */
-#define SPM_PA                  0x10006000ULL
-#define SPM_PWR_STATUS          0x16C
-#define SPM_PWR_STATUS_2ND      0x170
-#define SPM_MFG_ALL             (0xFu << 2)
+/* MT6789: the driver powers the GPU itself, through the SoC power driver's
+ * MFG lease (mt6789.h, docs/MT6789-POWER.md), and says so in Powered before
+ * anything here touches a register. The MMU runs the AArch64 4 KiB format. */
+#define MK_PT_FORMAT            MKM_AARCH64_4K
 #define MALI_GPU_ID             0x9093      /* GPU_ID >> 16: Mali-G57 (Mesa PAN_PROD_ID(9, 0, 3)) */
 #define MALI_GPU_NAME           L"Mali-G57"
 #define MALI_GPU_ARCH           L"Mali-G57 MC2 (Valhall)"
@@ -81,6 +80,12 @@
 #define SHADER_PWRON_LO         0x180
 #define TILER_PWRON_LO          0x190
 #define L2_PWRON_LO             0x1A0
+#define SHADER_PWROFF_LO        0x1C0
+#define TILER_PWROFF_LO         0x1D0
+#define L2_PWROFF_LO            0x1E0
+#define SHADER_PWRTRANS_LO      0x200
+#define TILER_PWRTRANS_LO       0x210
+#define L2_PWRTRANS_LO          0x220
 #define GPU_COHERENCY_FEATURES  0x300
 #define GPU_THREAD_TLS_ALLOC    0x310
 #define GPU_STACK_PRESENT_LO    0xE00
@@ -174,10 +179,12 @@
 #define MK_VA_PAGES             ((ULONG)((MK_VA_END - MK_VA_START) >> PAGE_SHIFT))
 #define MK_EXEC_WINDOW          0x1000000ULL            /* the PC is 24 bits */
 
-/* Mali LPAE page table entries. */
-#define MK_PTE_TABLE            0x3ULL
-#define MK_PTE_PAGE             0x2C5ULL    /* block | ATTRINDX 1 | read | write | outer shareable */
-#define MK_PTE_XN               (1ULL << 54)
+/* Page table entries in this build's format (malimmu_calc.h): a table is
+ * pa | 3 in both; a leaf is read/write, cached, optionally read-only and
+ * no-execute. MK_PTE_XN is the leaf's no-execute bits. */
+#define MK_PTE_TABLE            MKM_TABLE
+#define MK_PTE_XN               (MK_PT_FORMAT == MKM_AARCH64_4K ? MKM_A64_XN : MKM_LPAE_XN)
+#define MkPteLeaf(Pa, ReadOnly, NoExec) MkmLeaf(MK_PT_FORMAT, (Pa), (ReadOnly), (NoExec))
 
 typedef struct _GPU_FEATURES {
     ULONG Id, Revision;
@@ -192,6 +199,24 @@ typedef struct _GPU_FEATURES {
 
 /* Diagnostics go wherever the owning driver keeps them (the registry). */
 typedef void (*MK_LOG_FN)(void *Owner, PCWSTR Name, ULONG Value);
+
+/* The durable record of a start (docs/MT6789-RECORD.md): one entry per
+ * step, at any IRQL. NULL where the driver keeps none (the RK3576). An
+ * entry with MK_STEP_BEGIN is written before a step that could hang the
+ * SoC, so a record that ends there names the step. */
+typedef void (*MK_REC_FN)(void *Owner, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D);
+
+#define MK_STEP_BEGIN           0x8000u
+#define MK_STEP_GPU_ID          0x50u   /* GPU_ID, the ID expected */
+#define MK_STEP_GPU_RESET       0x51u   /* 1 soft, 2 hard, 0 neither; GPU_INT_RAWSTAT */
+#define MK_STEP_GPU_PRESENT     0x52u   /* SHADER, TILER, L2, STACK present (low words) */
+#define MK_STEP_GPU_FEATURES    0x53u   /* L2, CORE and MMU features; AS | JS << 16 present */
+#define MK_STEP_GPU_CORES       0x54u   /* L2, SHADER and TILER ready; the one that did not come up */
+#define MK_STEP_GPU_AS          0x55u   /* TRANSTAB, TRANSCFG, MEMATTR low and high words */
+#define MK_STEP_GPU_READY       0x57u
+#define MK_STEP_GPU_OFF         0x58u   /* SHADER, TILER, L2 ready after; the one that did not go */
+#define MK_STEP_GPU_AGAIN       0x59u   /* MkGpuBringup after a fault: its result, Resets */
+#define MK_STEP_FIRST_JOB       0x60u   /* slot, done/error bits, JS_STATUS, MMU fault status */
 
 typedef struct _MK_GPU {
     volatile ULONG *Regs;
@@ -215,20 +240,33 @@ typedef struct _MK_GPU {
 
     MK_LOG_FN Log;
     void *LogOwner;
+    MK_REC_FN Rec;
+    void *RecOwner;
+    BOOLEAN Powered;            /* MT6789: the driver has the GPU's power domains on */
+    BOOLEAN JobNoted;           /* the first job since MkGpuInit is in the record */
 } MK_GPU;
 
 #define MK_RD(g, o)     READ_REGISTER_ULONG((PULONG)((PUCHAR)(g)->Regs + (o)))
 #define MK_WR(g, o, v)  WRITE_REGISTER_ULONG((PULONG)((PUCHAR)(g)->Regs + (o)), (v))
 #define MK_LOG(g, n, v) do { if ((g)->Log) (g)->Log((g)->LogOwner, (n), (v)); } while (0)
+#define MK_REC(g, s, st, a, b, c, d) \
+    do { if ((g)->Rec) (g)->Rec((g)->RecOwner, (s), (st), (a), (b), (c), (d)); } while (0)
 
 /* Complete every store this CPU has made, to memory the GPU reads through a
  * write-combined (Normal non-cacheable) mapping, before the GPU is told. */
 #define MkStoreBarrier() __dsb(_ARM64_BARRIER_SY)
 
-/* Power-up from cold; Bringup again after a fault (reset, power, AS0, masks). */
+/* Power-up from cold; Bringup again after a fault (reset, power, AS0, masks).
+ * MkGpuStop masks the interrupts and marks the GPU not ready (any IRQL);
+ * MkGpuCoresOff then powers the shader cores, the tiler and the L2 down,
+ * PASSIVE_LEVEL, before the driver takes the GPU's power domains away. */
 NTSTATUS MkGpuInit(MK_GPU *Gpu);
 BOOLEAN MkGpuBringup(MK_GPU *Gpu);
 void MkGpuStop(MK_GPU *Gpu);
+NTSTATUS MkGpuCoresOff(MK_GPU *Gpu);
+
+/* The first job's result since MkGpuInit, into the record. Any IRQL. */
+void MkGpuNoteJob(MK_GPU *Gpu, ULONG Slot, ULONG Bits);
 
 /* Page tables and addresses. MkVaAlloc keeps executable ranges inside one
  * 16 MB window (the shader program counter is 24 bits). */

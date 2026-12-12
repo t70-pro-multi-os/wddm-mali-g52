@@ -80,6 +80,7 @@ static void RunJob(PDEVICE_CONTEXT Dev, MK_JOB *Job)
             break;
         }
         if (bits & done) {
+            MkGpuNoteJob(gpu, slot, bits);
             Dev->JobsDone++;
             return;
         }
@@ -96,6 +97,7 @@ static void RunJob(PDEVICE_CONTEXT Dev, MK_JOB *Job)
     }
 
     /* Something went wrong: record it and start the GPU over. */
+    MkGpuNoteJob(gpu, slot, bits);
     MkLog(Dev, L"JobsFailed", Dev->JobsFailed);
     MkLog(Dev, L"JobsTimedOut", Dev->JobsTimedOut);
     MkLog(Dev, L"LastJsStatus", Dev->LastJsStatus);

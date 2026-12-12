@@ -20,8 +20,10 @@ static BOOLEAN Poll(MK_GPU *Gpu, ULONG Off, ULONG Mask, ULONG Want, ULONG Us)
 
 enum { STEP_PMU = 1, STEP_ID, STEP_RESET, STEP_POWER, STEP_MMU, STEP_READY };
 
-/* The firmware powers the GPU and sets its clock. A GPU access while the
- * domain is off or its bus is idle is an SError, so look before touching. */
+/* A GPU access while its power domain is off or its bus is idle is an
+ * SError, so look before touching. On the RK3576 the firmware powers the
+ * GPU and the PMU says whether it did; on the MT6789 the driver powers it
+ * (mt6789.h) and says so in Gpu->Powered. */
 #ifdef MALI_SOC_RK3576
 static BOOLEAN PmuSaysGpuIsOn(MK_GPU *Gpu)
 {
@@ -40,25 +42,9 @@ static BOOLEAN PmuSaysGpuIsOn(MK_GPU *Gpu)
     return ((status >> 25) & 1) == 0 && (ack & 1) == 0;
 }
 #else
-/* MT6789: MFG0..MFG3 on in both SPM status registers. The DSDT already hides
- * GPU0 unless the firmware powered the GPU and read GPU_ID back; this is the
- * same check made again, so a GPU powered off later is never touched. */
 static BOOLEAN PmuSaysGpuIsOn(MK_GPU *Gpu)
 {
-    PHYSICAL_ADDRESS pa;
-    volatile ULONG *spm;
-    ULONG status, status2;
-
-    pa.QuadPart = SPM_PA;
-    spm = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-    if (spm == NULL)
-        return FALSE;
-    status = READ_REGISTER_ULONG((PULONG)((PUCHAR)spm + SPM_PWR_STATUS));
-    status2 = READ_REGISTER_ULONG((PULONG)((PUCHAR)spm + SPM_PWR_STATUS_2ND));
-    MmUnmapIoSpace((PVOID)spm, 0x1000);
-    MK_LOG(Gpu, L"SpmPwrStatus", status);
-    MK_LOG(Gpu, L"SpmPwrStatus2nd", status2);
-    return (status & SPM_MFG_ALL) == SPM_MFG_ALL && (status2 & SPM_MFG_ALL) == SPM_MFG_ALL;
+    return Gpu->Powered;
 }
 #endif
 
@@ -97,22 +83,27 @@ static void ReadFeatures(MK_GPU *Gpu)
         f->NrCoreGroups++;
 }
 
-static BOOLEAN SoftReset(MK_GPU *Gpu)
+/* 1 if the soft reset completed, 2 if the hard one did, 0 if neither. */
+static ULONG SoftReset(MK_GPU *Gpu)
 {
+    ULONG how = 1;
+
     MK_WR(Gpu, GPU_INT_MASK, 0);
     MK_WR(Gpu, GPU_INT_CLEAR, GPU_IRQ_RESET_COMPLETED);
     MK_WR(Gpu, GPU_CMD, GPU_CMD_SOFT_RESET);
     if (!Poll(Gpu, GPU_INT_RAWSTAT, GPU_IRQ_RESET_COMPLETED, GPU_IRQ_RESET_COMPLETED, 10000)) {
+        how = 2;
         MK_WR(Gpu, GPU_CMD, GPU_CMD_HARD_RESET);
         if (!Poll(Gpu, GPU_INT_RAWSTAT, GPU_IRQ_RESET_COMPLETED, GPU_IRQ_RESET_COMPLETED, 10000))
-            return FALSE;
+            return 0;
     }
     MK_WR(Gpu, GPU_INT_CLEAR, 0xffffffff);
     MK_WR(Gpu, GPU_INT_MASK, GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT);
-    return TRUE;
+    return how;
 }
 
-static BOOLEAN GpuPowerOn(MK_GPU *Gpu)
+/* 0 if all came up, else 1 the L2, 2 the shader cores, 3 the tiler. */
+static ULONG GpuPowerOn(MK_GPU *Gpu)
 {
     GPU_FEATURES *f = &Gpu->F;
 
@@ -127,12 +118,12 @@ static BOOLEAN GpuPowerOn(MK_GPU *Gpu)
 
     MK_WR(Gpu, L2_PWRON_LO, (ULONG)f->L2Present);
     if (!Poll(Gpu, L2_READY_LO, 0xffffffff, (ULONG)f->L2Present, 20000))
-        return FALSE;
+        return 1;
     MK_WR(Gpu, SHADER_PWRON_LO, (ULONG)f->ShaderPresent);
     if (!Poll(Gpu, SHADER_READY_LO, 0xffffffff, (ULONG)f->ShaderPresent, 20000))
-        return FALSE;
+        return 2;
     MK_WR(Gpu, TILER_PWRON_LO, (ULONG)f->TilerPresent);
-    return Poll(Gpu, TILER_READY_LO, 0xffffffff, (ULONG)f->TilerPresent, 1000);
+    return Poll(Gpu, TILER_READY_LO, 0xffffffff, (ULONG)f->TilerPresent, 1000) ? 0 : 3;
 }
 
 static BOOLEAN AsWaitReady(MK_GPU *Gpu)
@@ -140,55 +131,96 @@ static BOOLEAN AsWaitReady(MK_GPU *Gpu)
     return Poll(Gpu, AS0 + AS_STATUS, AS_STATUS_ACTIVE, 0, 10000);
 }
 
+/* AS0 in this build's page-table format (malimmu_calc.h): Mali LPAE with
+ * TRANSTAB's table and read-inner bits, or AArch64 4 KiB with the mode in
+ * TRANSCFG. Memory attributes as Linux programs them for the format; leaf
+ * entries use ATTRINDX 1, write-back. */
 static void AsEnable(MK_GPU *Gpu)
 {
+    ULONG64 transtab = MkmTranstab(MK_PT_FORMAT, Gpu->L0Pa);
+    ULONG64 memattr = MkmMemattr(MK_PT_FORMAT);
+    ULONG64 transcfg = MkmTranscfg(MK_PT_FORMAT);
+
     MK_WR(Gpu, MMU_INT_CLEAR, 0xffffffff);
     MK_WR(Gpu, MMU_INT_MASK, 0xffffffff);
-    /* Mali LPAE: table, read-inner. Memory attributes as Linux programs them
-     * for this format; ATTRINDX 1 is write-allocate. */
-    MK_WR(Gpu, AS0 + AS_TRANSTAB_LO, (ULONG)(Gpu->L0Pa | 0x7));
-    MK_WR(Gpu, AS0 + AS_TRANSTAB_HI, (ULONG)(Gpu->L0Pa >> 32));
-    MK_WR(Gpu, AS0 + AS_MEMATTR_LO, 0x00888d88);
-    MK_WR(Gpu, AS0 + AS_MEMATTR_HI, 0);
-    MK_WR(Gpu, AS0 + AS_TRANSCFG_LO, 0);
-    MK_WR(Gpu, AS0 + AS_TRANSCFG_HI, 0);
+    MK_WR(Gpu, AS0 + AS_TRANSTAB_LO, (ULONG)transtab);
+    MK_WR(Gpu, AS0 + AS_TRANSTAB_HI, (ULONG)(transtab >> 32));
+    MK_WR(Gpu, AS0 + AS_MEMATTR_LO, (ULONG)memattr);
+    MK_WR(Gpu, AS0 + AS_MEMATTR_HI, (ULONG)(memattr >> 32));
+    MK_WR(Gpu, AS0 + AS_TRANSCFG_LO, (ULONG)transcfg);
+    MK_WR(Gpu, AS0 + AS_TRANSCFG_HI, (ULONG)(transcfg >> 32));
     (void)AsWaitReady(Gpu);
     MK_WR(Gpu, AS0 + AS_COMMAND, AS_COMMAND_UPDATE);
     (void)AsWaitReady(Gpu);
+    MK_REC(Gpu, MK_STEP_GPU_AS, STATUS_SUCCESS, (ULONG)transtab, (ULONG)transcfg, (ULONG)memattr,
+           (ULONG)(memattr >> 32));
 }
 
 BOOLEAN MkGpuBringup(MK_GPU *Gpu)
 {
-    if (!SoftReset(Gpu))
-        return FALSE;
-    if (!GpuPowerOn(Gpu))
-        return FALSE;
-    AsEnable(Gpu);
-    MK_WR(Gpu, JOB_INT_CLEAR, 0xffffffff);
-    MK_WR(Gpu, JOB_INT_MASK, 0x00070007);   /* done and error, slots 0-2 */
-    return TRUE;
+#ifdef MALI_SOC_MT6789
+    BOOLEAN ok = Gpu->Powered && SoftReset(Gpu) != 0 && GpuPowerOn(Gpu) == 0;
+#else
+    BOOLEAN ok = SoftReset(Gpu) != 0 && GpuPowerOn(Gpu) == 0;   /* any IRQL: no PMU mapping here */
+#endif
+
+    if (ok) {
+        AsEnable(Gpu);
+        MK_WR(Gpu, JOB_INT_CLEAR, 0xffffffff);
+        MK_WR(Gpu, JOB_INT_MASK, 0x00070007);   /* done and error, slots 0-2 */
+    }
+    MK_REC(Gpu, MK_STEP_GPU_AGAIN, ok ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY, Gpu->Resets, 0, 0, 0);
+    return ok;
 }
 
 NTSTATUS MkGpuInit(MK_GPU *Gpu)
 {
+    ULONG id, how, which;
+
+    Gpu->JobNoted = FALSE;
     MK_LOG(Gpu, L"Step", STEP_PMU);
-    if (!PmuSaysGpuIsOn(Gpu))
+    if (!PmuSaysGpuIsOn(Gpu)) {
+        MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_DEVICE_NOT_READY, 0, MALI_GPU_ID, 0, 0);
         return STATUS_DEVICE_NOT_READY;
+    }
 
     MK_LOG(Gpu, L"Step", STEP_ID);
-    MK_LOG(Gpu, L"GpuId", MK_RD(Gpu, GPU_ID));
-    if ((MK_RD(Gpu, GPU_ID) >> 16) != MALI_GPU_ID)
+    MK_REC(Gpu, MK_STEP_GPU_ID | MK_STEP_BEGIN, STATUS_SUCCESS, 0, MALI_GPU_ID, 0, 0);
+    id = MK_RD(Gpu, GPU_ID);
+    MK_LOG(Gpu, L"GpuId", id);
+    if ((id >> 16) != MALI_GPU_ID) {
+        MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_DEVICE_CONFIGURATION_ERROR, id, MALI_GPU_ID, 0, 0);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_SUCCESS, id, MALI_GPU_ID, 0, 0);
 
     MK_LOG(Gpu, L"Step", STEP_RESET);
-    if (!SoftReset(Gpu))
+    how = SoftReset(Gpu);
+    MK_REC(Gpu, MK_STEP_GPU_RESET, how ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY, how,
+           MK_RD(Gpu, GPU_INT_RAWSTAT), 0, 0);
+    if (how == 0)
         return STATUS_DEVICE_NOT_READY;
     ReadFeatures(Gpu);
     MK_LOG(Gpu, L"ShaderPresent", (ULONG)Gpu->F.ShaderPresent);
     MK_LOG(Gpu, L"MmuFeatures", Gpu->F.MmuFeatures);
+    MK_REC(Gpu, MK_STEP_GPU_PRESENT, STATUS_SUCCESS, (ULONG)Gpu->F.ShaderPresent, (ULONG)Gpu->F.TilerPresent,
+           (ULONG)Gpu->F.L2Present, (ULONG)Gpu->F.StackPresent);
+    /* The tables are four levels deep in both formats (MKM_VA_BITS); an
+     * AArch64 walk is that deep only for a 48-bit input address size. */
+    {
+        NTSTATUS st = MK_PT_FORMAT == MKM_AARCH64_4K && (Gpu->F.MmuFeatures & 0xFF) < MKM_VA_BITS
+                          ? STATUS_DEVICE_CONFIGURATION_ERROR : STATUS_SUCCESS;
+        MK_REC(Gpu, MK_STEP_GPU_FEATURES, st, Gpu->F.L2Features, Gpu->F.CoreFeatures, Gpu->F.MmuFeatures,
+               Gpu->F.AsPresent | Gpu->F.JsPresent << 16);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
 
     MK_LOG(Gpu, L"Step", STEP_POWER);
-    if (!GpuPowerOn(Gpu))
+    which = GpuPowerOn(Gpu);
+    MK_REC(Gpu, MK_STEP_GPU_CORES, which ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS, MK_RD(Gpu, L2_READY_LO),
+           MK_RD(Gpu, SHADER_READY_LO), MK_RD(Gpu, TILER_READY_LO), which);
+    if (which != 0)
         return STATUS_DEVICE_NOT_READY;
 
     MK_LOG(Gpu, L"Step", STEP_MMU);
@@ -198,6 +230,7 @@ NTSTATUS MkGpuInit(MK_GPU *Gpu)
 
     Gpu->Ready = TRUE;
     MK_LOG(Gpu, L"Step", STEP_READY);
+    MK_REC(Gpu, MK_STEP_GPU_READY, STATUS_SUCCESS, 0, 0, 0, 0);
     return STATUS_SUCCESS;
 }
 
@@ -209,6 +242,55 @@ void MkGpuStop(MK_GPU *Gpu)
     MK_WR(Gpu, MMU_INT_MASK, 0);
     MK_WR(Gpu, GPU_INT_MASK, 0);
     Gpu->Ready = FALSE;
+}
+
+/* panfrost_gpu_power_off: the shader cores, then the tiler, then the L2,
+ * each waited for until no transition is pending. Only with the GPU's power
+ * domains on; nothing is touched on the RK3576, whose firmware keeps them. */
+NTSTATUS MkGpuCoresOff(MK_GPU *Gpu)
+{
+#ifdef MALI_SOC_MT6789
+    static const struct { ULONG Off, Trans, Ready; } core[3] = {
+        { SHADER_PWROFF_LO, SHADER_PWRTRANS_LO, SHADER_READY_LO },
+        { TILER_PWROFF_LO, TILER_PWRTRANS_LO, TILER_READY_LO },
+        { L2_PWROFF_LO, L2_PWRTRANS_LO, L2_READY_LO },
+    };
+    const ULONG present[3] = { (ULONG)Gpu->F.ShaderPresent, (ULONG)Gpu->F.TilerPresent, (ULONG)Gpu->F.L2Present };
+    ULONG which = 0;
+
+    if (Gpu->Regs == NULL || !Gpu->Powered || Gpu->Ready)
+        return STATUS_INVALID_DEVICE_STATE;
+    for (ULONG i = 0; i < 3; i++) {
+        MK_WR(Gpu, core[i].Off, present[i]);
+        if (!Poll(Gpu, core[i].Trans, 0xffffffff, 0, 2000) && which == 0)
+            which = i + 1;
+    }
+    MK_REC(Gpu, MK_STEP_GPU_OFF, which ? STATUS_IO_TIMEOUT : STATUS_SUCCESS, MK_RD(Gpu, SHADER_READY_LO),
+           MK_RD(Gpu, TILER_READY_LO), MK_RD(Gpu, L2_READY_LO), which);
+    return which ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
+#else
+    UNREFERENCED_PARAMETER(Gpu);
+    return STATUS_SUCCESS;
+#endif
+}
+
+/* Bits: the slot's done (bit Slot) and error (bit 16 + Slot) interrupts as
+ * the caller took them; neither is a job that timed out or faulted the MMU
+ * without ending. */
+void MkGpuNoteJob(MK_GPU *Gpu, ULONG Slot, ULONG Bits)
+{
+    NTSTATUS st;
+
+    if (Gpu->JobNoted || Slot >= 3)
+        return;
+    Gpu->JobNoted = TRUE;
+    if (Bits & (1u << (16 + Slot)))
+        st = STATUS_UNSUCCESSFUL;
+    else if (Bits & (1u << Slot))
+        st = STATUS_SUCCESS;
+    else
+        st = STATUS_IO_TIMEOUT;
+    MK_REC(Gpu, MK_STEP_FIRST_JOB, st, Slot, Bits, MK_RD(Gpu, JS_SLOT(Slot) + JS_STATUS), Gpu->LastMmuFault);
 }
 
 /* ---- page tables ---- */
@@ -246,7 +328,7 @@ NTSTATUS MkMmuInit(MK_GPU *Gpu)
     Gpu->VaBits = (PULONG)ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, 'kmlM');
     if (Gpu->L0 == NULL || Gpu->L1 == NULL || Gpu->VaBits == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    Gpu->L0[0] = l1pa | MK_PTE_TABLE;
+    Gpu->L0[0] = MkmTable(l1pa);
     RtlInitializeBitMap(&Gpu->VaMap, Gpu->VaBits, MK_VA_PAGES);
     RtlClearAllBits(&Gpu->VaMap);
     return STATUS_SUCCESS;
@@ -280,36 +362,26 @@ static PULONG64 L3For(MK_GPU *Gpu, ULONG64 Va)
         Gpu->L2[g] = AllocTable(&pa);
         if (Gpu->L2[g] == NULL)
             return NULL;
-        Gpu->L1[g] = pa | MK_PTE_TABLE;
+        Gpu->L1[g] = MkmTable(pa);
     }
     if (Gpu->L3[g][m] == NULL) {
         Gpu->L3[g][m] = AllocTable(&pa);
         if (Gpu->L3[g][m] == NULL)
             return NULL;
-        Gpu->L2[g][m] = pa | MK_PTE_TABLE;
+        Gpu->L2[g][m] = MkmTable(pa);
     }
     return Gpu->L3[g][m];
 }
 
-static ULONG Fls64(ULONG64 X)
-{
-    ULONG idx;
-    return _BitScanReverse64(&idx, X) ? idx + 1 : 0;
-}
-
-/* panfrost_mmu.c: lock the region, then flush the page-table caches. */
+/* panfrost_mmu.c: lock the region, then flush the page-table caches. The
+ * same in both formats (malimmu_calc.h MkmLockRegion). */
 static void FlushRange(MK_GPU *Gpu, ULONG64 Va, ULONG64 Size)
 {
-    ULONG width;
     ULONG64 region;
 
     if (!Gpu->Ready)
         return;
-    width = Fls64(Va ^ (Va + Size - 1));
-    if (width < 15)
-        width = 15;                         /* AS_LOCK_REGION_MIN_SIZE: 32 KB */
-    width -= 1;
-    region = (Va & ~((1ULL << width) - 1)) | width;
+    region = MkmLockRegion(Va, Size);
 
     (void)AsWaitReady(Gpu);
     MK_WR(Gpu, AS0 + AS_LOCKADDR_LO, (ULONG)region);
@@ -349,8 +421,6 @@ void MkVaFree(MK_GPU *Gpu, ULONG64 Va, ULONG Pages)
 
 NTSTATUS MkMmuMapPages(MK_GPU *Gpu, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN NoExec)
 {
-    ULONG64 attr = MK_PTE_PAGE | (NoExec ? MK_PTE_XN : 0);
-
     for (ULONG i = 0; i < Pages; i++) {
         ULONG64 va = Va + ((ULONG64)i << PAGE_SHIFT);
         PULONG64 l3 = L3For(Gpu, va);
@@ -362,7 +432,7 @@ NTSTATUS MkMmuMapPages(MK_GPU *Gpu, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pag
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        l3[(va >> 12) & 511] = ((ULONG64)Pfn[i] << PAGE_SHIFT) | attr;
+        l3[(va >> 12) & 511] = MkPteLeaf((ULONG64)Pfn[i] << PAGE_SHIFT, 0, NoExec);
     }
     MkStoreBarrier();
     FlushRange(Gpu, Va, (ULONG64)Pages << PAGE_SHIFT);

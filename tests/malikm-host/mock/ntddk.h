@@ -40,6 +40,9 @@ typedef struct { const wchar_t *Buffer; } UNICODE_STRING;
 #define STATUS_INSUFFICIENT_RESOURCES   ((NTSTATUS)0xC000009A)
 #define STATUS_DEVICE_NOT_READY         ((NTSTATUS)0xC00000A3)
 #define STATUS_DEVICE_CONFIGURATION_ERROR ((NTSTATUS)0xC0000182)
+#define STATUS_INVALID_DEVICE_STATE     ((NTSTATUS)0xC0000184)
+#define STATUS_IO_TIMEOUT               ((NTSTATUS)0xC00000B5)
+#define UNREFERENCED_PARAMETER(p)       ((void)(p))
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
 
 #define CTL_CODE(t, f, m, a) (((t) << 16) | ((a) << 14) | ((f) << 2) | (m))

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * A Mali-G52 small enough to check malikm against: the registers the driver
- * touches, an MMU that walks the driver's Mali LPAE tables for AS0 exactly
- * as the hardware would (and faults where it would), and a job manager that
+ * A Mali-G52 (or G57) small enough to check malikm against: the registers
+ * the driver touches, an MMU that walks the driver's tables for AS0 in the
+ * format AS0's registers name (Mali LPAE, or AArch64 4 KiB with a 48-bit
+ * input address) as the hardware would, and faults where it would; core
+ * power on and off; and a job manager that
  * runs WRITE_VALUE jobs, and fragment jobs of a given number of tiles that
  * can be soft-stopped part way and resumed from JS_TAIL. Physical addresses are host addresses.
  */
@@ -48,7 +50,10 @@ void sim_reset(void)
     R(GPU_CORE_FEATURES) = 0x2;
     R(GPU_TILER_FEATURES) = 0x209;
     R(GPU_MEM_FEATURES) = 0x1;
-    R(GPU_MMU_FEATURES) = 0x2823;
+#ifndef SIM_MMU_FEATURES
+#define SIM_MMU_FEATURES 0x2823u    /* 35 VA bits, 40 PA bits; the G57 build: 0x2830 */
+#endif
+    R(GPU_MMU_FEATURES) = SIM_MMU_FEATURES;
     R(GPU_AS_PRESENT) = 0xff;
     R(GPU_JS_PRESENT) = 0x7;
     R(GPU_SHADER_PRESENT_LO) = 0x7;
@@ -57,11 +62,23 @@ void sim_reset(void)
 }
 
 /* Walk AS0. Returns the host address, or NULL with the fault recorded. */
+/* AS0's format: TRANSCFG's address mode, 0 legacy (Mali LPAE, TRANSTAB's
+ * low bits table mode 3) or 6 (AArch64 4 KiB, TRANSTAB only the address).
+ * An AArch64 walk starts at level 0 only for a 48-bit input address
+ * (INA_BITS 7); anything else is a configuration this walker refuses. */
 void *sim_translate(ULONG64 va, int write, ULONG64 *leaf)
 {
     ULONG64 t = ((ULONG64)R(AS0 + AS_TRANSTAB_HI) << 32) | R(AS0 + AS_TRANSTAB_LO);
-    if ((t & 3) != 3)
-        return NULL;                           /* not in table mode */
+    ULONG cfg = R(AS0 + AS_TRANSCFG_LO);
+    ULONG64 memattr = ((ULONG64)R(AS0 + AS_MEMATTR_HI) << 32) | R(AS0 + AS_MEMATTR_LO);
+    int a64;
+
+    if ((cfg & 0xF) == 6 && ((cfg >> 6) & 0x1F) == 7 && (t & 0xFFF) == 0)
+        a64 = 1;
+    else if (cfg == 0 && (t & 3) == 3)
+        a64 = 0;
+    else
+        return NULL;                           /* not a mode this walker knows */
     ULONG64 *table = (ULONG64 *)(uintptr_t)(t & 0xFFFFFFFFF000ull);
     for (int lvl = 0; lvl < 4; lvl++) {
         ULONG64 e = table[(va >> (39 - 9 * lvl)) & 511];
@@ -71,9 +88,20 @@ void *sim_translate(ULONG64 va, int write, ULONG64 *leaf)
             table = (ULONG64 *)(uintptr_t)(e & 0xFFFFFFFFF000ull);
             continue;
         }
-        /* Mali LPAE leaf: type 1 at level 3, read 0x40, write 0x80. */
-        if ((e & 3) != 1 || !(e & 0x40) || (write && !(e & 0x80)))
-            return NULL;
+        if (a64) {
+            /* AArch64 page: type 3, access flag (bit 10), unprivileged
+             * access AP[1] (bit 6), AP[2] (bit 7) read only. Its ATTRINDX
+             * must name a write-back MEMATTR byte (bits 7:6 = 2). */
+            unsigned idx = (unsigned)(e >> 2) & 7;
+            if ((e & 3) != 3 || !(e & (1ull << 10)) || !(e & 0x40) || (write && (e & 0x80)))
+                return NULL;
+            if (((memattr >> (8 * idx)) & 0xC0) != 0x80)
+                return NULL;
+        } else {
+            /* Mali LPAE leaf: type 1 at level 3, read 0x40, write 0x80. */
+            if ((e & 3) != 1 || !(e & 0x40) || (write && !(e & 0x80)))
+                return NULL;
+        }
         if (leaf)
             *leaf = e;
         return (char *)(uintptr_t)(e & 0xFFFFFFFFF000ull) + (va & 0xFFF);
@@ -282,6 +310,18 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     case L2_PWRON_LO:     R(L2_READY_LO) |= v; break;
     case SHADER_PWRON_LO: R(SHADER_READY_LO) |= v; break;
     case TILER_PWRON_LO:  R(TILER_READY_LO) |= v; break;
+    /* Off is only allowed top down: the L2 with cores still on is a
+     * transition that never ends (PWRTRANS stays set). */
+    case SHADER_PWROFF_LO: R(SHADER_READY_LO) &= ~v; break;
+    case TILER_PWROFF_LO:  R(TILER_READY_LO) &= ~v; break;
+    case L2_PWROFF_LO:
+        if (R(SHADER_READY_LO) || R(TILER_READY_LO)) {
+            R(L2_PWRTRANS_LO) |= v;
+            sim.bad_power_off++;
+        } else {
+            R(L2_READY_LO) &= ~v;
+        }
+        break;
     case AS0 + AS_COMMAND:
         if (v == AS_COMMAND_UPDATE)
             sim.as_updates++;

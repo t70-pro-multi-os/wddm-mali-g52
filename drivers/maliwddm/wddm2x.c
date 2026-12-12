@@ -421,9 +421,10 @@ void Mw2xRotationSupport(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *R)
 
 /* ---- paging operations a 2.x VidMm asks for ---- */
 
-/* The legacy Mali LPAE encoding (maligpu.h): leaf pages pa | 0x2C5 (block
- * type, ATTRINDX 1, read, write, outer shareable), XN at bit 54; tables
- * pa | 3. ReadOnly clears the write bit 0x80. */
+/* This build's page-table format (maligpu.h, malimmu_calc.h): tables
+ * pa | 3; leaf pages read/write and cached, ReadOnly and NoExecute as the
+ * format encodes them (Mali LPAE on the RK3576, AArch64 4 KiB on the
+ * MT6789). */
 static ULONG64 MaliPte(const DXGK_PTE *P, BOOLEAN Leaf)
 {
     ULONG64 pa = P->PageAddress & 0x000000FFFFFFF000ULL;
@@ -431,13 +432,8 @@ static ULONG64 MaliPte(const DXGK_PTE *P, BOOLEAN Leaf)
     if (!P->Valid)
         return 0;
     if (!Leaf)
-        return pa | MK_PTE_TABLE;
-    pa |= MK_PTE_PAGE;
-    if (P->ReadOnly)
-        pa &= ~0x80ULL;
-    if (P->NoExecute)
-        pa |= MK_PTE_XN;
-    return pa;
+        return MkmTable(pa);
+    return MkPteLeaf(pa, P->ReadOnly, P->NoExecute);
 }
 
 static volatile LONG PtUpdates, PtEntries, PtRefusedMode;

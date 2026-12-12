@@ -6,7 +6,7 @@ struct sim_stats {
     unsigned tiles, soft_stops, hard_stops, stops_ignored;
     /* Each of these should stay 0. */
     unsigned bad_config, flush_without_lock, started_while_locked, started_unpowered;
-    unsigned started_while_active;
+    unsigned started_while_active, bad_power_off;
 };
 
 extern ULONG sim_regs[0x20000 / 4];
