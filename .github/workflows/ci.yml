@@ -194,7 +194,7 @@ jobs:
         run: make -C tests/thermal-host run
       - name: maliwddm's emulated vsync at the mode's own rate (vsync_calc.h)
         run: make -C tests/vsync-host run
-      - name: maliwddm's MT6789 scan-out and colour - frame phase, flips, turned copy, IOMMU slots, gamma ramp (mtscan_calc.h, mtiova_calc.h, mtcolor_calc.h)
+      - name: maliwddm's MT6789 scan-out and colour - frame phase, flips, turned copy, IOMMU slots and lease discovery, gamma ramp (mtscan_calc.h, mtiova_calc.h, mtcolor_calc.h)
         run: make -C tests/mtdisplay-host run
       - name: maliwddm's GPU clock switch, one field at a time (gpuclk_calc.h)
         run: make -C tests/gpuclk-host run

@@ -8,11 +8,12 @@
  *
  * The multimedia IOMMU, its SMI larbs and GCE belong to another driver,
  * which leases a window of IO addresses and the switch of OVL's ports to
- * this one (MTD_IOMMU in mtdisp.h). This file never writes an IOMMU or
- * larb register itself. Until that driver publishes its interface, Bind
- * finds nothing, the ports stay as the firmware left them (bypassed), and
- * 2a and 2b read in place only the primaries that are physically
- * contiguous below 4 GB, as before.
+ * this one (MTD_IOMMU in mtdisp.h): mtkvcu, through the interface in
+ * drivers/common/MtkMmIommuInterface.h. This file never writes an IOMMU or
+ * larb register itself. Without the lease (mtkvcu not started before this
+ * adapter, or not owning the IOMMU) the ports stay as the firmware left
+ * them (bypassed), and 2a and 2b read in place only the primaries that are
+ * physically contiguous below 4 GB.
  *
  * Slot states change under the interrupt's lock (MtdSync), as the flip
  * state does. A primary's entries go in and out under MmuLock (memory.c),
@@ -24,6 +25,12 @@
 #ifdef MALI_SOC_MT6789
 
 #include "mtdisp.h"
+#include "MtkMmIommuInterface.h"
+
+C_ASSERT(MTI_ST_NOT_FOUND == STATUS_NOT_FOUND);
+C_ASSERT(MTI_ST_CONFIG == STATUS_DEVICE_CONFIGURATION_ERROR);
+C_ASSERT(MTI_ST_NOINTERFACE == STATUS_NOINTERFACE);
+C_ASSERT(MTI_IF_VERSION == MTK_MM_IOMMU_DISPLAY_VERSION);
 
 #define MTD_IO_HOLD             400000ull       /* 40 ms: two frames at 50 Hz, after a slot leaves the screen */
 #define MTD_IO_BUSY_TRIES       10              /* 10 ms each: OVL still on a slot being unmapped */
@@ -32,7 +39,7 @@
 
 /* SCAN_IOMMU's events (V[0]) */
 #define MTD_IO_EV_OFF           0       /* ScanIommu 0 */
-#define MTD_IO_EV_NO_LEASE      1       /* the IOMMU's owner has not published the lease */
+#define MTD_IO_EV_NO_LEASE      1       /* no lease: Bind stopped at a step (MTI_BIND_*) */
 #define MTD_IO_EV_WINDOW        2       /* the window leased cannot hold the slots */
 #define MTD_IO_EV_BACK_MAP      3       /* a back buffer's entries failed */
 #define MTD_IO_EV_TRANSLATE     4       /* OVL's ports translate */
@@ -64,19 +71,162 @@ static void Rec(MW_ADAPTER *A, NTSTATUS St, ULONG Ev, ULONG V1, ULONG V2, ULONG 
     MwMt6789Rec(A, MT_STEP_SCAN_IOMMU, St, Ev, V1, V2, V3);
 }
 
-/* The lease: the interface the multimedia IOMMU's owner publishes, found
- * as mt6789_host.c finds the MFG power lease (IoGetDeviceInterfaces, then
- * IRP_MN_QUERY_INTERFACE), and acquired for the framebuffer FbPa, FbBytes:
- * on success L holds the calls, the token and the window, the framebuffer
- * is entered at its own address and invalidated. The owner has published
- * no interface yet: nothing is found, and nothing here touches the IOMMU. */
-static NTSTATUS Bind(MW_ADAPTER *A, ULONG64 FbPa, ULONG FbBytes, MTD_IOMMU *L)
+/* ---- the lease's discovery: MtiBind's kernel calls ---- */
+
+typedef struct _MTD_BINDCTX {
+    MTD_IOMMU *L;
+    PWSTR List;                 /* IoGetDeviceInterfaces' paths, freed by Bind */
+    PDEVICE_OBJECT Dev;
+    MTK_MM_IOMMU_DISPLAY_INTERFACE If;
+} MTD_BINDCTX;
+
+static mts_s32 BFind(void *Ctx, mts_u32 *Paths)
 {
-    UNREFERENCED_PARAMETER(A);
-    UNREFERENCED_PARAMETER(FbPa);
-    UNREFERENCED_PARAMETER(FbBytes);
+    MTD_BINDCTX *b = (MTD_BINDCTX *)Ctx;
+    NTSTATUS st;
+
+    *Paths = 0;
+    b->List = NULL;
+    st = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_MM_IOMMU, NULL, 0, &b->List);
+    if (NT_SUCCESS(st) && b->List != NULL)
+        for (PWSTR p = b->List; *p != L'\0'; p += wcslen(p) + 1)
+            (*Paths)++;
+    return st;
+}
+
+/* The path ends in the reference string, which sends the open to the
+ * lease rather than to the codec service; the file object is kept. */
+static mts_s32 BOpen(void *Ctx)
+{
+    MTD_BINDCTX *b = (MTD_BINDCTX *)Ctx;
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, b->List);
+    return IoGetDeviceObjectPointer(&name, FILE_READ_ATTRIBUTES, &b->L->File, &b->Dev);
+}
+
+/* IRP_MN_QUERY_INTERFACE at the top of mtkvcu's stack, as mt6789_host.c
+ * asks SPM0. L gets the calls and the dereference whatever MtiBind then
+ * decides, so that its way back can use them. */
+static mts_s32 BQuery(void *Ctx, MTI_IFACE *If)
+{
+    MTD_BINDCTX *b = (MTD_BINDCTX *)Ctx;
+    MTK_MM_IOMMU_DISPLAY_INTERFACE *q = &b->If;
+    MTD_IOMMU *L = b->L;
+    PDEVICE_OBJECT top = IoGetAttachedDeviceReference(b->Dev);
+    IO_STATUS_BLOCK iosb;
+    PIO_STACK_LOCATION sp;
+    KEVENT done;
+    PIRP irp;
+    NTSTATUS st;
+
+    RtlZeroMemory(q, sizeof(*q));
+    KeInitializeEvent(&done, NotificationEvent, FALSE);
+    irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, top, NULL, 0, NULL, &done, &iosb);
+    if (irp == NULL) {
+        ObDereferenceObject(top);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    sp = IoGetNextIrpStackLocation(irp);
+    sp->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    sp->Parameters.QueryInterface.InterfaceType = &GUID_MTK_MM_IOMMU_DISPLAY_INTERFACE_V1;
+    sp->Parameters.QueryInterface.Size = sizeof(*q);
+    sp->Parameters.QueryInterface.Version = MTK_MM_IOMMU_DISPLAY_VERSION;
+    sp->Parameters.QueryInterface.Interface = (PINTERFACE)q;
+    sp->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+    st = IoCallDriver(top, irp);
+    if (st == STATUS_PENDING) {
+        (void)KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+        st = iosb.Status;
+    }
+    ObDereferenceObject(top);
+    If->Size = q->Header.Size;
+    If->Version = q->Header.Version;
+    If->Calls = q->Acquire != NULL && q->Map != NULL && q->Unmap != NULL && q->Invalidate != NULL &&
+                q->Ports != NULL && q->Faults != NULL && q->Release != NULL;
+    If->Deref = q->Header.InterfaceDereference != NULL;
+    L->Context = q->Header.Context;
+    L->Dereference = q->Header.InterfaceDereference;
+    L->Map = q->Map;
+    L->Unmap = q->Unmap;
+    L->Invalidate = q->Invalidate;
+    L->Ports = q->Ports;
+    L->Faults = q->Faults;
+    L->Release = q->Release;
+    return st;
+}
+
+static mts_s32 BAcquire(void *Ctx, mts_u64 FbPa, mts_u32 FbBytes, mts_u64 *Token, mts_u32 *Base, mts_u32 *Size)
+{
+    MTD_BINDCTX *b = (MTD_BINDCTX *)Ctx;
+    ULONGLONG token = 0;
+    ULONG base = 0, size = 0;
+    NTSTATUS st = b->If.Acquire(b->If.Header.Context, FbPa, FbBytes, &token, &base, &size);
+
+    *Token = token;
+    *Base = base;
+    *Size = size;
+    return st;
+}
+
+static void BRelease(void *Ctx, mts_u64 Token)
+{
+    MTD_IOMMU *L = ((MTD_BINDCTX *)Ctx)->L;
+    L->Release(L->Context, Token);
+}
+
+static void BDeref(void *Ctx)
+{
+    MTD_IOMMU *L = ((MTD_BINDCTX *)Ctx)->L;
+    L->Dereference(L->Context);
+}
+
+static void BClose(void *Ctx)
+{
+    MTD_IOMMU *L = ((MTD_BINDCTX *)Ctx)->L;
+    ObDereferenceObject(L->File);
+    L->File = NULL;
+}
+
+static void BindIo(MTI_BIND_IO *Io, MTD_BINDCTX *B)
+{
+    Io->Ctx = B;
+    Io->Find = BFind;
+    Io->Open = BOpen;
+    Io->Query = BQuery;
+    Io->Acquire = BAcquire;
+    Io->Release = BRelease;
+    Io->Deref = BDeref;
+    Io->Close = BClose;
+}
+
+/* The lease, PASSIVE_LEVEL: mtkvcu's interface found, opened and asked for
+ * (MtiBind has the steps and the way back from each), and acquired for the
+ * framebuffer FbPa, FbBytes. On success L holds the calls, the token, the
+ * window, the interface's reference and the file object; the framebuffer
+ * is entered at its own address and invalidated. B says how far it got. */
+static NTSTATUS Bind(ULONG64 FbPa, ULONG FbBytes, MTD_IOMMU *L, MTI_BIND *B)
+{
+    MTD_BINDCTX b;
+    MTI_BIND_IO io;
+    NTSTATUS st;
+
     RtlZeroMemory(L, sizeof(*L));
-    return STATUS_NOT_FOUND;
+    RtlZeroMemory(&b, sizeof(b));
+    b.L = L;
+    BindIo(&io, &b);
+    st = MtiBind(&io, sizeof(MTK_MM_IOMMU_DISPLAY_INTERFACE), FbPa, FbBytes, B);
+    if (b.List != NULL)
+        ExFreePool(b.List);
+    if (!NT_SUCCESS(st)) {
+        RtlZeroMemory(L, sizeof(*L));
+        return st;
+    }
+    L->Token = B->Token;
+    L->WindowBase = B->Base;
+    L->WindowSize = B->Size;
+    return STATUS_SUCCESS;
 }
 
 /* ---- under the interrupt's lock ---- */
@@ -220,16 +370,24 @@ static BOOLEAN SwitchPorts(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN Translate)
 
 /* Every slot's entries out, the lease given back. OVL reads the
  * framebuffer or nothing; Release puts the ports back to bypass if a
- * switch here failed, before the framebuffer's entry goes. */
+ * switch here failed, before the framebuffer's entry goes. Then the
+ * interface's reference and the file object, in the owner's order. */
 static void Unbind(MW_ADAPTER *A, MW_MTDISP *D)
 {
+    MTD_BINDCTX b;
+    MTI_BIND_IO io;
+
     for (ULONG i = 0; i < D->Io.Count; i++)
         if (D->Io.Slot[i].State != MTI_FREE)
             Remove(D, i);
-    D->Lease.Release(D->Lease.Context, D->Lease.Token);
+    RtlZeroMemory(&b, sizeof(b));
+    b.L = &D->Lease;
+    BindIo(&io, &b);
+    MtiBindDrop(&io, TRUE, D->Lease.Token, TRUE);
     Rec(A, STATUS_SUCCESS, MTD_IO_EV_RELEASED, D->Io.Taken, D->Io.Left | D->IoUnsafe << 16,
         D->Io.NoSlot | D->IoRefused << 16);
     D->IoBound = FALSE;
+    RtlZeroMemory(&D->Lease, sizeof(D->Lease));
     RtlZeroMemory(&D->Io, sizeof(D->Io));
 }
 
@@ -239,6 +397,7 @@ static void Unbind(MW_ADAPTER *A, MW_MTDISP *D)
 void MtdIoStart(MW_ADAPTER *A, MW_MTDISP *D)
 {
     PFN_NUMBER *pfn = NULL;
+    MTI_BIND bind;
     NTSTATUS st;
     ULONG why, n;
 
@@ -248,9 +407,9 @@ void MtdIoStart(MW_ADAPTER *A, MW_MTDISP *D)
         Rec(A, STATUS_SUCCESS, MTD_IO_EV_OFF, 0, 0, 0);
         return;
     }
-    st = Bind(A, (ULONG64)A->Fb.PhysicAddress.QuadPart, (ULONG)A->FbSize, &D->Lease);
+    st = Bind((ULONG64)A->Fb.PhysicAddress.QuadPart, (ULONG)A->FbSize, &D->Lease, &bind);
     if (!NT_SUCCESS(st)) {
-        Rec(A, st, MTD_IO_EV_NO_LEASE, 0, 0, 0);
+        Rec(A, st, MTD_IO_EV_NO_LEASE, bind.Step, bind.Paths, (bind.If.Version & 0xFFFFu) | bind.If.Size << 16);
         return;
     }
     D->IoBound = TRUE;
