@@ -76,6 +76,12 @@ void vp9_init(Vp9Parser *p, Vp9OutputFn out, void *ctx);
 /* 0 on success; -1 with p->err set. dec NULL: parse only (sizes, counts). */
 int  vp9_run(Vp9Parser *p, const uint8_t *data, size_t len, unsigned max_pictures, Vp9DecodeFn dec, void *ctx);
 
+/* A decoder fed one packet at a time, a frame or a superframe, without the
+ * IVF container. Returns 0, or -1 with p->err set. A frame is output (out)
+ * when it is decoded, if shown; surface_busy[] then has the surfaces the
+ * reference slots hold. */
+int  vp9_feed(Vp9Parser *p, const uint8_t *data, size_t len, Vp9DecodeFn dec, void *ctx);
+
 /* An IVF file with a VP9 fourcc. */
 int  vp9_probe(const uint8_t *data, size_t len);
 

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * What test.c (H.264) and hevc.c (HEVC) share.
+ * What test.c (H.264), hevc.c (HEVC) and vp9.c (VP9) share.
  */
 #ifndef MTKVDEC_HOST_COMMON_H
 #define MTKVDEC_HOST_COMMON_H
@@ -30,5 +30,9 @@ int emulates(const uint8_t *nal, size_t len);
 /* hevc.c */
 int hevc_checks(void);
 int hevc_stream(const char *path, const uint8_t *d, size_t len, const char *out, const char *plan, int perturb);
+
+/* vp9.c */
+int vp9_checks(void);
+int vp9_stream(const char *path, const uint8_t *d, size_t len, const char *out, const char *plan, int perturb);
 
 #endif

@@ -73,7 +73,9 @@ states it):
 `h264parse.*` also takes a stream one access unit at a time
 (`h264_feed`, `h264_flush`), for the MT6789 tests' made-up decoder, and
 `hevcparse.*` takes Main 10 streams when asked
-(`max_bit_depth_minus8`), for the MT6789 backend's HEVC tests.
+(`max_bit_depth_minus8`), for the MT6789 backend's HEVC tests, and one
+access unit at a time (`hevc_feed`, `hevc_flush`), and `vp9parse.*` one
+frame or superframe at a time (`vp9_feed`), for the made-up decoder.
 
 Test streams in `tests/data`, FFmpeg's `testsrc` (FFmpeg 6.1.1), each
 frame's I420 output (`ffmpeg -i F -autoscale 0 -f rawvideo -pix_fmt
@@ -114,6 +116,19 @@ for Main 10). `testsrc-176x144-main.hevc` above is also used:
 | `testsrc-176x144-slices-wp.hevc` | `49963387...` | `-vf fade=in:0:16`, P `keyint=16:min-keyint=16:G:slices=3:ref=4:weightp=1:weightb=1`, 16 frames (3 slices, weighted prediction) | `175261f01b5edfcba8a0a7b506d37769` |
 | `testsrc-176x144-tlayers.hevc` | `d1ced2c0...` | P `keyint=16:min-keyint=16:G:temporal-layers=3`, 16 frames (TSA pictures in 3 temporal layers) | `5382e7ae530e6e3d591be75761fcba03` |
 | `testsrc-180x100-tools-crop.hevc` | `5b9ae919...` | at 180x100, P `keyint=12:min-keyint=12:scenecut=0:bframes=2:b-adapt=0:cbqpoffs=2:crqpoffs=-3:tskip=1:cu-lossless=1:constrained-intra=1:signhide=1:deblock=-2,1:amp=1:rect=1:strong-intra-smoothing=0:no-sao=1`, 12 frames (cropping, chroma QP offsets, transform skip, lossless CUs, constrained intra, deblocking offsets) | `1a99749b7ba874264b37815ca95edf0d` |
+
+For its VP9 frame check, made the same way with FFmpeg 9.0.2 and libvpx
+1.17.0 (`-c:v libvpx-vp9 ... -f ivf`), output md5 from `ffmpeg -i F -f
+rawvideo -pix_fmt yuv420p` (`yuv420p10le` for profile 2).
+`testsrc-176x144-p0.ivf` above is also used:
+
+| File | sha256 | Made with | Output md5 |
+|---|---|---|---|
+| `testsrc-176x144-arf.ivf` | `364ddb66...` | `-b:v 200k -g 24 -auto-alt-ref 1 -lag-in-frames 16 -frame-parallel 0`, two passes, 24 frames shown (26 decoded, 2 hidden in superframes) | `04594fb5323b1a622258c693b8a1ab26` |
+| `testsrc-176x144-errres.ivf` | `c98a5ff4...` | `-b:v 200k -g 12 -error-resilient 1 -frame-parallel 1 -auto-alt-ref 0 -lag-in-frames 0`, 12 frames | `19881f2b9509b329f56e63f3d3589a26` |
+| `testsrc-176x144-p2.ivf` | `7dba320a...` | `-pix_fmt yuv420p10le -profile:v 2 -b:v 300k -g 16 -auto-alt-ref 1 -lag-in-frames 8`, 16 frames (10 bits) | `ed2ef2e194d69a16ee94d54627959bb3` |
+| `testsrc-176x144-rt-aq.ivf` | `82f17a03...` | `-b:v 150k -g 16 -deadline realtime -cpu-used 8 -aq-mode 3 -lag-in-frames 0`, 16 frames (segmentation) | `d20e55419f1ed57bf31b3aea1745e8ec` |
+| `testsrc-180x100-lossless.ivf` | `30b94184...` | at 180x100, `-lossless 1 -g 12 -auto-alt-ref 1 -lag-in-frames 8`, 12 frames | `536d48c18261a01089e729e62222ec42` |
 
 ## Register logs
 

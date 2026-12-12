@@ -1050,9 +1050,9 @@ int hevc_stream(const char *path, const uint8_t *d, size_t len, const char *out,
     hevc_free(&p);
     hevc_init(&p, NULL, NULL);
     p.max_bit_depth_minus8 = 2;
-    if (hevc_run(&p, c.out.d, c.out.len, 0, compare, &c) || c.failed || c.checked != c.nrec) {
-        fprintf(stderr, "%s: rebuilt stream: %s (%zu of %zu pictures)\n", path, p.err[0] ? p.err : "differs",
-                c.checked, c.nrec);
+    if (hevc_run(&p, c.out.d, c.out.len, 0, compare, &c) || c.failed || c.checked != c.nrec || !c.nrec) {
+        fprintf(stderr, "%s: rebuilt stream: %s (%zu of %zu pictures)\n", path,
+                p.err[0] ? p.err : c.nrec ? "differs" : "no pictures", c.checked, c.nrec);
         r = 1;
         goto done;
     }

@@ -10,7 +10,8 @@
  * decoder, reading the rebuilt sets, decodes what the stream's own would
  * have it decode. `make run`; `make ffmpeg-check` also decodes both
  * streams with FFmpeg and compares the pictures. HEVC streams go to
- * hevc.c, which does the same for HEVC.
+ * hevc.c, which does the same for HEVC, and VP9 streams (IVF) to vp9.c,
+ * which checks the frames the backend sends as they came.
  *
  * --perturb: before the sets are built, every picture's values that the
  * slice headers do not depend on are changed (chroma QP offsets, initial
@@ -25,12 +26,14 @@
  * then for each the DXVA surface it goes into, the surfaces its
  * references are in (bit s for surface s; frames the stream skipped,
  * which no surface holds, are left out), the access unit's length and
- * the access unit: the rebuilt sets when they changed, then the slices.
+ * the access unit: the rebuilt sets when they changed, then the slices
+ * (for VP9 the frame).
  *
  * Also, with no stream: refusals of the set builder, the backend's
  * tracking of the surfaces the decoder has, maliwddm's check of the
- * MT6789's decode escapes (video/mtk/mtk_vdec_kmd.h), and hevc.c's
- * checks of the HEVC sets and slice headers.
+ * MT6789's decode escapes (video/mtk/mtk_vdec_kmd.h), hevc.c's checks
+ * of the HEVC sets and slice headers, and vp9.c's of the VP9 frame
+ * check.
  *
  *   mtkvdec-host [STREAM [--out FILE] [--plan FILE] [--perturb]]
  */
@@ -40,6 +43,7 @@
 
 #include "../../tools/windows/vdectest/h264parse.h"
 #include "../../tools/windows/vdectest/hevcparse.h"
+#include "../../tools/windows/vdectest/vp9parse.h"
 #include "../../video/mtk/mtk_vdec.h"
 #include "../../video/vdpu383/vdpu383_ioctl.h"
 #include "../../video/vdec_kmd.h"
@@ -536,7 +540,7 @@ int main(int argc, char **argv)
         else
             path = argv[a];
     }
-    if (refusals() || tracking() || kmd_check() || sizes() || hevc_checks())
+    if (refusals() || tracking() || kmd_check() || sizes() || hevc_checks() || vp9_checks())
         return 1;
     if (!path)
         return 0;
@@ -547,6 +551,11 @@ int main(int argc, char **argv)
     }
     if (hevc_probe(d, len)) {
         a = hevc_stream(path, d, len, out, plan, perturb_all);
+        free(d);
+        return a;
+    }
+    if (vp9_probe(d, len)) {
+        a = vp9_stream(path, d, len, out, plan, perturb_all);
         free(d);
         return a;
     }
@@ -561,9 +570,9 @@ int main(int argc, char **argv)
     }
     h264_free(&p);
     h264_init(&p, NULL, NULL);
-    if (h264_run(&p, c.out.d, c.out.len, 0, compare, &c) || c.failed || c.checked != c.nrec) {
-        fprintf(stderr, "%s: rebuilt stream: %s (%zu of %zu pictures)\n", path, p.err[0] ? p.err : "differs",
-                c.checked, c.nrec);
+    if (h264_run(&p, c.out.d, c.out.len, 0, compare, &c) || c.failed || c.checked != c.nrec || !c.nrec) {
+        fprintf(stderr, "%s: rebuilt stream: %s (%zu of %zu pictures)\n", path,
+                p.err[0] ? p.err : c.nrec ? "differs" : "no pictures", c.checked, c.nrec);
         return 1;
     }
     h264_free(&p);

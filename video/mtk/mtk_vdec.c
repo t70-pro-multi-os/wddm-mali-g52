@@ -172,3 +172,35 @@ int mtk_vdec_hevc_au(MtkVdec *v, const V383_DXVA_PicParams_HEVC *pp, const V383_
     au->sets = k;
     return 0;
 }
+
+uint32_t mtk_vdec_vp9_refs(const V383_DXVA_PicParams_VP9 *pp)
+{
+    uint32_t refs = 0;
+    unsigned i;
+
+    for (i = 0; i < 8; i++)
+        if (pp->ref_frame_map[i].bPicEntry != 0xFF && pp->ref_frame_map[i].bPicEntry != 0x7F &&
+            V383_PIC_INDEX(pp->ref_frame_map[i]) < MTK_VDEC_SURFACES)
+            refs |= 1u << V383_PIC_INDEX(pp->ref_frame_map[i]);
+    return refs;
+}
+
+int mtk_vdec_vp9_au(const V383_DXVA_PicParams_VP9 *pp, const uint8_t *frame, size_t len, uint8_t *buf,
+                    size_t cap, MtkVdecAu *au)
+{
+    int r;
+
+    if (V383_PIC_INDEX(pp->CurrPic) >= MTK_VDEC_SURFACES)
+        return MTK_VDEC_E_SURFACE;
+    r = mtk_vp9_frame_check(pp, frame, len);
+    if (r)
+        return r;
+    if (len > cap)
+        return MTK_VDEC_E_SPACE;
+    memcpy(buf, frame, len);
+    au->surface = V383_PIC_INDEX(pp->CurrPic);
+    au->refs = mtk_vdec_vp9_refs(pp);
+    au->len = len;
+    au->sets = 0;
+    return 0;
+}

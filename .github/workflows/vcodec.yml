@@ -6,10 +6,10 @@ name: vcodec
 # Android target stands in for it, on AArch64 Linux and Windows ARM64.
 # Also mtkvcu's multimedia IOMMU part against its model and its record
 # against the decoder (tests/mtkvcu-host),
-# and the H.264 parameter sets and the HEVC parameter sets and slice
-# headers the MT6789 backend gives the stock decoder (tests/mtkvdec-host),
-# which also write what vcuhost --decode sends the made-up decoder through
-# mtkvcu's decoder part.
+# and the H.264 parameter sets, the HEVC parameter sets and slice headers
+# and the VP9 frame check of the MT6789 backend for the stock decoder
+# (tests/mtkvdec-host), which also write what vcuhost --decode sends the
+# made-up decoder through mtkvcu's decoder part.
 on:
   push:
     paths:
@@ -24,11 +24,14 @@ on:
       - 'video/mtk/**'
       - 'video/vdec_kmd.h'
       - 'video/vdpu383/vdpu383_*.h'
+      - 'video/vdpu383/lib/*.h'
       - 'tests/mtkvdec-host/**'
       - 'tests/data/*.264'
       - 'tests/data/*.hevc'
+      - 'tests/data/*.ivf'
       - 'tools/windows/vdectest/h264parse.*'
       - 'tools/windows/vdectest/hevcparse.*'
+      - 'tools/windows/vdectest/vp9parse.*'
       - 'tools/stock-vcodec/**'
       - '.github/workflows/vcodec.yml'
   workflow_dispatch:
@@ -68,7 +71,7 @@ jobs:
         run: make -C tests/mtkvcu-host record
 
   h264-ps:
-    name: MT6789 H.264 and HEVC parameter sets
+    name: MT6789 H.264 and HEVC parameter sets, VP9 frames
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -76,7 +79,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
-      - name: Rebuilt sets and slice headers parse to the same DXVA
+      - name: Rebuilt sets, slice headers and the VP9 frames sent parse to the same DXVA
         run: make -C tests/mtkvdec-host run
       - name: FFmpeg decodes the same pictures
         run: make -C tests/mtkvdec-host ffmpeg-check

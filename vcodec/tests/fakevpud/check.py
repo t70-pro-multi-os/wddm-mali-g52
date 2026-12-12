@@ -20,11 +20,13 @@ through the decoder's AP side (vcuhost --decode) and the made-up
 decoder, each frame holding the picture and the bytes sent, and the
 frames the decoder holds the next picture's references (NAME.hevc.plan
 as HEVC: pictures whose surfaces the decoder still has go into spare
-frame buffers and are copied, every HEVC test stream has some); a file
+frame buffers and are copied, every HEVC test stream has some;
+NAME.vp9.plan as VP9: hidden frames decoded but not displayed); a file
 that is not a plan, a plan cut short, a picture with references the
 decoder does not hold, a picture into a surface the decoder holds (for
 HEVC, into one of its own references) and an instance opened for
-another codec (the decoder's codec check) all fail.
+another codec (the decoder's codec check, H.264 for HEVC and VP9 plans
+too) all fail.
 """
 import argparse
 import os
@@ -71,6 +73,13 @@ def plan_pictures(data):
         pics.append([surface, refs, data[off + 12:off + 12 + size]])
         off += 12 + size
     return pics
+
+
+def vp9_shown(frame):
+    """Whether a VP9 frame is shown: show_existing_frame or show_frame."""
+    profile = (frame[0] >> 5 & 1) | (frame[0] >> 4 & 1) << 1
+    pos = 4 + (profile == 3)
+    return bool(frame[0] >> (7 - pos) & 1 or frame[0] >> (5 - pos) & 1)
 
 
 def plan_bytes(pics):
@@ -159,11 +168,15 @@ def main():
             for name in names:
                 path = os.path.join(a.plans, name)
                 with open(path, 'rb') as f:
-                    n = len(plan_pictures(f.read()))
+                    pics = plan_pictures(f.read())
+                n = len(pics)
                 hevc = name.endswith('.hevc.plan')
-                step('decode ' + name, decode + [path] + (['--codec', '2'] if hevc else []), 0, [
+                vp9 = name.endswith('.vp9.plan')
+                shown = sum(vp9_shown(p[2]) for p in pics) if vp9 else n
+                codec = ['--codec', '2'] if hevc else ['--codec', '5'] if vp9 else []
+                step('decode ' + name, decode + [path] + codec, 0, [
                     'decode: %d pictures, %d frames shown, %d made-up frames checked, held frames matched '
-                    'the references %d times, %d frames back on the free list' % (n, n, n, n - 1, n),
+                    'the references %d times, %d frames back on the free list' % (n, shown, n, n - 1, n),
                     'decode requests: %d core locks, %d interrupt waits, %d frame callbacks' % (n, n, n),
                     Pattern(r'decode spares: ([1-9][0-9]*) pictures into a spare frame buffer, \1 copied '
                             r'into their surfaces') if hevc else
@@ -195,10 +208,12 @@ def main():
             step('decode-other-codec', decode + [base, '--codec', '5'], 1, [
                 'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
 
-            # HEVC: an instance opened for H.264, and a picture into the
-            # surface of one of its own references.
+            # HEVC and VP9 on an instance opened for H.264, and an HEVC
+            # picture into the surface of one of its own references.
             hevc = os.path.join(a.plans, 'testsrc-176x144-main.hevc.plan')
             step('decode-hevc-as-h264', decode + [hevc], 1, [
+                'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
+            step('decode-vp9-as-h264', decode + [os.path.join(a.plans, 'testsrc-176x144-p0.vp9.plan')], 1, [
                 'decode failed: the sequence header gave -5, changes 0x0, 1 codec checks refused'])
             with open(hevc, 'rb') as f:
                 hpics = plan_pictures(f.read())

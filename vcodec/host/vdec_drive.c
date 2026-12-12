@@ -9,21 +9,24 @@
  *   u32 surface   the DXVA surface the picture goes into (CurrPic)
  *   u32 refs      bit s: surface s is one of the picture's references
  *   u32 bytes     and the access unit: the rebuilt sets when they
- *                 changed, then the picture's slices
+ *                 changed, then the picture's slices (a VP9 frame
+ *                 as it came)
  *
  * all little-endian. One decoder instance, opened for H.264 or, with
- * --codec, another (one the decoder must refuse, or HEVC), one bitstream
- * buffer and a frame buffer per surface and spare used, sized from the
- * decoder's answer to the first access unit with no frame buffer
+ * --codec, another (one the decoder must refuse, HEVC or VP9), one
+ * bitstream buffer and a frame buffer per surface and spare used, sized
+ * from the decoder's answer to the first access unit with no frame buffer
  * (VDEC_RES_CHANGE). After each picture the display list must hold that
- * picture's frame (the rebuilt sets ask for no reordering), and the
- * frames the decoder still holds (not yet on the free list) must be
- * exactly the next picture's references; for HEVC, whose pictures drop
- * frames when they start, they must include the next picture's
- * references and be among this one's and itself. A frame buffer is never decoded into while the decoder holds it:
- * an H.264 picture whose surface the decoder holds is an error, an HEVC
- * one goes into a spare frame buffer and is copied into its surface once
- * the decoder gives the surface back, which must be during that decode
+ * picture's frame (the rebuilt sets ask for no reordering; a hidden VP9
+ * frame is not displayed, and its frame is checked where it is), and the
+ * frames the decoder still holds (not yet on the free list) must be exactly
+ * the next picture's references (for VP9 its reference slots); for HEVC,
+ * whose pictures drop frames when they start, they must include the next
+ * picture's references and be among this one's and itself. A frame buffer
+ * is never decoded into while the decoder holds it: an H.264 or VP9 picture
+ * whose surface the decoder holds is an error, an HEVC one goes into a
+ * spare frame buffer and is copied into its surface once the decoder gives
+ * the surface back, which must be during that decode
  * (video/mtk/mtk_vdec_frames.h, as the backend does). A flush at the end
  * gives every frame back.
  *
@@ -228,6 +231,22 @@ static void collect(struct run *r, uint32_t i, int flush)
 	}
 }
 
+/* Whether a VP9 frame is shown: show_existing_frame or show_frame, in the
+ * first byte after the frame marker and profile (6.2). */
+static int vp9_shown(const uint8_t *f, uint32_t len)
+{
+	unsigned profile, pos;
+
+	if (!len)
+		return 1;
+	profile = ((f[0] >> 5) & 1u) | (((f[0] >> 4) & 1u) << 1);
+	pos = 4 + (profile == 3);
+	if ((f[0] >> (7 - pos)) & 1u)
+		return 1;
+	pos += 2;
+	return (f[0] >> (7 - pos)) & 1u;
+}
+
 /* The spares' pictures whose surfaces the decoder gave back: copied, as
  * the backend copies them before the application reads the surface. */
 static void copy_spares(struct run *r, uint32_t i)
@@ -325,12 +344,12 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 
 	for (i = 0; i < r->pics && !r->errors; i++) {
 		uint32_t s = r->pic[i].surface;
-		int f = mtk_vdec_frames_target(&r->frames, s);
+		int f = mtk_vdec_frames_target(&r->frames, s), exact = codec != VDEC_H265;
 		uint64_t held, next, mine;
 
-		/* A surface the decoder holds: for H.264, or a picture's own
-		 * reference, the plan is wrong; for HEVC a spare takes it. */
-		if (f != (int)s && (codec == VDEC_H264 || ((r->pic[i].refs >> s) & 1)))
+		/* A surface the decoder holds: for H.264 and VP9, or a picture's
+		 * own reference, the plan is wrong; for HEVC a spare takes it. */
+		if (f != (int)s && (exact || ((r->pic[i].refs >> s) & 1)))
 			fail(r, "the surface is still held by the decoder", i, s, (uint32_t)r->frames.held);
 		else if (f < 0)
 			fail(r, "no spare frame buffer for a surface the decoder holds", i, s, (uint32_t)r->frames.held);
@@ -351,13 +370,18 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 		collect(r, i, 0);
 		copy_spares(r, i);
 		/* No reordering: the picture is out when its decode is done. */
-		if (r->shown != shown + 1)
+		if (codec == VDEC_VP9 && !vp9_shown(r->pic[i].au, r->pic[i].len)) {
+			if (r->shown != shown)
+				fail(r, "a hidden frame on the display list", i, r->shown - shown, s);
+			check_frame(r, i, r->cur, 0);
+		} else if (r->shown != shown + 1) {
 			fail(r, "the picture was not on the display list after its decode", i, r->shown - shown, s);
+		}
 		if (i + 1 < r->pics) {
 			held = r->frames.held;
 			next = mtk_vdec_frames_of(&r->frames, r->pic[i + 1].refs);
 			mine = mtk_vdec_frames_of(&r->frames, r->pic[i].refs) | 1ull << f;
-			if (codec == VDEC_H264 ? held != next : (next & ~held) || (held & ~mine))
+			if (exact ? held != next : (next & ~held) || (held & ~mine))
 				fail(r, "the decoder holds other frames than the next picture\x27s references", i,
 				     (uint32_t)held, r->pic[i + 1].refs);
 			else
