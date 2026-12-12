@@ -122,6 +122,8 @@ pixel is used as 22 (X8R8G8B8).
 
 ### Scan-out and colour (maliwddm)
 
+Steps 0xA0 to 0xBF are the display's; 0x80 to 0x9F are the panel's, 0xC0
+to 0xCF runtime power's, 0xD0 to 0xDF DVFS's and 0xE0 to 0xEF video's.
 [MT6789-DISPLAY.md](MT6789-DISPLAY.md) explains the modes. Blocks are
 `1 << n`: 0 OVL0, 1 OVL0_2L, 2 RDMA0, 3 DSI0, 4 MMSYS, 5 COLOR0, 6 CCORR0,
 7 AAL0, 8 GAMMA0, 9 POSTMASK0, 10 DITHER0. Modes: 0 copy, 2 2a (blank),
@@ -129,21 +131,21 @@ pixel is used as 22 (X8R8G8B8).
 
 | Step | Name | V[0] | V[1] | V[2] | V[3] |
 |---|---|---|---|---|---|
-| 0x80 | SCAN_RESOURCES | blocks mapped (clocks not gated) | GPU0's interrupts \| GSIV 333 among them << 16 | first interrupt's vector | last interrupt's vector |
-| 0x81 | SCAN_FIND | found: OVL (0 OVL0, 1 OVL0_2L) \| layer << 4 \| `SRC_CON` << 8; not found (`STATUS_NOT_FOUND`): `SRC_CON` << 8 | `OVL_EN` | found: `L_CON`; not: layer 0's address | found: `L_PITCH`; not: layer 1's address |
-| 0x82 | SCAN_CHECK | why (0: all passed) | RDMA0 `GLOBAL_CON` (~0: not read) | DSI0 `MODE_CTRL` (~0: not read) | OVL states seen (1 idle, 2 waiting, 0x20 fetching) \| highest row << 16 |
-| 0x83 | SCAN_BUFFERS | back buffers | bytes each | first's address | last's address |
-| 0x84 | SCAN_MODE | mode | why not higher | `ScanOut` \| blocks << 8 | lines a frame \| active lines << 16 |
-| 0x85 | SCAN_LOCK | refresh rate, mHz | largest residual, 100 ns | samples | times learned again \| samples skipped << 16 |
-| 0x86 | SCAN_IRQ | 1 enabled, 2 arrives (2b), 3 never arrived (2a), 4 stopped (2a) | `FRAME_DONE`s | DSI0 `INTEN` (1, 2) or `INTSTA` (3, 4) | 3: ticks waited; else mHz |
-| 0x87 | SCAN_FALLBACK | why | from mode | address writes | latches put off |
-| 0x88 | SCAN_ROTATE | degrees the copy turns | 1 copied as it is, 2 copied turned | primary width << 16 \| height | the path's rotation |
-| 0x89 | SCAN_POWER | 0 leaving D0, 1 in D0 | mode | `FRAME_DONE` to enable again | why (D0: a fallback's) |
-| 0x8A | SCAN_STOP | address writes | copies | latches put off \| late writes << 16 | read in place \| stale copies << 16 |
-| 0x8B | COLOR_PATH | MMSYS `0xF0C` \| `0xF20` << 8 \| `0xF28` << 16 \| `0xF30` << 24 (low bytes) | `CG_CON0` | in the path \| usable << 1 \| why << 8 (0 usable, 1 `Gamma` 0, 2 ranges, 3 not in the path, 4 clocks) | blocks mapped |
-| 0x8C | COLOR_STATE | CCORR0 `CFG` \| `EN` << 31 | CCORR0 `SIZE` | GAMMA0 `CFG` \| `EN` << 31 | DITHER0 `CFG` \| `EN` << 31 |
-| 0x8D | COLOR_STATE2 | COLOR0 `CFG_MAIN` | AAL0 `CFG` \| `EN` << 31 | POSTMASK0 `CFG` \| `EN` << 31 | DITHER0 `REG15` |
-| 0x8E | COLOR_SET | ramp type \| kind << 8 (0 identity, 1 gains, 2 other) \| in a blank << 16 \| DITHER0 set << 17 | red coefficient \| green << 16 (2048 = 1.0) | blue coefficient | sets so far |
+| 0xA0 | SCAN_RESOURCES | blocks mapped (clocks not gated) | GPU0's interrupts \| GSIV 333 among them << 16 | first interrupt's vector | last interrupt's vector |
+| 0xA1 | SCAN_FIND | found: OVL (0 OVL0, 1 OVL0_2L) \| layer << 4 \| `SRC_CON` << 8; not found (`STATUS_NOT_FOUND`): `SRC_CON` << 8 | `OVL_EN` | found: `L_CON`; not: layer 0's address | found: `L_PITCH`; not: layer 1's address |
+| 0xA2 | SCAN_CHECK | why (0: all passed) | RDMA0 `GLOBAL_CON` (~0: not read) | DSI0 `MODE_CTRL` (~0: not read) | OVL states seen (1 idle, 2 waiting, 0x20 fetching) \| highest row << 16 |
+| 0xA3 | SCAN_BUFFERS | back buffers | bytes each | first's address | last's address |
+| 0xA4 | SCAN_MODE | mode | why not higher | `ScanOut` \| blocks << 8 | lines a frame \| active lines << 16 |
+| 0xA5 | SCAN_LOCK | refresh rate, mHz | largest residual, 100 ns | samples | times learned again \| samples skipped << 16 |
+| 0xA6 | SCAN_IRQ | 1 enabled, 2 arrives (2b), 3 never arrived (2a), 4 stopped (2a) | `FRAME_DONE`s | DSI0 `INTEN` (1, 2) or `INTSTA` (3, 4) | 3: ticks waited; else mHz |
+| 0xA7 | SCAN_FALLBACK | why | from mode | address writes | latches put off |
+| 0xA8 | SCAN_ROTATE | degrees the copy turns | 1 copied as it is, 2 copied turned | primary width << 16 \| height | the path's rotation |
+| 0xA9 | SCAN_POWER | 0 leaving D0, 1 in D0 | mode | `FRAME_DONE` to enable again | why (D0: a fallback's) |
+| 0xAA | SCAN_STOP | address writes | copies | latches put off \| late writes << 16 | read in place \| stale copies << 16 |
+| 0xAB | COLOR_PATH | MMSYS `0xF0C` \| `0xF20` << 8 \| `0xF28` << 16 \| `0xF30` << 24 (low bytes) | `CG_CON0` | in the path \| usable << 1 \| why << 8 (0 usable, 1 `Gamma` 0, 2 ranges, 3 not in the path, 4 clocks) | blocks mapped |
+| 0xAC | COLOR_STATE | CCORR0 `CFG` \| `EN` << 31 | CCORR0 `SIZE` | GAMMA0 `CFG` \| `EN` << 31 | DITHER0 `CFG` \| `EN` << 31 |
+| 0xAD | COLOR_STATE2 | COLOR0 `CFG_MAIN` | AAL0 `CFG` \| `EN` << 31 | POSTMASK0 `CFG` \| `EN` << 31 | DITHER0 `REG15` |
+| 0xAE | COLOR_SET | ramp type \| kind << 8 (0 identity, 1 gains, 2 other) \| in a blank << 16 \| DITHER0 set << 17 | red coefficient \| green << 16 (2048 = 1.0) | blue coefficient | sets so far |
 
 SCAN_LOCK is written once per lock. COLOR_SET is written for the first
 eight sets and whenever CCORR0 turns on or off; a refused ramp
@@ -230,10 +232,10 @@ W 0x01 START, 0x02 RESOURCES (V0 = 0x1F), 0x0A POST_DISPLAY, 0x0B POST_FB,
   0x07 SPM_LEAVE, 0x50..0x57 the GPU, 0x0F START_DONE
 ```
 
-and, from the display's start, in this order: 0x80 SCAN_RESOURCES,
-0x81 SCAN_FIND, 0x82 SCAN_CHECK (V0 = 0), 0x83 SCAN_BUFFERS, 0x8B
-COLOR_PATH, 0x8C and 0x8D the colour blocks, 0x86 SCAN_IRQ (only with GSIV
-333), 0x84 SCAN_MODE (V0 = 2); 0x85 SCAN_LOCK within a second of the first
+and, from the display's start, in this order: 0xA0 SCAN_RESOURCES,
+0xA1 SCAN_FIND, 0xA2 SCAN_CHECK (V0 = 0), 0xA3 SCAN_BUFFERS, 0xAB
+COLOR_PATH, 0xAC and 0xAD the colour blocks, 0xA6 SCAN_IRQ (only with GSIV
+333), 0xA4 SCAN_MODE (V0 = 2); 0xA5 SCAN_LOCK within a second of the first
 vsync.
 
 A record that stops at a BEGIN entry names the step that hung; one that

@@ -295,7 +295,7 @@ for the next start; 1 and 3 only report. On the MT6789 the fields are:
 | `Faults` | fallbacks to mode 0 |
 | `FaultAddr` | latches put off to the next blank |
 
-The record steps 0x80 to 0x8E are in [MT6789-RECORD.md](MT6789-RECORD.md).
+The record steps 0xA0 to 0xAE are in [MT6789-RECORD.md](MT6789-RECORD.md).
 
 ## Tested on the host, and only on the tablet
 

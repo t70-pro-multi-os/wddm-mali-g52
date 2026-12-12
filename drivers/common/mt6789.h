@@ -228,22 +228,22 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_DSTATE          0x70u           /* maliwddm SetPowerState / malikm D0 entry and exit */
 #define MT_STEP_STOP            0x71u
 
-/* 0x80..0x8F: maliwddm's scan-out and colour (scanout_mt6789.c, color_mt6789.c) */
-#define MT_STEP_SCAN_RESOURCES  0x80u
-#define MT_STEP_SCAN_FIND       0x81u
-#define MT_STEP_SCAN_CHECK      0x82u
-#define MT_STEP_SCAN_BUFFERS    0x83u
-#define MT_STEP_SCAN_MODE       0x84u
-#define MT_STEP_SCAN_LOCK       0x85u
-#define MT_STEP_SCAN_IRQ        0x86u
-#define MT_STEP_SCAN_FALLBACK   0x87u
-#define MT_STEP_SCAN_ROTATE     0x88u
-#define MT_STEP_SCAN_POWER      0x89u
-#define MT_STEP_SCAN_STOP       0x8Au
-#define MT_STEP_COLOR_PATH      0x8Bu
-#define MT_STEP_COLOR_STATE     0x8Cu
-#define MT_STEP_COLOR_STATE2    0x8Du
-#define MT_STEP_COLOR_SET       0x8Eu
+/* 0xA0..0xBF: maliwddm's scan-out and colour (scanout_mt6789.c, color_mt6789.c) */
+#define MT_STEP_SCAN_RESOURCES  0xA0u
+#define MT_STEP_SCAN_FIND       0xA1u
+#define MT_STEP_SCAN_CHECK      0xA2u
+#define MT_STEP_SCAN_BUFFERS    0xA3u
+#define MT_STEP_SCAN_MODE       0xA4u
+#define MT_STEP_SCAN_LOCK       0xA5u
+#define MT_STEP_SCAN_IRQ        0xA6u
+#define MT_STEP_SCAN_FALLBACK   0xA7u
+#define MT_STEP_SCAN_ROTATE     0xA8u
+#define MT_STEP_SCAN_POWER      0xA9u
+#define MT_STEP_SCAN_STOP       0xAAu
+#define MT_STEP_COLOR_PATH      0xABu
+#define MT_STEP_COLOR_STATE     0xACu
+#define MT_STEP_COLOR_STATE2    0xADu
+#define MT_STEP_COLOR_SET       0xAEu
 
 /* ---- the power sequence ---- */
 
