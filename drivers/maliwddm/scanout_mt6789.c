@@ -869,8 +869,8 @@ static BOOLEAN SyncSnap(PVOID Context)
     MW_ADAPTER *A = c->A;
     MW_MTDISP *D = c->D;
     MTS_FRAME done;
-    UINT w, h;
-    ULONG pitch;
+    UINT w = 0, h = 0;
+    ULONG pitch = 0;
 
     c->Seq = A->FlipSeq;
     c->P = A->ScanAlloc;
