@@ -104,17 +104,21 @@ typedef struct _MTD_COLOR_FOUND {
  * range and returns when that is done. Map, Unmap and Invalidate at
  * APC_LEVEL or below; Ports at any IRQL up to the display's interrupt
  * (register writes only); Faults at DISPATCH_LEVEL or below; Release at
- * PASSIVE_LEVEL. */
+ * PASSIVE_LEVEL. The calls are those of MTK_MM_IOMMU_DISPLAY_INTERFACE
+ * (drivers/common/MtkMmIommuInterface.h); the file object opened on the
+ * owner and the interface's reference are held until Unbind. */
 typedef struct _MTD_IOMMU {
     PVOID Context;
     ULONGLONG Token;
     ULONG WindowBase, WindowSize;
-    NTSTATUS (*Map)(PVOID Context, ULONGLONG Token, ULONG Iova, const PFN_NUMBER *Pfn, ULONG Pages);
-    VOID (*Unmap)(PVOID Context, ULONGLONG Token, ULONG Iova, ULONG Pages);
-    NTSTATUS (*Invalidate)(PVOID Context, ULONGLONG Token, ULONG Iova, ULONG Bytes);
-    NTSTATUS (*Ports)(PVOID Context, ULONGLONG Token, ULONG Ovl, BOOLEAN Translate);
-    ULONG (*Faults)(PVOID Context, ULONGLONG Token, PULONG LastIova);
-    VOID (*Release)(PVOID Context, ULONGLONG Token);
+    NTSTATUS (NTAPI *Map)(PVOID Context, ULONGLONG Token, ULONG Iova, const PFN_NUMBER *Pfn, ULONG Pages);
+    VOID (NTAPI *Unmap)(PVOID Context, ULONGLONG Token, ULONG Iova, ULONG Pages);
+    NTSTATUS (NTAPI *Invalidate)(PVOID Context, ULONGLONG Token, ULONG Iova, ULONG Bytes);
+    NTSTATUS (NTAPI *Ports)(PVOID Context, ULONGLONG Token, ULONG Ovl, BOOLEAN Translate);
+    ULONG (NTAPI *Faults)(PVOID Context, ULONGLONG Token, PULONG LastIova);
+    VOID (NTAPI *Release)(PVOID Context, ULONGLONG Token);
+    PINTERFACE_DEREFERENCE Dereference;
+    PFILE_OBJECT File;
 } MTD_IOMMU;
 
 /* A back buffer's owner in the IO address slots: below any allocation's

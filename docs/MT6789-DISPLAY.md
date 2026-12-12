@@ -320,12 +320,13 @@ The CPU copy remains, automatically, for:
 
 ### The IOMMU lease
 
-The video engineer owns the multimedia IOMMU (`iommu@14016000`), the SMI
-larbs and GCE, and publishes a lease for them in the style of
+mtkvcu (VCU0) owns the multimedia IOMMU (`iommu@14016000`), the SMI larbs
+and GCE, and publishes a lease for them in
+`drivers/common/MtkMmIommuInterface.h`, in the style of
 `drivers/common/MfgPowerInterface.h`. This section is what the display
 needs from that lease. `MTD_IOMMU` in `drivers/maliwddm/mtdisp.h` is the
-consumer's side of it, and `Bind` in `iommu_mt6789.c` is where the binding
-goes; it finds nothing until the lease is published.
+consumer's side of it, and `Bind` in `iommu_mt6789.c` binds it at the
+scan-out's start.
 
 **Facts the lease rests on:**
 
@@ -354,12 +355,27 @@ goes; it finds nothing until the lease is published.
 
 **Discovery.** As `mt6789_host.c` finds the MFG power lease:
 
-- a device interface GUID for `IoGetDeviceInterfaces`;
-- `IRP_MN_QUERY_INTERFACE` for an interface GUID, version 1;
+- `IoGetDeviceInterfaces` for `GUID_DEVINTERFACE_MTK_MM_IOMMU`: exactly
+  one path, which ends in the reference string `iommu`;
+- `IoGetDeviceObjectPointer` on it, a kernel-mode open that the reference
+  string sends to the lease rather than to the codec service;
+- `IRP_MN_QUERY_INTERFACE` for `GUID_MTK_MM_IOMMU_DISPLAY_INTERFACE_V1`,
+  version 1, at the top of mtkvcu's stack;
 - an `INTERFACE` header (`InterfaceReference`, `InterfaceDereference`)
-  followed by the calls below.
+  followed by the calls below, all of them present;
+- `Acquire`.
 
-The GUIDs are the owner's to define.
+The file object and the interface's reference are held for as long as the
+lease is; while they are, mtkvcu refuses to stop. At the scan-out's stop,
+and on the way back from any step that failed, the display gives back what
+it took in the owner's order: `Release`, `InterfaceDereference`, the file
+object. `MtiBind` in `mtiova_calc.h` is that sequence, with the kernel
+calls passed in, so the host test fails each step.
+
+The lease is looked for once, at the adapter's start. If mtkvcu has not
+started by then, or does not own the IOMMU because the firmware left a
+table in use (`STATUS_DEVICE_NOT_READY`), that start copies as before;
+`SCAN_IOMMU` 1 records the step and the status.
 
 **The calls**, in the order the display uses them:
 
@@ -410,7 +426,10 @@ The GUIDs are the owner's to define.
    1. If the ports still translate, puts them back to bypass at their next
       idle moment, before anything below.
    2. Removes the window's entries and the framebuffer's, and invalidates.
-   3. Frees the tables and dereferences the interface.
+   3. Gives the window's tables back to the owner's pool.
+
+   The display then calls `InterfaceDereference` and closes the file
+   object.
 
 **Power.**
 
@@ -598,6 +617,17 @@ The record steps 0xA0 to 0xAF are in [MT6789-RECORD.md](MT6789-RECORD.md).
   may still read and will read next has entries behind it; no slot is
   handed out with entries in; the ports switch only with OVL on the
   framebuffer. The same runs without the hold must find a violation;
+- the lease's discovery (`MtiBind`) against an owner that fails each step
+  in turn: no interface, two, the list, the open, the query, an interface
+  that is shorter, of version 2, missing a call or its dereference, and
+  `Acquire` refused (a lease held, the IOMMU not owned, the framebuffer
+  refused). Each must return that step's status, make no call after it and
+  leave nothing held; a bind that succeeds must hold the file object, the
+  reference and the lease, give them back as `Release`, dereference,
+  close, and bind again;
+- every window mtkvcu's rule can hand out (128 MiB at the first 256 MiB
+  step from `0x10000000` clear of the framebuffer), with the framebuffer
+  at each MiB below 4 GiB, accepted by `MtiInit` with ten slots;
 - the ramp's classification, CCORR's packing, two's complement, `CFG`,
   `SIZE`, offsets, DITHER's set, the path and clock checks.
 
@@ -611,8 +641,10 @@ on the real panel; that a write in the blank does not tear (and how often
 blocks' state at handoff and whether CCORR changes the picture as
 expected; the cost of the copies.
 
-For the IOMMU path, once the lease exists, only the tablet shows:
+For the IOMMU path only the tablet shows:
 
+- that mtkvcu has started by the time GPU0 starts, and owns the IOMMU
+  (`SCAN_IOMMU` 4 at the start, not 1);
 - that the owner's entries, invalidation and port switch work, and that
   the switch to translation does not disturb the picture;
 - that OVL keeps up at 60 Hz through the IOMMU without underflow;

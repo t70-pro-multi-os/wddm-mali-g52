@@ -269,4 +269,105 @@ MTS_INLINE mts_u32 MtiUsed(const MTI_SPACE *S)
     return n;
 }
 
+/* ---- the lease's discovery (iommu_mt6789.c Bind) ----
+ * The owner's device interface, opened by its reference string, then
+ * IRP_MN_QUERY_INTERFACE, then Acquire (drivers/common/MtkMmIommuInterface.h).
+ * The kernel calls are behind MTI_BIND_IO. What a failed step leaves taken
+ * is given back before MtiBind returns, in the owner's order: Release,
+ * then InterfaceDereference, then the file object. */
+
+/* NTSTATUS values MtiBind returns itself */
+#define MTI_ST_NOT_FOUND        ((mts_s32)0xC0000225u)  /* STATUS_NOT_FOUND: no owner has published it */
+#define MTI_ST_CONFIG           ((mts_s32)0xC0000182u)  /* STATUS_DEVICE_CONFIGURATION_ERROR: more than one */
+#define MTI_ST_NOINTERFACE      ((mts_s32)0xC00002B9u)  /* STATUS_NOINTERFACE: not the interface asked for */
+
+#define MTI_IF_VERSION          1u      /* MTK_MM_IOMMU_DISPLAY_VERSION */
+
+/* the step a bind reached (SCAN_IOMMU 1's V[1]) */
+#define MTI_BIND_FIND           1u      /* the owner's device interface */
+#define MTI_BIND_OPEN           2u      /* its open, by the reference string */
+#define MTI_BIND_QUERY          3u      /* IRP_MN_QUERY_INTERFACE */
+#define MTI_BIND_SHAPE          4u      /* the interface's size, version and calls */
+#define MTI_BIND_ACQUIRE        5u
+#define MTI_BIND_DONE           6u
+
+typedef struct _MTI_IFACE {
+    mts_u32 Size, Version;      /* the header the query returned */
+    int Calls;                  /* Acquire to Release all there */
+    int Deref;                  /* InterfaceDereference there */
+} MTI_IFACE;
+
+typedef struct _MTI_BIND_IO {
+    void *Ctx;
+    mts_s32 (*Find)(void *Ctx, mts_u32 *Paths);         /* the interface's paths */
+    mts_s32 (*Open)(void *Ctx);                         /* the first path */
+    mts_s32 (*Query)(void *Ctx, MTI_IFACE *If);
+    mts_s32 (*Acquire)(void *Ctx, mts_u64 FbPa, mts_u32 FbBytes, mts_u64 *Token, mts_u32 *Base, mts_u32 *Size);
+    void (*Release)(void *Ctx, mts_u64 Token);
+    void (*Deref)(void *Ctx);                           /* InterfaceDereference */
+    void (*Close)(void *Ctx);                           /* the file object */
+} MTI_BIND_IO;
+
+typedef struct _MTI_BIND {
+    mts_u32 Step;               /* MTI_BIND_DONE, or the step that failed */
+    mts_u32 Paths;              /* the owner's interfaces found */
+    MTI_IFACE If;
+    mts_u64 Token;
+    mts_u32 Base, Size;         /* the window */
+} MTI_BIND;
+
+/* A lease bound, or a bind's way back: Release if it was acquired, then
+ * InterfaceDereference if there is one, then the file object. */
+MTS_INLINE void MtiBindDrop(const MTI_BIND_IO *Io, int Acquired, mts_u64 Token, int Deref)
+{
+    if (Acquired)
+        Io->Release(Io->Ctx, Token);
+    if (Deref)
+        Io->Deref(Io->Ctx);
+    Io->Close(Io->Ctx);
+}
+
+/* PASSIVE_LEVEL. IfSize: the interface the driver was built with. One
+ * owner only. On success the lease is held: the caller ends it with
+ * MtiBindDrop(Io, 1, B->Token, 1). On failure nothing is held. */
+MTS_INLINE mts_s32 MtiBind(const MTI_BIND_IO *Io, mts_u32 IfSize, mts_u64 FbPa, mts_u32 FbBytes, MTI_BIND *B)
+{
+    mts_s32 st;
+
+    B->Step = MTI_BIND_FIND;
+    B->Paths = 0;
+    B->If.Size = B->If.Version = 0;
+    B->If.Calls = B->If.Deref = 0;
+    B->Token = 0;
+    B->Base = B->Size = 0;
+    st = Io->Find(Io->Ctx, &B->Paths);
+    if (st >= 0 && B->Paths != 1)
+        st = B->Paths == 0 ? MTI_ST_NOT_FOUND : MTI_ST_CONFIG;
+    if (st < 0)
+        return st;
+    B->Step = MTI_BIND_OPEN;
+    st = Io->Open(Io->Ctx);
+    if (st < 0)
+        return st;
+    B->Step = MTI_BIND_QUERY;
+    st = Io->Query(Io->Ctx, &B->If);
+    if (st < 0) {
+        Io->Close(Io->Ctx);
+        return st;
+    }
+    B->Step = MTI_BIND_SHAPE;
+    if (B->If.Size < IfSize || B->If.Version != MTI_IF_VERSION || !B->If.Calls || !B->If.Deref) {
+        MtiBindDrop(Io, 0, 0, B->If.Deref);
+        return MTI_ST_NOINTERFACE;
+    }
+    B->Step = MTI_BIND_ACQUIRE;
+    st = Io->Acquire(Io->Ctx, FbPa, FbBytes, &B->Token, &B->Base, &B->Size);
+    if (st < 0) {
+        MtiBindDrop(Io, 0, 0, 1);
+        return st;
+    }
+    B->Step = MTI_BIND_DONE;
+    return st;
+}
+
 #endif

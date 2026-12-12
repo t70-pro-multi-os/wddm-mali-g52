@@ -246,6 +246,8 @@ def scan_irq(w, v):
 
 IOMMU_WINDOW = {0: "ok", 1: "too small", 2: "past 4 GiB", 3: "over the framebuffer", 4: "not on 64 KiB"}
 IOMMU_PORTS = {1: "OVL not on the framebuffer or a frame waits", 2: "no blank", 3: "Ports failed"}
+IOMMU_BIND = {1: "the owner's interface (none, or more than one)", 2: "its open",
+              3: "IRP_MN_QUERY_INTERFACE", 4: "the interface's size, version or calls", 5: "Acquire"}
 
 
 def scan_iommu(w, v):
@@ -254,7 +256,10 @@ def scan_iommu(w, v):
     if e == 0:
         return ["ScanIommu 0"]
     if e == 1:
-        return ["no lease: the IOMMU's owner has not published it"]
+        out = ["no lease: stopped at " + IOMMU_BIND.get(v[1], str(v[1])), "%d interfaces found" % v[2]]
+        if v[1] >= 4:
+            out.append("interface version %d, %d bytes" % (v[3] & 0xFFFF, v[3] >> 16))
+        return out
     if e == 2:
         return ["window refused: " + IOMMU_WINDOW.get(v[1], str(v[1])), "base " + h(v[2]), "size " + h(v[3])]
     if e == 3:

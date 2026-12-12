@@ -25,6 +25,8 @@
  *   in, and that the ports switch only while OVL reads the framebuffer;
  *   the same run without the hold after a slot leaves the screen must
  *   fail, so the check has teeth;
+ * - the lease's discovery (MtiBind) against a fake owner failing each
+ *   step, and every window the owner hands out against the slots;
  * - the ramp's classification and CCORR's and DITHER's register values.
  */
 #include <math.h>
@@ -875,6 +877,222 @@ static void TestIovaRandom(void)
     CHECK(bad > 0, "without the hold the run must find OVL still reading a slot emptied");
 }
 
+/* ---- the lease's discovery (MtiBind) ---- */
+
+#define BIND_IF_SIZE    88u             /* the INTERFACE header and seven calls, 64-bit */
+#define BIND_TOKEN      0x0123456789ABCDEFull
+#define ST_NO_MEMORY    ((mts_s32)0xC0000017u)
+#define ST_ACCESS       ((mts_s32)0xC0000022u)      /* a user-mode open */
+#define ST_DELETING     ((mts_s32)0xC0000056u)      /* STATUS_DELETE_PENDING */
+#define ST_NOT_SUPP     ((mts_s32)0xC00000BBu)
+#define ST_BUSY         ((mts_s32)0x80000011u)      /* STATUS_DEVICE_BUSY: a lease is held */
+#define ST_NOT_READY    ((mts_s32)0xC00000A3u)      /* the owner does not own the IOMMU */
+#define ST_BAD_PARAM    ((mts_s32)0xC000000Du)
+
+/* The owner as the display sees it: each call checks what must already be
+ * held, and the log keeps the order (F find, O open, Q query, A acquire,
+ * R release, D dereference, C close). */
+typedef struct _FAKE_OWNER {
+    char Log[32];
+    unsigned Len;
+    mts_u32 Paths;
+    mts_s32 FindSt, OpenSt, QuerySt, AcquireSt;
+    MTI_IFACE If;
+    int Open, Refs, Lease, Bad;
+    mts_u64 FbPa, Released;
+    mts_u32 FbBytes;
+} FAKE_OWNER;
+
+static void FoLog(FAKE_OWNER *F, char C)
+{
+    if (F->Len + 1 < sizeof(F->Log)) {
+        F->Log[F->Len++] = C;
+        F->Log[F->Len] = 0;
+    }
+}
+
+static mts_s32 FoFind(void *Ctx, mts_u32 *Paths)
+{
+    FAKE_OWNER *f = (FAKE_OWNER *)Ctx;
+    FoLog(f, 'F');
+    *Paths = f->FindSt >= 0 ? f->Paths : 0;
+    return f->FindSt;
+}
+
+static mts_s32 FoOpen(void *Ctx)
+{
+    FAKE_OWNER *f = (FAKE_OWNER *)Ctx;
+    FoLog(f, 'O');
+    f->Bad += f->Open != 0;
+    if (f->OpenSt >= 0)
+        f->Open = 1;
+    return f->OpenSt;
+}
+
+/* A query that succeeds takes a reference, which only a dereference the
+ * interface provides can give back. */
+static mts_s32 FoQuery(void *Ctx, MTI_IFACE *If)
+{
+    FAKE_OWNER *f = (FAKE_OWNER *)Ctx;
+    FoLog(f, 'Q');
+    f->Bad += !f->Open || f->Refs != 0;
+    if (f->QuerySt < 0)
+        return f->QuerySt;
+    *If = f->If;
+    f->Refs = f->If.Deref ? 1 : 0;
+    return f->QuerySt;
+}
+
+static mts_s32 FoAcquire(void *Ctx, mts_u64 FbPa, mts_u32 FbBytes, mts_u64 *Token, mts_u32 *Base, mts_u32 *Size)
+{
+    FAKE_OWNER *f = (FAKE_OWNER *)Ctx;
+    FoLog(f, 'A');
+    f->Bad += !f->Open || f->Refs != 1 || f->Lease;
+    f->FbPa = FbPa;
+    f->FbBytes = FbBytes;
+    if (f->AcquireSt < 0)
+        return f->AcquireSt;
+    f->Lease = 1;
+    *Token = BIND_TOKEN;
+    *Base = 0x10000000u;
+    *Size = 0x8000000u;
+    return f->AcquireSt;
+}
+
+static void FoRelease(void *Ctx, mts_u64 Token)
+{
+    FAKE_OWNER *f = (FAKE_OWNER *)Ctx;
+    FoLog(f, 'R');
+    f->Bad += !f->Open || f->Refs != 1 || !f->Lease;
+    f->Lease = 0;
+    f->Released = Token;
+}
+
+static void FoDeref(void *Ctx)
+{
+    FAKE_OWNER *f = (FAKE_OWNER *)Ctx;
+    FoLog(f, 'D');
+    f->Bad += !f->Open || f->Refs != 1 || f->Lease;
+    f->Refs = 0;
+}
+
+static void FoClose(void *Ctx)
+{
+    FAKE_OWNER *f = (FAKE_OWNER *)Ctx;
+    FoLog(f, 'C');
+    f->Bad += !f->Open || f->Refs != 0 || f->Lease;
+    f->Open = 0;
+}
+
+static void TestBind(void)
+{
+    static const struct {
+        const char *What;
+        mts_u32 Paths;
+        mts_s32 FindSt, OpenSt, QuerySt, AcquireSt;
+        mts_u32 Size, Version;
+        int Calls, Deref;
+        mts_s32 St;
+        mts_u32 Step;
+        const char *Log;
+    } c[] = {
+        {"no owner started", 0, 0, 0, 0, 0, BIND_IF_SIZE, 1, 1, 1, MTI_ST_NOT_FOUND, MTI_BIND_FIND, "F"},
+        {"two owners", 2, 0, 0, 0, 0, BIND_IF_SIZE, 1, 1, 1, MTI_ST_CONFIG, MTI_BIND_FIND, "F"},
+        {"the list refused", 1, ST_NO_MEMORY, 0, 0, 0, BIND_IF_SIZE, 1, 1, 1, ST_NO_MEMORY, MTI_BIND_FIND, "F"},
+        {"the open refused", 1, 0, ST_ACCESS, 0, 0, BIND_IF_SIZE, 1, 1, 1, ST_ACCESS, MTI_BIND_OPEN, "FO"},
+        {"the owner going away", 1, 0, ST_DELETING, 0, 0, BIND_IF_SIZE, 1, 1, 1, ST_DELETING, MTI_BIND_OPEN, "FO"},
+        {"no such interface", 1, 0, 0, ST_NOT_SUPP, 0, BIND_IF_SIZE, 1, 1, 1, ST_NOT_SUPP, MTI_BIND_QUERY, "FOQC"},
+        {"a shorter interface", 1, 0, 0, 0, 0, BIND_IF_SIZE - 8, 1, 1, 1, MTI_ST_NOINTERFACE, MTI_BIND_SHAPE,
+         "FOQDC"},
+        {"version 2", 1, 0, 0, 0, 0, BIND_IF_SIZE, 2, 1, 1, MTI_ST_NOINTERFACE, MTI_BIND_SHAPE, "FOQDC"},
+        {"a call missing", 1, 0, 0, 0, 0, BIND_IF_SIZE, 1, 0, 1, MTI_ST_NOINTERFACE, MTI_BIND_SHAPE, "FOQDC"},
+        {"no dereference", 1, 0, 0, 0, 0, BIND_IF_SIZE, 1, 1, 0, MTI_ST_NOINTERFACE, MTI_BIND_SHAPE, "FOQC"},
+        {"a lease held already", 1, 0, 0, 0, ST_BUSY, BIND_IF_SIZE, 1, 1, 1, ST_BUSY, MTI_BIND_ACQUIRE, "FOQADC"},
+        {"the firmware's table in use", 1, 0, 0, 0, ST_NOT_READY, BIND_IF_SIZE, 1, 1, 1, ST_NOT_READY,
+         MTI_BIND_ACQUIRE, "FOQADC"},
+        {"the framebuffer refused", 1, 0, 0, 0, ST_BAD_PARAM, BIND_IF_SIZE, 1, 1, 1, ST_BAD_PARAM, MTI_BIND_ACQUIRE,
+         "FOQADC"},
+        {"bound", 1, 0, 0, 0, 0, BIND_IF_SIZE, 1, 1, 1, 0, MTI_BIND_DONE, "FOQA"},
+        {"bound, a longer interface", 1, 0, 0, 0, 0, BIND_IF_SIZE + 16, 1, 1, 1, 0, MTI_BIND_DONE, "FOQA"},
+    };
+
+    for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        FAKE_OWNER f;
+        MTI_BIND_IO io = {&f, FoFind, FoOpen, FoQuery, FoAcquire, FoRelease, FoDeref, FoClose};
+        MTI_BIND b;
+        mts_s32 st;
+
+        memset(&f, 0, sizeof(f));
+        memset(&b, 0xA5, sizeof(b));
+        f.Paths = c[i].Paths;
+        f.FindSt = c[i].FindSt;
+        f.OpenSt = c[i].OpenSt;
+        f.QuerySt = c[i].QuerySt;
+        f.AcquireSt = c[i].AcquireSt;
+        f.If.Size = c[i].Size;
+        f.If.Version = c[i].Version;
+        f.If.Calls = c[i].Calls;
+        f.If.Deref = c[i].Deref;
+        st = MtiBind(&io, BIND_IF_SIZE, FB, IO_FB_BYTES, &b);
+        CHECK(st == c[i].St && b.Step == c[i].Step, "%s: status %08X step %u", c[i].What, (unsigned)st, b.Step);
+        CHECK(strcmp(f.Log, c[i].Log) == 0 && f.Bad == 0, "%s: calls %s, %d out of order", c[i].What, f.Log, f.Bad);
+        CHECK(b.Paths == (c[i].FindSt < 0 ? 0 : c[i].Paths), "%s: %u paths", c[i].What, b.Paths);
+        if (st < 0) {
+            CHECK(!f.Open && f.Refs == 0 && !f.Lease, "%s: left held: open %d, references %d, lease %d", c[i].What,
+                  f.Open, f.Refs, f.Lease);
+            CHECK(b.Token == 0 && b.Base == 0 && b.Size == 0, "%s: a window without a lease", c[i].What);
+            if (c[i].Step >= MTI_BIND_SHAPE)
+                CHECK(b.If.Version == c[i].Version && b.If.Size == c[i].Size, "%s: the interface not kept for the record",
+                      c[i].What);
+            continue;
+        }
+        CHECK(f.Open && f.Refs == 1 && f.Lease, "%s: not held", c[i].What);
+        CHECK(f.FbPa == FB && f.FbBytes == IO_FB_BYTES, "%s: the framebuffer asked for", c[i].What);
+        CHECK(b.Token == BIND_TOKEN && b.Base == 0x10000000u && b.Size == 0x8000000u, "%s: the lease", c[i].What);
+        /* The stop, then the next start's bind. */
+        MtiBindDrop(&io, 1, b.Token, 1);
+        CHECK(strcmp(f.Log, "FOQARDC") == 0 && f.Bad == 0 && f.Released == BIND_TOKEN, "%s: given back as %s",
+              c[i].What, f.Log);
+        CHECK(!f.Open && f.Refs == 0 && !f.Lease, "%s: still held after the drop", c[i].What);
+        f.Len = 0;
+        st = MtiBind(&io, BIND_IF_SIZE, FB, IO_FB_BYTES, &b);
+        CHECK(st == 0 && strcmp(f.Log, "FOQA") == 0 && f.Bad == 0, "%s: bound again: %08X %s", c[i].What,
+              (unsigned)st, f.Log);
+        MtiBindDrop(&io, 1, b.Token, 1);
+    }
+}
+
+/* Every window the owner hands out (mtkvcu's mmu_core.c, mmu_disp_acquire:
+ * 128 MiB at the first 256 MiB step from 0x10000000 that leaves out the
+ * framebuffer) holds the slots, wherever the GOP framebuffer is. */
+static void TestOwnerWindows(void)
+{
+    unsigned given = 0, refused = 0, places = 0;
+
+    for (mts_u64 fb = 0; fb + IO_FB_BYTES <= 0x100000000ull; fb += 0x100000u) {
+        mts_u64 len = ((mts_u64)IO_FB_BYTES + 4095u) & ~4095ull, w;
+        MTI_SPACE s;
+        mts_u32 why;
+
+        places++;
+        for (w = 0x10000000ull; w + 0x8000000ull <= 0x100000000ull; w += 0x10000000ull)
+            if (w + 0x8000000ull <= fb || w >= fb + len)
+                break;
+        if (w + 0x8000000ull > 0x100000000ull)
+            continue;
+        given++;
+        why = MtiInit(&s, (mts_u32)w, 0x8000000u, fb, IO_FB_BYTES, 3);
+        if (why != MTI_WINDOW_OK || s.Count != 10) {
+            refused++;
+            if (refused <= 4)
+                CHECK(0, "the owner's window %08llX for a framebuffer at %08llX: why %u, %u slots", w, fb, why, s.Count);
+        }
+    }
+    /* A 12 MiB framebuffer overlaps at most two of the fifteen steps. */
+    CHECK(given == places && places > 4000 && refused == 0, "%u places, %u windows given, %u refused", places, given,
+          refused);
+}
+
 /* ---- colour ---- */
 
 static void Ramp(mtc_u16 *R, double Gain, double Gamma, double Offset, int Noise)
@@ -1025,6 +1243,8 @@ int main(void)
     TestIovaWindow();
     TestIovaScenarios();
     TestIovaRandom();
+    TestBind();
+    TestOwnerWindows();
     TestRamps();
     TestCcorr();
     TestDither();

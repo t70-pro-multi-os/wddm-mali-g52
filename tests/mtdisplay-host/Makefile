@@ -1,4 +1,4 @@
-# maliwddm's MT6789 scan-out, display IOMMU slot and colour arithmetic
+# maliwddm's MT6789 scan-out, display IOMMU slot and lease, and colour arithmetic
 # (drivers/maliwddm/mtscan_calc.h, mtiova_calc.h, mtcolor_calc.h) on the
 # host. `make run`.
 CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
