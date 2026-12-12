@@ -1,5 +1,6 @@
 # mtkvcu's IOMMU part (drivers/mtkvcu/mmu_core.c) against a model of the
-# MT6789 multimedia IOMMU and its larbs. `make run`.
+# MT6789 multimedia IOMMU and its larbs. `make run`; `make record` for
+# tools/mt6789-record.py on mtkvcu's record.
 CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror
 MTKVCU = ../../drivers/mtkvcu
@@ -12,6 +13,9 @@ mtkvcu-host: $(DEPS)
 
 run: mtkvcu-host
 	./mtkvcu-host
+
+record:
+	python3 record-test.py
 
 clean:
 	rm -f mtkvcu-host

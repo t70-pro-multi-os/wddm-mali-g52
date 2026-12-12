@@ -4,7 +4,8 @@ name: vcodec
 # and vcuhost, the ELF loader that runs the stock codec daemon. CI has no
 # stock files; a made-up daemon (vcodec/tests/fakevpud) built with clang's
 # Android target stands in for it, on AArch64 Linux and Windows ARM64.
-# Also mtkvcu's multimedia IOMMU part against its model (tests/mtkvcu-host),
+# Also mtkvcu's multimedia IOMMU part against its model and its record
+# against the decoder (tests/mtkvcu-host),
 # and the H.264 parameter sets the MT6789 backend gives the stock decoder
 # (tests/mtkvdec-host).
 on:
@@ -13,6 +14,8 @@ on:
       - 'vcodec/**'
       - 'drivers/mtkvcu/vcu_core.*'
       - 'drivers/mtkvcu/mmu_core.*'
+      - 'drivers/mtkvcu/mtkvcu.c'
+      - 'tools/mt6789-record.py'
       - 'tests/mtkvcu-host/**'
       - 'video/mtk/**'
       - 'tests/mtkvdec-host/**'
@@ -53,6 +56,8 @@ jobs:
         run: |
           make -C tests/mtkvcu-host clean
           make -C tests/mtkvcu-host run CC=clang
+      - name: mtkvcu's record in tools/mt6789-record.py
+        run: make -C tests/mtkvcu-host record
 
   h264-ps:
     name: MT6789 H.264 parameter sets

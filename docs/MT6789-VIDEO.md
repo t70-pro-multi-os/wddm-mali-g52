@@ -364,6 +364,12 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 6 | no memory for the tables | bytes asked for | | |
 | 7 | no GSIV 335 among the interrupts: not taken | interrupts | first vector | last vector |
 
+`tools/mt6789-record.py` decodes it with these names, from the raw value,
+a `reg export` of VCU0's key or an offline hive; `tools/device-round`
+saves it as `vcu-record.bin` and `vcu-record.reg`.
+`make -C tests/mtkvcu-host record` checks that every step and event
+mtkvcu.c defines has its name there.
+
 ## 6. ACPI needs
 
 One new device in the T70 Pro DSDT, after SPM0. Nothing else in the DSDT

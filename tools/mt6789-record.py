@@ -15,7 +15,11 @@ The input is one file; its kind is told from its contents:
   query     the output of `reg query <key> /v Mt6789Record`
   hive      an offline SYSTEM hive (needs regipy: pip install regipy).
             Every ControlSetNNN\\Enum\\ACPI\\HANA678E\\<instance>\\Device
-            Parameters is read.
+            Parameters is read, and VCU0's (HANA67C8) the same way.
+
+mtkvcu, the video driver on VCU0, keeps a record of the same layout in its
+own key (writer V, steps 0xE0 to 0xEF, docs/MT6789-VIDEO.md section 5);
+it is read the same way.
 
 A SYSTEM hive copied from a Windows that did not shut down cleanly is
 "dirty": the newest changes, the record's last entries among them, may
@@ -50,8 +54,10 @@ CAPACITY = 511
 BYTES = HEADER + CAPACITY * ENTRY       # 16384
 VALUE = "Mt6789Record"
 BEGIN = 0x8000
+# The ACPI IDs whose Device Parameters key has a record: GPU0, VCU0.
+RECORD_DEVICES = ("HANA678E", "HANA67C8")
 
-WRITERS = {ord("W"): "maliwddm", ord("K"): "malikm"}
+WRITERS = {ord("W"): "maliwddm", ord("K"): "malikm", ord("V"): "mtkvcu"}
 
 NTSTATUS = {
     0x00000000: "STATUS_SUCCESS",
@@ -434,6 +440,97 @@ def fields(e):
     return fn(e["writer"], e["v"])
 
 
+# ---- the video codec: mtkvcu on VCU0, writer V (docs/MT6789-VIDEO.md section 5) ----
+
+VCU_START = 0xE0
+VCU_STOP = 0xEF
+# VCU_START's V[0]: a bit each for the _CRS ranges, in section 6's order.
+VCU_RANGES = [(1 << i, n) for i, n in enumerate(
+    ["VDEC", "VDEC_FMT", "larb7", "VENC_SYS", "VENC", "SMI", "IOMMU", "GCE", "larb0", "larb1"])]
+VCU_DOMAIN = {1: "VDEC", 2: "VENC"}
+VCU_IOMMU_EVENT = {0: "as found", 1: "OVL ports as found", 2: "taken", 3: "a table in use: left alone, no lease",
+                   4: "restored at D0", 5: "given up at the stop", 6: "no memory for the tables",
+                   7: "no GSIV 335: not taken"}
+# VCU_IOMMU 3's V[2]: the OVL ports translating, in event 1's order.
+VCU_OVL_PORTS = [(1, "larb0 port 1"), (2, "larb0 port 2"), (4, "larb1 port 0"), (8, "larb1 port 1")]
+
+
+def port(name, v):
+    return "%s 0x%X (%s)" % (name, v, "translates" if v & 1 else "bypass")
+
+
+def vcu_iommu(w, v):
+    e = v[0] & 0xFF
+    f = ["%d (%s)%s" % (e, VCU_IOMMU_EVENT.get(e, "?"), ", DISP taken to be on" if v[0] & 0x100 else "")]
+    if e == 0:
+        f += ["PT_BASE " + h(v[1]), "CTRL " + h(v[2]),
+              "INT_CONTROL0 0x%X, INT_MAIN_CONTROL 0x%X" % (v[3] & 0xFFFF, v[3] >> 16)]
+    elif e == 1:
+        f += [port("larb0 port 1", v[1] & 0xFFFF), port("port 2", v[1] >> 16),
+              port("larb1 port 0", v[2] & 0xFFFF), port("port 1", v[2] >> 16), "FAULT_ST1 " + h(v[3])]
+    elif e == 2:
+        f += ["PT_BASE written " + h(v[1]), "table address bits 63..32 0x%X" % v[2], "second levels %d" % v[3]]
+    elif e == 3:
+        f += ["PT_BASE " + h(v[1]),
+              "translating: " + (", ".join(n for b, n in VCU_OVL_PORTS if v[2] & b) or "none")]
+    elif e == 4:
+        f += ["PT_BASE read back " + h(v[1])]
+    elif e == 5:
+        f += ["faults %d" % v[1], "last FAULT_ST1 " + h(v[2]), "last fault address " + h(v[3])]
+    elif e == 6:
+        f += ["bytes asked for %d" % v[1]]
+    elif e == 7:
+        f += ["interrupts %d" % v[1], "first vector %d" % v[2], "last vector %d" % v[3]]
+    return f
+
+
+def vcu_lease(w, v):
+    if v[0] == 1:
+        return ["display lease acquired", "window " + h(v[1]), "framebuffer " + h(v[2]),
+                "framebuffer bytes 0x%X" % v[3]]
+    if v[0] == 2:
+        return ["display lease released", "maps %d, unmaps %d" % (v[1] & 0xFFFF, v[1] >> 16),
+                "invalidations %d, timeouts %d" % (v[2] & 0xFFFF, v[2] >> 16),
+                "faults %d, port switches %d" % (v[3] & 0xFFFF, v[3] >> 16)]
+    return ["event %d" % v[0]]
+
+
+def fw_version(v):
+    text = struct.pack("<I", v).split(b"\0")[0]
+    if text and all(32 <= c < 127 for c in text):
+        return '%s ("%s")' % (h(v), text.decode("ascii"))
+    return h(v)
+
+
+def vcu_service(w, v):
+    if v[1]:
+        return ["process %d" % v[0], "attached"]
+    return ["process %d" % v[0], "gone", "messages sent %d" % v[2], "timeouts %d" % v[3]]
+
+
+STEPS.update({
+    VCU_START: ("VCU_START", lambda w, v: ["ranges %s (%s)" % (h(v[0]), bits(v[0], VCU_RANGES)),
+                                           "memory ranges %d" % v[1], "interrupts %d" % v[2],
+                                           "at no known address %d" % v[3]]),
+    0xE1: ("VCU_SPM_LEASE", lambda w, v: ["interface version %d" % v[0] if v[0] else
+                                          "no codec lease on SPM0"]),
+    0xE2: ("VCU_POWER", lambda w, v: ["%s (%d)" % (VCU_DOMAIN.get(v[0], "?"), v[0]), "on" if v[1] else "off",
+                                      "PWR_CON after " + h(v[2]), "bus protection after " + h(v[3])]),
+    0xE3: ("VCU_LARB", lambda w, v: ["larb %d" % v[0], "ports enabled " + mask_count(v[1]),
+                                     "port 0 MMU_EN before %d" % v[2], "after %d" % v[3]]),
+    0xE4: ("VCU_IOMMU", vcu_iommu),
+    0xE5: ("VCU_SERVICE", vcu_service),
+    0xE6: ("VCU_HELLO", lambda w, v: ["firmware " + fw_version(v[0]), "decoder capability " + h(v[1]),
+                                      "encoder capability " + h(v[2]), "hellos %d" % v[3]]),
+    0xE7: ("VCU_IPI_TIMEOUT", lambda w, v: ["IPI %d" % v[0], "message " + h(v[1]), "instance %d" % v[2],
+                                            "waited %d ms" % v[3]]),
+    0xE8: ("VCU_IRQ", lambda w, v: ["%s (%d)" % (VCU_DOMAIN.get(v[0], "?"), v[0]), "status " + h(v[1])]),
+    0xE9: ("VCU_MAP", lambda w, v: ["offset 0x%X" % v[0], "length 0x%X" % v[1]]),
+    0xEA: ("VCU_LEASE", vcu_lease),
+    VCU_STOP: ("VCU_STOP", lambda w, v: ["messages sent %d" % v[0], "timeouts %d" % v[1], "hellos %d" % v[2]]),
+})
+
+
 # ---- the ring ----
 
 class Ring:
@@ -495,7 +592,7 @@ def summary(run, is_last):
     writers = sorted({WRITERS.get(e["writer"], "writer 0x%02X" % e["writer"]) for e in run})
     out = ["start (session byte %d), %s: %d entries, seq %d to %d, %d to %d ms since boot" % (
         first["session"], ", ".join(writers), len(run), first["seq"], last["seq"], first["time"], last["time"])]
-    if first["step"] != 0x01:
+    if first["step"] not in (0x01, VCU_START):
         out.append("  its beginning is not kept (the ring wrapped over it)")
     for e in run:
         if failed(e["status"]) and not e["step"] & BEGIN:
@@ -505,7 +602,7 @@ def summary(run, is_last):
             last["seq"], step_name(last["step"]),
             " (the newest entry: the start hung there or the record stopped)" if is_last else
             " before the next start"))
-    elif last["step"] & ~BEGIN not in (0x71, 0x08):
+    elif last["step"] & ~BEGIN not in (0x71, 0x08, VCU_STOP):
         out.append("  ends at %s, without a stop: the rest was not flushed before the next start" %
                    step_name(last["step"]))
     else:
@@ -617,22 +714,23 @@ def from_hive(path):
     found = []
     sets = sorted(k.name for k in hive.root.iter_subkeys() if re.match(r"(?i)^ControlSet\d{3}$", k.name))
     for cs in sets:
-        try:
-            acpi = hive.get_key("\\%s\\Enum\\ACPI\\HANA678E" % cs)
-        except Exception:
-            continue
-        for inst in acpi.iter_subkeys():
+        for hid in RECORD_DEVICES:
             try:
-                dp = hive.get_key("\\%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters" % (cs, inst.name))
-                val = dp.get_value(VALUE)
+                acpi = hive.get_key("\\%s\\Enum\\ACPI\\%s" % (cs, hid))
             except Exception:
-                val = None
-            mark = " (Select\\Current)" if current is not None and cs.lower() == "controlset%03d" % current else ""
-            if isinstance(val, (bytes, bytearray)):
-                found.append(("%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters%s" % (cs, inst.name, mark),
-                              bytes(val)))
-            else:
-                print("%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters%s: no %s" % (cs, inst.name, mark, VALUE))
+                continue
+            for inst in acpi.iter_subkeys():
+                where = "%s\\Enum\\ACPI\\%s\\%s\\Device Parameters" % (cs, hid, inst.name)
+                try:
+                    val = hive.get_key("\\" + where).get_value(VALUE)
+                except Exception:
+                    val = None
+                if current is not None and cs.lower() == "controlset%03d" % current:
+                    where += " (Select\\Current)"
+                if isinstance(val, (bytes, bytearray)):
+                    found.append((where, bytes(val)))
+                else:
+                    print("%s: no %s" % (where, VALUE))
     return found
 
 
