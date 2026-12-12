@@ -60,6 +60,9 @@ typedef long long mts_s64;
 /* Plausible frame periods: 20 to 240 Hz, as vsync_calc.h. */
 #define MTS_FRAME_MIN           41667
 #define MTS_FRAME_MAX           500000
+/* The period is measured from a row 0 this many frames back at most, then
+ * from the latest one again (about a minute: slow drift is followed). */
+#define MTS_BASE_MAX            4096
 
 typedef struct _MTS_PHASE {
     mts_u32 Active;             /* the picture's rows */
@@ -74,6 +77,9 @@ typedef struct _MTS_PHASE {
     mts_u32 Skipped;            /* samples outside the usable rows */
     mts_s64 LastResidual;       /* 100 ns */
     mts_s64 MaxResidual;        /* largest agreeing residual since the lock */
+    mts_s64 Base;               /* the row 0 the period is measured from, 100 ns */
+    mts_s64 BaseFrames;         /* frames from Base to Anchor, all of them agreeing */
+    mts_s64 FrameFrames;        /* frames FrameQ8 was measured over (0: the mode's) */
 } MTS_PHASE;
 
 MTS_INLINE mts_s64 MtsAbs(mts_s64 V)
@@ -118,6 +124,35 @@ MTS_INLINE mts_s64 MtsRowTime(const MTS_PHASE *P, mts_s64 Zero, mts_s64 Row)
     return Zero + ((Row * MtsLineQ8(P)) >> 8);
 }
 
+/* The period measured again from Zero, K frames after the anchor, which
+ * agrees: over every frame since Base, so one sample's error (a line, the
+ * row being whole) is divided by all of them. The period kept is the one
+ * measured over the most frames, or over a whole MTS_BASE_MAX. */
+MTS_INLINE void MtsPhaseTake(MTS_PHASE *P, mts_s64 Zero, mts_s64 K)
+{
+    P->BaseFrames += K;
+    P->Anchor = Zero;
+    if (P->BaseFrames >= P->FrameFrames || P->BaseFrames >= MTS_BASE_MAX) {
+        P->FrameQ8 = MtsDivRound((Zero - P->Base) * 256, P->BaseFrames);
+        P->FrameFrames = P->BaseFrames;
+    }
+    if (P->BaseFrames >= MTS_BASE_MAX) {
+        /* Measured again from here; this period is kept until the new
+         * measure is as long. */
+        P->Base = Zero;
+        P->BaseFrames = 0;
+    }
+}
+
+/* A new measure of the period starts at Zero (the first sample, a gap, a
+ * new phase); the period measured so far is kept until it is longer. */
+MTS_INLINE void MtsPhaseRebase(MTS_PHASE *P, mts_s64 Zero)
+{
+    P->Anchor = Zero;
+    P->Base = Zero;
+    P->BaseFrames = 0;
+}
+
 /* A sample: at time T OVL was producing row Row. Returns 1 if it placed a
  * row 0 (agreeing or not), 0 if the row cannot be used. */
 MTS_INLINE int MtsPhaseSample(MTS_PHASE *P, mts_s64 T, mts_u32 Row)
@@ -130,7 +165,7 @@ MTS_INLINE int MtsPhaseSample(MTS_PHASE *P, mts_s64 T, mts_u32 Row)
     }
     zero = T - (((mts_s64)Row * MtsLineQ8(P)) >> 8);
     if (P->Samples == 0) {
-        P->Anchor = zero;
+        MtsPhaseRebase(P, zero);
         P->Samples = 1;
         return 1;
     }
@@ -152,8 +187,10 @@ MTS_INLINE int MtsPhaseSample(MTS_PHASE *P, mts_s64 T, mts_u32 Row)
         /* A long gap (the vsync was off): start again from here, keeping
          * the period if it was learned (only the agreement is counted
          * again). */
-        P->Anchor = zero;
+        MtsPhaseRebase(P, zero);
         P->Good = P->Locked || P->Good >= 2 ? 2 : 0;
+        if (P->Good == 0)
+            P->FrameFrames = 0;     /* not learned: the next measure replaces it */
         P->Bad = 0;
         P->Locked = 0;
         return 1;
@@ -162,27 +199,26 @@ MTS_INLINE int MtsPhaseSample(MTS_PHASE *P, mts_s64 T, mts_u32 Row)
     P->LastResidual = r;
     if (!P->Locked && P->Good < 2) {
         /* Learning the period: frames apart by k, the period is d / k,
-         * if that is plausible and within a fifth of what the mode says. */
+         * if that is plausible and within a fifth of what the mode says;
+         * from the first sample on, it is measured over all of them. */
         mts_s64 f = MtsDivRound(d, k);
-        if (f >= MTS_FRAME_MIN && f <= MTS_FRAME_MAX && MtsAbs(f - P->Nominal) * 5 <= P->Nominal) {
-            if (P->Good == 0 || MtsAbs(f - frame) <= tol)
-                P->FrameQ8 = P->Good == 0 ? f << 8 : (P->FrameQ8 + (f << 8)) / 2;
-            else
-                P->FrameQ8 = f << 8;
-            P->Anchor = zero;
+        if (f >= MTS_FRAME_MIN && f <= MTS_FRAME_MAX && MtsAbs(f - P->Nominal) * 5 <= P->Nominal &&
+            (P->Good == 0 || MtsAbs(f - frame) <= tol)) {
+            MtsPhaseTake(P, zero, k);
             P->Good++;
             P->Bad = 0;
             return 1;
         }
         P->Bad++;
-        P->Anchor = zero;
+        P->Good = 0;
+        P->FrameFrames = 0;
+        MtsPhaseRebase(P, zero);
         goto check_reset;
     }
     if (MtsAbs(r) <= tol) {
-        /* Agrees: trim the period by a quarter of the error per frame and
-         * move the anchor to this frame. */
-        P->FrameQ8 += MtsDivRound(r * 256, k * 4);
-        P->Anchor = zero;
+        /* Agrees: the period measured again over every agreeing frame,
+         * the anchor moved to this frame. */
+        MtsPhaseTake(P, zero, k);
         P->Good++;
         P->Bad = 0;
         if (P->Good >= MTS_LOCK_GOOD && !P->Locked) {
@@ -197,7 +233,8 @@ MTS_INLINE int MtsPhaseSample(MTS_PHASE *P, mts_s64 T, mts_u32 Row)
     P->Good = 0;
 check_reset:
     if (P->Bad >= MTS_RESET_BAD) {
-        P->Anchor = zero;
+        MtsPhaseRebase(P, zero);
+        P->FrameFrames = 0;
         P->FrameQ8 = P->Nominal << 8;
         P->Samples = 1;
         P->Good = 0;

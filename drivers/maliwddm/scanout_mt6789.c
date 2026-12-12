@@ -51,8 +51,7 @@ C_ASSERT(MTS_ALLOC_PRIMARY == MW_ALLOC_PRIMARY && MTS_ALLOC_SCANOUT == MW_ALLOC_
 #define MTD_GSIV_DSI0           333u
 #define MTD_PA_LIMIT            0x100000000ull  /* OVL's addresses are 32 bits on the MT6789 */
 #define MTD_AIM_ROWS            12              /* a tick: this many rows into the blank */
-#define MTD_SAMPLE_ROWS         32              /* a sampling tick: this many rows before the picture ends */
-#define MTD_SAMPLE_EVERY        8               /* one tick in this many samples the phase */
+#define MTD_SAMPLE_EVERY        8               /* one frame in this many gets a tick inside the picture */
 #define MTD_LEARN_TICKS         90              /* ticks stepped through the frame before the mode's period again */
 #define MTD_SPIN_US             400             /* the longest a tick waits for the blank */
 #define MTD_LEAD                6000            /* 600 us: the closest a tick is set ahead */
@@ -1094,17 +1093,13 @@ static BOOLEAN SyncLatch(PVOID Context)
     return TRUE;
 }
 
-/* 2a's tick: a phase sample from OVL's line counter, a short wait for the
- * blank when a frame waits and the blank is near, the latch. */
-static void Tick2a(MW_ADAPTER *A, MW_MTDISP *D)
+/* A phase sample from OVL's line counter; OVL_FLOW_CTRL_DBG as read, and
+ * *T1 when. */
+static ULONG SamplePhase(MW_MTDISP *D, ULONG64 *T1)
 {
-    MTD_CTX c;
     ULONG64 t0, t1;
     ULONG flow, addcon;
 
-    RtlZeroMemory(&c, sizeof(c));
-    c.A = A;
-    c.D = D;
     t0 = Now();
     flow = MtdR(D->Ovl, OVL_FLOW_CTRL_DBG);
     addcon = MtdR(D->Ovl, OVL_ADDCON_DBG);
@@ -1114,8 +1109,40 @@ static void Tick2a(MW_ADAPTER *A, MW_MTDISP *D)
         (void)MtsPhaseSample(&D->Ph, (mts_s64)((t0 + t1) / 2), OVL_ROW(addcon));
     else
         D->Ph.Skipped++;
-    if (D->SampleNext)
-        D->SampleTicks++;
+    *T1 = t1;
+    return flow;
+}
+
+/* 2a's tick inside the picture (MwScanAim), from the vsync timer at
+ * DISPATCH_LEVEL before anything else of the tick (command.c VsyncDpc):
+ * only a phase sample. No latch and no vsync: the frame's tick in the
+ * blank, which comes next, does both. TRUE when this tick was one. */
+BOOLEAN MwScanSample(MW_ADAPTER *A)
+{
+    MW_MTDISP *D = A->Mt.Disp;
+    ULONG64 t1 = 0;
+
+    if (D == NULL || D->WantFallback != 0 || D->Mode != MTD_MODE_BLANK || D->Paused || D->Bugcheck ||
+        !D->SampleNext || !D->Ph.Locked)
+        return FALSE;
+    D->SampleTicks++;
+    (void)SamplePhase(D, &t1);
+    return TRUE;
+}
+
+/* 2a's tick in the blank: a phase sample (a row in the picture if the
+ * phase moved), a short wait for the blank when a frame waits and the
+ * blank is near, the latch. */
+static void Tick2a(MW_ADAPTER *A, MW_MTDISP *D)
+{
+    MTD_CTX c;
+    ULONG64 t1 = 0;
+    ULONG flow;
+
+    RtlZeroMemory(&c, sizeof(c));
+    c.A = A;
+    c.D = D;
+    flow = SamplePhase(D, &t1);
     if (D->F.Pending.Buf != MTS_BUF_NONE && !BlankAt(D, flow, t1) && D->Ph.Locked && !FsmWaiting(flow)) {
         mts_s64 open = MtsRowTime(&D->Ph, MtsFrameZero(&D->Ph, (mts_s64)t1), D->Active);
         if (open - (mts_s64)t1 < MTD_SPIN_US * 10) {
@@ -1189,12 +1216,14 @@ ULONG MwScanTick(MW_ADAPTER *A)
 }
 
 /* The next tick, as a delay from now in 100 ns (command.c VsyncExNext),
- * 0 to keep the mode's period. Locked, every tick is aimed MTD_AIM_ROWS
- * into the blank and every MTD_SAMPLE_EVERY-th MTD_SAMPLE_ROWS before the
- * picture's end, where OVL's row places the phase again; learning, ticks
- * come an eighth of a frame later each time, so that they do not all land
- * in the blank, where the row says nothing. The vsync reported is the
- * panel's own rate once locked, an eighth slower while learning. */
+ * 0 to keep the mode's period. Locked, a tick is aimed MTD_AIM_ROWS into
+ * every frame's blank, and in every MTD_SAMPLE_EVERY-th frame one more
+ * before it at the middle of the picture, where OVL's row places the phase
+ * again (MwScanSample) with half a picture to spare for a late timer or a
+ * phase that moved; learning, ticks come an eighth of a frame later each
+ * time, so that they do not all land in the blank, where the row says
+ * nothing. The vsync reported is the panel's own rate once locked, an
+ * eighth slower while learning. */
 LONGLONG MwScanAim(MW_ADAPTER *A, LONGLONG Period)
 {
     MW_MTDISP *D = A->Mt.Disp;
@@ -1214,7 +1243,7 @@ LONGLONG MwScanAim(MW_ADAPTER *A, LONGLONG Period)
     D->Unlocked = 0;
     now = (mts_s64)Now();
     sample = (++D->AimedTicks % MTD_SAMPLE_EVERY) == 0;
-    row = sample ? (mts_s64)D->Active - MTD_SAMPLE_ROWS : (mts_s64)D->Active + MTD_AIM_ROWS;
+    row = sample ? (mts_s64)D->Active / 2 : (mts_s64)D->Active + MTD_AIM_ROWS;
     D->SampleNext = sample;
     return (LONGLONG)(MtsAim(&D->Ph, now, row, MTD_LEAD) - now);
 }

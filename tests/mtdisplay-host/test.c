@@ -102,17 +102,18 @@ static unsigned PanelRow(const PANEL *P, double T)
     return (unsigned)(ph / (P->Frame / TOTAL));
 }
 
-/* The driver's tick loop (MwScanAim, Tick2a) over Ticks ticks from *T:
- * returns the ticks the lock took (-1: none); counts ticks aimed into the
+/* The driver's tick loop (MwScanAim, MwScanSample, Tick2a) over Ticks ticks
+ * from *T: the first tick found locked, the first found learning and the
+ * first locked again after that (-1: none); counts ticks aimed into the
  * blank that landed outside the window OVL is safe in. */
 typedef struct {
-    int LockedAt;
+    int LockedAt, UnlockedAt, RelockedAt;
     unsigned Aimed, Missed, Samples;
 } RUN;
 
 static RUN Drive(MTS_PHASE *Ph, const PANEL *P, double *T, unsigned Ticks, long long Late, long long ReadJitter)
 {
-    RUN r = { -1, 0, 0, 0 };
+    RUN r = { -1, -1, -1, 0, 0, 0 };
     unsigned aimed = 0;
     int sampleNext = 0, wasAim = 0;
 
@@ -120,7 +121,7 @@ static RUN Drive(MTS_PHASE *Ph, const PANEL *P, double *T, unsigned Ticks, long 
         double t = *T;
         unsigned row = PanelRow(P, t);
 
-        if (wasAim && !sampleNext) {
+        if (wasAim) {
             r.Aimed++;
             /* The tick is in the window OVL is safe in: past the picture, at
              * least LEAD rows before the next frame. */
@@ -133,6 +134,10 @@ static RUN Drive(MTS_PHASE *Ph, const PANEL *P, double *T, unsigned Ticks, long 
         }
         if (Ph->Locked && r.LockedAt < 0)
             r.LockedAt = (int)i;
+        if (!Ph->Locked && r.UnlockedAt < 0)
+            r.UnlockedAt = (int)i;
+        if (Ph->Locked && r.UnlockedAt >= 0 && r.RelockedAt < 0)
+            r.RelockedAt = (int)i;
         /* The next tick. */
         if (!Ph->Locked) {
             mts_s64 period = Ph->Nominal;
@@ -140,14 +145,27 @@ static RUN Drive(MTS_PHASE *Ph, const PANEL *P, double *T, unsigned Ticks, long 
             wasAim = 0;
         } else {
             mts_s64 now = (mts_s64)t, aim;
+            /* Every eighth an extra tick at the middle of the picture,
+             * only to sample; the others into the blank. */
             sampleNext = (++aimed % 8) == 0;
-            aim = MtsAim(Ph, now, sampleNext ? (mts_s64)ACTIVE - 32 : (mts_s64)ACTIVE + 12, 6000);
+            aim = MtsAim(Ph, now, sampleNext ? (mts_s64)ACTIVE / 2 : (mts_s64)ACTIVE + 12, 6000);
             CHECK(aim >= now + 6000, "tick aimed %lld before the lead", (long long)(aim - now));
             *T = (double)aim + (double)(Rand() % (unsigned)(Late + 1));
-            wasAim = 1;
+            wasAim = !sampleNext;
         }
     }
     return r;
+}
+
+/* How far the learned row 0 is from the panel's, at T, in lines. */
+static double PhaseOff(const MTS_PHASE *Ph, const PANEL *P, double T)
+{
+    double d = fmod((double)MtsFrameZero(Ph, (mts_s64)T) - P->Zero0, P->Frame);
+    if (d > P->Frame / 2)
+        d -= P->Frame;
+    if (d < -P->Frame / 2)
+        d += P->Frame;
+    return d / (P->Frame / TOTAL);
 }
 
 static void TestPhase(double Hz, mts_s64 Nominal, const char *What)
@@ -169,6 +187,7 @@ static void TestPhase(double Hz, mts_s64 Nominal, const char *What)
     CHECK(r.Aimed > 400, "%s: only %u ticks aimed", What, r.Aimed);
     CHECK(ph.MaxResidual <= (mts_s64)(4 * p.Frame / TOTAL), "%s: residual %lld", What, (long long)ph.MaxResidual);
     CHECK(fabs(ph.FrameQ8 / 256.0 - p.Frame) < 4, "%s: frame %.2f, panel %.2f", What, ph.FrameQ8 / 256.0, p.Frame);
+    CHECK(fabs(PhaseOff(&ph, &p, t)) <= 2, "%s: row 0 %.1f lines off", What, PhaseOff(&ph, &p, t));
 
     /* The predicted blank against the true one, for the next half second
      * without a sample. */
@@ -194,9 +213,12 @@ static void TestPhase(double Hz, mts_s64 Nominal, const char *What)
     t += 1e8;
     r = Drive(&ph, &p, &t, 200, 3000, 20);
     mhz = MtsMilliHz(&ph);
-    CHECK(r.LockedAt >= 0 && r.LockedAt < 40, "%s: after a gap locked at tick %d", What, r.LockedAt);
+    CHECK(r.UnlockedAt >= 0 && r.UnlockedAt < 10 && r.RelockedAt > r.UnlockedAt && r.RelockedAt < 40,
+          "%s: after a gap learning at tick %d, locked again at %d", What, r.UnlockedAt, r.RelockedAt);
+    CHECK(r.Samples >= 20, "%s: after a gap only %u samples", What, r.Samples);
     CHECK(mhz + 3 >= want && mhz <= want + 3, "%s: after a gap %u mHz", What, mhz);
     CHECK(r.Missed == 0, "%s: after a gap %u ticks outside the blank", What, r.Missed);
+    CHECK(fabs(PhaseOff(&ph, &p, t)) <= 2, "%s: after a gap row 0 %.1f lines off", What, PhaseOff(&ph, &p, t));
 
     /* The panel's phase jumps by a third of a frame (D3 and back): the
      * phase is learned again and nothing is aimed wrong for long. */
@@ -207,6 +229,8 @@ static void TestPhase(double Hz, mts_s64 Nominal, const char *What)
         CHECK(ph.Resets > resets, "%s: a phase jump is not learned again", What);
         CHECK(ph.Locked && r.LockedAt >= 0, "%s: no lock after a phase jump", What);
         CHECK(r.Missed <= 4, "%s: after a phase jump %u ticks outside the blank", What, r.Missed);
+        CHECK(fabs(PhaseOff(&ph, &p, t)) <= 2, "%s: after a phase jump row 0 %.1f lines off", What,
+              PhaseOff(&ph, &p, t));
     }
 
     /* One wild sample (a read held up 300 us) does not lose the lock. */

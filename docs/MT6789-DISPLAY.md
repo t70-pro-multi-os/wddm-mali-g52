@@ -97,22 +97,26 @@ the panel's own blank instead of running at the mode's nominal period.
 1. The phase. Each tick reads `FLOW_CTRL_DBG` and `ADDCON_DBG` between two
    reads of the interrupt time. While OVL fetches, the row and the line
    period place that frame's row 0 in time (`MtsPhaseSample`). Rows within
-   16 of either edge are not used. Two frames give the period; after eight
-   samples that agree within four lines it is locked, and each agreeing
-   sample trims it by a quarter of its error. Three that disagree in a row
-   start it again; a gap of more than 240 frames keeps the period and
-   re-learns only the phase.
+   16 of either edge are not used. The period is the time from a first row
+   0 to the latest agreeing one over the frames between them, so a sample's
+   error (a line, the row being whole) is divided by every frame since; it
+   is measured again from the latest row 0 every 4096 frames, and the
+   longer measure is kept. After eight samples that agree within four
+   lines it is locked. Three that disagree in a row start it again; a gap
+   of more than 240 frames keeps the period and re-learns only the phase.
 2. While learning, each tick comes an eighth of a frame later than the
    period, so the ticks walk through the frame and land in the picture
    (after 90 such ticks, the mode's period).
-3. Locked, each tick is aimed 12 rows into the blank, and every eighth 32
-   rows before the picture ends, to sample the phase again (`MwScanAim`,
-   `MtsAim`). A tick set less than 600 µs ahead goes to the next frame.
+3. Locked, each tick is aimed 12 rows into the blank, and every eighth
+   frame gets one more tick before it, at the middle of the picture, that
+   only samples the phase again (`MwScanAim`, `MwScanSample`, `MtsAim`):
+   half a picture to spare for a late timer or a phase that moved. A tick
+   set less than 600 µs ahead goes to the next frame.
 4. At a tick the frame waiting is latched (`MtsLatch`) only if OVL is
    waiting for the start of frame and, with the phase locked and sampled
    in the last two seconds, the next start of frame is more than VSA + VBP
-   + 16 rows away. OVL idle (the panel stopped) is always safe. A sampling
-   tick that lands up to 400 µs before the blank waits for it. The write
+   + 16 rows away. OVL idle (the panel stopped) is always safe. A tick that
+   lands up to 400 µs before the blank waits for it. The write
    and its checks run under the interrupt's lock; OVL is read again after
    the write, and a write that OVL may have caught after its start of
    frame is counted (`LateLatch`).
@@ -800,9 +804,10 @@ The record steps 0xA0 to 0xB0 are in [MT6789-RECORD.md](MT6789-RECORD.md).
 - the phase against a simulated panel at 58, 60, 60.028 and 62.5 Hz on a
   60 Hz mode, with the timer up to 300 µs late and 2 µs read jitter: lock
   within 60 ticks, the rate within 3 mHz, every tick aimed into the blank
-  landing in the window OVL is safe in, the predicted blank right half a
-  second ahead, relocking after a 10 s gap and after a phase jump, an
-  outlier not losing the lock;
+  landing in the window OVL is safe in, the learned row 0 within two lines
+  of the panel's, the predicted blank right half a second ahead, learning
+  again and relocking after a 10 s gap and after a phase jump, an outlier
+  not losing the lock;
 - the flips: fixed scenarios, then 400,000 random events checking after
   each that no buffer OVL reads or will read is written, that the
   framebuffer is never a back buffer, that addresses are written only in
