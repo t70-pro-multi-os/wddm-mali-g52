@@ -196,7 +196,9 @@ ULONG FsRun(FS *S, BOOLEAN Asked, ULONG Want, ULONG64 AskedUs, BOOLEAN Wake, BOO
                 Us(AskedUs, Now(S)));
         *Complete = TRUE;
     }
-    if (Wake && S->D0 && !S->On && S->Io.Up(S->Io.Ctx)) {
+    /* Nothing left waiting (a preemption or a reset took it): no power-on.
+     * A submission after this look asks again. */
+    if (Wake && S->D0 && !S->On && S->Io.Up(S->Io.Ctx) && S->Io.Waiting(S->Io.Ctx)) {
         S->Wakes++;
         if (Pow2(S->Wakes))
             Rec(S, MT_STEP_RPM_WAKE, STATUS_SUCCESS, S->F, S->Wakes, S->Requests, 0);

@@ -78,7 +78,7 @@ counted, and recorded at counts 1, 2, 4, 8 and so on (RPM_SLOW).
 | F1 for 100 ms, in D0 | Off: inside the interrupt's lock and MmuLock the GPU is marked not ready (`MkGpuStop`) and submissions are held (`GpuHeld`). This is refused while a chain runs or anything is queued, and retried in 10 ms. Then `MkGpuCoresOff`, then `MtPowerOff`. |
 | F0, GPU on | Completed at once. |
 | F0, GPU off, in D0 | `MtPowerOn`, `MkGpuInit`, the queue released, then completed. |
-| A submission, GPU off | Held. `Kick` asks the DPC to wake the worker, which powers the GPU on as for F0. A submission with no GPU work completes as before. |
+| A submission, GPU off | Held. `Kick` asks the DPC to wake the worker, which powers the GPU on as for F0 if the work still waits by then. A submission with no GPU work completes as before. |
 | A preemption request, GPU off | Answered at once: nothing held has run. |
 | D3 | The same off, without the refusal: dxgkrnl has the node idle. |
 | D0 | On if the component is in F0 or work is queued. In F1 it stays off. |

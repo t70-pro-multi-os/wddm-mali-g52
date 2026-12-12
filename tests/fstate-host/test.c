@@ -439,6 +439,31 @@ static void TestCycle(void)
     CHECK(LastStep(MT_STEP_RPM_WAKE) != NULL, "the wake recorded");
     Invariants("woken");
 
+    /* A wake for work that no longer waits (preempted, or a reset): no
+     * power-on. */
+    {
+        static MODEL m;
+        FS saved = S;
+        ULONG ons = M.Calls[AT_POWERON];
+
+        m = M;
+
+        M.Running = FALSE;
+        M.Queued = 0;
+        Advance(FS_HOLDOFF_MS * 1000);
+        CHECK(!S.On, "off before the wake");
+        M.Queued = 1;
+        Kick();
+        M.Queued = 0;
+        Worker(FALSE, 0);
+        CHECK(!S.On && M.Calls[AT_POWERON] == ons, "no power-on with nothing waiting");
+        Invariants("stale wake");
+        S = saved;
+        M = m;
+        Due = FS_HOLDOFF_MS;
+        DueAt = M.Now + FS_HOLDOFF_MS * 1000;
+    }
+
     /* Busy at the hold-off's end: put back, retried. */
     Advance(100000);
     CHECK(S.On && S.Busy == 1 && Due == FS_RETRY_MS, "busy %u due %u", S.Busy, Due);

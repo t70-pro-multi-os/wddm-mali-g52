@@ -29,8 +29,10 @@
  *         F0 or a submission comes.
  *
  * A submission that finds the GPU off is held, not completed, and the
- * worker powers the GPU on for it (FS_WHY_SUBMIT): dxgkrnl is expected to
- * ask for F0 first, and the record says when it did not.
+ * worker powers the GPU on for it (FS_WHY_SUBMIT) if it still waits then: a
+ * preemption is answered without the GPU, and a reset empties the queue.
+ * dxgkrnl is expected to ask for F0 first, and the record says when it did
+ * not.
  *
  * A power-on or MkGpuInit that fails leaves the GPU off (MtPowerOn turns
  * off what it turned on; after MkGpuInit the cores and the domains are
