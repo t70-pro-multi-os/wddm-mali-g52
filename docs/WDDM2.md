@@ -214,6 +214,116 @@ Monitored fences are written by the KMD in the job-done DPC. Primaries stay
 in an aperture segment (`AccessedPhysically`) so `scanout.c` keeps getting
 their MDL.
 
+## 5. Virtual mode on the MT6789: what it would take (not started)
+
+Why: in physical mode every render lists every live BO (about 250) and
+the KMD patches each, about 420 us per render ([PERF.md](PERF.md)). In
+virtual mode a submission carries no allocation or patch list; the UMD
+names memory by GPU VA and keeps residency itself, so that cost goes. It
+also brings what section 1 lists for (b): per-process isolation and
+faults charged to one process.
+
+**What is there already.** The AArch64 4 KiB format the G57 needs:
+`malimmu_calc.h` writes its entries and its `TRANSTAB`, `MEMATTR` and
+`TRANSCFG` values, and `MkmLockRegion` its lock regions; AS0 runs with
+them (`MK_STEP_GPU_AS`). Shape 1's DDIs and caps (section 4), with
+`UPDATE_PAGE_TABLE` writing entries in that format through `MkPteLeaf`.
+The shim makes every BO resident when it creates or opens it (16.10).
+The node 0 queue, its fences, preemption and engine reset.
+
+**Where the MT6789 differs from section 4.** The G57 translates 48 VA bits
+(`MMU_FEATURES` 0x2830, the value the shim's emulated G57 answers), so
+the 2^35 limit on VidMm's internal range falls away; leaves are the
+AArch64 ones (`MKM_A64_LEAF`, read only at bit 7, no-execute at bits 53
+and 54); 3 job slots and, as panfrost and kbase see G57 parts, 8 address
+spaces (`AS_PRESENT`, which the 0x53 record step logs). The GPU's power
+domain goes off at runtime, and the AS registers with it.
+
+**The KMD (P2, P3).**
+
+1. *Process and root.* `MW_PROCESS` keeps the root table's address from
+   `SetRootPageTable` (counted only today), the AS slot it holds if any,
+   and whether its tables changed since the slot last flushed.
+2. *Binding a slot.* At Kick, when a virtual-mode chain reaches the head,
+   not at `SubmitCommandVirtual`: the queue holds several processes'
+   work. The process's slot if it holds one; else a free one, or the
+   least recently used one no running chain uses (as Linux
+   `panfrost_mmu_as_get`), flushed (`FLUSH_MEM` over the whole space)
+   and loaded with `TRANSTAB`, `MEMATTR` and `TRANSCFG`, then
+   `AS_COMMAND_UPDATE` (as `panfrost_mmu_enable`). `MkJobStart` puts the
+   slot in `JS_CONFIG_NEXT`'s address space field (always 0 today). AS0 stays for
+   physical-mode contexts. The node runs at most a batch's two chains at
+   once, so slots run short only past seven processes with GPU work, and
+   then cost a flush and a reload. Power-down forgets every binding; the
+   next Kick loads the slot again.
+3. *Page-table writes.* `UPDATE_PAGE_TABLE` writes through the CPU's
+   mapping of the page-table segment. The Mali's table walks are not
+   coherent with the CPU's caches here (coherency none), so each written
+   range is cleaned to the point of coherency (`MwDcClean`, as for a
+   cached allocation) unless that segment is mapped uncached. Today only
+   a barrier follows the writes.
+4. *Paging at submit.* Paging buffers are done on the CPU while they are
+   built today, which is correct only while no GPU work uses the tables.
+   As section 4 planned: record at build, carry out at the paging node's
+   submit, after the work VidMm made it wait for.
+5. *`FLUSH_TLB`.* For a root bound to a slot: lock the region and
+   `FLUSH_PT` on that slot, as `FlushRange` (`maligpu.c`) does on AS0
+   today, under the lock the AS registers share with Kick. For a root
+   not bound: nothing, binding loads it fresh.
+6. *`SubmitCommandVirtual`.* The DMA buffer is a per-context command
+   allocation the KMD never reads; the work is in private data
+   (`MW_VSUBMIT`, section 13.2: `MW_COMMAND`s with `Jc` a GPU VA, the
+   slot, `MW_CMD_CYCLE_COUNT`), checked against its size and queued with
+   the context's process. No lists, nothing patched. The blt present
+   stays a physical-mode path with its own two-entry list.
+7. *Faults.* `MkGpuIrq` reads AS0's fault registers only, and a fault
+   resets the GPU for everyone. Per slot: read that slot's
+   `AS_FAULTSTATUS` and `AS_FAULTADDRESS`, hard-stop the chains that use
+   it, leave the slot unbound, and report the fault for that context's
+   fence (`DXGK_INTERRUPT_DMA_PAGE_FAULTED`, with the faulting address)
+   so dxgkrnl stops only that process's device, not a whole-GPU reset.
+8. *Monitored fences.* Per Microsoft's "Context monitoring" page, an
+   engine that does not write the fence through its VA has the UMD queue
+   a software signal packet (`SignalSynchronizationObjectFromGpuCb`),
+   which dxgkrnl signals once the work before it has finished: nothing in
+   the KMD beyond in-order completion, which the node has. Later, a chain
+   can end in a `WRITE_VALUE` job that stores the value at
+   `FenceValueGPUVirtualAddress`; dxgkrnl reads fence values at each DMA
+   completion, and the chain's end flush makes the write visible. Report
+   `No64BitAtomics` until a 64-bit GPU store is shown to be seen whole
+   by the CPU. This replaces section 4's "written by the KMD in the
+   job-done DPC".
+9. *Host tests.* The slot allocator and binding rules as a `*_calc.h`
+   with a model in the style of `tests/present-host`: no running chain
+   loses its slot, power-down unbinds, a fault touches one slot only.
+
+**The UMD and the shim (P4, P5).** Section 13.2's list, through the shim:
+`CREATE_BO` creates the allocation, maps it with
+`MapGpuVirtualAddress` (32 MB to 4 GB; executable BOs inside a reserved
+16 MB-aligned window, `MK_EXEC_WINDOW`, the 24-bit program counter) and
+waits for the paging fence, and the VA becomes the BO's offset. `SUBMIT`
+becomes `SubmitCommand` with `MW_VSUBMIT` and a signal of the context's
+monitored fence; syncobjs become (fence, value) pairs; `WAIT_BO` waits
+for the last value that named the BO; mapping takes `Lock2`. Residency
+stays as 16.10, plus answering trim notifications (the runtime's for the
+D3D UMD, `D3DKMTRegisterTrimNotification` on the D3DKMT path) by
+evicting BOs not used for a while and making them resident again before
+their next use. The D3D UMD moves to the `D3DWDDM2_0` DDI for the
+submission callbacks (P5); the OpenGL ICD and PanVK on the D3DKMT path
+can go first. BO creation gets slower (a page-table update and its fence
+per BO), so the shim's BO cache matters more.
+
+**Isolation.** A process sees its own mappings and the shared
+allocations it opened. Physical-mode contexts still share AS0 and every
+allocation in it, so the hole closes only once every client runs in
+virtual mode.
+
+**Cost.** About section 1's 16 to 26 person-weeks: the MT6789 saves the
+format and the shape 1 plumbing, and adds rebinding across runtime power
+and per-slot faults. Before starting, measure how much of the 420 us is
+dxgkrnl's own work on the lists rather than the KMD's patching, and what
+`SubmitCommand` costs per call on this board.
+
 ## 10. Phases
 
 | Phase | What | State |

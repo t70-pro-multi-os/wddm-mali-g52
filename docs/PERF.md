@@ -370,7 +370,7 @@ UMD's present copy.
 | `UpdateSubresource` on a texture a pending batch reads | a wait, a new BO, a CPU copy | [Known issues](#known-issues-and-not-done) | open |
 | `Discard` (D3D11.1 DDI processes only) | a no-op: discarded targets are still written back at the end of the pass | `invalidate_resource` for whole resources and views; Panfrost's invalidate must also mark blend and depth state dirty, or draws after it in the same batch are lost; needs a pixel check on the tablet | UMD, next |
 | `ResolveSubresource`, DXGI's `pfnBlt` | GPU blits | nothing to do | done |
-| Every render | lists every live BO (about 250), about 420 us | the D3DWDDM2_0 interface in virtual mode | KMD |
+| Every render | lists every live BO (about 250), about 420 us | the D3DWDDM2_0 interface in virtual mode ([WDDM2.md](WDDM2.md) section 5) | KMD |
 
 Checks in CI: `tests/kmt-events` waits on a Gallium fence and on a BO
 with no time limit while four more jobs queue behind its own;
