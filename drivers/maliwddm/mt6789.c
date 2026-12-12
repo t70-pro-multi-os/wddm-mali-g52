@@ -112,51 +112,46 @@ NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
     return STATUS_SUCCESS;
 }
 
-/* PASSIVE_LEVEL, with the GPU not ready (MkGpuStop): its cores, then its
- * power domains, clocks and rails. */
-void MwMt6789GpuOff(MW_ADAPTER *A)
+/* PASSIVE_LEVEL, with the GPU not ready (MkGpuStop) and its cores down:
+ * its power domains, clocks and rails. */
+NTSTATUS MwMt6789PowerDown(MW_ADAPTER *A)
 {
     NTSTATUS st;
 
     if (!A->Gpu.Powered)
-        return;
-    (void)MkGpuCoresOff(&A->Gpu);
+        return STATUS_SUCCESS;
     A->Gpu.Powered = FALSE;
     st = MtHostPowerOff(&A->Mt.Host);
     A->RailUv = 0;
     MwLog(A, L"Mt6789PowerOff", (ULONG)st);
+    return st;
+}
+
+/* PASSIVE_LEVEL, with the GPU not ready (MkGpuStop): its cores, then its
+ * power domains, clocks and rails. */
+void MwMt6789GpuOff(MW_ADAPTER *A)
+{
+    if (!A->Gpu.Powered)
+        return;
+    (void)MkGpuCoresOff(&A->Gpu);
+    (void)MwMt6789PowerDown(A);
 }
 
 /* SetPowerState on the adapter, PASSIVE_LEVEL. Leaving D0 the GPU goes off
  * (dxgkrnl has it idle by then); back in D0 it is powered and set up again
- * if it was up before. Its page tables stay in memory throughout: VidMm's
- * mappings meanwhile are written to them, and the TLB is empty after the
- * power-on. */
+ * if it was up before and its power component is in F0 or work waits,
+ * otherwise at the component's next F0 or the next submission
+ * (fstate_calc.h, which does both). Its page tables
+ * stay in memory throughout: VidMm's mappings meanwhile are written to
+ * them, and the TLB is empty after the power-on. */
 void MwMt6789Power(MW_ADAPTER *A, DEVICE_POWER_STATE State)
 {
     MW_MT6789 *m = &A->Mt;
-    NTSTATUS st;
 
     MtRecPut(&m->Rec, MT_STEP_DSTATE, STATUS_SUCCESS, (ULONG)m->Dstate, (ULONG)State, A->GpuUp,
              A->Gpu.Powered);
     m->Dstate = State;
-    if (State != PowerDeviceD0) {
-        if (A->Gpu.Powered) {
-            MwCommandGpuStop(A);
-            MwMt6789GpuOff(A);
-        }
-        return;
-    }
-    if (!A->GpuUp || A->Gpu.Powered || A->Gpu.Regs == NULL)
-        return;
-    st = MwMt6789GpuOn(A);
-    if (NT_SUCCESS(st))
-        st = MkGpuInit(&A->Gpu);
-    if (!NT_SUCCESS(st)) {
-        A->GpuUp = FALSE;
-        MwMt6789GpuOff(A);
-    }
-    MwLog(A, L"Mt6789PowerD0", (ULONG)st);
+    MwFsDstate(A, State == PowerDeviceD0);
 }
 
 /* After the adapter's stop, and from RemoveDevice: the GPU off if it is

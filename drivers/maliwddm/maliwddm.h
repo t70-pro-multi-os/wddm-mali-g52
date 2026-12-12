@@ -32,6 +32,7 @@
 #ifdef MALI_SOC_MT6789
 #include "../common/mt6789.h"
 #include "panel_calc.h"
+#include "fstate_calc.h"
 /* A connection resource opened through the resource hub. */
 typedef struct _MW_CONN {
     HANDLE Handle;              /* NULL: not open */
@@ -60,6 +61,24 @@ typedef struct _MW_PANEL {
     ULONG Sets, Ramps;
 } MW_PANEL;
 
+/* The GPU's runtime power (fstate_mt6789.c, fstate_calc.h). */
+typedef struct _MW_FS {
+    FS S;
+    KMUTEX Lock;                /* the GPU's power: the worker, SetPowerState, the stop */
+    KSPIN_LOCK AskLock;         /* what follows, to Stop */
+    BOOLEAN Asked, Wake;        /* a request, a submission waiting, for the worker */
+    ULONG Want;
+    ULONG64 AskedUs;
+    BOOLEAN Stop, Worker;       /* the worker told to end; it runs */
+    ULONG Inline;               /* requests completed without the worker */
+    KEVENT Event;
+    PKTHREAD Thread;
+    BOOLEAN Read, Wanted, DetailAll;   /* RuntimePower, RuntimePowerTrace, read once */
+    BOOLEAN Live;               /* FsStart has run since StartDevice */
+    BOOLEAN Quiet;              /* the worker's record and trace entries left out */
+    ULONG Controls;             /* PowerRuntimeControlRequest calls */
+} MW_FS;
+
 /* The MT6789's GPU0 resources, GPU power and record (mt6789.c). */
 typedef struct _MW_MT6789 {
     MT_REC Rec;
@@ -70,6 +89,7 @@ typedef struct _MW_MT6789 {
     ULONG PostFormat;           /* the framebuffer's format as dxgkrnl handed it over */
     DEVICE_POWER_STATE Dstate;
     MW_PANEL Panel;
+    MW_FS Fs;
 } MW_MT6789;
 #endif
 
@@ -537,6 +557,13 @@ struct _MW_ADAPTER {
     MK_GPU Gpu;
     FAST_MUTEX MmuLock;
     BOOLEAN GpuUp;
+    /* The GPU off between uses, or on its way off or on (fstate_calc.h):
+     * work waits for the power-on (GpuWake asks the DPC for it), and a
+     * reset does not bring the GPU up. Changed inside the interrupt's lock. */
+    BOOLEAN GpuHeld;
+    volatile LONG GpuWake;
+    ULONG HeldResets;
+    PKTHREAD LogQuiet;          /* MwLog writes nothing from this thread */
 
     /* Submissions, shared with the ISR (DxgkCbSynchronizeExecution). */
     MW_SUBMISSION Queue[MW_QUEUE_DEPTH];
@@ -1023,6 +1050,10 @@ void MwDcCleanInvalidate(PVOID Va, SIZE_T Length);
 void MwCommandStop(MW_ADAPTER *A);
 void MwCommandFree(MW_ADAPTER *A);     /* RemoveDevice: the vsync timer */
 void MwCommandGpuStop(MW_ADAPTER *A);  /* PASSIVE: MkGpuStop against the ISR and MMU flushes */
+/* PASSIVE: as MwCommandGpuStop, and submissions held; without Force refused
+ * while a chain runs or anything is queued. Release: held no longer. */
+BOOLEAN MwCommandGpuQuiesce(MW_ADAPTER *A, BOOLEAN Force, PULONG Running, PULONG Queued);
+void MwCommandGpuRelease(MW_ADAPTER *A);
 void MwArmPoll(MW_ADAPTER *A);
 void MwCommandSettings(MW_ADAPTER *A);
 NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D);   /* PASSIVE; the queue's part */
@@ -1046,6 +1077,17 @@ void MwPanelStop(MW_ADAPTER *A);        /* PASSIVE, the stop and RemoveDevice; l
 void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State);  /* the child's SetPowerState */
 void MwPanelAdapterPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action);
 NTSTATUS MwPanelQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi);
+/* The GPU's runtime power (fstate_mt6789.c). */
+NTSTATUS MwMt6789PowerDown(MW_ADAPTER *A);  /* PASSIVE, the cores down: domains, clocks, rails off */
+void MwFsInit(MW_ADAPTER *A);           /* AddDevice */
+BOOLEAN MwFsWanted(MW_ADAPTER *A);      /* RuntimePower, PASSIVE; DRIVERCAPS */
+void MwFsStart(MW_ADAPTER *A);          /* StartDevice, the GPU up or not */
+void MwFsStop(MW_ADAPTER *A);           /* the stop and RemoveDevice; safe to repeat */
+void MwFsDstate(MW_ADAPTER *A, BOOLEAN D0);
+void MwFsWake(MW_ADAPTER *A);           /* DISPATCH_LEVEL or below: GpuWake was set */
+NTSTATUS MwFsQuery(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info);
+DXGKDDISETPOWERCOMPONENTFSTATE MwSetPowerComponentFState;
+DXGKDDIPOWERRUNTIMECONTROLREQUEST MwPowerRuntimeControlRequest;
 #endif
 
 /* hdmi.c: the RK3576 HDMI hardware, ported from edk2-rk3576 */

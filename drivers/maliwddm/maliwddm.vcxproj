@@ -83,6 +83,8 @@
     <ClCompile Include="mt6789.c" />
     <ClCompile Include="panel_calc.c" />
     <ClCompile Include="panel_mt6789.c" />
+    <ClCompile Include="fstate_calc.c" />
+    <ClCompile Include="fstate_mt6789.c" />
     <ClCompile Include="backlight.c" />
     <ClCompile Include="hdmi.c" />
     <ClCompile Include="hpd.c" />
