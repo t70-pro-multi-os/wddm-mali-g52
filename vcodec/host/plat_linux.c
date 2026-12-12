@@ -243,8 +243,11 @@ void plat_thread_join(struct plat_thread *t)
 {
 	uint32_t v;
 
+	/* The kernel clears ctid as the thread exits and wakes it as a shared
+	 * futex (CLONE_CHILD_CLEARTID), which does not wake a private wait:
+	 * a joiner asleep before the exit would sleep for good. */
 	while ((v = __atomic_load_n(&t->ctid, __ATOMIC_ACQUIRE)) != 0)
-		plat_wait32(&t->ctid, v, -1);
+		sys4(SYS_futex, &t->ctid, 0 /* FUTEX_WAIT */, v, 0);
 	sys2(SYS_munmap, t->stack, t->len);
 }
 
