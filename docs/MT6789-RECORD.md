@@ -109,8 +109,20 @@ its step is the one that did not come back.
 | 0x72 | GUARD | both | the step the guard found | its Seq | its Writer \| Session << 8 | verdict (below) |
 | 0x73 | PROBATION | both | this start's count | the limit (`Mt6789Probation`) | | |
 
+| 0x74 | GPU_TIME | W | `CNTFRQ_EL0` | `GPU_TIMESTAMP` ticks over a 2 ms window, the cycle counter running | `CNTVCT_EL0` ticks over the same window | across a 2 ms gap with the counter stopped, `GPU_TIMESTAMP` ticks less `CNTVCT_EL0` ticks (signed) |
+| 0x75 | GPU_TIME_BASE | W | `GPU_TIMESTAMP` less `CNTVCT_EL0`, low | high | `QueryPerformanceFrequency` | `CNTVCT_EL0` ticks over the gap |
+
 maliwddm takes the lease at the first power-on; malikm in PrepareHardware.
-GUARD comes right after START, before anything of the GPU's power or the
+GPU_TIME and GPU_TIME_BASE come once the GPU is up, before START_DONE:
+maliwddm's look at what `DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY`
+(`CNTFRQ_EL0`) promises panvk. GPU_TIME's status is `MtGpuTimeCheck`'s:
+`STATUS_SUCCESS` when the timestamp moved at the timer's rate (within 1%)
+and kept up with it across the gap, so it is the system count; else
+`STATUS_IO_TIMEOUT` (GPU_STATUS never showed the counter running),
+`STATUS_DEVICE_NOT_READY` (the timestamp did not move, or with V[1..3] 0
+the GPU was not up), `STATUS_DEVICE_CONFIGURATION_ERROR` (another rate) or
+`STATUS_NOT_SUPPORTED` (a count of its own that stands still while the
+counter is stopped). GUARD comes right after START, before anything of the GPU's power or the
 display; its status is `STATUS_SUCCESS` when the start goes on and
 `STATUS_DEVICE_HARDWARE_ERROR` when the guard refused it. PROBATION comes
 between them while the driver is on probation (below); its status is that

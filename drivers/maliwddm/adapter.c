@@ -945,6 +945,11 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 #endif
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
+#ifdef MALI_SOC_MT6789
+    /* The GPU's timestamp against the generic timer, into the record. */
+    if (a->GpuUp)
+        MwMt6789GpuTime(a);
+#endif
 #if !MW_RENDER_ONLY
     /* Before the children are asked for: the backlight decides whether the
      * one child is an internal panel or HDMI (display.c). */

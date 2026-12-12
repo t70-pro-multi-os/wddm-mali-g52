@@ -1040,6 +1040,7 @@ void MwMt6789GpuOff(MW_ADAPTER *A);    /* PASSIVE, the GPU not ready */
 void MwMt6789Power(MW_ADAPTER *A, DEVICE_POWER_STATE State);
 void MwMt6789Close(MW_ADAPTER *A);     /* the stop's end and RemoveDevice; safe to repeat */
 void MwMt6789Rec(MW_ADAPTER *A, ULONG Step, NTSTATUS Status, ULONG V0, ULONG V1, ULONG V2, ULONG V3);
+void MwMt6789GpuTime(MW_ADAPTER *A);  /* PASSIVE, at the start: MT_STEP_GPU_TIME */
 void MwMt6789Display(MW_ADAPTER *A, NTSTATUS PostStatus);
 void MwMt6789DisplayBack(MW_ADAPTER *A, PDXGK_DISPLAY_INFORMATION Info);
 ULONG MwMt6789GpuHz(MW_ADAPTER *A, PULONG Raw);

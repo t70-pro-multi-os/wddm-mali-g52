@@ -331,6 +331,25 @@ def probation(w, v):
     return ["start %d of %d" % (v[0], v[1])]
 
 
+def signed32(v):
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
+def gpu_time(w, v):
+    rate = v[0] * v[1] // v[2] if v[2] else 0
+    return ["CNTFRQ_EL0 " + hz(v[0]),
+            "over the window GPU_TIMESTAMP %d ticks, CNTVCT %d: the timestamp at %s" % (v[1], v[2], hz(rate)),
+            "across a gap with the counter stopped %+d ticks against the timer" % signed32(v[3])]
+
+
+def gpu_time_base(w, v):
+    off = v[1] << 32 | v[0]
+    if off & (1 << 63):
+        off -= 1 << 64
+    return ["GPU_TIMESTAMP - CNTVCT %d ticks" % off, "QueryPerformanceFrequency " + hz(v[2]),
+            "the gap %d CNTVCT ticks" % v[3]]
+
+
 def spm_enter(w, v, status=0):
     if status == 0xC00000A3:
         return ["lease held %d" % v[0], "lease poisoned %d" % v[1]]
@@ -444,6 +463,8 @@ STEPS = {
     0x71: ("STOP", stop),
     0x72: ("GUARD", guard),
     0x73: ("PROBATION", probation),
+    0x74: ("GPU_TIME", gpu_time),
+    0x75: ("GPU_TIME_BASE", gpu_time_base),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)

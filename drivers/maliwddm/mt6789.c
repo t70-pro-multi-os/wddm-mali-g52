@@ -313,4 +313,26 @@ ULONG MwMt6789MaxHz(MW_ADAPTER *A)
     return MtOpp[MT_OPP_FIXED].Khz * 1000u;
 }
 
+/* The GPU's timestamp against the generic timer (command.c's probe):
+ * whether DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY = CNTFRQ_EL0 holds
+ * on this SoC, judged by MtGpuTimeCheck, and where the timestamp stands
+ * against CNTVCT_EL0 and the performance counter. */
+void MwMt6789GpuTime(MW_ADAPTER *A)
+{
+    MW_GPU_TIME t;
+    LONG lag;
+
+    MwGpuTimeProbe(A, &t);
+    if (!t.Done) {
+        MwMt6789Rec(A, MT_STEP_GPU_TIME, STATUS_DEVICE_NOT_READY, (ULONG)t.CntFrq, 0, 0, 0);
+        return;
+    }
+    lag = t.GapLag > (LONG64)0x7FFFFFFF ? 0x7FFFFFFF
+        : t.GapLag < -(LONG64)0x80000000 ? (LONG)(-0x7FFFFFFF - 1) : (LONG)t.GapLag;
+    MwMt6789Rec(A, MT_STEP_GPU_TIME, MtGpuTimeCheck(t.Running, t.GpuWindow, t.CntWindow, t.GapLag, t.CntGap),
+                (ULONG)t.CntFrq, (ULONG)t.GpuWindow, (ULONG)t.CntWindow, (ULONG)lag);
+    MwMt6789Rec(A, MT_STEP_GPU_TIME_BASE, STATUS_SUCCESS, (ULONG)t.Offset, (ULONG)((ULONG64)t.Offset >> 32),
+                (ULONG)t.QpcFrq, (ULONG)t.CntGap);
+}
+
 #endif /* MALI_SOC_MT6789 */

@@ -1153,6 +1153,30 @@ static void WddmStart(void)
     WddmResources();
 }
 
+/* maliwddm's look at the GPU's timestamp at a start (MtGpuTimeCheck): a
+ * 2 ms window and a 2 ms gap at 13 MHz, the generic timer's rate on the
+ * MT6789 (CNTFRQ_EL0, the device tree's arch timer clock-frequency). */
+static void TestGpuTime(void)
+{
+    CHECK(MtGpuTimeCheck(TRUE, 26004, 26001, 3, 26010) == STATUS_SUCCESS, "gpu time: the system count");
+    CHECK(MtGpuTimeCheck(TRUE, 26001, 26004, -14, 26010) == STATUS_SUCCESS, "gpu time: read jitter");
+    CHECK(MtGpuTimeCheck(FALSE, 26004, 26001, 3, 26010) == STATUS_IO_TIMEOUT, "gpu time: never running");
+    CHECK(MtGpuTimeCheck(TRUE, 26004, 0, 3, 0) == STATUS_INVALID_PARAMETER, "gpu time: the timer stands");
+    CHECK(MtGpuTimeCheck(TRUE, 0, 26001, -26010, 26010) == STATUS_DEVICE_NOT_READY, "gpu time: frozen");
+    /* 26 MHz, or a timestamp at the GPU's clock, against a 13 MHz timer. */
+    CHECK(MtGpuTimeCheck(TRUE, 52002, 26001, 0, 26010) == STATUS_DEVICE_CONFIGURATION_ERROR, "gpu time: twice");
+    CHECK(MtGpuTimeCheck(TRUE, 26001 + 261, 26001, 0, 26010) == STATUS_DEVICE_CONFIGURATION_ERROR,
+          "gpu time: 1%% fast");
+    CHECK(MtGpuTimeCheck(TRUE, 26001 + 260, 26001, 0, 26010) == STATUS_SUCCESS, "gpu time: just inside 1%%");
+    /* Standing still while stopped: the gap's ticks missing. */
+    CHECK(MtGpuTimeCheck(TRUE, 26004, 26001, -26000, 26010) == STATUS_NOT_SUPPORTED, "gpu time: own count");
+    CHECK(MtGpuTimeCheck(TRUE, 26004, 26001, 277, 26010) == STATUS_NOT_SUPPORTED, "gpu time: ahead over the gap");
+    CHECK(MtGpuTimeCheck(TRUE, 26004, 26001, 276, 26010) == STATUS_SUCCESS, "gpu time: lag at the limit");
+    CHECK(!MtRecHard(MT_STEP_GPU_TIME, STATUS_SUCCESS) && MtRecHard(MT_STEP_GPU_TIME, STATUS_NOT_SUPPORTED) &&
+          !MtStepInSequence(MT_STEP_GPU_TIME) && !MtStepInSequence(MT_STEP_GPU_TIME_BASE),
+          "gpu time: not a sequence step, flushed when it fails");
+}
+
 static void TestRecordFile(const char *Path)
 {
     MT_REC_HEADER *h = (MT_REC_HEADER *)Out;
@@ -1167,6 +1191,10 @@ static void TestRecordFile(const char *Path)
     st = Leased(TRUE);
     CHECK(st == STATUS_SUCCESS, "record: first power-on 0x%x", st);
     GpuUp();
+    /* The timestamp: 13 MHz, the system count (GPU_TIMESTAMP 0x1_00000040
+     * ahead of CNTVCT_EL0), QueryPerformanceCounter at 13 MHz too. */
+    Put(MT_STEP_GPU_TIME, MtGpuTimeCheck(TRUE, 26004, 26001, 3, 26010), 13000000, 26004, 26001, 3);
+    Put(MT_STEP_GPU_TIME_BASE, STATUS_SUCCESS, 0x40, 0x1, 13000000, 26010);
     Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
     Put(MK_STEP_FIRST_JOB, STATUS_SUCCESS, 1, 0x2, 0, 0);
     for (int i = 0; i < 6; i++) {
@@ -1209,6 +1237,8 @@ static void TestRecordFile(const char *Path)
     WddmStart();
     CHECK(Leased(TRUE) == STATUS_SUCCESS, "record: boot 3 on");
     GpuUp();
+    Put(MT_STEP_GPU_TIME, MtGpuTimeCheck(TRUE, 26004, 26001, 3, 26010), 13000000, 26004, 26001, 3);
+    Put(MT_STEP_GPU_TIME_BASE, STATUS_SUCCESS, 0x40, 0x1, 13000000, 26010);
     Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
     Put(MK_STEP_FIRST_JOB, STATUS_SUCCESS, 1, 0x2, 0x1, 0);
     SocRingT0 += 20000;
@@ -1336,6 +1366,7 @@ int main(int argc, char **argv)
     TestPowerStuck();
     TestGuard();
     TestProbation();
+    TestGpuTime();
     if (record)
         TestRecordFile(record);
     if (guard)
