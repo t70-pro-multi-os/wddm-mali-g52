@@ -113,9 +113,17 @@ left disabled, without a driver. `-Package <folder>` uses another copy.
 ## When the tablet hangs
 
 `round.log` ends at `STEP nn begin: ...`. A driver that hangs while it
-starts starts again at every boot (malikm only until round A's
-"service Start 4" step; maliwddm always). Then, from WinPE or with the SD
-in another computer, in the offline `SYSTEM` hive:
+starts would start again at every boot (malikm only until round A's
+"service Start 4" step; maliwddm always). The start guard (below) stops
+that for a hang inside a power sequence or the GPU's first read. The next
+boot's start refuses and leaves the GPU off, and Windows comes up with
+GPU0 failed. With maliwddm, the panel is expected to stay on the
+firmware's framebuffer through the basic display driver. The record,
+`b-recover.ps1` or a new round A can then be had over SSH.
+
+A hang the guard does not cover (the record's last entry is not a BEGIN
+of a power step or of GPU_ID) still comes back at every boot. Then, from
+WinPE or with the SD in another computer, in the offline `SYSTEM` hive:
 
 ```
 reg load HKLM\T70 X:\Windows\System32\config\SYSTEM
@@ -129,6 +137,54 @@ reg unload HKLM\T70
 for round A). `reg load` replays the hive's logs, so the export has the
 record's last entries. Windows then boots without the driver (problem code
 32), and `b-recover.ps1` or a new round A can run over SSH.
+
+## The start guard
+
+Each start of malikm or maliwddm reads the record before it touches the
+GPU's power. If the newest entry of the power sequences is a BEGIN (a
+step that never came back), or a refusal of an earlier start, it does not
+power the GPU. It writes a GUARD entry naming that step and fails the
+start: GPU0 shows a problem code. The driver's own status,
+`STATUS_DEVICE_HARDWARE_ERROR` (`0xC0000483`), is in the GUARD entry and
+in `Mt6789Guard` under GPU0's Device Parameters (maliwddm: its `maliwddm`
+subkey). maliwddm fails before it takes the display, so the basic display
+driver is expected to keep the panel
+([MT6789-RECORD.md](../../docs/MT6789-RECORD.md), "The start guard").
+
+To see what the guard will do, decode the record (from the running
+Windows, from `record-*.bin` in a run's zip, or offline):
+
+```
+reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0\Device Parameters" /v Mt6789Record > record.txt
+python3 tools/mt6789-record.py record.txt --summary
+```
+
+The line under the header says `start guard: THE NEXT START REFUSES: seq
+N <step> by <driver>, session byte S did not come back`, or `the next
+start goes on`. A start's summary says `REFUSED BY THE START GUARD: <step>
+at seq N` when it was refused, and `started on the override` when it was
+let through.
+
+To let the next start try once anyway (after a change that should fix
+the hang, a new firmware say), set the override on the driver that is
+installed, `maliwddm` or `malikm`:
+
+```
+reg add HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters /v Mt6789GuardOverride /t REG_DWORD /d 1 /f
+```
+
+then reboot, or disable and enable GPU0. Offline, in the loaded hive:
+
+```
+reg add HKLM\T70\ControlSet001\Services\maliwddm\Parameters /v Mt6789GuardOverride /t REG_DWORD /d 1 /f
+```
+
+(the control set `Select\Current` names). The driver deletes the value
+before it tries, so it is used once: a try that hangs again is refused at
+the boot after, and needs a new override. GUARD's verdict 2 in the
+record marks the try. If the value is still there after a start, the
+start did not reach the guard (the driver did not load), or deleting it
+failed (verdict 3, and that start was refused). Only a value of 1 counts.
 
 ## What to send back
 

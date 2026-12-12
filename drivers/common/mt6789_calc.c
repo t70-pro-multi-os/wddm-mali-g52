@@ -216,3 +216,96 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
     e->Seq = seq;
     return seq;
 }
+
+BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status)
+{
+    ULONG s = Step & ~MT_STEP_BEGIN;
+
+    if ((Step & MT_STEP_BEGIN) != 0 || !NT_SUCCESS(Status))
+        return TRUE;
+    switch (s) {
+    case MT_STEP_ON_DONE:
+    case MT_STEP_OFF_DONE:
+    case MT_STEP_UNWIND:
+    case MT_STEP_CLEAR:
+    case MT_STEP_START_DONE:
+    case MT_STEP_STOP:
+    case MT_STEP_GUARD:
+    case 0x57u:                 /* MK_STEP_GPU_READY: the GPU's start came back */
+    case 0x58u:                 /* MK_STEP_GPU_OFF: its cores went down */
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/* ---- the start guard ---- */
+
+BOOLEAN MtStepInSequence(ULONG Step)
+{
+    ULONG s = Step & ~MT_STEP_BEGIN;
+
+    return (s >= MT_STEP_RAIL_SELECT && s <= MT_STEP_CLEAR) || (s >= 0x50u && s <= 0x60u);
+}
+
+void MtGuardScan(const UCHAR *Buf, MT_GUARD *G)
+{
+    const MT_REC_HEADER *h = (const MT_REC_HEADER *)Buf;
+    const MT_REC_ENTRY *e = (const MT_REC_ENTRY *)(Buf + sizeof(*h));
+    ULONG next = (ULONG)h->Next;
+    ULONG oldest = next > MT_REC_CAPACITY ? next - MT_REC_CAPACITY + 1 : 1;
+
+    RtlZeroMemory(G, sizeof(*G));
+    /* Newest first. oldest is at least 1, so seq stops at 0 at the latest. */
+    for (ULONG seq = next; seq >= oldest; seq--) {
+        const MT_REC_ENTRY *x = &e[(seq - 1) % MT_REC_CAPACITY];
+        ULONG step = x->Step & ~MT_STEP_BEGIN;
+
+        if (x->Seq != seq)
+            continue;
+        if (step == MT_STEP_GUARD) {
+            /* One that let its start go on says nothing: what came after
+             * it does. One that refused carries the step that hung. */
+            if (NT_SUCCESS((NTSTATUS)x->Status))
+                continue;
+            G->Hung = TRUE;
+            G->Step = x->V[0];
+            G->Seq = x->V[1];
+            G->Who = x->V[2];
+            return;
+        }
+        if (!MtStepInSequence(step))
+            continue;
+        G->Hung = (x->Step & MT_STEP_BEGIN) != 0;
+        G->Step = step;
+        G->Seq = seq;
+        G->Who = (ULONG)x->Writer | (ULONG)x->Session << 8;
+        return;
+    }
+}
+
+NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4])
+{
+    ULONG value = 0;
+    BOOLEAN set = Io != NULL && Io->Read(Io->Ctx, &value) && value == 1;
+
+    V[0] = G->Step;
+    V[1] = G->Seq;
+    V[2] = G->Who;
+    if (!G->Hung) {
+        V[3] = set && NT_SUCCESS(Io->Clear(Io->Ctx)) ? MT_GUARD_STALE : MT_GUARD_GO;
+        return STATUS_SUCCESS;
+    }
+    if (!set) {
+        V[3] = MT_GUARD_REFUSED;
+        return MT_GUARD_STATUS;
+    }
+    /* Gone from the disk before the try, or no try: a try that hangs
+     * again must not be tried again at the next boot. */
+    if (!NT_SUCCESS(Io->Clear(Io->Ctx))) {
+        V[3] = MT_GUARD_UNCLEARED;
+        return MT_GUARD_STATUS;
+    }
+    V[3] = MT_GUARD_OVERRIDE;
+    return STATUS_SUCCESS;
+}

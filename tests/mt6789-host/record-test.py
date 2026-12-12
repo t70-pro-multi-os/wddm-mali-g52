@@ -2,20 +2,25 @@
 # SPDX-License-Identifier: GPL-2.0
 """tools/mt6789-record.py against the ring mt6789-host --record wrote.
 
-  record-test.py RING              the checks below
-  record-test.py RING --forms DIR  keep the reg export and reg query forms
-                                   of the ring it writes, in DIR
+  record-test.py RING [GUARD]              the checks below
+  record-test.py RING [GUARD] --forms DIR  keep the reg export and reg
+                                           query forms of the ring it
+                                           writes, in DIR
 
 Checks: every step in drivers/common/mt6789.h and maligpu.h has its
 name in the decoder; the ring reads back as test.c TestRecordFile made it
 (wrapped, four starts, a failed MFG2 with its unwind, maliwddm's display
-entries, a start that ends at a BEGIN); a reg export (UTF-16, wrapped hex)
-and reg query output of the same bytes decode to the same text; a value
-of another size or layout is refused.
+entries, a start that ends at a BEGIN) and the decoder's start guard
+refuses on it as MtGuardScan does; a reg export (UTF-16, wrapped hex) and
+reg query output of the same bytes decode to the same text; a value of
+another size or layout is refused. GUARD, from TestGuardFile: the two
+refused starts, the start on the override, and the decoder's verdict on
+the ring as it stood after each.
 """
 import importlib.util
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -71,9 +76,72 @@ def body(text):
     return "\n".join(l for l in text.splitlines() if not l.startswith("record from "))
 
 
+def cut(data, seq):
+    """The ring as it stood with entry seq the newest: later slots empty."""
+    b = bytearray(data)
+    nxt = struct.unpack_from("<I", b, 12)[0]
+    for s in range(seq + 1, nxt + 1):
+        off = rec.HEADER + (s - 1) % rec.CAPACITY * rec.ENTRY
+        b[off:off + rec.ENTRY] = bytes(rec.ENTRY)
+    struct.pack_into("<I", b, 12, seq)
+    return bytes(b)
+
+
+def guard_checks(path, ring_next):
+    """GUARD: boots 5 and 6 refused on boot 4's GPU_ID, boot 7 on the override."""
+    data = open(path, "rb").read()
+    r = rec.Ring(data)
+    hung = ring_next
+    runs = r.starts()
+    check(len(runs) >= 3, "guard: %d starts" % len(runs))
+    if len(runs) < 3:
+        return
+    w5, k6, w7 = runs[-3:]
+    check([e["step"] for e in w5] == [0x01, rec.GUARD, 0x71] and [e["step"] for e in k6] == [0x01, rec.GUARD, 0x71],
+          "guard: boots 5 and 6 are START, GUARD, STOP")
+    for e in (w5[1], k6[1]):
+        check(e["status"] == 0xC0000483 and e["v"] == (0x50, hung, ord("K") | 4 << 8, 1),
+              "guard: refusal seq %d: status 0x%08X V %s" % (e["seq"], e["status"], e["v"]))
+    check(w7[1]["step"] == rec.GUARD and w7[1]["status"] == 0 and w7[1]["v"] == (0x50, hung, ord("K") | 4 << 8, 2),
+          "guard: boot 7 on the override")
+    check(w7[-1]["step"] == 0x0F, "guard: boot 7 started")
+    # As the next start's guard sees it now: the GPU came up.
+    gr = r.guard()
+    ready = [e for e in w7 if e["step"] == 0x57]
+    check(not gr[0] and gr[1] == 0x57 and ready and gr[2] == ready[-1]["seq"], "guard: goes on after boot 7: %s" % (gr,))
+    # As boot 6 and boot 7 saw it: refused, carried by the GUARD entries.
+    for before, by in ((w5[-1]["seq"], w5[1]["seq"]), (k6[-1]["seq"], k6[1]["seq"])):
+        gr = rec.Ring(cut(data, before)).guard()
+        check(gr[:4] == (True, 0x50, hung, ord("K") | 4 << 8) and gr[4] is not None and gr[4]["seq"] == by,
+              "guard: cut at %d: %s" % (before, gr[:4]))
+    code, out = run(path)
+    check(code == 0, "exit %d on the guard ring" % code)
+    for want in ("start guard: the next start goes on (the newest step of the sequences, seq %d GPU_READY, came back)"
+                 % (ready[-1]["seq"] if ready else 0),
+                 "REFUSED BY THE START GUARD: GPU_ID at seq %d did not come back; the GPU was not powered" % hung,
+                 "started on the override: the guard had GPU_ID at seq %d" % hung,
+                 "0x72 GUARD        STATUS_DEVICE_HARDWARE_ERROR",
+                 "verdict 1 (refused: a step hung); hung at 0x50 GPU_ID; its seq %d; by malikm, session byte 4" % hung,
+                 "verdict 2 (one try: the override was 1 and is deleted); hung at 0x50 GPU_ID",
+                 "verdict 0 (go: nothing hung); last came back from 0x3F OFF_DONE"):
+        check(want in out, "guard ring: not in the output: " + want)
+    cpath = path + ".cut"
+    open(cpath, "wb").write(cut(data, k6[-1]["seq"]))
+    code, out = run(cpath, "--summary")
+    os.remove(cpath)
+    check(code == 0 and "THE NEXT START REFUSES: seq %d GPU_ID by malikm, session byte 4" % hung in out and
+          "carried by the GUARD entry seq %d" % k6[1]["seq"] in out, "guard: the refusal carried, as printed")
+
+
 def main():
-    ring_path = sys.argv[1]
-    forms = sys.argv[3] if len(sys.argv) == 4 and sys.argv[2] == "--forms" else None
+    args = sys.argv[1:]
+    forms = None
+    if "--forms" in args:
+        i = args.index("--forms")
+        forms = args[i + 1]
+        del args[i:i + 2]
+    ring_path = args[0]
+    guard_path = args[1] if len(args) > 1 else None
     data = open(ring_path, "rb").read()
 
     # The decoder knows every step the drivers write.
@@ -97,8 +165,8 @@ def main():
 
     # The ring as TestRecordFile made it.
     r = rec.Ring(data)
-    check(r.next == 691 and r.session == 4, "Next %d, Session %d" % (r.next, r.session))
-    check(len(r.entries) == 511 and r.lost == 180 and r.entries[0]["seq"] == 181 and r.entries[-1]["seq"] == 691,
+    check(r.next == 695 and r.session == 4, "Next %d, Session %d" % (r.next, r.session))
+    check(len(r.entries) == 511 and r.lost == 184 and r.entries[0]["seq"] == 185 and r.entries[-1]["seq"] == 695,
           "kept %d, lost %d" % (len(r.entries), r.lost))
     check(not r.misplaced and r.writing == 0, "misplaced or half-written entries")
     runs = r.starts()
@@ -114,18 +182,24 @@ def main():
               "start 2 failures: %s" % [rec.step_name(e["step"]) for e in bad])
         unwind = [e for e in k1 if e["step"] == 0x40]
         check(len(unwind) == 1 and unwind[0]["v"][0] == 0x25 and unwind[0]["status"] == 0, "start 2: UNWIND")
-        check(k2[-1]["step"] == 0x8050 and k2[-1]["seq"] == 691, "start 4 ends at BEGIN GPU_ID")
+        check(k2[-1]["step"] == 0x8050 and k2[-1]["seq"] == 695, "start 4 ends at BEGIN GPU_ID")
+        for run_ in (k1, w2, k2):
+            check(run_[1]["step"] == rec.GUARD and run_[1]["status"] == 0 and run_[1]["v"][3] == 0,
+                  "start %d: GUARD going on after START" % run_[0]["session"])
         on = [e for e in w if e["step"] == 0x2F][0]
         check(on["v"][3] == 390000000 and on["v"][0] & 0x3C == 0x3C, "ON_DONE: 390 MHz, MFG0 to MFG3")
+    check(r.guard()[:4] == (True, 0x50, 695, ord("K") | 4 << 8), "the decoder's guard: %s" % (r.guard()[:4],))
 
     # The printed text, from the raw value.
     code, raw_out = run(ring_path)
     check(code == 0, "exit %d on the raw value" % code)
-    for want in ("691 entries written since the ring was made (Next), 4 starts (Session); 511 kept, "
-                 "the 180 oldest overwritten",
+    for want in ("695 entries written since the ring was made (Next), 4 starts (Session); 511 kept, "
+                 "the 184 oldest overwritten",
+                 "start guard: THE NEXT START REFUSES: seq 695 GPU_ID by malikm, session byte 4 did not come back",
+                 "Mt6789GuardOverride = 1 (REG_DWORD) under the driver's service Parameters key",
                  "its beginning is not kept",
-                 "failed: seq 525 MFG_ON(2) STATUS_IO_TIMEOUT",
-                 "ENDS AT A BEGIN: seq 691 GPU_ID did not come back (the newest entry",
+                 "failed: seq 527 MFG_ON(2) STATUS_IO_TIMEOUT",
+                 "ENDS AT A BEGIN: seq 695 GPU_ID did not come back (the newest entry",
                  "read 0x90930010 (product 0x9093: arch 9.0.9, r0p1, status 0); expected 0x9093",
                  "PWR_STATUS 0x0000003F (MFG0+MFG1+MFG2+MFG3)",
                  "CON1 0x020F0000 (posdiv 4, PCW 0x0F0000, 390.0 MHz)",
@@ -143,7 +217,7 @@ def main():
     code, summ = run(ring_path, "--summary")
     check(code == 0 and "   seq      time" not in summ and "ENDS AT A BEGIN" in summ, "--summary")
     code, last = run(ring_path, "--last", "1")
-    check(code == 0 and "session byte 3" not in last and "session byte 4" in last, "--last 1")
+    check(code == 0 and "start (session byte 3)" not in last and "start (session byte 4)" in last, "--last 1")
 
     # The same bytes as reg export and reg query give them.
     key = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0\Device Parameters"
@@ -174,6 +248,9 @@ def main():
         for path in (exp, qry):
             os.remove(path)
         os.rmdir(tmp)
+
+    if guard_path:
+        guard_checks(guard_path, r.next)
 
     print("record-test: %d checks, %d failed -> %s" % (checks, fails, "FAIL" if fails else "PASS"))
     return 1 if fails else 0

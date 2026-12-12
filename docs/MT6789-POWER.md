@@ -219,6 +219,12 @@ protection not taking, a domain not going off, or the state not readable.
 Then the lease is left with quarantine (poisoned) and kept, and no further
 sequence runs until SPM0 restarts.
 
+A step that hangs the SoC outright leaves its BEGIN entry as the record's
+last word on the sequences. The next start of either driver reads that
+before it touches SPM0 or MFG_TOP, and does not run the sequence again
+unless the override asks for one try
+([MT6789-RECORD.md](MT6789-RECORD.md), "The start guard").
+
 ## Differences from the stock driver
 
 - The stock driver waits up to 5 ms per step and carries on after a
@@ -253,7 +259,12 @@ PMIC write that changes bits outside the executor's mask. The test checks:
   was off is left on, the model sees no forbidden order, only the
   stop-class steps poison the lease, and after an ordinary failure the next
   off and on succeed;
-- that each step that can hang is preceded by its BEGIN entry.
+- that each step that can hang is preceded by its BEGIN entry;
+- the start guard on rings the sequences write through the model: a ring
+  cut at each BEGIN refuses and names that step for either driver, the
+  refusal holds for 300 boots after the BEGIN has left the ring, the
+  override gives one try and is deleted first, a try that hangs elsewhere
+  names the new step, and a clean start goes on.
 
 ## Still open
 

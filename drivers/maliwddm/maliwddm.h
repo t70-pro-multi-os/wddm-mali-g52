@@ -85,6 +85,7 @@ typedef struct _MW_MT6789 {
     MT_HOST Host;
     BOOLEAN Opened;             /* Rec is open: MwMt6789Close has work */
     BOOLEAN Attached;           /* Host holds SPM0's MFG lease */
+    BOOLEAN Refused;            /* the start guard failed this start (mt6789.h) */
     PHYSICAL_ADDRESS GpuPa, MfgTopPa;
     ULONG PostFormat;           /* the framebuffer's format as dxgkrnl handed it over */
     DEVICE_POWER_STATE Dstate;
@@ -1058,9 +1059,12 @@ void MwArmPoll(MW_ADAPTER *A);
 void MwCommandSettings(MW_ADAPTER *A);
 NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D);   /* PASSIVE; the queue's part */
 
+/* version.c: "<service key>\Parameters", empty if DriverEntry had none */
+PUNICODE_STRING MwParamsKey(void);
+
 /* mt6789.c: the MT6789's GPU0 resources, GPU power and record */
 #ifdef MALI_SOC_MT6789
-NTSTATUS MwMt6789Open(MW_ADAPTER *A);  /* StartDevice, first: the record, resources by address */
+NTSTATUS MwMt6789Open(MW_ADAPTER *A);  /* StartDevice, first: the record, the start guard, resources by address */
 NTSTATUS MwMt6789MapGpu(MW_ADAPTER *A);
 NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A); /* PASSIVE: the lease and the power sequence */
 void MwMt6789GpuOff(MW_ADAPTER *A);    /* PASSIVE, the GPU not ready */

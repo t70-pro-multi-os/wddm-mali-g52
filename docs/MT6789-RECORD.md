@@ -33,9 +33,12 @@ Windows as a hive.
 
 - Every entry is added to a copy in memory, at any IRQL, without a lock.
 - At `PASSIVE_LEVEL` the whole value is written straight away. An entry
-  with `BEGIN`, and one whose status is a failure, is also flushed to disk
-  (`ZwFlushKey`) before the driver goes on, so the step that hangs is on
-  disk.
+  with `BEGIN`, one whose status is a failure, and the end of each sequence
+  (ON_DONE, OFF_DONE, UNWIND, CLEAR, GPU_READY, GPU_OFF, START_DONE, STOP,
+  GUARD) are also flushed to disk (`ZwFlushKey`) before the driver goes on.
+  So the step that hangs is on disk, and a sequence that came back is on
+  disk as having come back: a record whose last entry of the sequences is
+  a BEGIN means a hang there, which the start guard relies on.
 - At `DISPATCH_LEVEL` a work item writes and flushes it.
 - Above that (the ISR) the entry waits for the next DPC, which queues the
   work item.
@@ -102,8 +105,12 @@ its step is the one that did not come back.
 | 0x70 | DSTATE | K | from (`WDF_POWER_DEVICE_STATE`, 1 = D0) | to | | |
 | 0x71 | STOP | W | jobs done | jobs failed | GPU resets | |
 | 0x71 | STOP | K | | | | |
+| 0x72 | GUARD | both | the step the guard found | its Seq | its Writer \| Session << 8 | verdict (below) |
 
 maliwddm takes the lease at the first power-on; malikm in PrepareHardware.
+GUARD comes right after START, before anything of the GPU's power; its
+status is `STATUS_SUCCESS` when the start goes on and
+`STATUS_DEVICE_HARDWARE_ERROR` when the guard refused it.
 
 ### The display (maliwddm)
 
@@ -230,12 +237,85 @@ GPU_ID is written with BEGIN before the first read of the GPU: a record
 that ends there means the GPU's registers did not answer. FIRST_JOB is the
 first job after each power-on, written from the ISR.
 
+## The start guard
+
+maliwddm starts at every boot, so a power sequence that hangs the SoC
+would hang every boot after it too. Each driver's start therefore reads the
+record first (`MtGuardScan`, on the ring as it was read back, before the
+start's own entries) and decides (`MtGuardDecide`) before it touches SPM0,
+MFG_TOP or the GPU.
+
+The scan goes from the newest entry back and stops at the first entry of
+the sequences: the power steps 0x20 to 0x41 and the GPU's 0x50 to 0x60. A
+BEGIN entry there means that step hung. Any other entry there means the
+sequence came back that far, and nothing hung. A GUARD entry that refused
+a start also stops the scan, and carries the step it refused on. So every
+later start refuses too, also after the BEGIN itself has left the ring. A
+GUARD entry that let its start go on is passed over, and so are slots
+being written when the value was saved (Seq 0). Entries outside the
+sequences (the start, the display, the lease, D-states, the stop) do not
+count.
+
+GUARD's V[3]:
+
+| Verdict | | The start |
+|---|---|---|
+| 0 | nothing hung | goes on |
+| 1 | a step hung, no override | fails |
+| 2 | a step hung, the override was 1 and is deleted | goes on, once |
+| 3 | a step hung, the override could not be deleted | fails |
+| 4 | nothing hung; an override left set is deleted | goes on |
+
+V[0] to V[2] name the step: the one that hung, or for a start that goes on
+the newest that came back (0 when the ring has none).
+
+The override is `Mt6789GuardOverride`, a `REG_DWORD` of 1 under the
+driver's own service key:
+
+```
+HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters   (or malikm)
+```
+
+Only a value of exactly 1 counts. The driver deletes it, and flushes the
+key, before it tries; if that fails it does not try (verdict 3). So an
+override is good for one start, and a try that hangs again is refused at
+the next boot like the first. A try that fails before it reaches a step of
+the sequences (SPM0 missing, say) leaves the guard as it was.
+
+When the guard refuses:
+
+- maliwddm's DxgkDdiStartDevice returns `STATUS_DEVICE_HARDWARE_ERROR` from
+  `MwMt6789Open`. That is before `DxgkCbAcquirePostDisplayOwnership`, with
+  no display, GPU0 or SPM0 register touched, so the panel keeps the GOP
+  framebuffer as the firmware set it. This is what Microsoft's WDDM 1.2
+  start rules ask of a driver whose start fails on a UEFI system, so that
+  the basic display driver can go on using the display. The status is a
+  plain error, not `STATUS_GRAPHICS_STALE_MODESET` (which says the mode was
+  changed). In dxgkrnl (`DpiFdoStartAdapter`, read in 10.0.26100.10248),
+  a failed DxgkDdiStartDevice goes to the common failure exit. That exit
+  reports the device failed (`IoInvalidateDeviceState`) and calls no stop
+  DDI: its "stop the adapter" flag is set only after the driver's start
+  returned success. So dxgkrnl never asks maliwddm for a framebuffer it
+  did not take. RemoveDevice then closes the record (`STOP`). GPU0's
+  trace (`Device Parameters\maliwddm`) gets `Fail_Guard` and
+  `Mt6789Guard` with the status.
+- malikm's PrepareHardware fails with the same status before the
+  resources are mapped or the lease is taken, and writes STOP as it
+  releases the record. `Mt6789Guard` in GPU0's Device Parameters has the
+  status.
+
+`tools/mt6789-record.py` prints, under the record's header, what the next
+start's guard will find. It prints `start guard: THE NEXT START REFUSES:
+seq N <step> ...` and how to override it, or `the next start goes on`.
+In a start's summary it prints `REFUSED BY THE START GUARD` or `started on
+the override`.
+
 ## A start, as it should read
 
 maliwddm, the GPU coming up from what the firmware left:
 
 ```
-W 0x01 START, 0x02 RESOURCES (V0 = 0x1F), 0x0A POST_DISPLAY, 0x0B POST_FB,
+W 0x01 START, 0x72 GUARD (V3 = 0), 0x02 RESOURCES (V0 = 0x1F), 0x0A POST_DISPLAY, 0x0B POST_FB,
   0x0C DFBI, 0x0D DFBI_FB (V0 = 0), 0x0E EDID,
   0x09 MFGTOP_MAP, 0x03 SPM_FIND (V0 = 1), 0x04 SPM_QUERY, 0x05 SPM_ACQUIRE,
   0x06 SPM_ENTER, 0x10..0x13 the survey, 0x20..0x2E each step, 0x2F ON_DONE,
@@ -244,4 +324,5 @@ W 0x01 START, 0x02 RESOURCES (V0 = 0x1F), 0x0A POST_DISPLAY, 0x0B POST_FB,
 
 A record that stops at a BEGIN entry names the step that hung; one that
 stops elsewhere ran out of time before the next flush (an entry made at
-`PASSIVE_LEVEL` without BEGIN or a failure is written but not flushed).
+`PASSIVE_LEVEL` that is not a BEGIN, a failure or the end of a sequence is
+written but not flushed).

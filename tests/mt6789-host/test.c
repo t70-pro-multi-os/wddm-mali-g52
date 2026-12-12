@@ -522,14 +522,318 @@ static void TestPowerStuck(void)
     }
 }
 
+/* ---- the start guard ----
+ * MtGuardScan and MtGuardDecide as a driver's start runs them (MtRecOpen,
+ * then MtGuardStart), on rings the power sequences write through the
+ * model, with the override kept the way the registry keeps it. */
+
+static unsigned char GRing[MT_REC_BYTES];
+
+/* Mt6789GuardOverride: there or not, its value, whether deleting works. */
+static struct {
+    BOOLEAN Set, ClearFails;
+    ULONG Value;
+    int Clears;
+} Ovr;
+
+static BOOLEAN OvrRead(void *Ctx, ULONG *Value)
+{
+    (void)Ctx;
+    if (!Ovr.Set)
+        return FALSE;
+    *Value = Ovr.Value;
+    return TRUE;
+}
+
+static NTSTATUS OvrClear(void *Ctx)
+{
+    (void)Ctx;
+    Ovr.Clears++;
+    if (Ovr.ClearFails)
+        return STATUS_ACCESS_DENIED;
+    Ovr.Set = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static const MT_GUARD_IO OvrIo = { NULL, OvrRead, OvrClear };
+
+static void OvrSet(ULONG Value)
+{
+    memset(&Ovr, 0, sizeof(Ovr));
+    Ovr.Set = TRUE;
+    Ovr.Value = Value;
+}
+
+static MT_GUARD GLast;
+static ULONG GV[4];
+
+/* A start: the ring as read back, scanned, START, the verdict and its
+ * GUARD entry. */
+static NTSTATUS GStart(UCHAR Writer)
+{
+    NTSTATUS st;
+
+    MtRecAdopt(GRing, MT_REC_BYTES);
+    MtGuardScan(GRing, &GLast);
+    MtRecAppend(GRing, Writer, MT_STEP_START, STATUS_SUCCESS, 0, 0, 0, 0, 0);
+    st = MtGuardDecide(&GLast, &OvrIo, GV);
+    MtRecAppend(GRing, Writer, MT_STEP_GUARD, st, 0, GV[0], GV[1], GV[2], GV[3]);
+    return st;
+}
+
+static void GPut(UCHAR Writer, ULONG Step, NTSTATUS St)
+{
+    MtRecAppend(GRing, Writer, Step, St, 0, 0, 0, 0, 0);
+}
+
+/* The power sequences and the GPU's start, written into GRing. */
+static NTSTATUS GPower(UCHAR Writer, BOOLEAN On)
+{
+    NTSTATUS st;
+
+    SocRing = GRing;
+    SocRingWriter = Writer;
+    SocRingT0 = 0;
+    st = On ? MtPowerOn(&P) : MtPowerOff(&P);
+    SocRing = NULL;
+    return st;
+}
+
+static void GGpuUp(UCHAR Writer)
+{
+    GPut(Writer, 0x50u | MT_STEP_BEGIN, STATUS_SUCCESS);
+    GPut(Writer, 0x50u, STATUS_SUCCESS);
+    GPut(Writer, 0x51u, STATUS_SUCCESS);
+    GPut(Writer, 0x57u, STATUS_SUCCESS);
+}
+
+static ULONG GNext(void)
+{
+    return (ULONG)((MT_REC_HEADER *)GRing)->Next;
+}
+
+static MT_REC_ENTRY *GEntry(ULONG Seq)
+{
+    return (MT_REC_ENTRY *)(GRing + sizeof(MT_REC_HEADER)) + (Seq - 1) % MT_REC_CAPACITY;
+}
+
+/* As the disk holds the ring when the SoC hung right after entry Seq: the
+ * ones after it never written. Only for a ring that has not wrapped. */
+static void GCut(ULONG Seq)
+{
+    MT_REC_HEADER *h = (MT_REC_HEADER *)GRing;
+
+    CHECK(GNext() <= MT_REC_CAPACITY, "guard: cut in a wrapped ring");
+    for (ULONG s = Seq + 1; s <= GNext(); s++)
+        memset(GEntry(s), 0, sizeof(MT_REC_ENTRY));
+    h->Next = (LONG)Seq;
+}
+
+static unsigned char GTemplate[MT_REC_BYTES];
+
+static int GRefused(ULONG Step, ULONG Seq, ULONG Why)
+{
+    return GLast.Hung && GLast.Step == Step && GLast.Seq == Seq && GV[0] == Step && GV[1] == Seq &&
+           GV[3] == Why;
+}
+
+static void TestGuard(void)
+{
+    ULONG begins = 0, seen = 0;
+    NTSTATUS st;
+
+    CHECK(MtRecHard(MT_STEP_MFG_ON(2) | MT_STEP_BEGIN, STATUS_PENDING) &&
+              MtRecHard(MT_STEP_SPM_FIND, STATUS_DEVICE_NOT_CONNECTED) && MtRecHard(MT_STEP_GUARD, STATUS_SUCCESS) &&
+              MtRecHard(MT_STEP_ON_DONE, STATUS_SUCCESS) && MtRecHard(MT_STEP_OFF_DONE, STATUS_SUCCESS) &&
+              MtRecHard(MT_STEP_START_DONE, STATUS_SUCCESS) && MtRecHard(MT_STEP_STOP, STATUS_SUCCESS) &&
+              MtRecHard(0x57u, STATUS_SUCCESS) && MtRecHard(0x58u, STATUS_SUCCESS),
+          "guard: entries flushed hard");
+    CHECK(!MtRecHard(MT_STEP_MFG_ON(2), STATUS_SUCCESS) && !MtRecHard(MT_STEP_SPM_FIND, STATUS_SUCCESS) &&
+              !MtRecHard(MT_STEP_START, STATUS_SUCCESS) && !MtRecHard(0x60u, STATUS_SUCCESS),
+          "guard: entries written without a flush");
+    CHECK(MtStepInSequence(MT_STEP_RAIL_SELECT) && MtStepInSequence(MT_STEP_CLEAR) && MtStepInSequence(0x50u) &&
+              MtStepInSequence(0x60u) && MtStepInSequence(MT_STEP_BUS_IDLE | MT_STEP_BEGIN) &&
+              !MtStepInSequence(MT_STEP_SURVEY_RAILS) && !MtStepInSequence(MT_STEP_SPM_LEAVE) &&
+              !MtStepInSequence(MT_STEP_GUARD) && !MtStepInSequence(MT_STEP_START_DONE),
+          "guard: the steps of the sequences");
+
+    /* A ring with nothing in it, and one with starts but no sequence. */
+    memset(&Ovr, 0, sizeof(Ovr));
+    MtRecAdopt(GRing, 0);
+    st = GStart('W');
+    CHECK(st == STATUS_SUCCESS && !GLast.Hung && GV[0] == 0 && GV[3] == MT_GUARD_GO, "guard: empty ring 0x%x", st);
+    GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+    st = GStart('K');
+    CHECK(st == STATUS_SUCCESS && !GLast.Hung && GV[0] == 0 && Ovr.Clears == 0, "guard: no sequence yet");
+
+    /* A clean start: the next one goes on, naming the last step that came
+     * back. An override left set is deleted. */
+    Fresh(SOC_BOOT);
+    CHECK(GPower('W', TRUE) == STATUS_SUCCESS, "guard: clean power-on");
+    GGpuUp('W');
+    GPut('W', MT_STEP_START_DONE, STATUS_SUCCESS);
+    OvrSet(1);
+    st = GStart('W');
+    CHECK(st == STATUS_SUCCESS && !GLast.Hung && GLast.Step == 0x57u && GV[3] == MT_GUARD_STALE && !Ovr.Set &&
+              Ovr.Clears == 1,
+          "guard: after a clean start 0x%x step 0x%x verdict %u", st, GLast.Step, GV[3]);
+    memset(&Ovr, 0, sizeof(Ovr));
+
+    /* A template with every BEGIN the drivers write: a start from what the
+     * firmware leaves (the survey's clear first), the GPU's start, D3
+     * (bus idle, protection, the domains), a power-on that unwinds at
+     * MFG2. */
+    MtRecAdopt(GRing, 0);
+    (void)GStart('K');
+    Fresh(SOC_BOOT);
+    CHECK(GPower('K', TRUE) == STATUS_SUCCESS, "guard: template on");
+    GGpuUp('K');
+    GPut('K', 0x58u, STATUS_SUCCESS);
+    CHECK(GPower('K', FALSE) == STATUS_SUCCESS, "guard: template off");
+    Soc.Stuck = STUCK_POWER_ON;
+    Soc.StuckArg = 2;
+    CHECK(!NT_SUCCESS(GPower('K', TRUE)) && P.FailStep == MT_STEP_MFG_ON(2), "guard: template unwind");
+    Soc.Stuck = STUCK_NONE;
+    CHECK(GNext() < MT_REC_CAPACITY, "guard: template of %u entries", GNext());
+    memcpy(GTemplate, GRing, sizeof(GRing));
+
+    /* The SoC hung at each BEGIN in turn: every later start refuses and
+     * names it, for either driver; the refusal itself carries it on. */
+    for (ULONG seq = 1; seq <= (ULONG)((MT_REC_HEADER *)GTemplate)->Next; seq++) {
+        ULONG step;
+
+        memcpy(GRing, GTemplate, sizeof(GRing));
+        if (!(GEntry(seq)->Step & MT_STEP_BEGIN))
+            continue;
+        step = GEntry(seq)->Step & ~MT_STEP_BEGIN;
+        begins++;
+        if (step == MT_STEP_CLEAR || step == MT_STEP_UNWIND || step == MT_STEP_BUS_IDLE ||
+            step == MT_STEP_BUS_PROTECT || step == MT_STEP_MFG_ON(2) || step == MT_STEP_MFG_OFF(1) || step == 0x50u)
+            seen |= 1u << (step & 0x1F);
+        GCut(seq);
+        memset(&Ovr, 0, sizeof(Ovr));
+        st = GStart('W');
+        CHECK(st == MT_GUARD_STATUS && GRefused(step, seq, MT_GUARD_REFUSED) &&
+                  GV[2] == ('K' | (ULONG)((MT_REC_ENTRY *)(GTemplate + sizeof(MT_REC_HEADER)))[seq - 1].Session << 8),
+              "guard: hung at 0x%x (seq %u): 0x%x, hung %d step 0x%x", step, seq, st, GLast.Hung, GLast.Step);
+        GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+        st = GStart('K');
+        CHECK(st == MT_GUARD_STATUS && GRefused(step, seq, MT_GUARD_REFUSED), "guard: 0x%x refused again", step);
+        CHECK(Ovr.Clears == 0, "guard: no override, nothing deleted");
+    }
+    CHECK(begins >= 25, "guard: %u BEGIN entries in the template", begins);
+    CHECK(seen == ((1u << (MT_STEP_CLEAR & 0x1F)) | (1u << (MT_STEP_UNWIND & 0x1F)) |
+                   (1u << (MT_STEP_BUS_IDLE & 0x1F)) | (1u << (MT_STEP_BUS_PROTECT & 0x1F)) |
+                   (1u << (MT_STEP_MFG_ON(2) & 0x1F)) | (1u << (MT_STEP_MFG_OFF(1) & 0x1F)) | (1u << 0x10)),
+          "guard: template covers clear, unwind, bus idle and protect, domains on and off, GPU_ID (0x%x)", seen);
+
+    /* Hung at MFG2: refused boot after boot, also once the BEGIN itself
+     * has been overwritten. */
+    {
+        ULONG hung = 0;
+
+        memcpy(GRing, GTemplate, sizeof(GRing));
+        for (ULONG seq = 1; seq <= GNext() && !hung; seq++)
+            if (GEntry(seq)->Step == (MT_STEP_MFG_ON(2) | MT_STEP_BEGIN))
+                hung = seq;
+        GCut(hung);
+        for (int boot = 0; boot < 300; boot++) {
+            st = GStart(boot & 1 ? 'K' : 'W');
+            GPut(boot & 1 ? 'K' : 'W', MT_STEP_STOP, STATUS_SUCCESS);
+            if (st != MT_GUARD_STATUS || !GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_REFUSED)) {
+                CHECK(0, "guard: boot %d after the hang went on (0x%x, step 0x%x)", boot, st, GLast.Step);
+                break;
+            }
+        }
+        CHECK(GNext() > hung + MT_REC_CAPACITY, "guard: the BEGIN has left the ring (next %u)", GNext());
+
+        /* A value other than 1 is not an override, and is left alone. */
+        OvrSet(2);
+        st = GStart('W');
+        CHECK(st == MT_GUARD_STATUS && GV[3] == MT_GUARD_REFUSED && Ovr.Set && Ovr.Clears == 0, "guard: value 2");
+        /* An override that cannot be deleted is not used. */
+        OvrSet(1);
+        Ovr.ClearFails = TRUE;
+        st = GStart('W');
+        CHECK(st == MT_GUARD_STATUS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_UNCLEARED) && Ovr.Set,
+              "guard: undeletable override 0x%x verdict %u", st, GV[3]);
+        /* One that can: one try, and it is gone. */
+        OvrSet(1);
+        st = GStart('W');
+        CHECK(st == STATUS_SUCCESS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_OVERRIDE) && !Ovr.Set &&
+                  Ovr.Clears == 1,
+              "guard: override 0x%x verdict %u", st, GV[3]);
+        /* The try stops before the sequences (SPM0 not there): the guard
+         * stays as it was, and the override is spent. */
+        GPut('W', MT_STEP_SPM_FIND, STATUS_DEVICE_NOT_CONNECTED);
+        GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+        st = GStart('W');
+        CHECK(st == MT_GUARD_STATUS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_REFUSED),
+              "guard: a try that did not get there 0x%x", st);
+        /* A try that gets through: the next start goes on. */
+        OvrSet(1);
+        CHECK(GStart('W') == STATUS_SUCCESS && GV[3] == MT_GUARD_OVERRIDE, "guard: second override");
+        Fresh(SOC_BOOT);
+        CHECK(GPower('W', TRUE) == STATUS_SUCCESS, "guard: the try's power-on");
+        GGpuUp('W');
+        GPut('W', MT_STEP_START_DONE, STATUS_SUCCESS);
+        GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+        memset(&Ovr, 0, sizeof(Ovr));
+        st = GStart('W');
+        CHECK(st == STATUS_SUCCESS && !GLast.Hung && GLast.Step == 0x57u && GV[3] == MT_GUARD_GO,
+              "guard: after a try that came back 0x%x step 0x%x", st, GLast.Step);
+    }
+
+    /* A try that hangs somewhere else: the guard names the new step. */
+    {
+        ULONG guard, hung = 0;
+
+        memcpy(GRing, GTemplate, sizeof(GRing));
+        for (ULONG seq = 1; seq <= GNext() && !hung; seq++)
+            if (GEntry(seq)->Step & MT_STEP_BEGIN)
+                hung = seq;
+        GCut(hung);
+        hung = 0;
+        OvrSet(1);
+        CHECK(GStart('W') == STATUS_SUCCESS && GV[3] == MT_GUARD_OVERRIDE, "guard: override for another step");
+        guard = GNext();
+        Fresh(SOC_BOOT);
+        CHECK(GPower('W', TRUE) == STATUS_SUCCESS, "guard: the try's power-on");
+        for (ULONG seq = guard + 1; seq <= GNext() && !hung; seq++)
+            if (GEntry(seq)->Step == (MT_STEP_MFG_ON(3) | MT_STEP_BEGIN))
+                hung = seq;
+        CHECK(hung != 0, "guard: no MFG3 BEGIN in the try");
+        GCut(hung);
+        st = GStart('K');
+        CHECK(st == MT_GUARD_STATUS && GRefused(MT_STEP_MFG_ON(3), hung, MT_GUARD_REFUSED) &&
+                  GV[2] == ('W' | (ULONG)GEntry(hung)->Session << 8),
+              "guard: hung again at MFG3 0x%x step 0x%x", st, GLast.Step);
+    }
+
+    /* An entry being written when the value was saved (Seq 0) is passed
+     * over: the one before it decides. */
+    memcpy(GRing, GTemplate, sizeof(GRing));
+    {
+        ULONG last = GNext();
+        GPut('K', MT_STEP_MFG_ON(0) | MT_STEP_BEGIN, STATUS_PENDING);
+        GEntry(last + 1)->Seq = 0;
+        MtGuardScan(GRing, &GLast);
+        CHECK(GLast.Step == (GEntry(last)->Step & ~MT_STEP_BEGIN) && GLast.Seq == last,
+              "guard: a half-written newest entry decided (step 0x%x seq %u)", GLast.Step, GLast.Seq);
+    }
+}
+
 /* ---- a record as the drivers leave it, for tools/mt6789-record.py ----
  * mt6789-host --record FILE also writes a ring the way the drivers do:
  * MtRecAdopt and MtRecAppend, the power sequences of mt6789_power.c run on
  * the model, and the drivers' own entries as mt6789.c, device.c,
- * mt6789_host.c and maligpu.c make them. Four boots: maliwddm, going to
- * D3 and back often enough to wrap the ring; malikm with MFG2 never
- * powering up; maliwddm starting, its first job and its stop; malikm
- * stopping at its first read of GPU_ID, as a hang leaves it. */
+ * mt6789_host.c and maligpu.c make them, the start guard's verdict with
+ * them. Four boots: maliwddm, going to D3 and back often enough to wrap
+ * the ring; malikm with MFG2 never powering up; maliwddm starting, its
+ * first job and its stop; malikm stopping at its first read of GPU_ID, as
+ * a hang leaves it. A second file (mt6789-host --record RING GUARD) goes
+ * on from there: maliwddm and malikm refused by the start guard, then
+ * maliwddm on the override, up again. */
 
 static unsigned char Out[MT_REC_BYTES];
 
@@ -553,6 +857,8 @@ static void Put(ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
     MtRecAppend(Out, SocRingWriter, Step, St, SocRingT0 + (ULONG)(Soc.Us / 1000), A, B, C, D);
 }
 
+static MT_GUARD OutGuard;
+
 static void Boot(UCHAR Writer, ULONG T0)
 {
     Fresh(SOC_BOOT);
@@ -560,6 +866,17 @@ static void Boot(UCHAR Writer, ULONG T0)
     SocRingWriter = Writer;
     SocRingT0 = T0;
     MtRecAdopt(Out, MT_REC_BYTES);
+    MtGuardScan(Out, &OutGuard);
+}
+
+/* MtGuardStart, right after START; Ovr is the override. */
+static NTSTATUS Guard(void)
+{
+    ULONG v[4];
+    NTSTATUS st = MtGuardDecide(&OutGuard, &OvrIo, v);
+
+    Put(MT_STEP_GUARD, st, v[0], v[1], v[2], v[3]);
+    return st;
 }
 
 /* MtHostAttach: MFG_TOP mapped, SPM0 found and queried, the lease taken. */
@@ -599,11 +916,11 @@ static void GpuDown(void)
     Put(MK_STEP_GPU_OFF, STATUS_SUCCESS, 0, 0, 0, 0);
 }
 
-/* maliwddm's start up to the lease (mt6789.c): resources, the display
- * dxgkrnl handed over against DFBI, the panel's EDID. */
-static void WddmStart(void)
+/* maliwddm's start after the guard, up to the lease (mt6789.c):
+ * resources, the display dxgkrnl handed over against DFBI, the panel's
+ * EDID. */
+static void WddmResources(void)
 {
-    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
     Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
         0, 0);
     Put(MT_STEP_POST_DISPLAY, STATUS_SUCCESS, 2240, 1400, 8960, MT_D3DFMT_R8G8B8);
@@ -612,6 +929,14 @@ static void WddmStart(void)
     Put(MT_STEP_DFBI_FB, STATUS_SUCCESS, 0, OUT_FB_SIZE, 1 | 1 << 8 | 1 << 16, 0);
     Put(MT_STEP_EDID, STATUS_SUCCESS, 128, 0x0E4C, 0x7010, 0);
     Attach();
+}
+
+/* maliwddm's start: START, the guard going on, the rest. */
+static void WddmStart(void)
+{
+    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
+    CHECK(Guard() == STATUS_SUCCESS, "record: maliwddm's guard");
+    WddmResources();
 }
 
 static void TestRecordFile(const char *Path)
@@ -650,6 +975,8 @@ static void TestRecordFile(const char *Path)
      * entry fails, the lease goes back. */
     Boot('K', 6900);
     Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
+    CHECK(Guard() == STATUS_SUCCESS && !OutGuard.Hung && OutGuard.Step == MT_STEP_OFF_DONE,
+          "record: boot 2 guard, step 0x%x", OutGuard.Step);
     Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
         0, 0);
     Attach();
@@ -681,6 +1008,8 @@ static void TestRecordFile(const char *Path)
      * read of GPU_ID. */
     Boot('K', 7100);
     Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
+    CHECK(Guard() == STATUS_SUCCESS && !OutGuard.Hung && OutGuard.Step == MT_STEP_OFF_DONE,
+          "record: boot 4 guard, step 0x%x", OutGuard.Step);
     Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
         0, 0);
     Attach();
@@ -702,14 +1031,59 @@ static void TestRecordFile(const char *Path)
     printf("record: %d entries over %u starts, %u kept, in %s\n", (int)h->Next, h->Session, MT_REC_CAPACITY, Path);
 }
 
+/* After TestRecordFile: boot 4 hung at the BEGIN of GPU_ID. */
+static void TestGuardFile(const char *Path)
+{
+    MT_REC_HEADER *h = (MT_REC_HEADER *)Out;
+    ULONG hung = (ULONG)h->Next;
+    FILE *f;
+
+    memset(&Ovr, 0, sizeof(Ovr));
+    /* Boot 5, maliwddm: refused at START; dxgkrnl's RemoveDevice then
+     * closes the record (MwMt6789Close). */
+    Boot('W', 7400);
+    CHECK(OutGuard.Hung && OutGuard.Step == MK_STEP_GPU_ID && OutGuard.Seq == hung && OutGuard.Who == ('K' | 4u << 8),
+          "guard file: boot 5 scan step 0x%x seq %u", OutGuard.Step, OutGuard.Seq);
+    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
+    CHECK(Guard() == MT_GUARD_STATUS, "guard file: boot 5 refused");
+    Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
+
+    /* Boot 6, malikm: refused too, on boot 5's GUARD entry. */
+    Boot('K', 6900);
+    CHECK(OutGuard.Hung && OutGuard.Step == MK_STEP_GPU_ID && OutGuard.Seq == hung, "guard file: boot 6 scan");
+    Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
+    CHECK(Guard() == MT_GUARD_STATUS, "guard file: boot 6 refused");
+    Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
+
+    /* Boot 7, maliwddm on the override: one try, which comes up. */
+    Boot('W', 7300);
+    OvrSet(1);
+    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
+    CHECK(Guard() == STATUS_SUCCESS && !Ovr.Set, "guard file: boot 7 override");
+    WddmResources();
+    CHECK(Leased(TRUE) == STATUS_SUCCESS, "guard file: boot 7 on");
+    GpuUp();
+    Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
+    SocRing = NULL;
+    {
+        MT_GUARD g;
+        MtGuardScan(Out, &g);
+        CHECK(!g.Hung && g.Step == MK_STEP_GPU_READY && g.Seq == (ULONG)h->Next - 1, "guard file: goes on after");
+    }
+    f = fopen(Path, "wb");
+    CHECK(f != NULL && fwrite(Out, 1, sizeof(Out), f) == sizeof(Out) && fclose(f) == 0, "guard file: writing %s",
+          Path);
+}
+
 int main(int argc, char **argv)
 {
-    const char *record = NULL;
+    const char *record = NULL, *guard = NULL;
 
-    if (argc == 3 && !strcmp(argv[1], "--record"))
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--record")) {
         record = argv[2];
-    else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--record FILE]\n", argv[0]);
+        guard = argc == 4 ? argv[3] : NULL;
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--record RING [GUARD]]\n", argv[0]);
         return 2;
     }
     TestTables();
@@ -720,8 +1094,11 @@ int main(int argc, char **argv)
     TestPowerOrder();
     TestPowerFailures();
     TestPowerStuck();
+    TestGuard();
     if (record)
         TestRecordFile(record);
+    if (guard)
+        TestGuardFile(guard);
     printf("%d checks, %d failed -> %s\n", checks, fails, fails ? "FAIL" : "PASS");
     return fails != 0;
 }

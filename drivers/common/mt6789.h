@@ -219,6 +219,71 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 
 #define MT_STEP_DSTATE          0x70u           /* maliwddm SetPowerState / malikm D0 entry and exit */
 #define MT_STEP_STOP            0x71u
+#define MT_STEP_GUARD           0x72u           /* the start guard's verdict (MtGuardDecide) */
+
+/* TRUE for an entry that is flushed to disk before the driver goes on: a
+ * BEGIN, a failure, and the end of each sequence (the power sequences, the
+ * GPU's start and stop, a driver start and stop, the guard), so that a
+ * record whose newest sequence entry on disk is a BEGIN means a hang there,
+ * not a crash elsewhere before the lazy flush. */
+BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status);
+
+/* ---- the start guard ----
+ * maliwddm starts at every boot, malikm at every boot it is enabled. If a
+ * power sequence hung the SoC, the record's newest entry of the sequences
+ * is a BEGIN with nothing after it, and the next start would hang the same
+ * way. So each start reads the record first (MtGuardScan, on the ring as
+ * MtRecOpen read it back) and, when a step hung, does not touch the GPU's
+ * power: it writes a GUARD entry naming the step and fails. The GUARD
+ * entry carries the step on, so every later start refuses too, also after
+ * the BEGIN itself has left the ring. Mt6789GuardOverride = 1 (REG_DWORD)
+ * under the driver's service Parameters key lets one start try anyway; the
+ * driver deletes the value, on disk, before that try. A try that does not
+ * reach a step of the sequences leaves the guard as it was. */
+
+#define MT_GUARD_VALUE          L"Mt6789GuardOverride"
+
+/* The steps of the power sequences (0x20..0x41) and of the GPU's own
+ * start and stop (maligpu.h, 0x50..0x60): a BEGIN entry of one marks a step
+ * that can hang the SoC, any other entry of one says the sequence came back
+ * that far. */
+BOOLEAN MtStepInSequence(ULONG Step);
+
+typedef struct _MT_GUARD {
+    BOOLEAN Hung;               /* a step hung: the newest sequence entry is a BEGIN, or a GUARD that refused */
+    ULONG Step;                 /* that step, without MT_STEP_BEGIN; else the newest that came back; 0 none */
+    ULONG Seq;                  /* its entry's Seq */
+    ULONG Who;                  /* its entry's Writer | Session << 8 */
+} MT_GUARD;
+
+/* The ring as read back, before this start appends to it. Entries being
+ * written when the value was saved (Seq 0) are passed over; so are GUARD
+ * entries that let a start go on. */
+void MtGuardScan(const UCHAR *Buf, MT_GUARD *G);
+
+/* GUARD's V[3]; V[0] to V[2] are MT_GUARD's Step, Seq and Who. */
+#define MT_GUARD_GO             0u      /* nothing hung: the start goes on */
+#define MT_GUARD_REFUSED        1u      /* a step hung, no override: the start fails */
+#define MT_GUARD_OVERRIDE       2u      /* a step hung, the override was 1 and is deleted: one try */
+#define MT_GUARD_UNCLEARED      3u      /* a step hung, the override could not be deleted: the start fails */
+#define MT_GUARD_STALE          4u      /* nothing hung; an override that was 1 is deleted */
+
+/* What a refused start fails with. */
+#define MT_GUARD_STATUS         STATUS_DEVICE_HARDWARE_ERROR
+
+typedef struct _MT_GUARD_IO {
+    void *Ctx;
+    /* The override's value; FALSE when it is not there. */
+    BOOLEAN (*Read)(void *Ctx, ULONG *Value);
+    /* Delete it, on disk before returning. */
+    NTSTATUS (*Clear)(void *Ctx);
+} MT_GUARD_IO;
+
+/* The verdict for this start: STATUS_SUCCESS to go on, MT_GUARD_STATUS to
+ * fail. V gets the GUARD entry's values. Io NULL: no override can be set.
+ * Only a value of exactly 1 is an override; it is deleted when it is used,
+ * and also when nothing hung, so none is left set for a later hang. */
+NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, ULONG V[4]);
 
 /* 0x80..0x9F: the panel, from maliwddm (panel_calc.h, docs/MT6789-PANEL.md) */
 #define MT_STEP_PANEL_OPEN      0x80u           /* GPU0's connections and PNLG */
@@ -318,6 +383,7 @@ typedef struct _MT_REC {
     volatile LONG Pending;      /* appended above DISPATCH_LEVEL: MtRecKick queues it */
     volatile LONG Flushed;      /* Next at the last write to the registry */
     UCHAR Writer;
+    MT_GUARD Guard;             /* MtGuardScan of the ring as read back */
     /* While set, this thread's entries that succeeded are left out (and
      * counted): maliwddm's runtime power after the first transitions of a
      * start, which would otherwise fill the ring and flush the hive at
@@ -340,6 +406,12 @@ void MtRecHook(void *Owner, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG
 void MtRecKick(MT_REC *R);
 /* PASSIVE_LEVEL: the last write and flush; the work item is done after. */
 void MtRecClose(MT_REC *R);
+/* PASSIVE_LEVEL, right after MtRecOpen and before anything of the GPU's
+ * power: the start guard (MtGuardDecide) with the override read from, and
+ * deleted in, the key Params (the service's Parameters key, a full
+ * registry path; NULL or empty for none). The GUARD entry is written and
+ * flushed. STATUS_SUCCESS to go on, MT_GUARD_STATUS to fail the start. */
+NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params);
 
 typedef struct _MT_HOST {
     MT_REC *Rec;

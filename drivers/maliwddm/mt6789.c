@@ -49,6 +49,20 @@ NTSTATUS MwMt6789Open(MW_ADAPTER *A)
     A->Gpu.RecOwner = &m->Rec;
     MtRecPut(&m->Rec, MT_STEP_START, STATUS_SUCCESS, MW_BUILD, 0, 0, 0);
 
+    /* The start guard (mt6789.h): a power sequence that hung the SoC at an
+     * earlier start is not run again unless asked. Refused, the start fails
+     * here: before DxgkCbAcquirePostDisplayOwnership, with no display or
+     * GPU register touched, so the GOP framebuffer stays as the firmware
+     * set it for the basic display driver, which is what WDDM 1.2's PnP
+     * rules ask of a start that fails on a UEFI system. */
+    m->Refused = FALSE;
+    st = MtGuardStart(&m->Rec, MwParamsKey());
+    MwLog(A, L"Mt6789Guard", NT_SUCCESS(st) ? 0 : (ULONG)st);
+    if (!NT_SUCCESS(st)) {
+        m->Refused = TRUE;
+        return st;
+    }
+
     RtlZeroMemory(&pick, sizeof(pick));
     st = A->Dxgk.DxgkCbGetDeviceInformation(A->Dxgk.DeviceHandle, &info);
     if (NT_SUCCESS(st)) {

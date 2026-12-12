@@ -6,7 +6,9 @@ malikm and maliwddm keep a ring of what each start, power change and stop
 did on the T70 Pro's GPU0 in the REG_BINARY value Mt6789Record, under
 GPU0's Device Parameters key. This prints every entry kept, oldest first,
 start by start: the step's name, the status's name and the four values
-read the way the record's table describes them.
+read the way the record's table describes them. Under the header it says
+what the next start's guard will find (MtGuardScan): the step that hung,
+and so a start that will be refused, or that the next start goes on.
 
 The input is one file; its kind is told from its contents:
 
@@ -298,6 +300,29 @@ def stop(w, v):
     return []
 
 
+GUARD_VERDICT = {
+    0: "go: nothing hung",
+    1: "refused: a step hung",
+    2: "one try: the override was 1 and is deleted",
+    3: "refused: the override could not be deleted",
+    4: "go: nothing hung, an override left set is deleted",
+}
+
+
+def who(v):
+    if v == 0:
+        return "0"
+    w = v & 0xFF
+    return "%s, session byte %d" % (WRITERS.get(w, "writer 0x%02X" % w), v >> 8 & 0xFF)
+
+
+def guard(w, v):
+    hung = v[3] in (1, 2, 3)
+    return ["verdict %d (%s)" % (v[3], GUARD_VERDICT.get(v[3], "?")),
+            ("hung at " if hung else "last came back from ") + named_step(v[0]) if v[0] else "no step of the sequences",
+            "its seq %d" % v[1], "by " + who(v[2])]
+
+
 def spm_enter(w, v, status=0):
     if status == 0xC00000A3:
         return ["lease held %d" % v[0], "lease poisoned %d" % v[1]]
@@ -476,6 +501,7 @@ STEPS = {
                                       "JS_STATUS " + exception(v[2]), "MMU fault " + mmu_fault(v[3])]),
     0x70: ("DSTATE", dstate),
     0x71: ("STOP", stop),
+    0x72: ("GUARD", guard),
     0x80: ("PANEL_OPEN", lambda w, v: ["roles %s (%s)" % (h(v[0]), roles(v[0])),
                                        "GpioIo %d, I2C %d, other connections %d" % (
                                            v[1] & 0xFF, (v[1] >> 8) & 0xFF, v[1] >> 16),
@@ -535,6 +561,30 @@ for _n in range(4):
     STEPS[0x34 + _n] = ("MFG_OFF(%d)" % _n, mfg_on_off)
 
 
+GUARD = 0x72
+
+
+def in_sequence(step):
+    """A step of the power sequences or of the GPU's start and stop: MtStepInSequence."""
+    return 0x20 <= step <= 0x41 or 0x50 <= step <= 0x60
+
+
+def guard_lines(r):
+    hung, step, seq, w, by = r.guard()
+    if not hung:
+        if step == 0:
+            return ["start guard: the next start goes on (no step of the sequences in the ring)"]
+        return ["start guard: the next start goes on (the newest step of the sequences, seq %d %s, came back)" %
+                (seq, step_name(step))]
+    out = ["start guard: THE NEXT START REFUSES: seq %d %s by %s did not come back" % (
+        seq, step_name(step), who(w))]
+    if by is not None:
+        out.append("  carried by the GUARD entry seq %d%s" % (
+            by["seq"], "; the BEGIN itself is no longer in the ring" if seq < r.next - CAPACITY + 1 else ""))
+    out.append("  to try once anyway: Mt6789GuardOverride = 1 (REG_DWORD) under the driver's service Parameters key")
+    return out
+
+
 def fields(e):
     s = e["step"] & ~BEGIN
     if s not in STEPS:
@@ -591,6 +641,27 @@ class Ring:
         self.misplaced = [e for e in self.entries if (e["seq"] - 1) % CAPACITY != e["slot"] or e["seq"] > self.next]
         self.lost = max(0, self.next - CAPACITY)
 
+    def guard(self):
+        """What the next start's guard finds: MtGuardScan in drivers/common/mt6789_calc.c.
+
+        (hung, step, seq, who, by_guard): the newest entry of the sequences, or the
+        newest GUARD entry that refused, which carries the step it refused on."""
+        slots = {e["slot"]: e for e in self.entries}
+        oldest = self.next - CAPACITY + 1 if self.next > CAPACITY else 1
+        for seq in range(self.next, oldest - 1, -1):
+            e = slots.get((seq - 1) % CAPACITY)
+            if e is None or e["seq"] != seq:
+                continue
+            step = e["step"] & ~BEGIN
+            if step == GUARD:
+                if not e["status"] & 0x80000000:      # NT_SUCCESS: it let its start go on
+                    continue
+                return True, e["v"][0], e["v"][1], e["v"][2], e
+            if not in_sequence(step):
+                continue
+            return bool(e["step"] & BEGIN), step, seq, e["writer"] | e["session"] << 8, None
+        return False, 0, 0, 0, None
+
     def starts(self):
         """The entries in runs of one Session byte, in Seq order."""
         runs = []
@@ -622,6 +693,11 @@ def summary(run, is_last):
     for e in run:
         if failed(e["status"]) and not e["step"] & BEGIN:
             out.append("  failed: seq %d %s %s" % (e["seq"], step_name(e["step"]), status_name(e["status"])))
+        if e["step"] == GUARD and failed(e["status"]):
+            out.append("  REFUSED BY THE START GUARD: %s at seq %d did not come back; the GPU was not powered" % (
+                step_name(e["v"][0]), e["v"][1]))
+        elif e["step"] == GUARD and e["v"][3] == 2:
+            out.append("  started on the override: the guard had %s at seq %d" % (step_name(e["v"][0]), e["v"][1]))
     if last["step"] & BEGIN:
         out.append("  ENDS AT A BEGIN: seq %d %s did not come back%s" % (
             last["seq"], step_name(last["step"]),
@@ -646,6 +722,8 @@ def decode(data, args, where):
     if r.misplaced:
         print("  %d entry(ies) are not in the slot their Seq gives: the value is torn or not one ring" %
               len(r.misplaced))
+    for line in guard_lines(r):
+        print(line)
     all_runs = r.starts()
     runs = all_runs
     if args.session is not None:
