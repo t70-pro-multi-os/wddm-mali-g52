@@ -1,0 +1,82 @@
+From: Jiyu Yang <jiyu.yang@nxp.com>
+Subject: [PATCH] pan: fix missing access tracking in batch read/write helpers
+
+panfrost_batch_write_rsrc() and panfrost_batch_read_rsrc() did not call
+panfrost_batch_update_access() for separate_stencil and shadow_image
+sub-resources, which could cause panfrost_flush_writer() to miss pending
+writes and race against glReadPixels.
+
+Handle separate_stencil and shadow_image recursively, consistent with
+how base.next planes are handled.
+
+This fixes the spop.c conformance test failures on imx95(Panthor).
+
+Fixes: f39194cdd3211 ("panfrost: support MTK 16L32S detiling")
+Cc: mesa-stable
+
+Suggested-by: Boris Brezillon <boris.brezillon@collabora.com>
+Reviewed-by: Boris Brezillon <boris.brezillon@collabora.com>
+Reviewed-by: Erik Faye-Lund <erik.faye-lund@arm.com>
+Signed-off-by: Jiyu Yang <jiyu.yang@nxp.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44611>
+
+Mesa commit 63bb18ab73a19ec8125f51515b16b3f40ce6ca04, backported to 26.2:
+there the two helpers still take the shader stage, which the recursive
+calls pass on, and do not recurse into rsrc->base.next, so neither does
+this.
+---
+ src/gallium/drivers/panfrost/pan_job.c | 26 ++++++++++++--------------
+ 1 file changed, 12 insertions(+), 14 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index c603755..d035f48 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -364,17 +364,16 @@ panfrost_batch_read_rsrc(struct panfrost_batch *batch,
+                          struct panfrost_resource *rsrc,
+                          mesa_shader_stage stage)
+ {
++   if (rsrc->separate_stencil)
++      panfrost_batch_read_rsrc(batch, rsrc->separate_stencil, stage);
++
++   if (rsrc->shadow_image)
++      panfrost_batch_read_rsrc(batch, rsrc->shadow_image, stage);
++
+    uint32_t access = PAN_BO_ACCESS_READ | panfrost_access_for_stage(stage);
+ 
+    pan_resource_update_access(batch->ctx, rsrc, false);
+-
+    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
+-
+-   if (rsrc->separate_stencil)
+-      panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
+-   if (rsrc->shadow_image)
+-      panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
+-
+    panfrost_batch_update_access(batch, rsrc, false);
+ }
+ 
+@@ -383,17 +382,16 @@ panfrost_batch_write_rsrc(struct panfrost_batch *batch,
+                           struct panfrost_resource *rsrc,
+                           mesa_shader_stage stage)
+ {
++   if (rsrc->separate_stencil)
++      panfrost_batch_write_rsrc(batch, rsrc->separate_stencil, stage);
++
++   if (rsrc->shadow_image)
++      panfrost_batch_write_rsrc(batch, rsrc->shadow_image, stage);
++
+    uint32_t access = PAN_BO_ACCESS_WRITE | panfrost_access_for_stage(stage);
+ 
+    pan_resource_update_access(batch->ctx, rsrc, true);
+-
+    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
+-
+-   if (rsrc->separate_stencil)
+-      panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
+-   if (rsrc->shadow_image)
+-      panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
+-
+    panfrost_batch_update_access(batch, rsrc, true);
+ }
+ 
