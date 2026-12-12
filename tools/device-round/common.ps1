@@ -90,6 +90,13 @@ function Step([string]$Name, [scriptblock]$Body) {
   $script:LastResult = $result
 }
 
+# A reason to stop. The checks all run and every reason is kept, so a round
+# that stops names everything that was wrong, not only the last thing.
+function Add-Abort([string]$Why) {
+  if ($script:abort) { $script:abort = "$($script:abort); $Why" } else { $script:abort = $Why }
+  Write-Log "  stop: $Why"
+}
+
 function Skip([string]$Name, [string]$Why) {
   $script:StepNo++
   $id = '{0:D2}' -f $script:StepNo

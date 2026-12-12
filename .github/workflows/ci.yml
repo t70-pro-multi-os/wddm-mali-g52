@@ -293,6 +293,14 @@ jobs:
           New-Item -ItemType Directory -Force $b | Out-Null
           Copy-Item -Recurse tools\device-round $b
           $want = [ordered]@{ 'a-malikm' = 2; 'b-prepare' = 2; 'b-recover' = 2; 'b-check' = 1 }
+          # Every reason a script stops for on a runner, in its summary: a
+          # failed check is not hidden by a later one.
+          $reasons = @{
+            'a-malikm'  = @('no ACPI\HANA678E device', '0 enabled SPM0 MFG power interfaces', 'malikm\malikm.inf')
+            'b-prepare' = @('did not pass m3test and the synced triangle', '0 packages for ACPI\HANA678C', 'no GPU0', '0 enabled SPM0', 'maliwddm\maliwddm.inf')
+            'b-recover' = @('no MtkDisplay package')
+            'b-check'   = @()
+          }
           foreach ($n in $want.Keys) {
             Write-Host "===== $n"
             $pa = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$b\device-round\$n.ps1")
@@ -309,8 +317,12 @@ jobs:
             $err = @($steps | Where-Object { "$($_.Result)" -match '^error:' })
             if ($err) { $err | Format-Table | Out-Host; throw "${n}: a step ended in a PowerShell error" }
             if ($code -ne $want[$n]) { Get-Content "$($dir.FullName)\round.log" | Out-Host; throw "${n}: exit $code, expected $($want[$n])" }
+            $stop = @(Get-Content "$($dir.FullName)\summary.txt")[1]
+            foreach ($r in $reasons[$n]) { if (-not $stop.Contains($r)) { throw "${n}: the summary does not give '$r'" } }
           }
           if (Test-Path C:\mali\keep) { throw 'b-prepare or b-recover changed C:\mali\keep on a runner with nothing to keep' }
+          # b-check's expected exit 1 is still in LASTEXITCODE.
+          exit 0
 
   umd:
     # The UMD for the package: mesa.yml's Panfrost build of the same inputs.
