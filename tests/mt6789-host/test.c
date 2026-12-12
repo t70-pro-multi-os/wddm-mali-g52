@@ -11,26 +11,17 @@
  *     done in an order the hardware would not survive, and only the steps
  *     where going on could hang the bus leave the lease poisoned;
  *   - the page-table encodings of both formats, GPU0's resources by address,
- *     the framebuffer's format and DFBI checks, and the record's ring.
+ *     the framebuffer's format and DFBI checks, and the record's ring;
+ *   - the operating points and DVFS (dvfs.c).
  */
 #include <stdio.h>
 #include <stddef.h>
 #include <pthread.h>
 #include "model.h"
 #include "malimmu_calc.h"
+#include "check.h"
 
-static int fails, checks;
-
-#define CHECK(cond, ...)                                                       \
-    do {                                                                       \
-        checks++;                                                              \
-        if (!(cond)) {                                                         \
-            fails++;                                                           \
-            printf("FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond);             \
-            printf(__VA_ARGS__);                                               \
-            printf("\n");                                                      \
-        }                                                                      \
-    } while (0)
+int fails, checks;
 
 /* ---- the tables ---- */
 
@@ -46,9 +37,8 @@ static void TestTables(void)
     CHECK(MtRailSel(750000, &sel) && sel == 40, "VSRAM selector");
     CHECK(!MtRailSel(676000, &sel) && !MtRailSel(400000, &sel) && !MtRailSel(1300000, &sel), "off-step voltages");
     for (ULONG i = 0; i < MT_OPP_COUNT; i++) {
-        ULONG c = MtPllCon1(MtOpp[i].Khz, MtOpp[i].Posdiv), hz = MtPllHz(c);
-        CHECK(c != 0 && hz <= MtOpp[i].Khz * 1000u && MtOpp[i].Khz * 1000u - hz < 2000, "row %u: CON1 0x%x %u Hz", i,
-              c, hz);
+        ULONG c = MtPllCon1(MtOpp[i].Khz, MtOpp[i].Posdiv), hz = MtPllHz(c), want = MtOpp[i].Khz * 1000u;
+        CHECK(c != 0 && (hz > want ? hz - want : want - hz) < 1000, "row %u: CON1 0x%x %u Hz", i, c, hz);
         CHECK(MtRailSel(MtOpp[i].VgpuUv, &sel) && MtRailSel(MtOpp[i].VsramUv, &sel), "row %u off-step", i);
         CHECK(MtOpp[i].VsramUv >= MtOpp[i].VgpuUv, "row %u: VSRAM below VGPU", i);
         CHECK(i == 0 || MtOpp[i].Khz < MtOpp[i - 1].Khz, "row %u out of order", i);
@@ -1095,13 +1085,14 @@ static void TestGuardFile(const char *Path)
 
 int main(int argc, char **argv)
 {
-    const char *record = NULL, *guard = NULL;
+    const char *record = NULL, *guard = NULL, *dvfs = NULL;
 
-    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--record")) {
+    if (argc >= 3 && argc <= 5 && !strcmp(argv[1], "--record")) {
         record = argv[2];
-        guard = argc == 4 ? argv[3] : NULL;
+        guard = argc >= 4 ? argv[3] : NULL;
+        dvfs = argc == 5 ? argv[4] : NULL;
     } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--record RING [GUARD]]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--record RING [GUARD [DVFS]]]\n", argv[0]);
         return 2;
     }
     TestTables();
@@ -1113,10 +1104,17 @@ int main(int argc, char **argv)
     TestPowerFailures();
     TestPowerStuck();
     TestGuard();
+    TestOppTables();
+    TestGovernor();
+    TestOppChanges();
+    TestOppFailures();
+    TestDvfs();
     if (record)
         TestRecordFile(record);
     if (guard)
         TestGuardFile(guard);
+    if (dvfs)
+        TestDvfsFile(dvfs);
     printf("%d checks, %d failed -> %s\n", checks, fails, fails ? "FAIL" : "PASS");
     return fails != 0;
 }

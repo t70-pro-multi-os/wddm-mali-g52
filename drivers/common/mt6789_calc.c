@@ -71,9 +71,15 @@ const MT_OPP MtOpp[MT_OPP_COUNT] = {
     {  441000, 681250, 750000, 2 }, {  415000, 681250, 750000, 2 }, {  390000, 675000, 750000, 2 },
 };
 
-/* The stock module's PCW (__gpufreq_compute_pcw): kHz times the
- * post-divider, 14 fraction bits, over the 26 MHz reference, truncated.
- * The VCO has to stay in 1.5..3.8 GHz. */
+ULONG MtOppTopFor(BOOLEAN Read, ULONG Efuse)
+{
+    return Read && (Efuse & 0xFFu) == MT_SEGMENT_MT6789T ? MT_OPP_TOP_T : MT_OPP_TOP;
+}
+
+/* The stock module's PCW (__gpufreq_calculate_pcw): the rate in 0.1 MHz
+ * times the post-divider, 14 fraction bits, over the 26 MHz reference,
+ * rounded to the nearest (clk-pll's __mtk_pll_tuning gives the same for
+ * every row). The VCO has to stay in 1.5..3.8 GHz. */
 ULONG MtPllCon1(ULONG Khz, ULONG Posdiv)
 {
     ULONG64 vcoKhz, pcw;
@@ -83,7 +89,7 @@ ULONG MtPllCon1(ULONG Khz, ULONG Posdiv)
     vcoKhz = (ULONG64)Khz << Posdiv;
     if (vcoKhz < 1500000 || vcoKhz > 3800000)
         return 0;
-    pcw = (vcoKhz << 14) / 26000;
+    pcw = (((((ULONG64)(Khz / 100) << Posdiv) << 14) / 26) + 5) / 10;
     if (pcw > 0x3FFFFF)
         return 0;
     return (Posdiv << 24) | (ULONG)pcw;
@@ -116,6 +122,211 @@ BOOLEAN MtRailInTable(ULONG Rail, ULONG Uv)
     for (ULONG i = 0; i < MT_OPP_COUNT; i++)
         if ((Rail == 0 ? MtOpp[i].VgpuUv : MtOpp[i].VsramUv) == Uv)
             return TRUE;
+    return FALSE;
+}
+
+/* ---- operating-point changes ---- */
+
+ULONG MtVsramFor(ULONG VgpuUv)
+{
+    return VgpuUv > MT_VSRAM_FLOOR_UV ? VgpuUv : MT_VSRAM_FLOOR_UV;
+}
+
+BOOLEAN MtOppTableValid(void)
+{
+    for (ULONG i = 0; i < MT_OPP_COUNT; i++) {
+        const MT_OPP *o = &MtOpp[i];
+        ULONG sel;
+
+        if (MtPllCon1(o->Khz, o->Posdiv) == 0 || o->Posdiv != (o->Khz >= 962000 ? 1u : 2u))
+            return FALSE;
+        if (!MtRailSel(o->VgpuUv, &sel) || !MtRailSel(o->VsramUv, &sel) || o->VsramUv != MtVsramFor(o->VgpuUv))
+            return FALSE;
+        if (o->VsramUv < o->VgpuUv || o->VsramUv - o->VgpuUv > MT_BUCK_DIFF_UV)
+            return FALSE;
+        if (i != 0 && (o->Khz >= MtOpp[i - 1].Khz || o->VgpuUv > MtOpp[i - 1].VgpuUv))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* Unsigned as in the module: a VSRAM_GPU below the VGPU never qualifies. */
+static BOOLEAN BuckPair(ULONG VgpuUv, ULONG VsramUv)
+{
+    return VsramUv >= VgpuUv && VsramUv - VgpuUv <= MT_BUCK_DIFF_UV;
+}
+
+ULONG MtOppSpringUp(ULONG Cur, ULONG Top)
+{
+    for (ULONG d = Top; d < MT_OPP_COUNT && Cur < MT_OPP_COUNT; d++)
+        if (BuckPair(MtOpp[Cur].VgpuUv, MtOpp[d].VsramUv))
+            return d;
+    return Cur;
+}
+
+ULONG MtOppSpringDown(ULONG Cur, ULONG Top)
+{
+    for (ULONG d = MT_OPP_COUNT; d-- > Top && Cur < MT_OPP_COUNT;)
+        if (BuckPair(MtOpp[d].VgpuUv, MtOpp[Cur].VsramUv))
+            return d;
+    return Cur;
+}
+
+ULONG MtSettleUs(ULONG Rail, ULONG FromUv, ULONG ToUv)
+{
+    ULONG base = Rail == 0 ? 9u : 8u;
+
+    if (ToUv == FromUv)
+        return 0;
+    return ToUv > FromUv ? (ToUv - FromUv) / 8000u + base : (FromUv - ToUv) / 4000u + base;
+}
+
+/* GPU_ACT_REF_POWER 977 mW at GPU_ACT_REF_FREQ 1100000 kHz and
+ * GPU_ACT_REF_VOLT 85000 (10 uV), each ratio in whole percent. */
+ULONG MtOppPowerMw(ULONG Opp)
+{
+    ULONG64 f, v;
+
+    if (Opp >= MT_OPP_COUNT)
+        return 0;
+    f = (ULONG64)MtOpp[Opp].Khz * 100u / 1100000u;
+    v = (ULONG64)(MtOpp[Opp].VgpuUv / 10u) * 100u / 85000u;
+    return (ULONG)(977u * f * v * v / (100u * 100u * 100u));
+}
+
+ULONG MtOppForPower(ULONG Mw, ULONG Top)
+{
+    if (Top > MT_OPP_FIXED)
+        Top = MT_OPP_FIXED;
+    for (ULONG i = MT_OPP_FIXED; i > Top; i--)
+        if (MtOppPowerMw(i) >= Mw)
+            return i;
+    return Top;
+}
+
+ULONG MtOppCapPercent(ULONG Percent, ULONG Top)
+{
+    if (Top > MT_OPP_FIXED)
+        Top = MT_OPP_FIXED;
+    if (Percent >= 100)
+        return Top;
+    return MtOppForPower(MtOppPowerMw(Top) * Percent / 100u, Top);
+}
+
+/* ---- the governor ---- */
+
+void MtGovSample(MT_GOV *G, ULONG64 BusyUs, ULONG64 SpanUs)
+{
+    ULONG i = G->Taken % MT_GOV_HISTORY;
+
+    if (SpanUs == 0)
+        return;
+    if (BusyUs > SpanUs)
+        BusyUs = SpanUs;
+    G->Util[i] = (UCHAR)(BusyUs * 100u / SpanUs);
+    G->SpanUs[i] = SpanUs > 0xFFFFFFFFu ? 0xFFFFFFFFu : (ULONG)SpanUs;
+    G->Taken++;
+}
+
+/* gpu_util_history_query_loading: newest first, the oldest sample cut to
+ * what is left of the window. */
+ULONG MtGovLoad(const MT_GOV *G)
+{
+    ULONG64 sum = 0, time = 0, load;
+    ULONG n = G->Taken < MT_GOV_HISTORY ? G->Taken : MT_GOV_HISTORY;
+
+    for (ULONG k = 0; k < n && time < MT_GOV_WINDOW_US; k++) {
+        ULONG i = (G->Taken - 1u - k) % MT_GOV_HISTORY;
+        ULONG64 d = G->SpanUs[i], left = MT_GOV_WINDOW_US - time;
+
+        if (d > left)
+            d = left;
+        sum += (ULONG64)G->Util[i] * d;
+        time += d;
+    }
+    load = time != 0 ? sum / time : 0;
+    return load > 100 ? 100u : (ULONG)load;
+}
+
+/* ged_dvfs.c: _init_loading_ud_table's thresholds for the row, then the
+ * loading-based policy's four cases in its order. */
+ULONG MtGovDecide(const MT_GOV *G, ULONG Cur, ULONG Ceiling, ULONG Floor, ULONG *Load)
+{
+    ULONG load = MtGovLoad(G), up = 100u - MT_GOV_MARGIN, high, low, row;
+    LONG next;
+
+    if (Floor > MT_OPP_FIXED)
+        Floor = MT_OPP_FIXED;
+    if (Ceiling > Floor)
+        Ceiling = Floor;
+    if (Cur > MT_OPP_FIXED)
+        Cur = MT_OPP_FIXED;
+    row = Cur < MT_OPP_FIXED ? Cur : MT_OPP_FIXED - 1u;
+    high = up < MT_GOV_ULTRA_HIGH ? up : MT_GOV_ULTRA_HIGH;
+    low = up * MtOpp[row + 1].Khz / MtOpp[row].Khz;
+    if (low < MT_GOV_ULTRA_LOW)
+        low = MT_GOV_ULTRA_LOW;
+    next = (LONG)Cur;
+    if (load >= MT_GOV_ULTRA_HIGH)
+        next -= (LONG)MT_GOV_ULTRA_HIGH_STEP;
+    else if (load < MT_GOV_ULTRA_LOW)
+        next += (LONG)MT_GOV_ULTRA_LOW_STEP;
+    else if (load >= high)
+        next -= 1;
+    else if (load <= low)
+        next += 1;
+    if (next < (LONG)Ceiling)
+        next = (LONG)Ceiling;
+    if (next > (LONG)Floor)
+        next = (LONG)Floor;
+    if (Load != NULL)
+        *Load = load;
+    return (ULONG)next;
+}
+
+/* ---- the GPU's busy time ---- */
+
+void MtLoadRun(MT_LOAD *L, ULONG64 Now)
+{
+    if (L->Running)
+        return;
+    InterlockedIncrement(&L->Seq);
+    L->Since = Now;
+    L->Running = TRUE;
+    InterlockedIncrement(&L->Seq);
+}
+
+void MtLoadIdle(MT_LOAD *L, ULONG64 Now)
+{
+    if (!L->Running)
+        return;
+    InterlockedIncrement(&L->Seq);
+    if (Now > L->Since)
+        L->Done += Now - L->Since;
+    L->Running = FALSE;
+    InterlockedIncrement(&L->Seq);
+}
+
+BOOLEAN MtLoadBusy(MT_LOAD *L, ULONG64 Now, ULONG64 *Busy)
+{
+    for (ULONG i = 0; i < MT_LOAD_TRIES; i++) {
+        LONG seq = InterlockedCompareExchange(&L->Seq, 0, 0);
+        ULONG64 done, since;
+        BOOLEAN running;
+
+        if (seq & 1) {
+            YieldProcessor();
+            continue;
+        }
+        done = L->Done;
+        since = L->Since;
+        running = L->Running;
+        KeMemoryBarrier();
+        if (InterlockedCompareExchange(&L->Seq, 0, 0) == seq) {
+            *Busy = done + (running && Now > since ? Now - since : 0);
+            return TRUE;
+        }
+    }
     return FALSE;
 }
 

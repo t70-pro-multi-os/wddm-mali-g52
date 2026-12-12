@@ -2,11 +2,19 @@
 /*
  * A model of the MT6789 around its GPU, at the register level the power
  * sequence works at: SPM power domains, MFG1's bus protection, the
- * TOPCKGEN muxes and gate, MFGPLL, MFG_TOP and the two PMIC rails, with
- * the PMIC executor's address and mask policy. It refuses (and counts)
- * whatever real hardware would not survive or the stock driver never does,
- * fails any one access on request, and can be made to stick at any of the
- * points the sequence waits on.
+ * TOPCKGEN muxes and gate, MFGPLL with its frequency hopping, MFG_TOP and
+ * the two PMIC rails, with the PMIC executor's address and mask policy. It
+ * refuses (and counts) whatever real hardware would not survive or the
+ * stock driver never does, fails any one access on request (with or
+ * without the access taking effect), and can be made to stick at any of
+ * the points the sequence waits on.
+ *
+ * While the GPU's clock runs, every change of a rail or of MFGPLL is
+ * checked against the operating-point rules (mt6789.h): both rails at
+ * voltages of their columns, VSRAM_GPU at or above VGPU and at most
+ * MT_BUCK_DIFF_UV above it, and the rails at or above what the table
+ * gives the slowest row as fast as the clock (during a hop, the faster
+ * end of it).
  */
 #pragma once
 #define MT6789_NO_HOST
@@ -31,6 +39,7 @@ enum {
     STUCK_RAIL_OFF,             /* ... never goes off */
     STUCK_DA,                   /* a rail's readback is one step off */
     STUCK_MAINPLL,              /* MAINPLL not running, mfg_ref on a MAINPLL parent */
+    STUCK_HOP,                  /* a hop says done and leaves the PCW as it was */
     STUCK_COUNT
 };
 
@@ -51,6 +60,7 @@ typedef struct {
     /* faults */
     unsigned Calls, FailAt;
     NTSTATUS FailStatus;
+    int FailApplies;            /* the failing access takes effect before it fails */
     int Stuck, StuckArg;
     /* what happened */
     unsigned Violations;
@@ -60,7 +70,12 @@ typedef struct {
     ULONG Step[1024];
     NTSTATUS StepStatus[1024];
     int Mfg1WentOff;
+    /* Rail and clock changes while the rails are on, in order. */
+    unsigned Evs;
+    struct { int Kind; ULONG A, B; } Ev[512];
 } SOC;
+
+enum { EV_SEL, EV_CON1, EV_HOP };      /* A: rail / CON1 / PCW; B: selector */
 
 extern SOC Soc;
 
@@ -81,6 +96,9 @@ enum { SOC_COLD, SOC_BOOT, SOC_ON, SOC_PARTIAL, SOC_STATES };
 void SocReset(int State);
 void SocIo(MT_IO *Io);
 int SocAllOff(void);
-int SocAllOn(void);
+int SocAllOn(void);                     /* at MT_OPP_FIXED */
+int SocAllOnAt(ULONG Opp);
+/* The row the rails hold (both selectors a row's), -1 if none. */
+int SocRailsRow(void);
 /* A bitmask of what is on: domains 0-3, ref 4, mux 5, PLL 6, rails 7-8. */
 ULONG SocOnSet(void);

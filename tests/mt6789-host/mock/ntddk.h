@@ -40,3 +40,8 @@ typedef int64_t LONG64;
 #define RtlCopyMemory(d, s, n) memcpy((d), (s), (n))
 #define KeMemoryBarrier() __sync_synchronize()
 #define InterlockedIncrement(p) __atomic_add_fetch((p), 1, __ATOMIC_SEQ_CST)
+#define InterlockedCompareExchange(p, x, c) __sync_val_compare_and_swap((p), (c), (x))
+#define InterlockedExchange(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
+#define InterlockedExchangeAdd(p, v) __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
+#define YieldProcessor() ((void)0)
+#define STATUS_NOT_SUPPORTED            ((NTSTATUS)0xC00000BB)

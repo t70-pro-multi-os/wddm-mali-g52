@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 """tools/mt6789-record.py against the ring mt6789-host --record wrote.
 
-  record-test.py RING [GUARD]              the checks below
+  record-test.py RING [GUARD [DVFS]]       the checks below
   record-test.py RING [GUARD] --forms DIR  keep the reg export and reg
                                            query forms of the ring it
                                            writes, in DIR
@@ -15,7 +15,9 @@ refuses on it as MtGuardScan does; a reg export (UTF-16, wrapped hex) and
 reg query output of the same bytes decode to the same text; a value of
 another size or layout is refused. GUARD, from TestGuardFile: the two
 refused starts, the start on the override, and the decoder's verdict on
-the ring as it stood after each.
+the ring as it stood after each. DVFS, from TestDvfsFile: the operating
+point's entries in the order the start wrote them, decoded, none of them a
+step the guard scans; the decoder's table is drivers/common/mt6789_calc.c's.
 """
 import importlib.util
 import os
@@ -133,6 +135,49 @@ def guard_checks(path, ring_next):
           "carried by the GUARD entry seq %d" % k6[1]["seq"] in out, "guard: the refusal carried, as printed")
 
 
+def dvfs_checks(path):
+    # The decoder's rows are MtOpp's.
+    calc = open(os.path.join(ROOT, "drivers", "common", "mt6789_calc.c")).read()
+    table = calc[calc.index("const MT_OPP MtOpp[MT_OPP_COUNT]"):]
+    table = table[:table.index("};")]
+    rows = [tuple(int(x) for x in m) for m in re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", table)]
+    check(len(rows) == 45 and [r_[0] for r_ in rows] == rec.OPP_KHZ and [r_[1] for r_ in rows] == rec.OPP_VGPU,
+          "the decoder's table is not MtOpp (%d rows)" % len(rows))
+    for s in range(0xD0, 0xE0):
+        check(not rec.in_sequence(s), "step 0x%02X is in the guard's sequences" % s)
+
+    r = rec.Ring(open(path, "rb").read())
+    runs = r.starts()
+    check(len(runs) == 1 and runs[0][0]["step"] == 0x01 and runs[0][-1]["step"] == 0x71, "dvfs: one start, START to STOP")
+    es = [e for e in r.entries if 0xD0 <= e["step"] <= 0xDF]
+    want = [0xD0] + [0xD1] * 6 + [0xD3] + [0xD1] * 4 + [0xD4, 0xD1, 0xD2, 0xD5]
+    check([e["step"] for e in es] == want, "dvfs: entries %s" % [hex(e["step"]) for e in es])
+    check(not any(e["step"] & rec.BEGIN for e in r.entries if 0xD0 <= e["step"] & 0xFF <= 0xDF), "dvfs: a BEGIN")
+    if len(es) == len(want):
+        check(es[0]["v"] == (1 | 1 << 8 | 3 << 16, 7, 1 | 1 << 8 | 0xFF << 24, 0), "dvfs: DVFS_START %s" % (es[0]["v"],))
+        check(es[1]["v"][0] & 0xFFFF == 44 | 41 << 8 and es[1]["v"][1] == 0x0211F627, "dvfs: the first change")
+        bad = es[13]
+        check(bad["status"] == 0xC0000483 and bad["v"][0] >> 24 == 5 and (bad["v"][2] >> 16) & 0xFF == 29 and
+              bad["v"][2] >> 24 == 32, "dvfs: the failed change, rails at 29 and clock at 32")
+        check(es[14]["status"] == 0xC00000BB and es[14]["v"][3] == 1, "dvfs: refused after it")
+    check(not r.guard()[0] and r.guard()[1] == 0x3F, "dvfs: the guard goes on (%s)" % (r.guard()[:2],))
+    code, out = run(path)
+    for want_ in ("0xD0 DVFS_START", "asked 1 (on); running 1 (on); hop yes, table valid; top row 7 (1003 MHz, "
+                  "856.25 mV); from the efuse segment 0x01 (MT6789)\n",
+                  "from row 44 (390 MHz, 675.00 mV); to row 41 (467 MHz, 681.25 mV); rail steps 1; MFGPLL_CON1 "
+                  "0x0211F627 (posdiv 4, PCW 0x11F627, 467.0 MHz)",
+                  "50%; ceiling row 29 (733 MHz, 718.75 mV); was row 7 (1003 MHz, 856.25 mV); budget 444 mW",
+                  "changes 10; fastest row 26, slowest row 44; now row 32 (700 MHz, 700.00 mV); ceiling row 29; "
+                  "mean load 75% over 10 samples; DVFS 1 (on); over 61.0 s",
+                  "failed in rate (MFGPLL not at the new rate after the hop)",
+                  "rails at row 29 (733 MHz, 718.75 mV); clock at row 32 (700 MHz, 700.00 mV)",
+                  "GPU on, an earlier change failed, hop yes; refusal 1 of this start",
+                  "changes 10; refused 1; failed 1; at row 32 (700 MHz, 700.00 mV); ceiling row 29; DVFS 0 (off); "
+                  "changes not recorded one by one 0",
+                  "failed: seq 48 OPP STATUS_DEVICE_HARDWARE_ERROR", "ends at STOP"):
+        check(code == 0 and want_ in out, "dvfs ring: not in the output: " + want_)
+
+
 def main():
     args = sys.argv[1:]
     forms = None
@@ -142,6 +187,7 @@ def main():
         del args[i:i + 2]
     ring_path = args[0]
     guard_path = args[1] if len(args) > 1 else None
+    dvfs_path = args[2] if len(args) > 2 else None
     data = open(ring_path, "rb").read()
 
     # The decoder knows every step the drivers write.
@@ -291,6 +337,8 @@ def main():
 
     if guard_path:
         guard_checks(guard_path, r.next)
+    if dvfs_path:
+        dvfs_checks(dvfs_path)
 
     print("record-test: %d checks, %d failed -> %s" % (checks, fails, "FAIL" if fails else "PASS"))
     return 1 if fails else 0
