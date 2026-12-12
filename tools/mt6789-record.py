@@ -825,7 +825,19 @@ def in_sequence(step):
     return 0x20 <= step <= 0x41 or 0x50 <= step <= 0x60
 
 
+# The start guard is malikm's and maliwddm's; mtkvcu (writer V) has none.
+GUARDED = (ord("W"), ord("K"))
+
+
+def guarded(r):
+    """A record the start guard reads: GPU0's, which has entries of malikm or
+    maliwddm, or none yet. mtkvcu's, in its own value, gets no verdict."""
+    return not r.entries or any(e["writer"] in GUARDED for e in r.entries)
+
+
 def guard_lines(r):
+    if not guarded(r):
+        return []
     hung, step, seq, w, by = r.guard()
     if not hung:
         if step == 0:

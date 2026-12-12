@@ -244,6 +244,8 @@ def main():
                      "translating: larb0 port 1, larb0 port 2"):
             check(want in out, "not in the output: " + want)
         check("step 0xE" not in out, "a step without a name")
+        # mtkvcu has no start guard: no verdict for its record.
+        check("start guard" not in out, "a start guard line for mtkvcu's record")
 
         exp = os.path.join(tmp, "vcu-record.reg")
         open(exp, "wb").write(reg_export(data, VCU_KEY))

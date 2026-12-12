@@ -25,7 +25,8 @@ HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67C8\<instance>\Device Parameters
 
 `tools/device-round` saves it as `vcu-record.bin` when a round closes.
 The decoder below reads it as it reads GPU0's, and in an offline hive it
-looks under both keys. `make -C tests/mtkvcu-host record` checks the
+looks under both keys. mtkvcu has no start guard, so the decoder prints
+no `start guard:` line for its record. `make -C tests/mtkvcu-host record` checks the
 decoder against mtkvcu's steps.
 
 It can be read from the running Windows (`reg query ... /v Mt6789Record`)

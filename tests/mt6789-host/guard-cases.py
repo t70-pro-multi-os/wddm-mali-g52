@@ -13,6 +13,10 @@ carries, with D-state entries (DSTATE is none of the sequences') until
 the BEGIN the refusal carries has been overwritten, and each of those
 states is a case too: the refusal outliving its BEGIN.
 
+Each ring's last state and its refusals also go in with every entry's
+writer made mtkvcu's (V): a record the guard does not read, for which
+both print no line.
+
 OUT.bin gets the rings one after the other (16384 bytes each) and
 OUT.json the lines tools/mt6789-record.py prints for each under its header
 ("start guard: ..." and the lines under it). guard-check.ps1 reads both.
@@ -46,6 +50,17 @@ def at(data, n):
 
 
 DSTATE = 0x70
+VCU = ord("V")
+
+
+def as_vcu(data):
+    """The ring with every entry written by mtkvcu."""
+    b = bytearray(data)
+    for i in range(rec.CAPACITY):
+        o = rec.HEADER + i * rec.ENTRY
+        if struct.unpack_from("<I", b, o)[0]:
+            b[o + 4] = VCU
+    return bytes(b)
 
 
 def filled(data):
@@ -70,8 +85,9 @@ def main():
         sys.exit(__doc__)
     out, rings = sys.argv[1], sys.argv[2:]
     blobs, expected = [], []
-    kinds = {"refuses": 0, "carried": 0, "gone": 0, "goes on": 0, "empty": 0}
+    kinds = {"refuses": 0, "carried": 0, "gone": 0, "goes on": 0, "empty": 0, "mtkvcu's": 0}
     sources = []
+    vcu = []
     for path in rings:
         data = open(path, "rb").read()
         sources.append((os.path.basename(path), data, 0))
@@ -80,29 +96,35 @@ def main():
         f = filled(at(data, carried[-1])) if carried else None
         if f:
             sources.append((os.path.basename(path) + " with D-states after", f[0], f[1]))
+        for n in sorted({nxt} | set(carried[-3:])):
+            vcu.append((os.path.basename(path) + " as mtkvcu's", n, as_vcu(at(data, n))))
+    cases = []
     for name, data, start in sources:
         nxt = struct.unpack_from("<I", data, 12)[0]
-        for n in range(start, nxt + 1):
-            ring = at(data, n)
-            lines = rec.guard_lines(rec.Ring(ring))
-            blobs.append(ring)
-            expected.append({"ring": name, "next": n, "lines": lines})
-            first = lines[0]
-            if "REFUSES" in first:
-                kinds["refuses"] += 1
-                if len(lines) > 1 and "carried by" in lines[1]:
-                    kinds["carried"] += 1
-                    if "no longer in the ring" in lines[1]:
-                        kinds["gone"] += 1
-            elif "no step of the sequences" in first:
-                kinds["empty"] += 1
-            else:
-                kinds["goes on"] += 1
+        cases += [(name, n, at(data, n)) for n in range(start, nxt + 1)]
+    for name, n, ring in cases + vcu:
+        lines = rec.guard_lines(rec.Ring(ring))
+        blobs.append(ring)
+        expected.append({"ring": name, "next": n, "lines": lines})
+        if not lines:
+            kinds["mtkvcu's"] += 1
+            continue
+        first = lines[0]
+        if "REFUSES" in first:
+            kinds["refuses"] += 1
+            if len(lines) > 1 and "carried by" in lines[1]:
+                kinds["carried"] += 1
+                if "no longer in the ring" in lines[1]:
+                    kinds["gone"] += 1
+        elif "no step of the sequences" in first:
+            kinds["empty"] += 1
+        else:
+            kinds["goes on"] += 1
     with open(out + ".bin", "wb") as f:
         f.write(b"".join(blobs))
     with open(out + ".json", "w") as f:
         json.dump(expected, f, indent=0)
-    print("%d rings from %s: %s" % (len(blobs), ", ".join(n for n, _, _ in sources),
+    print("%d rings from %s, and as mtkvcu's: %s" % (len(blobs), ", ".join(n for n, _, _ in sources),
                                     ", ".join("%s %d" % kv for kv in kinds.items())))
     # Every kind of verdict has to be there for the check to mean something.
     missing = [k for k, v in kinds.items() if not v]

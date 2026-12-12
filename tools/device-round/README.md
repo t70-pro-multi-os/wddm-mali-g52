@@ -161,7 +161,8 @@ python3 tools/mt6789-record.py record.txt --summary
 
 The line under the header says `start guard: THE NEXT START REFUSES: seq
 N <step> by <driver>, session byte S did not come back`, or `the next
-start goes on`. A start's summary says `REFUSED BY THE START GUARD: <step>
+start goes on`. mtkvcu's record (`vcu-record.bin`) has no guard and gets
+no such line. A start's summary says `REFUSED BY THE START GUARD: <step>
 at seq N` when it was refused, and `started on the override` when it was
 let through.
 

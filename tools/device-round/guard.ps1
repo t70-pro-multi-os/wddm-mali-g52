@@ -46,7 +46,8 @@ function Get-RecWho([long]$Value) {
 }
 
 # The lines tools/mt6789-record.py prints under its header for this value:
-# "start guard: ..." and, for a refusal, the lines under it.
+# "start guard: ..." and, for a refusal, the lines under it; none for a
+# record that is not malikm's or maliwddm's.
 function Get-GuardLines([byte[]]$Data) {
   $want = $script:RecHeader + $script:RecCapacity * $script:RecEntry
   if (-not $Data) { return @('start guard: not read (no Mt6789Record)') }
@@ -62,6 +63,18 @@ function Get-GuardLines([byte[]]$Data) {
     return @("start guard: not read (not a version 1 record: magic 0x{0:X8}, version {1}, {2} bytes)" -f $magic, $version, $Data.Length)
   }
   $cap = $script:RecCapacity
+  # The guard is malikm's and maliwddm's: a record with entries and none of
+  # theirs (mtkvcu's, writer V) gets no line, as from the decoder.
+  $kept = 0
+  $gpu = $false
+  for ($i = 0; $i -lt $cap -and -not $gpu; $i++) {
+    $o = $script:RecHeader + $i * $script:RecEntry
+    if ([BitConverter]::ToUInt32($Data, $o) -eq 0) { continue }
+    $kept++
+    $w = [int]$Data[$o + 4]
+    if ($w -eq 0x57 -or $w -eq 0x4B) { $gpu = $true }
+  }
+  if ($kept -and -not $gpu) { return @() }
   $oldest = if ($next -gt $cap) { $next - $cap + 1 } else { 1 }
   for ($seq = $next; $seq -ge $oldest -and $seq -ge 1; $seq--) {
     $o = $script:RecHeader + [int](($seq - 1) % $cap) * $script:RecEntry

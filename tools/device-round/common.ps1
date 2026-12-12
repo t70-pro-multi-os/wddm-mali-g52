@@ -448,7 +448,8 @@ function Save-Record([string]$Tag) {
       $g = @(Get-GuardLines ([byte[]]$v))
       $next = [BitConverter]::ToUInt32([byte[]]$v, 12)
       $sess = [BitConverter]::ToUInt32([byte[]]$v, 16)
-      $got += "$($d.InstanceId): $($v.Length) bytes, $next entries, $sess starts; $($g[0])"
+      $verdict = if ($g.Count) { "; $($g[0])" } else { '' }
+      $got += "$($d.InstanceId): $($v.Length) bytes, $next entries, $sess starts$verdict"
     } else {
       $g = @(Get-GuardLines $null)
       $got += "$($d.InstanceId): no Mt6789Record"
