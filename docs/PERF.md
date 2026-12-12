@@ -314,6 +314,30 @@ fence of the packet aborted mid-execution.
 reset adds nothing. A low "% busy" after a TDR therefore means chains
 really ran that little.
 
+## Driver work from the Linux fork
+
+The Panfrost Gallium driver's work on the GL side of the fork
+(`t70-pro-multi-os/mesa`, `feat/integration-3`), as patches 0911 to 0919
+on 26.2 in `mesa-patches/`, for the OpenGL ICD and the D3D UMD alike:
+
+| Patch | What it saves |
+|---|---|
+| 0911, 0912 | a busy buffer mapped for writing: the new BO gets the old contents without the range the map discards |
+| 0913 | a flush with no current batch no longer makes an empty batch (pool BO, descriptors) to submit |
+| 0914 | a BO through the BO cache costs no MADVISE unless it stays there more than a second |
+| 0915 | a BO back from the cache keeps its CPU mapping (`IOCTL_MALIKM_MAP`) |
+| 0916 | the vertex/tiler and fragment submissions of a batch share one BO list, built once |
+| 0917, 0918 | writes into AFBC textures (`glTexSubImage2D`, `UpdateSubresource`) blit from staging inside the batch that renders into the texture, instead of one submission pair each |
+| 0919 | glthread can run (`mesa_glthread=true`); off by default |
+
+0911 reads the old BO with Mesa's streaming-load copy, which on ARM64 is
+built for GCC only, so on Windows it is a plain `memcpy`. Left out: the BO
+labels and the skip of repeated ones (the shim reports uAPI 1.1 to the
+Gallium driver, which then sends no labels), and the Linux DRM shim's
+label call. The writers of a texture are submitted before it turns
+linear, and the written range of SSBOs and transform feedback targets is
+whole, in 0904 and 0908 already.
+
 ## Tools
 
 All from `m5test.exe` (artifact `m3test-arm64`) unless noted. None of
@@ -430,8 +454,9 @@ After a TDR:
   at 2.0.
 - Ideas not started: Mali performance counters (PRFCNT), a shader disk
   cache on Windows (the 40 to 50 ms compiles at process start), CPU-cached
-  staging buffers with explicit cache maintenance, skipping a redundant
-  start-of-chain cache flush.
+  staging buffers with explicit cache maintenance for the D3D and GL
+  drivers (panvk has them: [VULKAN.md](VULKAN.md) section 5), skipping a
+  redundant start-of-chain cache flush.
 - Not done on purpose: running a vertex/tiler chain beside a fragment
   chain (Panfrost shares one tiler heap between batches); the PVTPLL path
   (this TF-A ignores the OTP correction, and Windows has no SCMI client);

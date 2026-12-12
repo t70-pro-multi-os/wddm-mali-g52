@@ -1,0 +1,178 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: keep the CPU mapping of recently cached BOs
+
+A BO that went to the BO cache was unmapped, and mapped again when it was
+taken back: one munmap(), one MMAP_BO ioctl and one mmap() per trip
+through the cache, and then a page fault for every page the next user
+touches. The memory pool of a batch makes this trip once per batch.
+
+Keep the mapping while the BO waits in the cache, until the cache marks
+it purgeable. The mapping goes then: a GEM shmem object keeps its pages
+while a CPU mapping of it exists, so purging a mapped BO frees nothing.
+A BO taken back within a second keeps its mapping, and the cached memory
+that stays mapped is part of the unmarked cached memory, bounded by
+1 MiB.
+
+panfrost_ptr_map() gave a busy persistently mappable resource a new BO
+only when its BO had no CPU mapping, which a BO from the cache may now
+have. Track instead whether a map of the resource returned a pointer into
+its BO.
+
+The mapping is still dropped when the BO enters the cache on 32-bit
+systems, whose address space is too small to hold the mappings of unused
+BOs, and with PAN_MESA_DEBUG=overflow, which changes the protection of
+pool BO pages.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+(cherry picked from commit d6a1e8b77aed6f239c049f4981ee4bddbc880654
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/gallium/drivers/panfrost/pan_bo.c       | 50 +++++++++++++--------
+ src/gallium/drivers/panfrost/pan_resource.c | 12 +++--
+ src/gallium/drivers/panfrost/pan_resource.h |  6 +++
+ 3 files changed, 47 insertions(+), 21 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index b19b24ddcf5..d4c470ee89c 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -103,11 +103,29 @@ err_alloc:
+    return NULL;
+ }
+ 
++static void
++panfrost_bo_munmap(struct panfrost_bo *bo)
++{
++   PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
++
++   if (!bo->ptr.cpu)
++      return;
++
++   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++      mesa_loge("munmap failed: %s", strerror(errno));
++      abort();
++   }
++
++   bo->ptr.cpu = NULL;
++}
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+ 
++   panfrost_bo_munmap(bo);
++
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+@@ -217,6 +235,11 @@ panfrost_bo_cache_mark_purgeable(struct panfrost_device *dev,
+ {
+    list_del(&bo->unmarked_link);
+    dev->bo_cache.unmarked_size -= panfrost_bo_size(bo);
++
++   /* The kernel cannot reclaim the pages of a GEM shmem object while a CPU
++    * mapping of it exists, so the mapping goes first.
++    */
++   panfrost_bo_munmap(bo);
+    pan_kmod_bo_make_evictable(bo->kmod_bo);
+ }
+ 
+@@ -414,22 +437,6 @@ panfrost_bo_mmap(struct panfrost_bo *bo)
+    return 0;
+ }
+ 
+-static void
+-panfrost_bo_munmap(struct panfrost_bo *bo)
+-{
+-   PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
+-
+-   if (!bo->ptr.cpu)
+-      return;
+-
+-   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
+-      mesa_loge("munmap failed: %s", strerror(errno));
+-      abort();
+-   }
+-
+-   bo->ptr.cpu = NULL;
+-}
+-
+ struct panfrost_bo *
+ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+                    const char *label)
+@@ -549,8 +556,15 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+     * the slot has been returned already.
+     */
+    if (bo->dev && p_atomic_read(&bo->refcnt) == 0) {
+-      /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
++      /* A BO that goes to the cache keeps its CPU mapping until the cache
++       * marks it purgeable, see panfrost_bo_cache_mark_purgeable(): taking it
++       * back before that costs no mmap and no page faults on the pages it had
++       * touched. The mapping is dropped here on 32-bit systems, whose address
++       * space is too small to hold the mappings of unused BOs, and when
++       * overflow checking has changed the protection of pool BO pages.
++       */
++      if (sizeof(void *) < 8 || (dev->debug & PAN_DBG_OVERFLOW))
++         panfrost_bo_munmap(bo);
+ 
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 4e51985960c..6a78e6812dc 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1749,8 +1749,6 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       return staging->bo->ptr.cpu;
+    }
+ 
+-   bool already_mapped = bo->ptr.cpu != NULL;
+-
+    /* If we haven't already mmaped, now's the time */
+    if (panfrost_bo_mmap(bo))
+       return NULL;
+@@ -1801,9 +1799,14 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       copy_resource = false;
+    }
+ 
++   /* The BO of a persistently mappable resource is not replaced once a map
++    * has returned a pointer into it. Whether the BO has a CPU mapping does
++    * not tell: a BO from the BO cache may keep the mapping of its previous
++    * user.
++    */
+    if (create_new_bo &&
+        (!(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) ||
+-        !already_mapped)) {
++        !rsrc->bo_mapped)) {
+       /* Make sure we re-emit any descriptors using this resource */
+       panfrost_dirty_state_all(ctx);
+ 
+@@ -1914,6 +1917,9 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+             transfer->base.box.x, transfer->base.box.width);
+       }
+ 
++      if (resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT)
++         rsrc->bo_mapped = true;
++
+       return bo->ptr.cpu + rsrc->plane.layout.slices[level].offset_B +
+              box->z * transfer->base.layer_stride +
+              box_blocks.y *
+diff --git a/src/gallium/drivers/panfrost/pan_resource.h b/src/gallium/drivers/panfrost/pan_resource.h
+index 0e2f8fda534..4a2650126dd 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -98,6 +98,12 @@ struct panfrost_resource {
+    /* Whether the resource owns the backing BO's label */
+    bool owns_label;
+ 
++   /* Whether a map of the resource has returned a pointer into bo. Only
++    * tracked for resources created for persistent mapping: a persistent map
++    * may still use bo, which must then stay the resource's BO.
++    */
++   bool bo_mapped;
++
+    /* CRC state */
+    struct pan_crc_state crc_state;
+ 

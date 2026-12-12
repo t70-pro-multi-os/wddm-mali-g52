@@ -1,0 +1,68 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: don't copy the range a buffer map discards into the shadow BO
+
+When a write map of a buffer that an unsubmitted batch reads gets a new
+BO, the old contents are copied into it. A map with
+PIPE_MAP_DISCARD_RANGE, which is what glBufferSubData() and
+glMapBufferRange(GL_MAP_INVALIDATE_RANGE_BIT) give, overwrites the mapped
+range: copy only what lies before and after it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+(cherry picked from commit 2d6f2c4f8c681c769da472a6bed7f895f4a122b1
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/gallium/drivers/panfrost/pan_resource.c | 29 +++++++++++++++------
+ 1 file changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 6297b0e6f09..4e51985960c 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1637,17 +1637,30 @@ panfrost_box_covers_resource(const struct pipe_resource *resource,
+                                            box->width, box->height, box->depth);
+ }
+ 
+-/* Fill the BO that replaces a busy BO in panfrost_ptr_map() with the old
+- * contents. The source is usually not cached on the CPU side (write-combined
+- * mapping of a non-coherent GPU), so it is read with streaming loads.
++/* Fill the BO that replaces a busy BO in panfrost_ptr_map() with the contents
++ * the map keeps: for a buffer, the range a write map discards is left out.
++ * The source is usually not cached on the CPU side (write-combined mapping
++ * of a non-coherent GPU), so it is read with streaming loads.
+  */
+ static void
+-pan_copy_to_shadow_bo(struct panfrost_bo *dst, struct panfrost_bo *src)
++pan_copy_to_shadow_bo(const struct panfrost_resource *rsrc,
++                      struct panfrost_bo *dst, struct panfrost_bo *src,
++                      const struct pipe_box *box, unsigned usage)
+ {
+-   assert(panfrost_bo_size(dst) >= panfrost_bo_size(src));
++   size_t size = panfrost_bo_size(src);
++   size_t skip_start = size, skip_end = size;
+ 
+-   util_streaming_load_memcpy(dst->ptr.cpu, src->ptr.cpu,
+-                              panfrost_bo_size(src));
++   assert(panfrost_bo_size(dst) >= size);
++
++   if (rsrc->base.target == PIPE_BUFFER &&
++       (usage & PIPE_MAP_DISCARD_RANGE) && !(usage & PIPE_MAP_READ)) {
++      skip_start = MIN2(rsrc->plane.layout.slices[0].offset_B + box->x, size);
++      skip_end = MIN2(skip_start + box->width, size);
++   }
++
++   util_streaming_load_memcpy(dst->ptr.cpu, src->ptr.cpu, skip_start);
++   util_streaming_load_memcpy(dst->ptr.cpu + skip_end, src->ptr.cpu + skip_end,
++                              size - skip_end);
+ }
+ 
+ static bool
+@@ -1816,7 +1829,7 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+ 
+          if (newbo) {
+             if (copy_resource)
+-               pan_copy_to_shadow_bo(newbo, bo);
++               pan_copy_to_shadow_bo(rsrc, newbo, bo, box, usage);
+ 
+             /* Swap the pointers, dropping a reference to
+              * the old BO which is no long referenced from

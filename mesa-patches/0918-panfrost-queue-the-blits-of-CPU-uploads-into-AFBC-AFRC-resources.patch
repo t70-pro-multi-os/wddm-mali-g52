@@ -1,0 +1,255 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: queue the blits of CPU uploads into AFBC/AFRC resources
+
+The hardware has no CPU path to AFBC/AFRC, so a CPU write goes to a linear
+staging resource that a blit copies into the resource when it is unmapped.
+That blit was submitted right away: every glTexSubImage2D() into such a
+texture cost a vertex/tiler and a fragment job submission, with their BO
+cycles, and uploading a glyph or tile atlas piece by piece cost one
+submission pair per piece.
+
+Leave the blit in the batch that renders into the resource, like any other
+draw. Uploads into one resource between two uses then share a submission:
+the batch is submitted when another batch uses the resource, or at the
+next flush. Other contexts see the upload once this one flushes, as GL
+requires of changes to shared objects.
+
+The fragment job of a batch covers the bounding box of its blits. Before a
+blit that would grow that box to more than four times the area the batch
+needs, as uploads scattered over a large texture do, the batch is
+submitted, so such blits go out one batch each as before. A blit into an
+AFBC resource whose superblocks are larger than the effective tile is still
+submitted at once: clean tile writes are forced there, and the fragment
+job reads and writes every tile of its bounding box.
+
+A queued batch keeps the staging BOs it reads alive, so the context
+submits it at once when the staging memory held by its unsubmitted batches
+goes over 8 MiB.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+Commit 2ff92d21916382355ae765969de93c829f361687
+of https://github.com/t70-pro-multi-os/mesa, backported to 26.2, which
+has one current batch, legalizes the format with pan_legalize_format()
+(main: pan_resource_modifier_legalize()) and submits a resource's writer
+with panfrost_flush_writer() (main: panfrost_flush_batch() on the writer
+found in ctx->writers).
+---
+ src/gallium/drivers/panfrost/pan_context.h  |   3 +
+ src/gallium/drivers/panfrost/pan_job.c      |   3 +
+ src/gallium/drivers/panfrost/pan_job.h      |   9 ++
+ src/gallium/drivers/panfrost/pan_resource.c | 138 +++++++++++++++++++-
+ 4 files changed, 147 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 651bce3a400..56c12e28489 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -146,6 +146,9 @@ struct panfrost_context {
+    /* Map from resources to panfrost_batches */
+    struct hash_table *writers;
+ 
++   /* Sum of panfrost_batch::staging_bytes over the batches not submitted */
++   size_t staging_bytes;
++
+    /* Bound job batch */
+    struct panfrost_batch *batch;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 89a8e5e9f07..85ade9ec2c7 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -140,6 +140,9 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+    if (dev->arch >= 10)
+       u_trace_fini(&batch->trace);
+ 
++   assert(ctx->staging_bytes >= batch->staging_bytes);
++   ctx->staging_bytes -= batch->staging_bytes;
++
+    memset(batch, 0, sizeof(*batch));
+    BITSET_CLEAR(ctx->batches.active, batch_idx);
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index 60a081d09d0..7dbcea6476e 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -83,6 +83,15 @@ struct panfrost_batch {
+    /* Shared memory BO bound to the batch, or NULL if none bound yet */
+    struct panfrost_bo *shared_memory;
+ 
++   /* Size of the upload staging BOs that blits of this batch read */
++   size_t staging_bytes;
++
++   /* Area in pixels that the batch needs to render for its upload blits:
++    * its bounding box when it took the first one, plus the box of each later
++    * one.
++    */
++   uint64_t staging_area;
++
+    /* Framebuffer descriptor. */
+    struct pan_ptr framebuffer;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index 6a78e6812dc..63870611ca0 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1457,6 +1457,131 @@ pan_blit_from_staging(struct pipe_context *pctx,
+    panfrost_blit_no_afbc_legalization(pctx, &blit);
+ }
+ 
++/* Bound on the staging memory that unsubmitted batches of a context hold */
++#define PAN_MAX_QUEUED_STAGING_BYTES (8 * 1024 * 1024)
++
++/* Whether the fragment job of a blit into dst reads and writes every tile of
++ * its bounding box. An AFBC superblock larger than the effective tile forces
++ * clean tile writes, which also turn the intersecting preload into an
++ * unconditional one, see GENX(pan_force_clean_write_on)(). The tile size is
++ * the one of a framebuffer with dst as its only attachment, which is what a
++ * blit into dst renders to.
++ */
++static bool
++pan_blit_writes_all_tiles(struct panfrost_screen *screen,
++                          const struct panfrost_resource *dst)
++{
++   if (screen->dev.arch < 6 || !drm_is_afbc(dst->modifier))
++      return false;
++
++   struct pan_image_view view = {
++      .format = dst->image.props.format,
++      .nr_samples = MAX2(dst->base.nr_samples, 1),
++   };
++   struct pan_fb_info fb = {
++      .nr_samples = view.nr_samples,
++      .tile_buf_budget = screen->dev.optimal_tib_size,
++      .z_tile_buf_budget = screen->dev.optimal_z_tib_size,
++   };
++
++   if (util_format_is_depth_or_stencil(view.format)) {
++      fb.zs.view.zs = &view;
++   } else {
++      fb.rt_count = 1;
++      fb.rts[0].view = &view;
++   }
++
++   screen->vtbl.select_tile_size(&fb);
++
++   struct pan_image_block_size tile =
++      pan_effective_tile_block_size(fb.tile_size);
++   struct pan_image_block_size superblock =
++      pan_afbc_superblock_size(dst->modifier);
++
++   return tile.width < superblock.width || tile.height < superblock.height;
++}
++
++/* A batch renders the bounding box of everything it draws. Before the blit
++ * of an upload into dst goes to a batch that already holds upload blits,
++ * submit that batch if the new box would grow its bounding box to more than
++ * four times the area the batch needs plus a row of 16x16 tiles, as uploads
++ * scattered over a large texture would. Such blits then go out one batch
++ * each, as without queueing.
++ */
++static void
++pan_bound_staging_blit_area(struct panfrost_context *ctx,
++                            struct panfrost_resource *dst,
++                            const struct pipe_box *box)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->writers, dst);
++
++   if (!entry)
++      return;
++
++   struct panfrost_batch *batch = entry->data;
++
++   if (!batch->staging_bytes)
++      return;
++
++   uint64_t width = MAX2(batch->maxx, (unsigned)(box->x + box->width)) -
++                    MIN2(batch->minx, (unsigned)box->x);
++   uint64_t height = MAX2(batch->maxy, (unsigned)(box->y + box->height)) -
++                     MIN2(batch->miny, (unsigned)box->y);
++   uint64_t needed =
++      batch->staging_area + (uint64_t)box->width * box->height;
++
++   if (width * height > 4 * needed + 16 * width)
++      panfrost_flush_writer(ctx, dst, "Scattered AFBC write staging blits");
++}
++
++/* The blit of an upload into an AFBC/AFRC resource stays in the batch that
++ * renders into the resource, like any other draw. Uploads into one resource
++ * between two uses then share one submission: the batch is submitted when the
++ * resource is next used by another batch, or at the next flush. The batch
++ * keeps the staging BO it reads alive until then, so it is submitted right
++ * away once the staging memory held by the unsubmitted batches of the context
++ * exceeds PAN_MAX_QUEUED_STAGING_BYTES. A blit whose fragment job reads and
++ * writes every tile it covers is submitted at once: the bounding box of
++ * several such blits can cost more than the blits themselves.
++ */
++static void
++pan_queue_staging_blit(struct panfrost_context *ctx,
++                       struct panfrost_resource *dst,
++                       struct panfrost_resource *staging,
++                       const struct pipe_box *box)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->writers, dst);
++
++   /* Nothing queued, the blit was submitted already. */
++   if (!entry)
++      return;
++
++   struct panfrost_batch *batch = entry->data;
++
++   if (pan_blit_writes_all_tiles(pan_screen(ctx->base.screen), dst)) {
++      panfrost_flush_writer(ctx, dst, "AFBC write staging blit");
++      return;
++   }
++
++   if (!batch->staging_bytes) {
++      batch->staging_area =
++         batch->maxx > batch->minx && batch->maxy > batch->miny
++            ? (uint64_t)(batch->maxx - batch->minx) *
++                 (batch->maxy - batch->miny)
++            : 0;
++   } else {
++      batch->staging_area += (uint64_t)box->width * box->height;
++   }
++
++   size_t size = panfrost_bo_size(staging->bo);
++
++   batch->staging_bytes += size;
++   ctx->staging_bytes += size;
++
++   if (ctx->staging_bytes > PAN_MAX_QUEUED_STAGING_BYTES)
++      panfrost_flush_writer(ctx, dst, "AFBC write staging blit");
++}
++
+ static void
+ pan_blit_to_staging(struct pipe_context *pctx, struct panfrost_transfer *trans)
+ {
+@@ -2475,9 +2600,9 @@ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfe
+       if (transfer->usage & PIPE_MAP_WRITE) {
+          if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
+             /* A batch that renders into the resource and is not submitted
+-             * builds its framebuffer descriptor from the layout and BO the
+-             * resource has when it is submitted: submit it before both
+-             * change.
++             * (this includes the queued blits of earlier uploads) builds its
++             * framebuffer descriptor from the layout and BO the resource has
++             * when it is submitted: submit it before both change.
+              */
+             panfrost_flush_writer(ctx, prsrc, "AFBC/AFRC to linear conversion");
+ 
+@@ -2503,10 +2628,11 @@ panfrost_ptr_unmap_body(struct pipe_context *pctx, struct pipe_transfer *transfe
+                                                 transfer->usage);
+             pan_legalize_format(ctx, prsrc, prsrc->image.props.format, true,
+                                 discard);
++            pan_bound_staging_blit_area(ctx, prsrc, &transfer->box);
+             pan_blit_from_staging(pctx, trans);
+-            panfrost_flush_batches_accessing_rsrc(
+-               ctx, pan_resource(trans->staging.rsrc),
+-               "AFBC write staging blit");
++            pan_queue_staging_blit(ctx, prsrc,
++                                   pan_resource(trans->staging.rsrc),
++                                   &transfer->box);
+ 
+             if (pan_screen(pctx->screen)->force_afbc_packing) {
+                if (panfrost_should_pack_afbc(dev, prsrc))
