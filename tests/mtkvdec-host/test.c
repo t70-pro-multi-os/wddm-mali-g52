@@ -26,7 +26,11 @@
  * which no surface holds, are left out), the access unit's length and
  * the access unit: the rebuilt sets when they changed, then the slices.
  *
- *   mtkvdec-host STREAM [--out FILE] [--plan FILE] [--perturb]
+ * Also, with no stream: refusals of the set builder, the backend's
+ * tracking of the surfaces the decoder has, and maliwddm's check of the
+ * MT6789's decode escapes (video/mtk/mtk_vdec_kmd.h).
+ *
+ *   mtkvdec-host [STREAM [--out FILE] [--plan FILE] [--perturb]]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +38,9 @@
 
 #include "../../tools/windows/vdectest/h264parse.h"
 #include "../../video/mtk/mtk_vdec.h"
+#include "../../video/vdpu383/vdpu383_ioctl.h"
+#include "../../video/vdec_kmd.h"
+#include "../../video/mtk/mtk_vdec_kmd.h"
 
 typedef struct Rec {
     V383_DXVA_PicParams_H264 pp;
@@ -399,6 +406,40 @@ static int tracking(void)
     return bad;
 }
 
+/* maliwddm's check of the MT6789's escapes (mtk_vdec_kmd.h). */
+static int kmd_check(void)
+{
+    VDEC_KMD_CALL c;
+    int bad = 0;
+
+    memset(&c, 0, sizeof(c));
+    c.Code = MW_ESCAPE_VDEC_CALL;
+    c.Version = VDEC_KMD_VERSION;
+    c.Ioctl = IOCTL_MTK_VDEC_OPEN;
+    c.InSize = sizeof(MTK_VDEC_OPEN_IN);
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 1) != VDEC_KMD_OK;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 0) != VDEC_KMD_E_DEVICE;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c) - 1, 1) != VDEC_KMD_E_SIZE;
+    c.OutSize = 4;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 1) != VDEC_KMD_E_LENGTH;
+    c.OutSize = 0;
+    c.InSize--;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 1) != VDEC_KMD_E_LENGTH;
+    /* The VDPU383's calls are not the MT6789's. */
+    c.Ioctl = IOCTL_VDPU383_RUN;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 1) != VDEC_KMD_E_CALL;
+    c.Ioctl = VDEC_KMD_PROBE;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 0) != VDEC_KMD_OK;
+    c.Version++;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 1) != VDEC_KMD_E_VERSION;
+    c.Version--;
+    c.Code++;
+    bad |= mtk_vdec_kmd_check(&c, sizeof(c), 1) != VDEC_KMD_E_SIZE;
+    if (bad)
+        fprintf(stderr, "kmd_check: wrong result\n");
+    return bad;
+}
+
 /* Parameter sets the decoder cannot be given are refused, not mangled. */
 static int refusals(void)
 {
@@ -473,7 +514,7 @@ int main(int argc, char **argv)
         else
             path = argv[a];
     }
-    if (refusals() || tracking() || sizes())
+    if (refusals() || tracking() || kmd_check() || sizes())
         return 1;
     if (!path)
         return 0;

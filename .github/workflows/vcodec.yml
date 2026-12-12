@@ -21,6 +21,8 @@ on:
       - 'tools/mt6789-record.py'
       - 'tests/mtkvcu-host/**'
       - 'video/mtk/**'
+      - 'video/vdec_kmd.h'
+      - 'video/vdpu383/vdpu383_*.h'
       - 'tests/mtkvdec-host/**'
       - 'tests/data/*.264'
       - 'tools/windows/vdectest/h264parse.*'

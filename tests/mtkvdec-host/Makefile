@@ -11,7 +11,8 @@ STREAMS = $(wildcard $(D)/*.264)
 
 M = ../../video/mtk
 
-mtkvdec-host: test.c $(M)/h264_ps.c $(M)/h264_ps.h $(M)/mtk_vdec.c $(M)/mtk_vdec.h $(P)/h264parse.c $(P)/h264parse.h
+mtkvdec-host: test.c $(M)/h264_ps.c $(M)/h264_ps.h $(M)/mtk_vdec.c $(M)/mtk_vdec.h $(M)/mtk_vdec_kmd.h \
+	      ../../video/vdec_kmd.h $(P)/h264parse.c $(P)/h264parse.h
 	$(CC) $(CFLAGS) -o $@ test.c $(M)/h264_ps.c $(M)/mtk_vdec.c $(P)/h264parse.c
 
 run: mtkvdec-host

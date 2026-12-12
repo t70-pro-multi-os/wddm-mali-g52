@@ -13,7 +13,7 @@ what is done.
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode (H.264 first) | H.264 access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; mtkvcu's kernel interface for them, the maliwddm escape and the UMD backend not written |
+| DXVA decode (H.264 first) | H.264 access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; maliwddm's escape reaches mtkvcu's decode sessions, which refuse to open a decoder (`VCU_DECODE`) until SPM0 has the codec lease; the calls for buffers and pictures and the UMD's use of them come with the lease |
 | H.264/HEVC encoder MFT | designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
@@ -115,8 +115,13 @@ words").
   [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md)), so no player process opens a
   codec device, Edge's sandboxed GPU process included. mtkvcu turns them into the IPI
   messages the kernel's vdec driver sends (`AP_IPIMSG_DEC_INIT`,
-  `AP_IPIMSG_DEC_START`, `AP_IPIMSG_DEC_END` and the parameter
-  messages).
+  `AP_IPIMSG_DEC_START`, `AP_IPIMSG_DEC_DEINIT` and the parameter
+  messages). The escape is the VDPU383 path's `MW_ESCAPE_VDEC_CALL`
+  with the MT6789's calls (`video/mtk/mtk_vdec_kmd.h`); maliwddm makes
+  them in a decode session of mtkvcu, a kernel-mode open of its decode
+  interface that a process cannot make. Without the codec lease
+  `IOCTL_MTK_VDEC_OPEN` fails with `STATUS_DEVICE_NOT_READY` (recorded as
+  `VCU_DECODE`) and the UMD offers no MT6789 decoding.
 - **The stock files** are never in this repository; the install kit runs
   `tools/stock-vcodec/stock-vcodec.py` on the official package and
   installs its output with the service.
@@ -370,7 +375,9 @@ recipes are in `video/README.md`):
 - the access units are made by the backend's code (`mtk_vdec.c`), which
   refuses one too big for its buffer without losing the sets it owes the
   decoder, and `make plans` writes them, with their surfaces and
-  references, for the decode test of section 4.
+  references, for the decode test of section 4;
+- maliwddm's check of the MT6789's escapes takes the decode calls with
+  their sizes only, and none of the VDPU383's.
 
 ## 5. Records
 
@@ -392,6 +399,7 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xE9 | VCU_MAP | mmap offset, low | length | | |
 | 0xEA | VCU_LEASE | 1 display lease acquired, 2 released | acquired: window base; released: maps, unmaps << 16 | acquired: framebuffer address, low; released: invalidations, timeouts << 16 | acquired: framebuffer bytes; released: faults, port switches << 16 |
 | 0xEB | VCU_DEVINFO | 0 none (no `DVIN`, or an empty buffer), 1 served, 2 `DVIN` failed or not LK's devinfo; the status is the evaluation's | bytes served | the count (word 0) | word 3, the codec's eFuse word |
+| 0xEC | VCU_DECODE | 1 a decoder asked for (refused without the codec lease); the first 8 refusals, then every 64th | codec (`enum mtk_codec_type`) | width, height << 16 | refusals so far |
 | 0xEF | VCU_STOP | messages sent | timeouts | hellos | |
 
 `VCU_IOMMU`'s events (V[0] bits 7 to 0) and their V[1] to V[3]:

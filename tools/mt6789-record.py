@@ -449,6 +449,8 @@ VCU_RANGES = [(1 << i, n) for i, n in enumerate(
     ["VDEC", "VDEC_FMT", "larb7", "VENC_SYS", "VENC", "SMI", "IOMMU", "GCE", "larb0", "larb1"])]
 VCU_DOMAIN = {1: "VDEC", 2: "VENC"}
 # VCU_DEVINFO's V[0] (drivers/mtkvcu/vcu_devinfo.h).
+VCU_DECODE_EVENT = {1: "a decoder asked for"}
+VCU_CODEC = {1: "H.264", 2: "HEVC", 3: "HEIF", 4: "VP8", 5: "VP9", 6: "MPEG-4", 7: "H.263", 8: "MPEG-1/2"}
 VCU_DEVINFO_KIND = {0: "none: no DVIN or an empty buffer, no file", 1: "served",
                     2: "DVIN failed or not LK's devinfo, no file"}
 VCU_IOMMU_EVENT = {0: "as found", 1: "OVL ports as found", 2: "taken", 3: "a table in use: left alone, no lease",
@@ -532,6 +534,9 @@ STEPS.update({
     0xEA: ("VCU_LEASE", vcu_lease),
     0xEB: ("VCU_DEVINFO", lambda w, v: ["%d (%s)" % (v[0], VCU_DEVINFO_KIND.get(v[0], "?")), "bytes %d" % v[1],
                                         "count %d" % v[2], "word 3 " + h(v[3])]),
+    0xEC: ("VCU_DECODE", lambda w, v: ["%d (%s)" % (v[0], VCU_DECODE_EVENT.get(v[0], "?")),
+                                       "codec %d (%s)" % (v[1], VCU_CODEC.get(v[1], "?")),
+                                       "%dx%d" % (v[2] & 0xFFFF, v[2] >> 16), "refusals %d" % v[3]]),
     VCU_STOP: ("VCU_STOP", lambda w, v: ["messages sent %d" % v[0], "timeouts %d" % v[1], "hellos %d" % v[2]]),
 })
 
