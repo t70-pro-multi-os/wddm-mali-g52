@@ -2,9 +2,10 @@
 ; maliwddm.inf - the full WDDM driver (2.0 by default, 1.3 on request). This
 ; mt6789 branch builds it for the Mali-G57 MC2 of the MediaTek MT6789 and the
 ; T70 Pro's DSI panel (docs/MT6789.md); upstream's RK3576 build binds
-; ACPI\RKCP7402. Binds ACPI\HANA678E, GPU0 in the Mu-Silicium T70 Pro DSDT,
-; present only when the firmware powered the GPU; malikm binds the same
-; device: only one of them can be installed at a time.
+; ACPI\RKCP7402. Binds ACPI\HANA678E, GPU0 in the Mu-Silicium T70 Pro DSDT;
+; the firmware leaves the GPU off and the driver powers it through SPM0
+; (docs/MT6789-POWER.md). malikm binds the same device: only one of them can
+; be installed at a time.
 ;
 ; The user-mode driver is Mesa's d3d10umd with Panfrost (mesa.yml), built
 ; three times, because a process loads a UMD of its own kind:

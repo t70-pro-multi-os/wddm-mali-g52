@@ -284,6 +284,18 @@ NTSTATUS MwBacklightQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi)
 
 /* ---- start, stop, power ---- */
 
+#ifdef MALI_SOC_MT6789
+/* The MT6789's GPU0 lists MFG_TOP and display blocks among its memory
+ * resources, each picked by its address (mt6789.c); none is an RK3576 PWM
+ * channel, and the second one is MFG_TOP. Brightness is not driven here. */
+static BOOLEAN BlFindResource(MW_ADAPTER *A, PHYSICAL_ADDRESS *Pa, ULONG *Len)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Pa);
+    UNREFERENCED_PARAMETER(Len);
+    return FALSE;
+}
+#else
 /* The second memory resource of GPU0, if there is one. */
 static BOOLEAN BlFindResource(MW_ADAPTER *A, PHYSICAL_ADDRESS *Pa, ULONG *Len)
 {
@@ -308,6 +320,7 @@ static BOOLEAN BlFindResource(MW_ADAPTER *A, PHYSICAL_ADDRESS *Pa, ULONG *Len)
     }
     return FALSE;
 }
+#endif
 
 /* Whether the firmware handed over a DSI panel (the resource is there),
  * before MwBacklightStart: for the HdmiHpd default (hpd.c). Nothing is

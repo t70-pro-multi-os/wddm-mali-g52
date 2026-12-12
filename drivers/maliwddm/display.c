@@ -337,6 +337,10 @@ static void ReadEdid(MW_ADAPTER *A)
     }
     ExFreePoolWithTag(out, MW_TAG);
     MwLog(A, L"EdidBytes", A->EdidSize);
+#ifdef MALI_SOC_MT6789
+    MwMt6789Rec(A, MT_STEP_EDID, st, A->EdidSize, A->EdidSize >= 128 ? (ULONG)A->Edid[8] << 8 | A->Edid[9] : 0,
+                A->EdidSize >= 128 ? (ULONG)A->Edid[10] | (ULONG)A->Edid[11] << 8 : 0, 0);
+#endif
 }
 
 /* ---- PnP ---- */
@@ -353,6 +357,11 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     MwLog(A, L"AcquirePostDisplay", (ULONG)st);
     MwBc("DxgkCbAcquirePostDisplayOwnership 0x%08x: %ux%u pitch %u format %u", (ULONG)st,
          A->Fb.Width, A->Fb.Height, A->Fb.Pitch, (ULONG)A->Fb.ColorFormat);
+#ifdef MALI_SOC_MT6789
+    /* Recorded as handed over; R8G8B8 at four bytes a pixel taken as
+     * X8R8G8B8; the firmware's DFBI compared (mt6789.c). */
+    MwMt6789Display(A, st);
+#endif
     if (!NT_SUCCESS(st) || A->Fb.Width == 0 || BytesPerPixel(A->Fb.ColorFormat) == 0)
         return STATUS_UNSUCCESSFUL;
     MwLog(A, L"FbWidth", A->Fb.Width);
@@ -430,6 +439,9 @@ NTSTATUS APIENTRY MwStopDeviceAndReleasePostDisplayOwnership(IN_CONST_PVOID Mini
     MW_ADAPTER *dev = (MW_ADAPTER *)MiniportDeviceContext;
     UNREFERENCED_PARAMETER(TargetId);
     *DisplayInfo = dev->Fb;
+#ifdef MALI_SOC_MT6789
+    MwMt6789DisplayBack(dev, DisplayInfo);
+#endif
     MwAdapterStop(dev);
     return STATUS_SUCCESS;
 }

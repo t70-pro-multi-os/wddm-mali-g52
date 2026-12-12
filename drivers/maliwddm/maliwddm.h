@@ -30,16 +30,16 @@
 #endif
 
 #ifdef MALI_SOC_MT6789
-/* The MT6789's GPU clock and supplies (mt6789.c). */
+#include "../common/mt6789.h"
+/* The MT6789's GPU0 resources, GPU power and record (mt6789.c). */
 typedef struct _MW_MT6789 {
-    PUCHAR Apmixed, Topckgen;   /* MFGPLL and mfg_pll_sel, mapped for the start */
-    ULONG Opp;                  /* index in the T70 module's table; 44 is the firmware's 390 MHz */
-    ULONG Changes, Fails, LastBusy;
-    BOOLEAN GovOn;              /* the governor runs (setting Dvfs 1) */
-    volatile LONG FaultAsked;   /* a job fault: to the lowest point */
-    KEVENT Stop;
-    PVOID Thread;
-    ULONG64 LastTick, LastJobTicks, LastRun;
+    MT_REC Rec;
+    MT_HOST Host;
+    BOOLEAN Opened;             /* Rec is open: MwMt6789Close has work */
+    BOOLEAN Attached;           /* Host holds SPM0's MFG lease */
+    PHYSICAL_ADDRESS GpuPa, MfgTopPa;
+    ULONG PostFormat;           /* the framebuffer's format as dxgkrnl handed it over */
+    DEVICE_POWER_STATE Dstate;
 } MW_MT6789;
 #endif
 
@@ -992,15 +992,22 @@ void MwDcClean(PVOID Va, SIZE_T Length);            /* cache.asm */
 void MwDcCleanInvalidate(PVOID Va, SIZE_T Length);
 void MwCommandStop(MW_ADAPTER *A);
 void MwCommandFree(MW_ADAPTER *A);     /* RemoveDevice: the vsync timer */
+void MwCommandGpuStop(MW_ADAPTER *A);  /* PASSIVE: MkGpuStop against the ISR and MMU flushes */
 void MwArmPoll(MW_ADAPTER *A);
 void MwCommandSettings(MW_ADAPTER *A);
 NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D);   /* PASSIVE; the queue's part */
 
-/* mt6789.c: the MT6789's GPU clock and supplies */
+/* mt6789.c: the MT6789's GPU0 resources, GPU power and record */
 #ifdef MALI_SOC_MT6789
-ULONG MwMt6789Start(MW_ADAPTER *A);
-void MwMt6789Stop(MW_ADAPTER *A);
-void MwMt6789Fault(MW_ADAPTER *A);
+NTSTATUS MwMt6789Open(MW_ADAPTER *A);  /* StartDevice, first: the record, resources by address */
+NTSTATUS MwMt6789MapGpu(MW_ADAPTER *A);
+NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A); /* PASSIVE: the lease and the power sequence */
+void MwMt6789GpuOff(MW_ADAPTER *A);    /* PASSIVE, the GPU not ready */
+void MwMt6789Power(MW_ADAPTER *A, DEVICE_POWER_STATE State);
+void MwMt6789Close(MW_ADAPTER *A);     /* the stop's end and RemoveDevice; safe to repeat */
+void MwMt6789Rec(MW_ADAPTER *A, ULONG Step, NTSTATUS Status, ULONG V0, ULONG V1, ULONG V2, ULONG V3);
+void MwMt6789Display(MW_ADAPTER *A, NTSTATUS PostStatus);
+void MwMt6789DisplayBack(MW_ADAPTER *A, PDXGK_DISPLAY_INFORMATION Info);
 ULONG MwMt6789GpuHz(MW_ADAPTER *A, PULONG Raw);
 ULONG MwMt6789MaxHz(MW_ADAPTER *A);
 #endif

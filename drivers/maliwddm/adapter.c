@@ -749,12 +749,11 @@ static NTSTATUS GpuClk(MW_ADAPTER *A, MW_ESCAPE_GPUCLK_DATA *D, ULONG Size)
  * them in for a driver that does not, and they were blank. There is no
  * dedicated memory to report: every allocation is system memory. */
 #else /* MALI_SOC_MT6789 */
-/* The GPU's clock on the MT6789 is MFGPLL behind TOPCKGEN's mfg_pll_sel.
- * The firmware (Mu-Silicium GpuPowerDxe) powers the GPU at 390 MHz with
- * vgpu 675 mV and vsram 750 mV, the stock module's lowest operating point.
- * This driver changes the clock only through the governor in mt6789.c
- * (setting Dvfs, off by default); the RK3576 GpuClk setting and escape do
- * nothing here, and there is no TSADC to read. */
+/* The GPU's clock on the MT6789 is MFGPLL behind TOPCKGEN's mfg_pll_sel,
+ * set by the power sequence (mt6789.c) to the stock table's lowest point,
+ * 390 MHz with VGPU 675 mV and VSRAM_GPU 750 mV, and not changed after.
+ * The RK3576 GpuClk setting and escape do nothing here, and there is no
+ * TSADC to read. */
 static void GpuRailInit(MW_ADAPTER *A)
 {
     KeInitializeSpinLock(&A->ClkLock);
@@ -763,19 +762,12 @@ static void GpuRailInit(MW_ADAPTER *A)
     A->ThermOn = FALSE;
     A->GpuClkHigh = 0;
     A->RailSource = 1;
-    A->RailUv = MwMt6789Start(A);
     MwLog(A, L"GpuRailUv", A->RailUv);
     if (A->ClkLogItem == NULL && MwDriverObject != NULL) {
         A->ClkLogItem = (PIO_WORKITEM)ExAllocatePool2(POOL_FLAG_NON_PAGED, IoSizeofWorkItem(), MW_TAG);
         if (A->ClkLogItem != NULL)
             IoInitializeWorkItem(MwDriverObject, A->ClkLogItem);
     }
-}
-
-static BOOLEAN GpuClkSafe(MW_ADAPTER *A)
-{
-    MwMt6789Stop(A);
-    return TRUE;
 }
 
 /* No clock change is ever pending between chains here, and there is no
@@ -808,10 +800,10 @@ void MwTdrLogQueue(MW_ADAPTER *A)
         IoQueueWorkItemEx(A->ClkLogItem, TdrLogWork, DelayedWorkQueue, A);
 }
 
+/* A job fault: the clock is already the lowest point. */
 void MwGpuClkFallback(MW_ADAPTER *A)
 {
-    /* A job fault: back to the firmware's operating point. */
-    MwMt6789Fault(A);
+    UNREFERENCED_PARAMETER(A);
 }
 
 static NTSTATUS GpuClk(MW_ADAPTER *A, MW_ESCAPE_GPUCLK_DATA *D, ULONG Size)
@@ -858,6 +850,13 @@ static void PublishIdentity(MW_ADAPTER *A)
     ZwClose(key);
 }
 
+#ifdef MALI_SOC_MT6789
+/* The Mali's register block by its address (mt6789.c MwMt6789Open). */
+static NTSTATUS MapGpu(MW_ADAPTER *A)
+{
+    return MwMt6789MapGpu(A);
+}
+#else
 /* The first memory resource is the GPU's register block. */
 static NTSTATUS MapGpu(MW_ADAPTER *A)
 {
@@ -879,6 +878,7 @@ static NTSTATUS MapGpu(MW_ADAPTER *A)
     }
     return A->Gpu.Regs ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
 }
+#endif
 
 static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_INFO StartInfo,
                                        IN_PDXGKRNL_INTERFACE Dxgk, OUT_PULONG Sources, OUT_PULONG Children)
@@ -911,6 +911,13 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwCommandSettings(a);
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
+#ifdef MALI_SOC_MT6789
+    /* GPU0's resources by address; without the Mali's or MFG_TOP's range
+     * the start fails here, before the display is taken over. */
+    st = MwMt6789Open(a);
+    if (!NT_SUCCESS(st))
+        return MwRet(a, L"Fail_Resources", st);
+#endif
 #if !MW_RENDER_ONLY
     st = MwDisplayStart(a);
     if (!NT_SUCCESS(st))
@@ -922,8 +929,19 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     st = MapGpu(a);
     if (NT_SUCCESS(st))
         st = MkMmuInit(&a->Gpu);
+#ifdef MALI_SOC_MT6789
+    /* The firmware leaves the GPU off: powered here, and off again if it
+     * does not come up. */
+    if (NT_SUCCESS(st))
+        st = MwMt6789GpuOn(a);
     if (NT_SUCCESS(st))
         st = MkGpuInit(&a->Gpu);
+    if (!NT_SUCCESS(st))
+        MwMt6789GpuOff(a);
+#else
+    if (NT_SUCCESS(st))
+        st = MkGpuInit(&a->Gpu);
+#endif
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
 #if !MW_RENDER_ONLY
@@ -964,12 +982,22 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     if (a->GpuUp)
         MwVdecStart(a);
     MwLog(a, L"Started", 1);
+#ifdef MALI_SOC_MT6789
+    MwMt6789Rec(a, MT_STEP_START_DONE, STATUS_SUCCESS, a->GpuUp, *Sources, *Children, a->Gpu.Powered);
+#endif
     return STATUS_SUCCESS;
 }
 
 static void StopGpu(MW_ADAPTER *A)
 {
+#ifdef MALI_SOC_MT6789
+    /* Not ready against the ISR and the MMU flushes, then powered off,
+     * while its registers are still mapped. */
+    MwCommandGpuStop(A);
+    MwMt6789GpuOff(A);
+#else
     MkGpuStop(&A->Gpu);
+#endif
     MkMmuFree(&A->Gpu);
     if (A->Gpu.Regs != NULL) {
         MmUnmapIoSpace((PVOID)A->Gpu.Regs, A->Gpu.RegsLength);
@@ -1007,8 +1035,6 @@ static void StopGpu(MW_ADAPTER *A)
         A->ClkPending = MW_CLK_PENDING | MwClkVal(0, 2);
         ClkApply(A);
     }
-#else
-    (void)GpuClkSafe(A);
 #endif
     if (A->CruClkVa != NULL) {
         MmUnmapIoSpace(A->CruClkVa, PAGE_SIZE);
@@ -1048,6 +1074,10 @@ void MwAdapterStop(MW_ADAPTER *A)
     MwHpdStop(A);
     MwBacklightStop(A);
     MwDisplayStop(A);
+#ifdef MALI_SOC_MT6789
+    /* The lease given back and the record's last write. */
+    MwMt6789Close(A);
+#endif
 }
 
 static NTSTATUS APIENTRY MwStopDevice(IN_CONST_PVOID Context)
@@ -1076,6 +1106,10 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
         MwBacklightStop(a);
     }
     KeFlushQueuedDpcs();
+#ifdef MALI_SOC_MT6789
+    /* After a start that failed: the GPU off, the lease and the record. */
+    MwMt6789Close(a);
+#endif
     MwCommandFree(a);
     MwProbeStop(a);
     ExFreePoolWithTag(a, MW_TAG);
@@ -1106,6 +1140,10 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
         MwBacklightPower(a, State == PowerDeviceD0);
     else if (a != NULL) {
         MwScanPower(a, State == PowerDeviceD0);
+#ifdef MALI_SOC_MT6789
+        /* The GPU off outside D0 and on again in it (mt6789.c). */
+        MwMt6789Power(a, State);
+#endif
         MwLog(a, L"AdapterPowerState", (ULONG)State);
     }
     return STATUS_SUCCESS;
@@ -1177,6 +1215,10 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
             a->DpcMaxTicks = d;
     }
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+#ifdef MALI_SOC_MT6789
+    /* Record entries made at interrupt level (a job's result, a reset). */
+    MtRecKick(&a->Mt.Rec);
+#endif
     InterlockedExchange64(&a->LastDpcTick, (LONG64)MwTick());
     MwProfEnd(&a->Prof[MW_DDI_DPC], t0);
     (void)MwDdiExit(&S_Dpc, STATUS_SUCCESS);
@@ -1395,7 +1437,7 @@ int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC)
     return 0;
 }
 
-/* MFGPLL as the APMIXED and TOPCKGEN registers have it now (mt6789.c). */
+/* The fixed point while the GPU is on (mt6789.c). */
 ULONG MwGpuClkHzNow(MW_ADAPTER *A)
 {
     return MwMt6789GpuHz(A, NULL);

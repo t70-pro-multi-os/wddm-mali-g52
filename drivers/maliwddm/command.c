@@ -674,7 +674,7 @@ static void Kick(MW_ADAPTER *A)
     while (!A->Running && A->QCount != 0) {
         MW_SUBMISSION *s = &A->Queue[A->QHead];
 
-        if (!A->GpuUp || s->Next >= s->Count) {
+        if (!A->GpuUp || !A->Gpu.Ready || s->Next >= s->Count) {
             if (s->Count != 0 && s->SubmitTick != 0)
                 Sample(A, MwTick() - s->SubmitTick, &A->FenceCount, &A->FenceTicks, &A->FenceMaxTicks,
                        A->FenceHist);
@@ -774,6 +774,17 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
 
     if (!A->Running)
         return FALSE;
+    if (!gpu->Ready) {
+        /* The GPU went down under a chain (MwCommandGpuStop): ended and
+         * failed, its registers not touched. */
+        JobEnded(A, MW_PERF_JOB_FAILED, CheckTimeout);
+        A->Running = FALSE;
+        A->StopAsked = FALSE;
+        A->JobsFailed++;
+        A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
+        A->Queue[A->QHead].ResumeTail = 0;
+        return TRUE;
+    }
     bits = MkJobTakeStatus(gpu, slot);
     if (bits & (1u << (16 + slot)) || gpu->MmuIrqStatus != 0) {
         A->LastJsStatus = MkJobSlotStatus(gpu, slot);
@@ -814,6 +825,8 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
         return FALSE;
     }
 
+    /* The first chain's outcome, once per start (the MT6789's record). */
+    MkGpuNoteJob(gpu, slot, bits);
     JobEnded(A, failed ? MW_PERF_JOB_FAILED | (A->LastJsStatus & 0xFF) : JS_STATUS_DONE, CheckTimeout);
     A->Running = FALSE;
     A->StopAsked = FALSE;
@@ -1357,6 +1370,25 @@ void MwCommandFree(MW_ADAPTER *A)
     }
 }
 
+static BOOLEAN SyncGpuStop(PVOID Context)
+{
+    MkGpuStop(&((MW_ADAPTER *)Context)->Gpu);
+    return TRUE;
+}
+
+/* Before the GPU is powered off, PASSIVE_LEVEL: its interrupts masked and
+ * it marked not ready inside the interrupt's lock, so no ISR, poll or
+ * submission is still reading its registers, and under MmuLock, so no
+ * page-table flush is (FlushRange runs only while it is ready). Without a
+ * connected interrupt, directly. */
+void MwCommandGpuStop(MW_ADAPTER *A)
+{
+    ExAcquireFastMutex(&A->MmuLock);
+    if (!Synchronize(A, SyncGpuStop, A))
+        MkGpuStop(&A->Gpu);
+    ExReleaseFastMutex(&A->MmuLock);
+}
+
 void MwCommandStop(MW_ADAPTER *A)
 {
     A->Stopping = TRUE;
@@ -1533,7 +1565,7 @@ static void TdrSnap(MW_ADAPTER *a)
     t->Running = a->Running;
     t->Slot = a->RunningSlot;
     t->RunMs = a->Running ? (ULONG)((it - a->JobStart) / 10000) : 0;
-    if (a->Gpu.Regs != NULL && a->GpuUp) {
+    if (a->Gpu.Regs != NULL && a->GpuUp && a->Gpu.Ready) {
         t->JsStatus = MkJobSlotStatus(&a->Gpu, a->RunningSlot);
         t->JsHeadLo = (ULONG)MkJobHead(&a->Gpu, a->RunningSlot);
         t->JsTailLo = (ULONG)MkJobTail(&a->Gpu, a->RunningSlot);
@@ -1613,7 +1645,7 @@ static BOOLEAN SyncReset(PVOID Context)
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 
     TdrSnap(a);
-    if (a->Running)
+    if (a->Running && a->Gpu.Ready)
         MkJobHardStop(&a->Gpu, a->RunningSlot);
     a->Running = FALSE;
     /* A TDR above 600 MHz: 594 MHz now, counted for the fault policy. */
