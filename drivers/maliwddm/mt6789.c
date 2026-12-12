@@ -50,7 +50,9 @@ NTSTATUS MwMt6789Open(MW_ADAPTER *A)
     MtRecPut(&m->Rec, MT_STEP_START, STATUS_SUCCESS, MW_BUILD, 0, 0, 0);
 
     /* The start guard (mt6789.h): a power sequence that hung the SoC at an
-     * earlier start is not run again unless asked. Refused, the start fails
+     * earlier start is not run again unless asked, and while the probation
+     * is set this start is counted first and refused at its limit (a dark
+     * panel hangs nothing the record could show). Refused, the start fails
      * here: before DxgkCbAcquirePostDisplayOwnership, with no display or
      * GPU register touched, so the GOP framebuffer stays as the firmware
      * set it for the basic display driver, which is what WDDM 1.2's PnP

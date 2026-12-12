@@ -5,9 +5,10 @@
 #
 # The scan is MtGuardScan (drivers/common/mt6789_calc.c), as the decoder's
 # Ring.guard() has it: from the newest entry back, the first GUARD entry
-# that refused (it carries the step it refused on) or the first entry of
-# the power sequences or of the GPU's start and stop. A BEGIN there is a
-# step that never came back, and the next start refuses.
+# that refused for a hang (it carries the step it refused on) or the first
+# entry of the power sequences or of the GPU's start and stop. A BEGIN there
+# is a step that never came back, and the next start refuses. A refusal of
+# the probation (verdict 5) is passed over: nothing had hung.
 #
 # SPDX-License-Identifier: GPL-2.0
 
@@ -17,6 +18,7 @@ $script:RecEntry = 32
 $script:RecCapacity = 511
 $script:RecBegin = 0x8000
 $script:RecGuard = 0x72
+$script:RecGuardProbation = 5
 $script:RecSteps = @{
   0x20 = 'RAIL_SELECT'; 0x21 = 'VGPU_ON'; 0x22 = 'VSRAM_ON'; 0x27 = 'BUS_RELEASE'; 0x28 = 'REF_ON'
   0x29 = 'PLL_PROGRAM'; 0x2A = 'PLL_ON'; 0x2B = 'MUX_PLL'; 0x2C = 'BG3D_ON'; 0x2D = 'MFGTOP_CONFIG'
@@ -72,6 +74,7 @@ function Get-GuardLines([byte[]]$Data) {
     if ($step -eq $script:RecGuard) {
       $status = [long][BitConverter]::ToUInt32($Data, $o + 8)
       if ($status -lt 2147483648) { continue }         # NT_SUCCESS: it let its start go on
+      if ([BitConverter]::ToUInt32($Data, $o + 28) -eq $script:RecGuardProbation) { continue }
       $hStep = [long][BitConverter]::ToUInt32($Data, $o + 16)
       $hSeq = [long][BitConverter]::ToUInt32($Data, $o + 20)
       $hWho = [long][BitConverter]::ToUInt32($Data, $o + 24)

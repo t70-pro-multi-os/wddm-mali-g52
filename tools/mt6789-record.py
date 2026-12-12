@@ -17,7 +17,10 @@ The input is one file; its kind is told from its contents:
   query     the output of `reg query <key> /v Mt6789Record`
   hive      an offline SYSTEM hive (needs regipy: pip install regipy).
             Every ControlSetNNN\\Enum\\ACPI\\HANA678E\\<instance>\\Device
-            Parameters is read.
+            Parameters is read, and the guard's values of each driver
+            (Mt6789Guard; the override and the probation under
+            Services\\<driver>\\Parameters) are printed. Nothing is
+            written to the hive: --apply-logs works on a copy.
 
 A SYSTEM hive copied from a Windows that did not shut down cleanly is
 "dirty": the newest changes, the record's last entries among them, may
@@ -306,6 +309,7 @@ GUARD_VERDICT = {
     2: "one try: the override was 1 and is deleted",
     3: "refused: the override could not be deleted",
     4: "go: nothing hung, an override left set is deleted",
+    5: "refused by the probation: its starts are used up, or the count could not be written",
 }
 
 
@@ -321,6 +325,10 @@ def guard(w, v):
     return ["verdict %d (%s)" % (v[3], GUARD_VERDICT.get(v[3], "?")),
             ("hung at " if hung else "last came back from ") + named_step(v[0]) if v[0] else "no step of the sequences",
             "its seq %d" % v[1], "by " + who(v[2])]
+
+
+def probation(w, v):
+    return ["start %d of %d" % (v[0], v[1])]
 
 
 def spm_enter(w, v, status=0):
@@ -435,6 +443,7 @@ STEPS = {
     0x70: ("DSTATE", dstate),
     0x71: ("STOP", stop),
     0x72: ("GUARD", guard),
+    0x73: ("PROBATION", probation),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)
@@ -442,6 +451,8 @@ for _n in range(4):
 
 
 GUARD = 0x72
+PROBATION = 0x73
+GUARD_PROBATION = 5
 
 
 def in_sequence(step):
@@ -523,7 +534,8 @@ class Ring:
         """What the next start's guard finds: MtGuardScan in drivers/common/mt6789_calc.c.
 
         (hung, step, seq, who, by_guard): the newest entry of the sequences, or the
-        newest GUARD entry that refused, which carries the step it refused on."""
+        newest GUARD entry that refused for a hang, which carries the step it
+        refused on. A refusal of the probation carries nothing: nothing hung."""
         slots = {e["slot"]: e for e in self.entries}
         oldest = self.next - CAPACITY + 1 if self.next > CAPACITY else 1
         for seq in range(self.next, oldest - 1, -1):
@@ -533,6 +545,8 @@ class Ring:
             step = e["step"] & ~BEGIN
             if step == GUARD:
                 if not e["status"] & 0x80000000:      # NT_SUCCESS: it let its start go on
+                    continue
+                if e["v"][3] == GUARD_PROBATION:
                     continue
                 return True, e["v"][0], e["v"][1], e["v"][2], e
             if not in_sequence(step):
@@ -568,10 +582,19 @@ def summary(run, is_last):
         first["session"], ", ".join(writers), len(run), first["seq"], last["seq"], first["time"], last["time"])]
     if first["step"] != 0x01:
         out.append("  its beginning is not kept (the ring wrapped over it)")
+    count = None
     for e in run:
         if failed(e["status"]) and not e["step"] & BEGIN:
             out.append("  failed: seq %d %s %s" % (e["seq"], step_name(e["step"]), status_name(e["status"])))
-        if e["step"] == GUARD and failed(e["status"]):
+        if e["step"] == PROBATION:
+            count = e
+            out.append("  on probation: start %d of %d%s" % (
+                e["v"][0], e["v"][1], "" if not failed(e["status"]) else ", the count NOT written (%s)" %
+                status_name(e["status"])))
+        if e["step"] == GUARD and failed(e["status"]) and e["v"][3] == GUARD_PROBATION:
+            out.append("  REFUSED BY THE PROBATION: %s; nothing hung, the GPU was not powered" % (
+                "start %d of %d" % (count["v"][0], count["v"][1]) if count else "no PROBATION entry before it"))
+        elif e["step"] == GUARD and failed(e["status"]):
             out.append("  REFUSED BY THE START GUARD: %s at seq %d did not come back; the GPU was not powered" % (
                 step_name(e["v"][0]), e["v"][1]))
         elif e["step"] == GUARD and e["v"][3] == 2:
@@ -680,6 +703,39 @@ def hive_header(path):
     return seq1, seq2
 
 
+SERVICE_VALUES = ("Mt6789GuardOverride", "Mt6789Probation", "Mt6789ProbationBoots")
+
+
+def hive_value(hive, path, name):
+    try:
+        return hive.get_key(path).get_value(name)
+    except Exception:
+        return None
+
+
+def guard_values(hive, cs, inst):
+    """The guard's values in one control set, as tools/device-round reads them."""
+    parts = []
+    dp = "\\%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters" % (cs, inst)
+    for drv, key in (("malikm", dp), ("maliwddm", dp + "\\maliwddm")):
+        v = hive_value(hive, key, "Mt6789Guard")
+        if isinstance(v, int):
+            parts.append("%s Mt6789Guard %s" % (drv, "0 (went on)" if v == 0 else "0x%08X (refused)" % (v & 0xFFFFFFFF)))
+    for drv in ("malikm", "maliwddm"):
+        vals = [(n, hive_value(hive, "\\%s\\Services\\%s\\Parameters" % (cs, drv), n)) for n in SERVICE_VALUES]
+        vals = dict((n, v) for n, v in vals if v is not None)
+        if "Mt6789GuardOverride" in vals:
+            parts.append("%s Mt6789GuardOverride %s still set" % (drv, vals["Mt6789GuardOverride"]))
+        limit, boots = vals.get("Mt6789Probation"), vals.get("Mt6789ProbationBoots")
+        if isinstance(limit, int) and limit:
+            boots = boots if isinstance(boots, int) else 0
+            nxt = min(boots + 1, 0xFFFFFFFF)
+            parts.append("%s probation %d of %d starts counted; %s" % (
+                drv, boots, limit, "the next start, %d of %d, is refused" % (nxt, limit) if nxt >= limit else
+                "the next start is %d of %d" % (nxt, limit)))
+    return parts
+
+
 def from_hive(path):
     try:
         from regipy.registry import RegistryHive
@@ -706,6 +762,9 @@ def from_hive(path):
             except Exception:
                 val = None
             mark = " (Select\\Current)" if current is not None and cs.lower() == "controlset%03d" % current else ""
+            gv = guard_values(hive, cs, inst.name)
+            if gv:
+                print("%s guard values: %s" % (cs, "; ".join(gv)))
             if isinstance(val, (bytes, bytearray)):
                 found.append(("%s\\Enum\\ACPI\\HANA678E\\%s\\Device Parameters%s" % (cs, inst.name, mark),
                               bytes(val)))

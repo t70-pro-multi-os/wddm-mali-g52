@@ -35,7 +35,8 @@ Windows as a hive.
 - At `PASSIVE_LEVEL` the whole value is written straight away. An entry
   with `BEGIN`, one whose status is a failure, and the end of each sequence
   (ON_DONE, OFF_DONE, UNWIND, CLEAR, GPU_READY, GPU_OFF, START_DONE, STOP,
-  GUARD) are also flushed to disk (`ZwFlushKey`) before the driver goes on.
+  GUARD, PROBATION) are also flushed to disk (`ZwFlushKey`) before the
+  driver goes on.
   So the step that hangs is on disk, and a sequence that came back is on
   disk as having come back: a record whose last entry of the sequences is
   a BEGIN means a hang there, which the start guard relies on.
@@ -106,11 +107,14 @@ its step is the one that did not come back.
 | 0x71 | STOP | W | jobs done | jobs failed | GPU resets | |
 | 0x71 | STOP | K | | | | |
 | 0x72 | GUARD | both | the step the guard found | its Seq | its Writer \| Session << 8 | verdict (below) |
+| 0x73 | PROBATION | both | this start's count | the limit (`Mt6789Probation`) | | |
 
 maliwddm takes the lease at the first power-on; malikm in PrepareHardware.
-GUARD comes right after START, before anything of the GPU's power; its
-status is `STATUS_SUCCESS` when the start goes on and
-`STATUS_DEVICE_HARDWARE_ERROR` when the guard refused it.
+GUARD comes right after START, before anything of the GPU's power or the
+display; its status is `STATUS_SUCCESS` when the start goes on and
+`STATUS_DEVICE_HARDWARE_ERROR` when the guard refused it. PROBATION comes
+between them while the driver is on probation (below); its status is that
+of writing the count.
 
 ### The display (maliwddm)
 
@@ -210,9 +214,9 @@ sequence came back that far, and nothing hung. A GUARD entry that refused
 a start also stops the scan, and carries the step it refused on. So every
 later start refuses too, also after the BEGIN itself has left the ring. A
 GUARD entry that let its start go on is passed over, and so are slots
-being written when the value was saved (Seq 0). Entries outside the
-sequences (the start, the display, the lease, D-states, the stop) do not
-count.
+being written when the value was saved (Seq 0), and a GUARD entry of the
+probation's (verdict 5: nothing had hung). Entries outside the sequences
+(the start, the display, the lease, D-states, the stop) do not count.
 
 GUARD's V[3]:
 
@@ -223,6 +227,7 @@ GUARD's V[3]:
 | 2 | a step hung, the override was 1 and is deleted | goes on, once |
 | 3 | a step hung, the override could not be deleted | fails |
 | 4 | nothing hung; an override left set is deleted | goes on |
+| 5 | nothing hung; the probation refuses | fails |
 
 V[0] to V[2] name the step: the one that hung, or for a start that goes on
 the newest that came back (0 when the ring has none).
@@ -262,11 +267,46 @@ When the guard refuses:
   releases the record. `Mt6789Guard` in GPU0's Device Parameters has the
   status.
 
+## The probation
+
+A start that goes through but leaves the panel dark hangs no step, so the
+guard has nothing to go by, and maliwddm would start the same way at every
+boot. So for a driver's first starts the device-round scripts set
+`Mt6789Probation`, a `REG_DWORD` N of 1 or more, next to the override:
+
+```
+HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters   (or malikm)
+```
+
+While it is there, each start, right after START, reads
+`Mt6789ProbationBoots` (0 when it is not there), writes it back one more
+and flushes the key (`MtProbationCount`), and records PROBATION. Only then
+comes the verdict, so a start that hangs or leaves the panel dark has been
+counted. The start whose count reaches N, or whose count could not be
+written, fails with verdict 5, as a refused start fails: before the
+display is taken or the GPU's power touched. With N = 3 the start right
+after the install (if Windows starts the driver then) is 1 and the reboot
+2; with the panel dark, one or two restarts by hand bring Windows up on
+the basic display driver.
+
+The scripts delete both values once the screen has been seen to work
+(`b-check.ps1`), when round B is undone (`b-recover.ps1`), and at the end
+of round A. Without `Mt6789Probation` nothing is counted, and a count left
+behind is not read. A refusal of the probation carries nothing: the next
+start after the values are gone goes on. When a step hung as well, the
+verdict is 1, which carries the step as always; an override is neither
+used nor deleted at a start the probation refuses.
+
+## Reading the verdict
+
 `tools/mt6789-record.py` prints, under the record's header, what the next
 start's guard will find. It prints `start guard: THE NEXT START REFUSES:
 seq N <step> ...` and how to override it, or `the next start goes on`.
 In a start's summary it prints `REFUSED BY THE START GUARD` or `started on
-the override`.
+the override`, and for a start on probation `on probation: start B of N`
+and, for the one it refused, `REFUSED BY THE PROBATION`. Read from an
+offline `SYSTEM` hive, it also prints each control set's guard values:
+`Mt6789Guard`, an override still set, and the probation's count.
 
 ## A start, as it should read
 

@@ -216,7 +216,9 @@ jobs:
     # host model wrote, as GPU0's Mt6789Record under a ControlSet001 and a
     # Select key saved with reg save (16 KiB is a big-data value), and the
     # same key as reg export and reg query give it. All four must decode
-    # to the same entries.
+    # to the same entries. The hive also has the guard's values (a refusal
+    # in maliwddm's Mt6789Guard, a probation two starts in), which only the
+    # hive's decoding prints.
     name: the MT6789 record from a registry hive (Windows, regipy)
     needs: malikm-host
     runs-on: windows-2022
@@ -238,6 +240,12 @@ jobs:
           New-ItemProperty -Path "Registry::$key\Select" -Name Current -PropertyType DWord -Value 1 | Out-Null
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path ring\ring.bin).Path)
           New-ItemProperty -Path "Registry::$dp" -Name Mt6789Record -PropertyType Binary -Value $bytes | Out-Null
+          New-Item -Path "Registry::$dp\maliwddm" -Force | Out-Null
+          New-ItemProperty -Path "Registry::$dp\maliwddm" -Name Mt6789Guard -PropertyType DWord -Value ([int]-1073740669) | Out-Null
+          $sp = "$key\ControlSet001\Services\maliwddm\Parameters"
+          New-Item -Path "Registry::$sp" -Force | Out-Null
+          New-ItemProperty -Path "Registry::$sp" -Name Mt6789Probation -PropertyType DWord -Value 3 | Out-Null
+          New-ItemProperty -Path "Registry::$sp" -Name Mt6789ProbationBoots -PropertyType DWord -Value 2 | Out-Null
           reg save $key hive.dat /y
           if ($LASTEXITCODE) { throw 'reg save failed' }
           reg export $dp export.reg /y
@@ -252,8 +260,8 @@ jobs:
             if ($LASTEXITCODE) { $o | Out-Host; throw "the decoder failed on $f ($LASTEXITCODE)" }
             Write-Host "== ${f}: $($o.Count) lines"
             $o | Select-Object -First 6 | Out-Host
-            # Without the lines that name the source.
-            $outs[$f] = ($o | Where-Object { $_ -notmatch '^(record from |hive )' }) -join "`n"
+            # Without the lines that name the source, and the hive's guard values.
+            $outs[$f] = ($o | Where-Object { $_ -notmatch '^(record from |hive |ControlSet\d+ guard values: )' }) -join "`n"
           }
           foreach ($f in 'hive.dat', 'export.reg', 'query.txt') {
             if ($outs[$f] -ne $outs['ring\ring.bin']) { throw "$f decodes differently from the raw value" }
@@ -262,6 +270,8 @@ jobs:
           if ($h -notmatch 'ControlSet001\\Enum\\ACPI\\HANA678E\\0\\Device Parameters \(Select\\Current\)') { throw 'the hive key was not named' }
           if ($h -notmatch 'clean') { throw 'a hive from reg save is not clean' }
           if ($h -notmatch 'ENDS AT A BEGIN') { throw 'the hung start was not found in the hive' }
+          $gv = 'ControlSet001 guard values: maliwddm Mt6789Guard 0xC0000483 (refused); maliwddm probation 2 of 3 starts counted; the next start, 3 of 3, is refused'
+          if (-not $h.Contains($gv)) { throw "the hive's guard values were not printed as: $gv" }
       - name: The start guard's verdict in the device-round scripts, against the decoder
         # tools/device-round/guard.ps1 prints the decoder's "start guard:"
         # lines in each round's summary on the tablet, which has no Python.

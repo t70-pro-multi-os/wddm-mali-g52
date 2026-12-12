@@ -7,7 +7,8 @@ For each ring the host model wrote (ring.bin, guard.bin), every earlier
 state of it: the ring as it was when its Next was n, for each n from 0 up
 to Next (the entries after n taken out, Next set to n). Those cover a
 clean ring, a BEGIN that did not come back, and GUARD entries that refused
-or let a start go on. A ring whose newest verdict is a refusal also goes
+or let a start go on, and refusals of the probation, which are passed
+over. A ring whose newest verdict is a refusal also goes
 on, from the newest state whose verdict is a refusal a GUARD entry
 carries, with D-state entries (DSTATE is none of the sequences') until
 the BEGIN the refusal carries has been overwritten, and each of those
@@ -70,7 +71,7 @@ def main():
         sys.exit(__doc__)
     out, rings = sys.argv[1], sys.argv[2:]
     blobs, expected = [], []
-    kinds = {"refuses": 0, "carried": 0, "gone": 0, "goes on": 0, "empty": 0}
+    kinds = {"refuses": 0, "carried": 0, "gone": 0, "goes on": 0, "empty": 0, "past the probation's refusal": 0}
     sources = []
     for path in rings:
         data = open(path, "rb").read()
@@ -84,7 +85,11 @@ def main():
         nxt = struct.unpack_from("<I", data, 12)[0]
         for n in range(start, nxt + 1):
             ring = at(data, n)
-            lines = rec.guard_lines(rec.Ring(ring))
+            r = rec.Ring(ring)
+            lines = rec.guard_lines(r)
+            guards = [e for e in r.entries if e["step"] == rec.GUARD]
+            if guards and rec.failed(guards[-1]["status"]) and guards[-1]["v"][3] == rec.GUARD_PROBATION:
+                kinds["past the probation's refusal"] += 1
             blobs.append(ring)
             expected.append({"ring": name, "next": n, "lines": lines})
             first = lines[0]
