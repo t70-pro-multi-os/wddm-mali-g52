@@ -10,7 +10,7 @@
 #ifdef STUB_LIBLOG
 S(__android_log_print)
 #else
-S(open) S(close) S(ioctl) S(mmap) S(munmap) S(fopen) S(fgets) S(fclose)
+S(open) S(close) S(ioctl) S(mmap) S(munmap) S(fopen) S(fgets) S(fread) S(fclose)
 S(snprintf) S(vsnprintf) S(sscanf) S(strstr) S(strcmp) S(strlen) S(memcpy) S(memset)
 S(malloc) S(calloc) S(realloc) S(free) S(abort) S(usleep)
 S(pthread_create) S(pthread_join) S(pthread_mutex_init) S(pthread_mutex_lock)

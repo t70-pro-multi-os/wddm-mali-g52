@@ -30,10 +30,23 @@
  * Off with UmdVideo 0 or UmdVideoKmd 0 (read at the adapter's start): the
  * escape is then refused and the UMD falls back to opening \\.\VDPU383
  * itself, which needs vdpu383.sys's UserAccess.
+ *
+ * On the MT6789 the session is one of mtkvcu's decode sessions (the
+ * interface of video/mtk/mtk_vdec_kmd.h, which mtkvcu opens to kernel
+ * callers only) and the calls are that header's, checked with
+ * mtk_vdec_kmd_check; there is no fall-back.
  */
 #include "maliwddm.h"
 #include "../../video/vdpu383/vdpu383_ioctl.h"
 #include "../../video/vdec_kmd.h"
+#ifdef MALI_SOC_MT6789
+#include "../../video/mtk/mtk_vdec_kmd.h"
+
+static const GUID GUID_DEVINTERFACE_MTK_VDEC = MTK_VDEC_INTERFACE_GUID_INIT;
+#define MW_VDEC_CHECK(c, size, dev) mtk_vdec_kmd_check(c, size, dev)
+#else
+#define MW_VDEC_CHECK(c, size, dev) vdec_kmd_check(c, size, dev)
+#endif
 
 #define MW_VDEC_SESSIONS            32
 #define MW_VDEC_SESSIONS_PROCESS    4
@@ -149,7 +162,12 @@ void MwVdecKmdStop(MW_ADAPTER *A)
  * protection held. Gate held. */
 static NTSTATUS SessionGet(MW_ADAPTER *A, MW_DEVICE *Dev, MW_VDEC_SESSION **Out)
 {
+#ifdef MALI_SOC_MT6789
+    UNICODE_STRING name;
+    PZZWSTR links = NULL;
+#else
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\VDPU383");
+#endif
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     HANDLE pid = PsGetCurrentProcessId(), h = NULL;
@@ -178,6 +196,19 @@ static NTSTATUS SessionGet(MW_ADAPTER *A, MW_DEVICE *Dev, MW_VDEC_SESSION **Out)
     s = (MW_VDEC_SESSION *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), MW_TAG);
     if (s == NULL)
         return STATUS_NO_MEMORY;
+#ifdef MALI_SOC_MT6789
+    /* mtkvcu's decode sessions: the first (only) VCU0. */
+    st = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_VDEC, NULL, 0, &links);
+    if (NT_SUCCESS(st) && (links == NULL || links[0] == L'\0'))
+        st = STATUS_DEVICE_DOES_NOT_EXIST;
+    if (!NT_SUCCESS(st)) {
+        if (links != NULL)
+            ExFreePool(links);
+        ExFreePoolWithTag(s, MW_TAG);
+        return st;
+    }
+    RtlInitUnicodeString(&name, links);
+#endif
     /* From kernel mode (the Zw call), so vdpu383.sys makes it a session
      * and its security descriptor (administrators and SYSTEM) is not
      * checked against the caller; a kernel handle, which the process
@@ -185,6 +216,9 @@ static NTSTATUS SessionGet(MW_ADAPTER *A, MW_DEVICE *Dev, MW_VDEC_SESSION **Out)
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     st = ZwCreateFile(&h, GENERIC_READ | GENERIC_WRITE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN,
                       FILE_NON_DIRECTORY_FILE, NULL, 0);
+#ifdef MALI_SOC_MT6789
+    ExFreePool(links);
+#endif
     if (NT_SUCCESS(st))
         st = ObReferenceObjectByHandle(h, 0, *IoFileObjectType, KernelMode, (PVOID *)&fo, NULL);
     if (!NT_SUCCESS(st)) {
@@ -276,7 +310,7 @@ NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
     if (c == NULL)
         return STATUS_NO_MEMORY;
     RtlCopyMemory(c, Esc->pPrivateDriverData, sizeof(*c));
-    why = vdec_kmd_check(c, Esc->PrivateDriverDataSize, Esc->hDevice != NULL);
+    why = MW_VDEC_CHECK(c, Esc->PrivateDriverDataSize, Esc->hDevice != NULL);
     if (why == VDEC_KMD_OK && c->Ioctl == VDEC_KMD_PROBE) {
         VDEC_KMD_COUNTERS k;
 

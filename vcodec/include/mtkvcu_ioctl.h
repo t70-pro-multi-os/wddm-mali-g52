@@ -12,7 +12,9 @@
 #ifdef _KERNEL_MODE
 #ifndef VCU_KERNEL_STDINT
 #define VCU_KERNEL_STDINT
+typedef signed __int8 int8_t;
 typedef unsigned __int8 uint8_t;
+typedef unsigned __int16 uint16_t;
 typedef __int32 int32_t;
 typedef unsigned __int32 uint32_t;
 typedef __int64 int64_t;
@@ -58,5 +60,13 @@ struct mtkvcu_map {
 	uint64_t len;
 	uint64_t va;
 };
+
+/* LK's devinfo as VCU0's DVIN gave it at the start
+ * (drivers/mtkvcu/vcu_devinfo.h), which the service serves as
+ * /proc/device-tree/chosen/atag,devinfo. Out: the bytes, at most
+ * MTKVCU_DEVINFO_MAX; the request's information is their length, 0 when
+ * there is none (then no file). */
+#define IOCTL_MTKVCU_DEVINFO MTKVCU_CTL(0x903)
+#define MTKVCU_DEVINFO_MAX 1604
 
 #endif

@@ -16,8 +16,10 @@ DLLTOOL ?= llvm-dlltool
 LLD_LINK ?= lld-link
 
 CORE = ../../drivers/mtkvcu
-SRC = elf.c main.c rt_fmt.c rt_io.c rt_mem.c rt_misc.c rt_thread.c shims.c vcu_fake.c $(CORE)/vcu_core.c
-HDR = plat.h rt.h vcu_fake.h ../include/vcu_uapi.h $(CORE)/vcu_core.h
+SRC = elf.c main.c rt_fmt.c rt_io.c rt_mem.c rt_misc.c rt_thread.c shims.c vcu_fake.c vdec_drive.c \
+      $(CORE)/vcu_core.c $(CORE)/vdec_core.c
+HDR = plat.h rt.h vcu_fake.h ../include/vcu_uapi.h $(CORE)/vcu_core.h $(CORE)/vdec_core.h $(CORE)/vcu_devinfo.h \
+      ../tests/fakevpud/fakedec.h
 
 COMMON = -O2 -g -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
 	 -ffreestanding -fno-builtin -fno-stack-protector -fno-math-errno \

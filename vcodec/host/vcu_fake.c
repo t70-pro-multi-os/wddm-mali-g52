@@ -137,6 +137,25 @@ uint64_t vcu_fake_count(unsigned nr)
 	return nr < 32 ? V.counts[nr] : 0;
 }
 
+struct vcu_core *vcu_fake_core(void)
+{
+	return &V.core;
+}
+
+static int64_t alloc_buf(struct mem_obj *m);
+
+void *vcu_fake_alloc(size_t len, uint64_t *iova)
+{
+	struct mem_obj m;
+
+	memset(&m, 0, sizeof(m));
+	m.len = (uint32_t)len;
+	if (len > 0xFFFFFFFFu || alloc_buf(&m))
+		return 0;
+	*iova = m.iova;
+	return (void *)(uintptr_t)m.va;
+}
+
 /* The device. */
 static int dev_open(void *priv)
 {

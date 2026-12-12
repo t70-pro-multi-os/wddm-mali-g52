@@ -4,14 +4,28 @@ name: vcodec
 # and vcuhost, the ELF loader that runs the stock codec daemon. CI has no
 # stock files; a made-up daemon (vcodec/tests/fakevpud) built with clang's
 # Android target stands in for it, on AArch64 Linux and Windows ARM64.
-# Also mtkvcu's multimedia IOMMU part against its model (tests/mtkvcu-host).
+# Also mtkvcu's multimedia IOMMU part against its model and its record
+# against the decoder (tests/mtkvcu-host),
+# and the H.264 parameter sets the MT6789 backend gives the stock decoder
+# (tests/mtkvdec-host), which also write what vcuhost --decode sends the
+# made-up decoder through mtkvcu's decoder part.
 on:
   push:
     paths:
       - 'vcodec/**'
       - 'drivers/mtkvcu/vcu_core.*'
+      - 'drivers/mtkvcu/vdec_core.*'
       - 'drivers/mtkvcu/mmu_core.*'
+      - 'drivers/mtkvcu/mtkvcu.c'
+      - 'drivers/mtkvcu/vcu_devinfo.h'
+      - 'tools/mt6789-record.py'
       - 'tests/mtkvcu-host/**'
+      - 'video/mtk/**'
+      - 'video/vdec_kmd.h'
+      - 'video/vdpu383/vdpu383_*.h'
+      - 'tests/mtkvdec-host/**'
+      - 'tests/data/*.264'
+      - 'tools/windows/vdectest/h264parse.*'
       - 'tools/stock-vcodec/**'
       - '.github/workflows/vcodec.yml'
   workflow_dispatch:
@@ -47,6 +61,22 @@ jobs:
         run: |
           make -C tests/mtkvcu-host clean
           make -C tests/mtkvcu-host run CC=clang
+      - name: mtkvcu's record in tools/mt6789-record.py
+        run: make -C tests/mtkvcu-host record
+
+  h264-ps:
+    name: MT6789 H.264 parameter sets
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Rebuilt sets parse to the same DXVA
+        run: make -C tests/mtkvdec-host run
+      - name: FFmpeg decodes the same pictures
+        run: make -C tests/mtkvdec-host ffmpeg-check
 
   host-linux:
     name: vcuhost on AArch64 Linux
@@ -61,14 +91,18 @@ jobs:
         run: |
           make -C vcodec/host vcuhost vcuhost.exe
           make -C vcodec/tests/fakevpud
+          make -C tests/mtkvdec-host plans PLANS=$PWD/vcodec/tests/fakevpud/plans
       - name: Made-up daemon
-        run: python3 vcodec/tests/fakevpud/check.py --host vcodec/host/vcuhost --root vcodec/tests/fakevpud/root
+        run: >-
+          python3 vcodec/tests/fakevpud/check.py --host vcodec/host/vcuhost
+          --root vcodec/tests/fakevpud/root --plans vcodec/tests/fakevpud/plans
       - uses: actions/upload-artifact@v4
         with:
           name: vcuhost-windows
           path: |
             vcodec/host/vcuhost.exe
             vcodec/tests/fakevpud/root
+            vcodec/tests/fakevpud/plans
             vcodec/tests/fakevpud/check.py
 
   host-windows:
@@ -88,5 +122,5 @@ jobs:
         shell: pwsh
         run: |
           python --version
-          python art\tests\fakevpud\check.py --host art\host\vcuhost.exe --root art\tests\fakevpud\root
+          python art\tests\fakevpud\check.py --host art\host\vcuhost.exe --root art\tests\fakevpud\root --plans art\tests\fakevpud\plans
           if ($LASTEXITCODE) { throw "check failed ($LASTEXITCODE)" }

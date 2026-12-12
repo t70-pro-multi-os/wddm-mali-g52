@@ -2,14 +2,18 @@
 /*
  * fakevpud: a made-up stand-in for the stock codec daemon, so CI can run
  * vcuhost without proprietary files. It is an Android PIE built with no
- * C library, entered through bionic's __libc_init like the real one, and
- * it speaks /dev/vcu the way the stock daemon does at start:
+ * C library, entered through bionic's __libc_init like the real one. It
+ * reads LK's devinfo from the device tree as the stock codec library does
+ * (and reports what it found), and it speaks /dev/vcu the way the stock
+ * daemon does at start:
  *
  *   1. find its codec library's writable data in /proc/self/maps, copy it
  *      into the shared memory and map the shared memory over it;
  *   2. say hello on IPI_VCU_INIT with a firmware version and capabilities;
  *   3. serve the decoder's QUERY_CAP from a thread, answering with the
- *      address of a table in that data.
+ *      address of a table in that data, and the decoder instances'
+ *      messages (AP_IPIMSG_DEC_*) with the library's made-up H.264
+ *      decoder (fakedec.c).
  *
  * The library's self-test result goes in the hello: the encoder
  * capability is its failure count, and the firmware version names the
@@ -21,6 +25,7 @@
 extern struct mtk_video_fmt fake_formats[];
 extern struct mtk_codec_framesizes fake_sizes[];
 int fakecodec_selftest(char *why, size_t n);
+int fakedec_message(int fd, const struct share_obj *msg, struct share_obj *out);
 
 #define LOG(...) __android_log_print(4, "fakevpud", __VA_ARGS__)
 
@@ -55,6 +60,26 @@ static int remap_shmem(void)
 	return at == (void *)start ? 0 : -1;
 }
 
+/* As the stock decoder and encoder do: the first 404 bytes of LK's devinfo
+ * from the device tree, whose word 3 holds their limits; no file means
+ * their defaults. */
+static void read_devinfo(void)
+{
+	unsigned char b[404];
+	FILE *f = fopen("/proc/device-tree/chosen/atag,devinfo", "rb");
+	size_t n;
+
+	if (!f) {
+		LOG("RESULT devinfo: no file");
+		return;
+	}
+	n = fread(b, 1, sizeof(b), f);
+	fclose(f);
+	LOG("RESULT devinfo: %u bytes read, count %u, word 3 0x%08x", (unsigned)n,
+	    n >= 4 ? (unsigned)(b[0] | b[1] << 8 | b[2] << 16 | (unsigned)b[3] << 24) : 0u,
+	    n >= 20 ? (unsigned)(b[16] | b[17] << 8 | b[18] << 16 | (unsigned)b[19] << 24) : 0u);
+}
+
 static void *vdec_service(void *arg)
 {
 	(void)arg;
@@ -71,7 +96,10 @@ static void *vdec_service(void *arg)
 		}
 		memcpy(&q, in.share_buf, sizeof(q));
 		if (q.h.msg_id != AP_IPIMSG_DEC_QUERY_CAP) {
-			LOG("message 0x%x not handled", q.h.msg_id);
+			if (fakedec_message(vcu_fd, &in, &out))
+				ioctl(vcu_fd, VCU_SET_OBJECT, &out);
+			else
+				LOG("message 0x%x not handled", q.h.msg_id);
 			continue;
 		}
 		memset(&ack, 0, sizeof(ack));
@@ -117,6 +145,7 @@ int main(int argc, char **argv, char **envp)
 		LOG("shared memory remap failed");
 		return 1;
 	}
+	read_devinfo();
 	fails = fakecodec_selftest(why, sizeof(why));
 	if (fails)
 		LOG("self-test: %d failed, first: %s", fails, why);

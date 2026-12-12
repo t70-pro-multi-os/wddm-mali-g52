@@ -198,7 +198,8 @@ failed (verdict 3, and that start was refused). Only a value of 1 counts.
 
 The zip of each run in `results` (`A-*.zip`, `B1-*.zip`, `B2-*.zip`,
 `R-*.zip`): `round.log`, `summary.txt`, each program's output, the record
-(`record-*.bin` and `record-*.reg`), device and driver state, events,
+(`record-*.bin` and `record-*.reg`; mtkvcu's, when there is a VCU0, as
+`vcu-record.bin` and `vcu-record.reg`), device and driver state, events,
 the end of `setupapi.dev.log`, minidumps. After a hang, also the record
 taken offline as above, or the `SYSTEM` hive with its `.LOG1` and `.LOG2`.
 

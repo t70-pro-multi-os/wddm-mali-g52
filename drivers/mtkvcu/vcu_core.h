@@ -70,9 +70,11 @@ void vcu_core_init(struct vcu_core *c, const struct vcu_core_ops *ops, void *ctx
 void vcu_core_register(struct vcu_core *c, int id, vcu_core_handler fn, void *priv);
 /* AP side, as vcu_ipi_send. */
 int vcu_core_send(struct vcu_core *c, int id, const void *msg, unsigned len, int64_t timeout_ms);
-/* Daemon side: VCU_GET_OBJECT (blocks) and VCU_SET_OBJECT. */
+/* Daemon side: VCU_GET_OBJECT (blocks) and VCU_SET_OBJECT, which gives the
+ * daemon back the message as the handler left it (its answer to a request
+ * such as VCU_IPIMSG_DEC_WAITISR). */
 int vcu_core_get(struct vcu_core *c, struct share_obj *obj);
-int vcu_core_set(struct vcu_core *c, const struct share_obj *obj);
+int vcu_core_set(struct vcu_core *c, struct share_obj *obj);
 /* The daemon's hello on IPI_VCU_INIT. */
 int vcu_core_wait_run(struct vcu_core *c, int64_t timeout_ms, struct vcu_run_msg *out);
 /* The daemon is gone: wake everybody, refuse sends until the next hello. */

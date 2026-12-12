@@ -12,10 +12,10 @@ what is done.
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
-| The eFuse words for the stock decoder (section 6) | firmware and ASL change specified for the WoA session; service side not written |
-| DXVA decode (H.264 first) | designed below, not written |
+| The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
+| DXVA decode (H.264 first) | H.264 access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; maliwddm's escape reaches mtkvcu's decode sessions, which refuse to open a decoder (`VCU_DECODE`) until SPM0 has the codec lease; the calls for buffers and pictures and the UMD's use of them come with the lease |
 | H.264/HEVC encoder MFT | designed below, not written |
-| ACPI device for the codec | ASL below; not in the firmware yet |
+| ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
 
 ## 1. What the hardware needs
@@ -115,8 +115,13 @@ words").
   [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md)), so no player process opens a
   codec device, Edge's sandboxed GPU process included. mtkvcu turns them into the IPI
   messages the kernel's vdec driver sends (`AP_IPIMSG_DEC_INIT`,
-  `AP_IPIMSG_DEC_START`, `AP_IPIMSG_DEC_END` and the parameter
-  messages).
+  `AP_IPIMSG_DEC_START`, `AP_IPIMSG_DEC_DEINIT` and the parameter
+  messages). The escape is the VDPU383 path's `MW_ESCAPE_VDEC_CALL`
+  with the MT6789's calls (`video/mtk/mtk_vdec_kmd.h`); maliwddm makes
+  them in a decode session of mtkvcu, a kernel-mode open of its decode
+  interface that a process cannot make. Without the codec lease
+  `IOCTL_MTK_VDEC_OPEN` fails with `STATUS_DEVICE_NOT_READY` (recorded as
+  `VCU_DECODE`) and the UMD offers no MT6789 decoding.
 - **The stock files** are never in this repository; the install kit runs
   `tools/stock-vcodec/stock-vcodec.py` on the official package and
   installs its output with the service.
@@ -139,11 +144,62 @@ DXVA hands over. The backend therefore:
    references, so the two agree as long as the rebuilt headers decode to
    the same reference lists, which is what the host tests check;
 3. ignores the decoder's display queue (DXVA does its own output order)
-   and only uses its free list to know when a texture is no longer read.
+   and only uses its free list to know when a texture is no longer read,
+   never decoding into a texture the decoder still has.
+
+`video/mtk/mtk_vdec.c` is that part for H.264: the access unit of a DXVA
+picture, its surface and its references' surfaces, and which surfaces
+the decoder still has.
+
+For H.264 (`video/mtk/h264_ps.h`, which lists every choice):
+
+- the SPS has id 0 and the PPS the id the slice headers name; every
+  value the slices' decoding depends on is DXVA's;
+- what DXVA does not carry is chosen so that it changes nothing: High
+  profile (High 10, 4:2:2 or 4:4:4 Predictive when the format needs
+  it), the smallest level that holds the picture and its references
+  (3.1 or more when DXVA says the stream's level is), frame_num gaps
+  allowed (the application's parser has handled them), the cropping of
+  the decoder's sample size, and VUI asking for no reordering, so the
+  decoder holds no picture for display order;
+- the scaling lists in force go in the PPS when any is not flat;
+- `pic_order_cnt_type` 1 (DXVA lacks its offsets) and slice groups are
+  refused; field pictures keep the MBAFF flag of the last frame;
+- the sets go to the decoder before a picture's slices only when they
+  change.
 
 Profiles are offered only for codecs that pass on the tablet, in the
 order H.264, HEVC Main, VP9 profile 0, VP8, MPEG-2, MPEG-4 Part 2, H.263.
 HEVC Main 10 and VP9 profile 2 come with P010 output.
+
+### The decoder's messages (`drivers/mtkvcu/vdec_core.c`)
+
+mtkvcu speaks to the daemon as the stock kernel's `vdec_vcu_if.c` and
+`vdec_common_if.c` do, with the message and VSI layouts of the 6.12 GPL
+headers in `vcodec/include/vcu_uapi.h` (sizes and offsets checked at
+compile time):
+
+- an instance is opened with `AP_IPIMSG_DEC_INIT`, its id (never 0) as
+  `ap_inst_addr`; the answer names the instance's VSI, a structure in
+  the shared memory both sides read and write, and every index and count
+  mtkvcu reads from it is checked first;
+- the first `AP_IPIMSG_DEC_START` has no frame buffer: the decoder reads
+  the sequence header and answers `VDEC_RES_CHANGE` with the picture
+  and buffer sizes and the DPB size; each later one names the bitstream
+  buffer and the frame buffer (both by IO address) in the VSI;
+- while it decodes, the daemon asks on the same IPI id, and mtkvcu
+  answers in the message: the codec check (the instance's codec, no
+  secure path), the core's lock and unlock (power for one picture, or
+  kept between pictures), the wait for its interrupt (one second), a
+  frame buffer when it takes them by request, and the frames it put on
+  the display and free lists;
+- a frame buffer is the decoder's until it is on the free list; one the
+  decoder refused (`VDEC_HW_NOT_SUPPORT`, `VDEC_NEED_SEQ_HEADER`) or
+  failed on goes there at once, as on Android;
+- `AP_IPIMSG_DEC_RESET` flushes (both queues) or drains, and
+  `AP_IPIMSG_DEC_DEINIT` closes; closing waits for the daemon's requests
+  still being answered, and the instance table is never held across a
+  wait for the hardware.
 
 ### Surfaces
 
@@ -209,7 +265,9 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
   2^35: the first level, 256 second levels (256 MiB, the display's
   window and the framebuffer) and the page faulting accesses are sent
   to; a barrier after each change makes it visible to the walker;
-- bank 0 only (0x14016000); the secure banks are the TEE's. Domains as
+- bank 0 only (0x14016000, the IOMMU's own page; the stock tree's
+  bank1 to bank4 nodes are 0x14017000 to 0x1401A000); the secure banks
+  are the TEE's. Domains as
   on Android: the display's IO addresses 0 to 4 GiB (bank 0), the
   codecs' 4 to 8 GiB (bank 1 through the larb's `BANK_SEL`, later);
 - the IOMMU's interrupt (GSIV 335) records translation faults and
@@ -282,20 +340,44 @@ library for AArch64 Linux and Windows ARM64:
   (`--tpidr-test`);
 - `/proc/self/maps` lists the loaded objects as bionic maps them; the
   daemon reads it to find its library's data and maps the shared memory
-  over it.
+  over it;
+- `/proc/device-tree/chosen/atag,devinfo` is LK's devinfo as VCU0's
+  `DVIN` gave it (section 6), and is not there when there is none.
 
 ### Tests
 
 | Test | Where | What it shows |
 |---|---|---|
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
-| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory |
+| `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264 decoder (the repository's parser) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode, the frames the decoder holds are exactly the next picture's DXVA references, a flush gives every frame back; references the decoder does not hold, a surface it holds, an instance of another codec and broken plans fail |
 | `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
-| `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3) |
+| `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; the record's names in the decoder (section 5) |
 
-The parameter set rebuilding of section 2 gets host tests against the
-streams in `tests/data`: the rebuilt SPS, PPS and slice headers must be
-the stream's own, bit for bit, for every picture.
+The parameter sets of section 2 are tested on the host
+(`tests/mtkvdec-host`, CI in vcodec.yml) against the H.264 streams in
+`tests/data` (baseline, main with CAVLC and cropping, high with B
+pictures, scaling matrices with three slices and weighted prediction,
+constrained intra with deblocking and chroma offsets, MBAFF; their
+recipes are in `video/README.md`):
+
+- every picture, as the repository's H.264 parser gives it to DXVA, has
+  its sets built from the DXVA values alone; the stream rebuilt from
+  those sets and the original slices, parsed again, must give the same
+  DXVA picture parameters, scaling lists, cropping and slices for every
+  picture;
+- the same with every value the slice headers do not depend on changed
+  per picture (chroma offsets, initial QPs, constrained intra, scaling
+  lists, the level's side of 3.1, direct 8x8 inference), so each is seen
+  to reach the sets;
+- FFmpeg decodes the original and the rebuilt stream to the same
+  pictures;
+- refusals, and no start code inside any set over every picture size;
+- the access units are made by the backend's code (`mtk_vdec.c`), which
+  refuses one too big for its buffer without losing the sets it owes the
+  decoder, and `make plans` writes them, with their surfaces and
+  references, for the decode test of section 4;
+- maliwddm's check of the MT6789's escapes takes the decode calls with
+  their sizes only, and none of the VDPU383's.
 
 ## 5. Records
 
@@ -316,6 +398,8 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xE8 | VCU_IRQ | VDEC or VENC | status register | | |
 | 0xE9 | VCU_MAP | mmap offset, low | length | | |
 | 0xEA | VCU_LEASE | 1 display lease acquired, 2 released | acquired: window base; released: maps, unmaps << 16 | acquired: framebuffer address, low; released: invalidations, timeouts << 16 | acquired: framebuffer bytes; released: faults, port switches << 16 |
+| 0xEB | VCU_DEVINFO | 0 none (no `DVIN`, or an empty buffer), 1 served, 2 `DVIN` failed or not LK's devinfo; the status is the evaluation's | bytes served | the count (word 0) | word 3, the codec's eFuse word |
+| 0xEC | VCU_DECODE | 1 a decoder asked for (refused without the codec lease); the first 8 refusals, then every 64th | codec (`enum mtk_codec_type`) | width, height << 16 | refusals so far |
 | 0xEF | VCU_STOP | messages sent | timeouts | hellos | |
 
 `VCU_IOMMU`'s events (V[0] bits 7 to 0) and their V[1] to V[3]:
@@ -331,11 +415,19 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 6 | no memory for the tables | bytes asked for | | |
 | 7 | no GSIV 335 among the interrupts: not taken | interrupts | first vector | last vector |
 
+`tools/mt6789-record.py` decodes it with these names, from the raw value,
+a `reg export` of VCU0's key or an offline hive; `tools/device-round`
+saves it as `vcu-record.bin` and `vcu-record.reg`.
+`make -C tests/mtkvcu-host record` checks that every step and event
+mtkvcu.c defines has its name there.
+
 ## 6. ACPI needs
 
-One new device in the T70 Pro DSDT, after SPM0. Nothing else in the DSDT
-changes; GPU0 keeps its ranges (none of these overlap them). The memory
-ranges are in the order of `VCU_START`'s bits.
+One new device in the T70 Pro DSDT, after SPM0, and two more changes
+for the eFuse words (below): `External (\_SB.DVIF, BuffObj)` at the top
+of the DSDT and a `DVIN` method in GPU0. GPU0 keeps its ranges (none of
+these overlap them). The memory ranges are in the order of `VCU_START`'s
+bits. As built in Silicium-ACPI:
 
 ```
         // MT6789 video codec: VDEC, VENC, their larbs, the multimedia IOMMU,
@@ -346,8 +438,8 @@ ranges are in the order of `VCU_START`'s bits.
             Name (_HID, "HANA67C8")
             Name (_UID, Zero)
             Name (_DEP, Package () { \_SB.SPM0 })
+            Name (_STA, 0x0F)
             Name (_CCA, Zero)
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0x16000000, 0x40000) // VDEC (BASE, VLD, MC, MV, MISC, larb4, SYS)
@@ -356,7 +448,7 @@ ranges are in the order of `VCU_START`'s bits.
                 Memory32Fixed (ReadWrite, 0x17020000, 0x10000) // VENC_SYS
                 Memory32Fixed (ReadWrite, 0x17820000, 0x20000) // VENC core
                 Memory32Fixed (ReadWrite, 0x14002000, 0x1000)  // SMI common
-                Memory32Fixed (ReadWrite, 0x14016000, 0x5000)  // MM IOMMU and banks 0..3
+                Memory32Fixed (ReadWrite, 0x14016000, 0x5000)  // MM IOMMU and its banks 1 to 4
                 Memory32Fixed (ReadWrite, 0x10228000, 0x4000)  // GCE
                 Memory32Fixed (ReadWrite, 0x14003000, 0x1000)  // larb0 (OVL0's ports)
                 Memory32Fixed (ReadWrite, 0x14004000, 0x1000)  // larb1 (OVL0_2L's ports)
@@ -365,14 +457,25 @@ ranges are in the order of `VCU_START`'s bits.
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 267 } // GCE
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 335 } // MM IOMMU
             })
+            // LK's eFuse words, or an empty buffer (section 6, below).
+            Method (DVIN, 0, NotSerialized)
+            {
+                If (CondRefOf (\_SB.DVIF))
+                {
+                    Return (\_SB.DVIF)
+                }
+                Return (Buffer (Zero) {})
+            }
         }
 ```
 
 Checks against the stock device tree: the interrupts are level, active
 high (`interrupts = <0 SPI 4 0>`), GSIV = SPI + 32. The 0x16000000 range
 covers every VDEC register block and larb4 (0x1602E000); the daemon maps
-the same 0x40000. The IOMMU bank interrupts (336 to 339) are left out
-until the driver handles bank faults.
+the same 0x40000. The IOMMU range is the IOMMU's own page at 0x14016000
+and the stock tree's bank1 to bank4 nodes at 0x14017000 to 0x1401A000.
+The bank interrupts (GSIV 336 to 339) are deliberately not listed until a
+driver handles bank faults.
 
 Checked against GPU0's `_CRS` (the woa/gpu-acpi branch of
 Silicium-ACPI): its memory ranges are 0x13000000, 0x13FBF000,
@@ -415,62 +518,83 @@ word 108 from it rather than the eFuse registers. The words come from
 the same place on Windows as on Android, special words included, and
 nothing on Windows reads the eFuse block.
 
-The GPU's DVFS needs eFuse words of the same table: word 78
-(0x11C10078, its segment) and words 66 to 68 (0x11C105C0, 0x11C105C4,
-0x11C105C8), none of them one of LK's special words. So the firmware
-publishes the bytes once, and each device that needs them reads them
-through a method of its own.
+The GPU's DVFS reads the same words. The stock gpufreq module takes its
+segment from offset 0x78 of the `mediatek,devinfo` nvmem provider, and
+that provider reads offset R as word R / 4 of `atag,devinfo`: the
+segment is word 30, one of LK's special words (the low byte of eFuse
+0x11C10050). Its AVS words are 66 to 68 (eFuse 0x11C105C0, 0x11C105C4,
+0x11C105C8, plain copies in LK's table). Word 78 (the raw eFuse word at
+0x11C10078) is not used. The details are in
+[MT6789-POWER.md](MT6789-POWER.md) as the `mt6789-dvfs` branch has it
+("What the firmware has to publish").
+So the firmware publishes LK's bytes once, special words included, and
+each device that needs them reads them through a method of its own.
 
 The change for the WoA session (firmware and ACPI):
 
-1. A small DXE driver, after `BootStatusDxe`, reads `/chosen`
-   `atag,devinfo` from that copy with the checks of `ReadBootIntrCal`
+1. A small DXE driver (`DevinfoAcpiDxe` in Mu-Silicium) reads `/chosen`
+   `atag,devinfo` from that copy at EndOfDxe (the order of the drivers
+   in the FV does not make it run after `BootStatusDxe`), with the checks of `ReadBootIntrCal`
    (the copy is the one published, the property exists, its length is
    exactly 884 and its count is 220).
 2. If they pass, it installs one SSDT through `EFI_ACPI_TABLE_PROTOCOL`,
    as `DriverDiskDxe` installs its own: the template below, built with
    iasl at firmware build time, with the 884 bytes copied over the
-   buffer's contents (found by the template's fill pattern, length
-   checked) and the checksum fixed. If any check fails it installs
+   buffer's contents and the checksum fixed. The contents are the run of
+   884 fill bytes (0xA5) right after the buffer's size (`0B 74 03`, a
+   word of 884); the template has to list them, as `Buffer (884) { }`
+   with no data compiles to no data bytes. If any check fails it installs
    nothing.
 3. In the DSDT, VCU0 and GPU0 each get `DVIN`, which returns the bytes,
    or an empty buffer when the firmware installed no SSDT.
 
 ```
-DefinitionBlock ("", "SSDT", 2, "HANA", "T70DVINF", 1)
+DefinitionBlock ("", "SSDT", 2, "T70PRO", "T70DVINF", 1)
 {
     // LK's /chosen atag,devinfo, byte for byte: count (220), then the
-    // words, little-endian.
+    // words, little-endian. The firmware copies them over the fill.
     Scope (\_SB)
     {
-        Name (DVIF, Buffer (884) { /* filled at boot */ })
+        Name (DVIF, Buffer (884)
+        {
+            /* 0000 */  0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5,
+            ...         (884 bytes of 0xA5 in all)
+            /* 0370 */  0xA5, 0xA5, 0xA5, 0xA5
+        })
     }
 }
 ```
 
-```
-    // DSDT, once at \_SB scope:
-    External (\_SB.DVIF, BuffObj)
+The DSDT declares `External (\_SB.DVIF, BuffObj)` once at its top, and
+Device (VCU0) and Device (GPU0) each get the same method:
 
-        // In Device (VCU0) and in Device (GPU0):
-        Method (DVIN, 0, Serialized)
-        {
-            If (CondRefOf (\_SB.DVIF))
-            {
-                Return (\_SB.DVIF)
-            }
-            Return (Buffer (Zero) {})
-        }
+```asl
+Method (DVIN, 0, NotSerialized)
+{
+    If (CondRefOf (\_SB.DVIF))
+    {
+        Return (\_SB.DVIF)
+    }
+    Return (Buffer (Zero) {})
+}
 ```
 
-On the Windows side (not written yet): mtkvcu evaluates VCU0's `DVIN`
-(`IOCTL_ACPI_EVAL_METHOD`), takes the buffer when its length is 884 and
-its count 220, and gives it to the codec service, and vcuhost serves it
-as `/proc/device-tree/chosen/atag,devinfo` (`libvcodec_oal.so` falls
-back to it, as the `dev_info` file does not exist). An empty buffer
-means no file, which the stock files handle as above. maliwddm reads
-GPU0's `DVIN` the same way for words 66 to 68 and 78 (bytes 268 to 279
-and 316 of the buffer).
+On the Windows side, mtkvcu evaluates VCU0's `DVIN`
+(`IOCTL_ACPI_EVAL_METHOD`) at each start, before it looks at the IOMMU,
+and keeps the buffer when it is LK's devinfo: a count of at most
+400 words (the stock nvmem provider's limit) and that many words
+(`drivers/mtkvcu/vcu_devinfo.h`, shared with vcuhost and the host
+tests). The codec service takes it with `IOCTL_MTKVCU_DEVINFO`, and
+vcuhost serves it as `/proc/device-tree/chosen/atag,devinfo`
+(`libvcodec_oal.so` falls back to it, as the `dev_info` file does not
+exist). No `DVIN`, an empty buffer, a failed evaluation or bytes that are
+not LK's devinfo mean no file, which the stock files handle as above;
+the start goes on in every case, and `VCU_DEVINFO` records which it
+was (section 5). `vcuhost --devinfo FILE` serves a file of the same
+bytes, which the host tests use. maliwddm
+evaluates GPU0's `DVIN` once a start and takes word 30, the segment
+(bytes 124 to 127 of the buffer); words 66 to 68 (bytes 268 to 279) are
+there for AVS, which it does not apply.
 
 Reading the eFuse block from mtkvcu instead would work (the eFuse
 shadow registers are read-only, and NTC0 already lists parts of the
@@ -558,6 +682,9 @@ under `MFT_CATEGORY_VIDEO_ENCODER` with `MFT_ENUM_FLAG_HARDWARE`:
   display's ports translate through the lease.
 - That the firmware's `DVIN` carries the eFuse words, and whether NV12
   output is written by the decoder or needs the MM21 pass.
+- That the stock daemon's messages and VSI have the layout of the 6.12
+  GPL headers `vcu_uapi.h` follows, and that it keeps references and
+  gives frames back as the made-up decoder does.
 - Every profile's output against software decode, and the encoder's
   output in a player.
 

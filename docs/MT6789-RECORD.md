@@ -15,9 +15,18 @@ Parameters key:
 HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\<instance>\Device Parameters
 ```
 
-The video driver keeps a record of the same layout in its own key, with
-writer `V` and steps 0xE0 to 0xEF ([MT6789-VIDEO.md](MT6789-VIDEO.md)
-section 5).
+The video driver, mtkvcu, keeps a record of the same layout in VCU0's
+key, with writer `V` and steps 0xE0 to 0xEF
+([MT6789-VIDEO.md](MT6789-VIDEO.md) section 5 has their values):
+
+```
+HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67C8\<instance>\Device Parameters
+```
+
+`tools/device-round` saves it as `vcu-record.bin` when a round closes.
+The decoder below reads it as it reads GPU0's, and in an offline hive it
+looks under both keys. `make -C tests/mtkvcu-host record` checks the
+decoder against mtkvcu's steps.
 
 It can be read from the running Windows (`reg query ... /v Mt6789Record`)
 or offline from the `SYSTEM` hive (`reg load`, or any hive reader) after a
@@ -75,7 +84,7 @@ has wrapped.
 | Offset | Size | Field | |
 |---|---|---|---|
 | 0x00 | 4 | Seq | its number (1, 2, ...); 0 while it was being written |
-| 0x04 | 1 | Writer | `W` (0x57) maliwddm, `K` (0x4B) malikm |
+| 0x04 | 1 | Writer | `W` (0x57) maliwddm, `K` (0x4B) malikm, `V` (0x56) mtkvcu (in its own value) |
 | 0x05 | 1 | Session | the header's Session when it was written, low byte |
 | 0x06 | 2 | Step | below, with `0x8000` (BEGIN) set on the entry made before the step |
 | 0x08 | 4 | Status | NTSTATUS; on a BEGIN entry `0x00000103` (pending), or 0 for GPU_ID |

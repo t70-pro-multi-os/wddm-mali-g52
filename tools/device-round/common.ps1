@@ -465,6 +465,32 @@ function Save-Record([string]$Tag) {
   return ($got -join '; ')
 }
 
+# mtkvcu's record (docs/MT6789-VIDEO.md section 5): the same layout in
+# VCU0's Device Parameters key, saved once as the round closes, as
+# vcu-record.bin and vcu-record.reg. Nothing when there is no VCU0.
+function Save-VideoRecord {
+  $i = 0
+  foreach ($d in @(Get-PnpDevice -InstanceId 'ACPI\HANA67C8\*' -ErrorAction SilentlyContinue)) {
+    $sfx = if ($i) { "-$i" } else { '' }
+    $i++
+    try {
+      $key = "HKLM\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\Device Parameters"
+      if (Test-Path -LiteralPath "Registry::$key") {
+        & reg.exe export $key (Join-Path $script:Out "vcu-record$sfx.reg") /y 2>&1 | Out-Null
+      }
+      $v = Get-RegValue "Registry::$key" 'Mt6789Record'
+      if ($v) {
+        [IO.File]::WriteAllBytes((Join-Path $script:Out "vcu-record$sfx.bin"), [byte[]]$v)
+        Write-Log "  $($d.InstanceId): Mt6789Record, $($v.Length) bytes"
+      } else {
+        Write-Log "  $($d.InstanceId): no Mt6789Record"
+      }
+    } catch {
+      Write-Log "  $($d.InstanceId): record not saved ($($_.Exception.Message))"
+    }
+  }
+}
+
 # ---- what Windows logged ----
 
 # Events since Since (by default a minute before the round began).
@@ -510,6 +536,7 @@ function Close-Round([string]$Note = '') {
   $script:Steps | ConvertTo-Json -Depth 3 | Out-File -Encoding utf8 (Join-Path $script:Out 'summary.json')
   Write-Log 'summary:'
   foreach ($l in $lines) { Write-Host $l }
+  Save-VideoRecord
   $zip = "$($script:Out).zip"
   try {
     Compress-Archive -Path (Join-Path $script:Out '*') -DestinationPath $zip -Force
