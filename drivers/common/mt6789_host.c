@@ -108,7 +108,9 @@ void MtRecPut(MT_REC *R, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C,
 
     if (R == NULL || R->Buf == NULL)
         return;
-    if (R->Quiet != NULL && NT_SUCCESS(Status) && R->Quiet == KeGetCurrentThread()) {
+    /* At PASSIVE_LEVEL only: a DPC or an interrupt that runs on top of the
+     * quiet thread is not its work. */
+    if (R->Quiet != NULL && irql == PASSIVE_LEVEL && NT_SUCCESS(Status) && R->Quiet == KeGetCurrentThread()) {
         InterlockedIncrement(&R->Quieted);
         return;
     }

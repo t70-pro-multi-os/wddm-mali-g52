@@ -384,10 +384,11 @@ typedef struct _MT_REC {
     volatile LONG Flushed;      /* Next at the last write to the registry */
     UCHAR Writer;
     MT_GUARD Guard;             /* MtGuardScan of the ring as read back */
-    /* While set, this thread's entries that succeeded are left out (and
-     * counted): maliwddm's runtime power after the first transitions of a
-     * start, which would otherwise fill the ring and flush the hive at
-     * every one (docs/MT6789-RUNTIME-POWER.md). */
+    /* While set, this thread's entries that succeeded, made at
+     * PASSIVE_LEVEL, are left out (and counted): maliwddm's runtime power
+     * after the first transitions of a start, which would otherwise fill
+     * the ring and flush the hive at every one
+     * (docs/MT6789-RUNTIME-POWER.md). */
     PKTHREAD Quiet;
     volatile LONG Quieted;
 } MT_REC;
