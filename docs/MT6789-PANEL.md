@@ -56,13 +56,24 @@ The panel's pins (all on `\_SB.GPO0`, active high):
 ## Off and on
 
 How far an off goes is the registry setting `PanelOffLevel` under the
-driver's key, 2 by default, lowered to what GPU0 gives:
+driver's key, 1 by default, lowered to what GPU0 gives:
 
 | Depth | Off does | Needs |
 |---|---|---|
 | 0 | DISP_PWM0 off | DISP_PWM0 |
 | 1 | and edp_en, bl_power low | the two GpioIo connections |
 | 2 | and the DSI link stopped, the rails off | all eight, and DSI0 streaming at the start |
+
+Depth 2 is not the default because it does not yet follow the stock order
+around the bridge's reset. `mtk_output_dsi_enable` brings the DSI lanes
+out of ULPS to LP-11 (`mtk_preconfig_dsi_enable`) before
+`drm_panel_prepare` powers the rails and releases edp_rst, and
+`mtk_output_dsi_disable` puts them into ULPS only after
+`drm_panel_unprepare`. The sequences below release the reset with the
+lanes still in ULPS, and enter ULPS before the rails go off. The bridge
+needs nothing over I2C when its rails come back: it runs its own firmware
+from its flash, and neither the stock kernel nor LK writes it any
+configuration (LK's `lcm_init` is pins and waits only).
 
 Off (child `DxgkDdiSetPowerState` to D3), at depth 2, as `jdi_disable` and
 `jdi_unprepare` order it:
@@ -349,7 +360,7 @@ Only the tablet can show:
   PANEL_PWM entry shows what the firmware left;
 - whether the lanes in ULPS and back bring the picture back without
   restarting the rest of the pipeline, and how long the bridge takes;
-- whether the touch controller (HXT0) shares the panel's rails: if touch
-  stops working after a depth 2 off, `PanelOffLevel` 1 keeps the rails on;
+- whether the touch controller (HXT0) shares the panel's rails, which a
+  depth 2 off turns off;
 - the brightness Windows shows against the stock one, and the cap from a
   real skin temperature.

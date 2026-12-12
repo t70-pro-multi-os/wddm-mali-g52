@@ -22,7 +22,7 @@
  *
  * Off and on. SetPowerState on the child: off when Windows turns the
  * display off (idle, the power button, the lid, Modern Standby), on when it
- * turns it on. How far an off goes is the setting PanelOffLevel (2 by
+ * turns it on. How far an off goes is the setting PanelOffLevel (1 by
  * default): 0 DISP_PWM0 only, 1 also edp_en and bl_power, 2 also the DSI
  * link and the panel's and bridge's rails. Less is done when GPU0 lacks the
  * GpioIo connections or the DSI link does not stream.
@@ -758,8 +758,11 @@ void MwPanelStart(MW_ADAPTER *A)
             DsiRd(A, PNL_DSI_PHY_LCCON) | DsiRd(A, PNL_DSI_PHY_LD0CON) << 8, DsiRd(A, PNL_DSI_INTSTA));
     }
 
-    /* How far an off goes. */
-    want = MwSetting(A, L"PanelOffLevel", PNL_DEPTH_PANEL);
+    /* How far an off goes. Not 2 by default: the stock driver brings the
+     * DSI lanes to LP-11 before the bridge leaves reset
+     * (mtk_preconfig_dsi_enable, then drm_panel_prepare) and stops them
+     * only after its rails are off; PnlOn and PnlOff do neither yet. */
+    want = MwSetting(A, L"PanelOffLevel", PNL_DEPTH_BACKLIGHT);
     if (want > PNL_DEPTH_PANEL)
         want = PNL_DEPTH_PANEL;
     if (want == PNL_DEPTH_PANEL && (have != PNL_ALL_ROLES || !streaming))
