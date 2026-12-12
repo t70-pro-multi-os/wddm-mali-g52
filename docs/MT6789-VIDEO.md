@@ -12,10 +12,10 @@ what is done.
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
 | mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
-| The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); firmware and ASL change specified for the WoA session |
+| The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
 | DXVA decode (H.264 first) | H.264 parameter sets from DXVA written and tested on the host (`video/mtk`); the IPI backend not written |
 | H.264/HEVC encoder MFT | designed below, not written |
-| ACPI device for the codec | ASL below; not in the firmware yet |
+| ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | specified below; not in MtkSpm yet |
 
 ## 1. What the hardware needs
@@ -226,7 +226,9 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
   2^35: the first level, 256 second levels (256 MiB, the display's
   window and the framebuffer) and the page faulting accesses are sent
   to; a barrier after each change makes it visible to the walker;
-- bank 0 only (0x14016000); the secure banks are the TEE's. Domains as
+- bank 0 only (0x14016000, the IOMMU's own page; the stock tree's
+  bank1 to bank4 nodes are 0x14017000 to 0x1401A000); the secure banks
+  are the TEE's. Domains as
   on Android: the display's IO addresses 0 to 4 GiB (bank 0), the
   codecs' 4 to 8 GiB (bank 1 through the larb's `BANK_SEL`, later);
 - the IOMMU's interrupt (GSIV 335) records translation faults and
@@ -375,9 +377,11 @@ mtkvcu.c defines has its name there.
 
 ## 6. ACPI needs
 
-One new device in the T70 Pro DSDT, after SPM0. Nothing else in the DSDT
-changes; GPU0 keeps its ranges (none of these overlap them). The memory
-ranges are in the order of `VCU_START`'s bits.
+One new device in the T70 Pro DSDT, after SPM0, and two more changes
+for the eFuse words (below): `External (\_SB.DVIF, BuffObj)` at the top
+of the DSDT and a `DVIN` method in GPU0. GPU0 keeps its ranges (none of
+these overlap them). The memory ranges are in the order of `VCU_START`'s
+bits. As built in Silicium-ACPI:
 
 ```
         // MT6789 video codec: VDEC, VENC, their larbs, the multimedia IOMMU,
@@ -388,8 +392,8 @@ ranges are in the order of `VCU_START`'s bits.
             Name (_HID, "HANA67C8")
             Name (_UID, Zero)
             Name (_DEP, Package () { \_SB.SPM0 })
+            Name (_STA, 0x0F)
             Name (_CCA, Zero)
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0x16000000, 0x40000) // VDEC (BASE, VLD, MC, MV, MISC, larb4, SYS)
@@ -398,7 +402,7 @@ ranges are in the order of `VCU_START`'s bits.
                 Memory32Fixed (ReadWrite, 0x17020000, 0x10000) // VENC_SYS
                 Memory32Fixed (ReadWrite, 0x17820000, 0x20000) // VENC core
                 Memory32Fixed (ReadWrite, 0x14002000, 0x1000)  // SMI common
-                Memory32Fixed (ReadWrite, 0x14016000, 0x5000)  // MM IOMMU and banks 0..3
+                Memory32Fixed (ReadWrite, 0x14016000, 0x5000)  // MM IOMMU and its banks 1 to 4
                 Memory32Fixed (ReadWrite, 0x10228000, 0x4000)  // GCE
                 Memory32Fixed (ReadWrite, 0x14003000, 0x1000)  // larb0 (OVL0's ports)
                 Memory32Fixed (ReadWrite, 0x14004000, 0x1000)  // larb1 (OVL0_2L's ports)
@@ -407,14 +411,25 @@ ranges are in the order of `VCU_START`'s bits.
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 267 } // GCE
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 335 } // MM IOMMU
             })
+            // LK's eFuse words, or an empty buffer (section 6, below).
+            Method (DVIN, 0, NotSerialized)
+            {
+                If (CondRefOf (\_SB.DVIF))
+                {
+                    Return (\_SB.DVIF)
+                }
+                Return (Buffer (Zero) {})
+            }
         }
 ```
 
 Checks against the stock device tree: the interrupts are level, active
 high (`interrupts = <0 SPI 4 0>`), GSIV = SPI + 32. The 0x16000000 range
 covers every VDEC register block and larb4 (0x1602E000); the daemon maps
-the same 0x40000. The IOMMU bank interrupts (336 to 339) are left out
-until the driver handles bank faults.
+the same 0x40000. The IOMMU range is the IOMMU's own page at 0x14016000
+and the stock tree's bank1 to bank4 nodes at 0x14017000 to 0x1401A000.
+The bank interrupts (GSIV 336 to 339) are deliberately not listed until a
+driver handles bank faults.
 
 Checked against GPU0's `_CRS` (the woa/gpu-acpi branch of
 Silicium-ACPI): its memory ranges are 0x13000000, 0x13FBF000,
@@ -471,38 +486,47 @@ each device that needs them reads them through a method of its own.
 
 The change for the WoA session (firmware and ACPI):
 
-1. A small DXE driver, after `BootStatusDxe`, reads `/chosen`
-   `atag,devinfo` from that copy with the checks of `ReadBootIntrCal`
+1. A small DXE driver (`DevinfoAcpiDxe` in Mu-Silicium) reads `/chosen`
+   `atag,devinfo` from that copy at EndOfDxe (the order of the drivers
+   in the FV does not make it run after `BootStatusDxe`), with the checks of `ReadBootIntrCal`
    (the copy is the one published, the property exists, its length is
    exactly 884 and its count is 220).
 2. If they pass, it installs one SSDT through `EFI_ACPI_TABLE_PROTOCOL`,
    as `DriverDiskDxe` installs its own: the template below, built with
    iasl at firmware build time, with the 884 bytes copied over the
-   buffer's contents (found by the template's fill pattern, length
-   checked) and the checksum fixed. If any check fails it installs
+   buffer's contents and the checksum fixed. The contents are the run of
+   884 fill bytes (0xA5) right after the buffer's size (`0B 74 03`, a
+   word of 884); the template has to list them, as `Buffer (884) { }`
+   with no data compiles to no data bytes. If any check fails it installs
    nothing.
 3. In the DSDT, VCU0 and GPU0 each get `DVIN`, which returns the bytes,
    or an empty buffer when the firmware installed no SSDT.
 
 ```
-DefinitionBlock ("", "SSDT", 2, "HANA", "T70DVINF", 1)
+DefinitionBlock ("", "SSDT", 2, "T70PRO", "T70DVINF", 1)
 {
     // LK's /chosen atag,devinfo, byte for byte: count (220), then the
-    // words, little-endian.
+    // words, little-endian. The firmware copies them over the fill.
     Scope (\_SB)
     {
-        Name (DVIF, Buffer (884) { /* filled at boot */ })
+        Name (DVIF, Buffer (884)
+        {
+            /* 0000 */  0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5,
+            ...         (884 bytes of 0xA5 in all)
+            /* 0370 */  0xA5, 0xA5, 0xA5, 0xA5
+        })
     }
 }
 ```
 
-The DSDT declares `External (\_SB.DVIF, BuffObj)` once at `\_SB` scope,
-and Device (VCU0) and Device (GPU0) each get the same method:
+The DSDT declares `External (\_SB.DVIF, BuffObj)` once at its top, and
+Device (VCU0) and Device (GPU0) each get the same method:
 
 ```asl
-Method (DVIN, 0, Serialized)
+Method (DVIN, 0, NotSerialized)
 {
-    If (CondRefOf (\_SB.DVIF)) {
+    If (CondRefOf (\_SB.DVIF))
+    {
         Return (\_SB.DVIF)
     }
     Return (Buffer (Zero) {})
