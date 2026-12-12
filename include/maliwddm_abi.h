@@ -109,10 +109,10 @@ typedef struct _MW_ESCAPE_ALLOC_INFO_DATA {
  * back and dropped (CLEAN_INVAL). An op on an allocation that is not
  * cached does nothing, as does one on an allocation that is not mapped
  * (MAP_APERTURE_SEGMENT cleans and invalidates a cached allocation as it
- * maps it). Offset and Size are bytes within the allocation; the KMD
- * widens them to whole cache lines. Count 0 does nothing and succeeds: the
- * UMD's question whether the KMD has this escape (a KMD without it
- * refuses the code). */
+ * maps it, UNMAP_APERTURE_SEGMENT as it unmaps it). Offset and Size are
+ * bytes within the allocation; the KMD widens them to whole cache lines.
+ * Count 0 does nothing and succeeds: the UMD's question whether the KMD
+ * has this escape (a KMD without it refuses the code). */
 #define MW_SYNC_BO_CLEAN        0
 #define MW_SYNC_BO_CLEAN_INVAL  1
 #define MW_SYNC_BO_MAX          64

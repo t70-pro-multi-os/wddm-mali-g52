@@ -514,6 +514,36 @@ MW_ALLOCATION *MwAllocFromHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
     return (MW_ALLOCATION *)A->Dxgk.DxgkCbGetHandleData(&get);
 }
 
+/* The same, pinned (MwAllocPinFor; undo with MwAllocUnpin), for a caller
+ * that uses the allocation after the handle's reference is gone: an
+ * application may destroy the allocation at any time, from another
+ * thread. At 2.x the pin is taken while dxgkrnl's reference is held. */
+MW_ALLOCATION *MwAllocPinHandle(MW_ADAPTER *A, D3DKMT_HANDLE H)
+{
+    MW_ALLOCATION *p;
+
+    if (MwPlan.AcquireHandleData && A->Dxgk.DxgkCbAcquireHandleData != NULL &&
+        A->Dxgk.DxgkCbReleaseHandleData != NULL) {
+        DXGKARGCB_GETHANDLEDATA get = {0};
+        DXGKARG_RELEASE_HANDLE release = NULL;
+        DXGKARGCB_RELEASEHANDLEDATA rel = {0};
+
+        get.hObject = H;
+        get.Type = DXGK_HANDLE_ALLOCATION;
+        get.Flags.DeviceSpecific = 0;
+        p = (MW_ALLOCATION *)A->Dxgk.DxgkCbAcquireHandleData(&get, &release);
+        if (p != NULL) {
+            (void)MwAllocPinFor(A, p, TRUE);
+            rel.ReleaseHandle = release;
+            rel.Type = DXGK_HANDLE_ALLOCATION;
+            A->Dxgk.DxgkCbReleaseHandleData(rel);
+        }
+        return p;
+    }
+    p = MwAllocFromHandle(A, H);
+    return p != NULL && MwAllocPinFor(A, p, FALSE) ? p : NULL;
+}
+
 NTSTATUS APIENTRY MwOpenAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_OPENALLOCATION *Arg)
 {
     MW_DEVICE *dev = (MW_DEVICE *)hDevice;
@@ -591,6 +621,8 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
     }
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT: {
         MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
+        PMDL mdl = NULL;
+        ULONG mdlPage = 0, mdlPages = 0;
 #ifdef MALI_SOC_MT6789
         /* A primary the display reads in place lets go of its pages even
          * with the GPU down (scanout_mt6789.c). */
@@ -605,12 +637,28 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         a->Unmaps++;
         ExAcquireFastMutex(&a->MmuLock);
         MwScanUnmap(a, alloc);
-        if (alloc->Mapped)
+        if (alloc->Mapped) {
             MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
+            mdl = alloc->Mdl;
+            mdlPage = alloc->MdlPage;
+            mdlPages = alloc->MdlPages;
+        }
         alloc->Mapped = FALSE;
         alloc->MdlPages = 0;
         MemResident(a, alloc, FALSE);
         ExReleaseFastMutex(&a->MmuLock);
+        /* Cached pages: what the GPU wrote is in memory, but the CPU's
+         * caches may hold lines read before it did. While the allocation
+         * is not mapped MW_ESCAPE_SYNC_BO has no pages to clean and
+         * invalidate, yet the UMD's mapping still reads them: the lines go
+         * now, while the pages are still the allocation's, as
+         * MAP_APERTURE_SEGMENT drops them when they come back. The GPU is
+         * done with the allocation, as for the page tables above. */
+        if (mdl != NULL && mdlPages != 0 && (alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED) {
+            PUCHAR va = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+            if (va != NULL)
+                MwDcCleanInvalidate(va + (SIZE_T)mdlPage * PAGE_SIZE, (SIZE_T)mdlPages << PAGE_SHIFT);
+        }
         /* VidMm keeps the pages until this returns: the video decoder lets
          * go of them now (vdecexport.c) */
         MwVdecGone(a, alloc, MW_VDEC_GONE_UNMAP);
@@ -674,15 +722,63 @@ NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_A
 
 /* ---- the UMD's cached mappings: write back, or write back and drop ---- */
 
-/* MW_ESCAPE_SYNC_BO (maliwddm_abi.h). On the pages' system mapping, the
- * one MAP_APERTURE_SEGMENT cleans through, under MmuLock so that the pages
- * stay the allocation's meanwhile. Every op is checked before any is
- * carried out. */
+/* Cache maintenance by address runs at about the speed of memory, and an
+ * op may name a whole allocation: between steps of this size the op looks
+ * whether its pages are going, so an unmap or a destroy waiting for its
+ * pin waits for one step at most. */
+#define MW_SYNC_STEP            (1024ULL * 1024)
+
+/* One op of MW_ESCAPE_SYNC_BO, already checked. On the pages' system
+ * mapping, the one MAP_APERTURE_SEGMENT cleans through: the allocation
+ * pinned, so the pages stay its own until the pin goes (MwAllocNoPages and
+ * MwAllocDead wait for it), and MmuLock held only to read where they are,
+ * not across the maintenance, which would hold up every map, unmap and
+ * allocation for as long as a program's ranges take. */
+static void SyncBoOp(MW_ADAPTER *A, const MW_SYNC_BO_OP *Op)
+{
+    MW_ALLOCATION *alloc = MwAllocPinHandle(A, (D3DKMT_HANDLE)Op->hAllocation);
+    PMDL mdl = NULL;
+    ULONG page = 0;
+    PUCHAR va;
+
+    if (alloc == NULL)
+        return;         /* destroyed since it was checked: nothing to keep */
+    if ((alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED && Op->Size != 0) {
+        ExAcquireFastMutex(&A->MmuLock);
+        if (alloc->Mapped && alloc->Mdl != NULL &&
+            Op->Offset + Op->Size <= ((ULONG64)alloc->MdlPages << PAGE_SHIFT)) {
+            mdl = alloc->Mdl;
+            page = alloc->MdlPage;
+        }
+        ExReleaseFastMutex(&A->MmuLock);
+    }
+    if (mdl != NULL) {
+        va = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+        if (va != NULL) {
+            va += (SIZE_T)page * PAGE_SIZE + (SIZE_T)Op->Offset;
+            for (ULONG64 done = 0, n = 0; done < Op->Size; done += n) {
+                /* Unmapped meanwhile: UNMAP_APERTURE_SEGMENT has cleaned
+                 * and invalidated it all, and a map will again. */
+                if (MwAllocLeaving(alloc, mdl))
+                    break;
+                n = Op->Size - done < MW_SYNC_STEP ? Op->Size - done : MW_SYNC_STEP;
+                if (Op->Type == MW_SYNC_BO_CLEAN)
+                    MwDcClean(va + (SIZE_T)done, (SIZE_T)n);
+                else
+                    MwDcCleanInvalidate(va + (SIZE_T)done, (SIZE_T)n);
+            }
+        }
+    }
+    MwAllocUnpin(alloc);
+}
+
+/* MW_ESCAPE_SYNC_BO (maliwddm_abi.h). Every op is checked before any is
+ * carried out; each handle is looked up again for its op, since the
+ * program may destroy an allocation from another thread at any time. */
 NTSTATUS MwEscapeSyncBo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
 {
     const MW_ESCAPE_SYNC_BO_DATA *D = (const MW_ESCAPE_SYNC_BO_DATA *)Esc->pPrivateDriverData;
     const UINT head = (UINT)FIELD_OFFSET(MW_ESCAPE_SYNC_BO_DATA, Ops);
-    MW_ALLOCATION *allocs[MW_SYNC_BO_MAX];
     ULONG i;
 
     if (Esc->hDevice == NULL || Esc->PrivateDriverDataSize < head || D->Count > MW_SYNC_BO_MAX ||
@@ -690,33 +786,18 @@ NTSTATUS MwEscapeSyncBo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
         return STATUS_INVALID_PARAMETER;
     for (i = 0; i < D->Count; i++) {
         const MW_SYNC_BO_OP *op = &D->Ops[i];
-        allocs[i] = MwAllocFromHandle(A, (D3DKMT_HANDLE)op->hAllocation);
-        if (allocs[i] == NULL)
+        MW_ALLOCATION *alloc = MwAllocPinHandle(A, (D3DKMT_HANDLE)op->hAllocation);
+        BOOLEAN bad;
+
+        if (alloc == NULL)
             return STATUS_INVALID_HANDLE;
-        if (op->Type > MW_SYNC_BO_CLEAN_INVAL || op->Offset > allocs[i]->Size ||
-            op->Size > allocs[i]->Size - op->Offset)
+        bad = (BOOLEAN)(op->Type > MW_SYNC_BO_CLEAN_INVAL || op->Offset > alloc->Size ||
+                        op->Size > alloc->Size - op->Offset);
+        MwAllocUnpin(alloc);
+        if (bad)
             return STATUS_INVALID_PARAMETER;
     }
-    for (i = 0; i < D->Count; i++) {
-        const MW_SYNC_BO_OP *op = &D->Ops[i];
-        MW_ALLOCATION *alloc = allocs[i];
-        PUCHAR va;
-
-        if ((alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) != MW_ALLOC_CACHED || op->Size == 0)
-            continue;
-        ExAcquireFastMutex(&A->MmuLock);
-        if (alloc->Mapped && alloc->Mdl != NULL &&
-            op->Offset + op->Size <= ((ULONG64)alloc->MdlPages << PAGE_SHIFT)) {
-            va = (PUCHAR)MmGetSystemAddressForMdlSafe(alloc->Mdl, NormalPagePriority | MdlMappingNoExecute);
-            if (va != NULL) {
-                va += (SIZE_T)alloc->MdlPage * PAGE_SIZE + (SIZE_T)op->Offset;
-                if (op->Type == MW_SYNC_BO_CLEAN)
-                    MwDcClean(va, (SIZE_T)op->Size);
-                else
-                    MwDcCleanInvalidate(va, (SIZE_T)op->Size);
-            }
-        }
-        ExReleaseFastMutex(&A->MmuLock);
-    }
+    for (i = 0; i < D->Count; i++)
+        SyncBoOp(A, &D->Ops[i]);
     return STATUS_SUCCESS;
 }

@@ -412,6 +412,48 @@ static void Unpin(MW_ALLOCATION *Alloc)
     InterlockedDecrement(&Alloc->Pins);
 }
 
+/* The same pins for a caller that names an allocation by its D3DKMT handle
+ * (memory.c's MW_ESCAPE_SYNC_BO). Held: the caller has dxgkrnl's reference
+ * on it (DxgkCbAcquireHandleData), so DestroyAllocation has not come and
+ * the pin is there before MwAllocDead waits. Otherwise the pointer is only
+ * what the handle named a moment ago, and is pinned if it is still a live
+ * allocation; a new one at the same address is harmless to the caller. */
+BOOLEAN MwAllocPinFor(MW_ADAPTER *A, MW_ALLOCATION *Alloc, BOOLEAN Held)
+{
+    KIRQL irql;
+    BOOLEAN found = FALSE;
+
+    if (Held) {
+        InterlockedIncrement(&Alloc->Pins);
+        return TRUE;
+    }
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs; e = e->Flink) {
+        if (CONTAINING_RECORD(e, MW_ALLOCATION, Live) == Alloc) {
+            InterlockedIncrement(&Alloc->Pins);
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    return found;
+}
+
+void MwAllocUnpin(MW_ALLOCATION *Alloc)
+{
+    Unpin(Alloc);
+}
+
+/* A pinned caller that works on Mdl's pages for long: TRUE once they are
+ * going back to VidMm (MwAllocNoPages) or the allocation is being
+ * destroyed (MwAllocDead), which then wait for its pin. It stops, and
+ * unpins, so neither waits longer than one step of its work. */
+BOOLEAN MwAllocLeaving(MW_ALLOCATION *Alloc, PMDL Mdl)
+{
+    return *(PMDL volatile *)&Alloc->Mdl != Mdl ||
+           *(PLIST_ENTRY volatile *)&Alloc->Live.Flink == &Alloc->Live;
+}
+
 /* The CPU view of a resident allocation, or NULL. */
 static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
 {
