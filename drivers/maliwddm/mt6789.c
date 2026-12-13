@@ -207,7 +207,7 @@ void MwMt6789Close(MW_ADAPTER *A)
 
 /* ---- the firmware framebuffer ---- */
 
-static NTSTATUS EvalDfbi(MW_ADAPTER *A, ULONG Signature, PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize)
+static NTSTATUS EvalDfbi(MW_ADAPTER *A, ULONG Signature, ACPI_EVAL_OUTPUT_BUFFER *Out, ULONG OutSize)
 {
     ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
 
@@ -228,11 +228,11 @@ static NTSTATUS ReadDfbi(MW_ADAPTER *A, MT_DFBI *D)
     const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
                        (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
     const ULONG outSize = head + sizeof(MT_DFBI) + 64;
-    PACPI_EVAL_OUTPUT_BUFFER out;
+    ACPI_EVAL_OUTPUT_BUFFER *out;
     NTSTATUS st;
 
     RtlZeroMemory(D, sizeof(*D));
-    out = (PACPI_EVAL_OUTPUT_BUFFER)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
+    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
     if (out == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 #ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
@@ -333,7 +333,7 @@ ULONG MwMt6789RailUv(MW_ADAPTER *A)
 
 /* ---- DVFS (docs/MT6789-POWER.md) ---- */
 
-static NTSTATUS EvalDvin(MW_ADAPTER *A, ULONG Signature, PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize)
+static NTSTATUS EvalDvin(MW_ADAPTER *A, ULONG Signature, ACPI_EVAL_OUTPUT_BUFFER *Out, ULONG OutSize)
 {
     ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
 
@@ -356,12 +356,12 @@ static void DvfsStart(MW_ADAPTER *A)
     const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
                        (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
     const ULONG outSize = head + 4u + 4u * MT_DEVINFO_MAX;
-    PACPI_EVAL_OUTPUT_BUFFER out;
+    ACPI_EVAL_OUTPUT_BUFFER *out;
     const UCHAR *buf = NULL;
     ULONG len = 0;
     NTSTATUS st;
 
-    out = (PACPI_EVAL_OUTPUT_BUFFER)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
+    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
     if (out == NULL) {
         st = STATUS_INSUFFICIENT_RESOURCES;
     } else {

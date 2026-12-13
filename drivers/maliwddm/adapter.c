@@ -1225,9 +1225,11 @@ static NTSTATUS APIENTRY MwQueryInterface(IN_CONST_PVOID Context, IN_PQUERY_INTE
 
 /* ---- interrupts ---- */
 
+#define MW_DDI_SLOT_INIT(Label) { Label, 0, 0, 0, 0, 0, 0, 0 }
+
 /* Counted for the probe's watchdog (probe.c), at any IRQL. */
-static MW_DDI_SLOT S_Interrupt = { L"Interrupt" };
-static MW_DDI_SLOT S_Dpc = { L"Dpc" };
+static MW_DDI_SLOT S_Interrupt = MW_DDI_SLOT_INIT(L"Interrupt");
+static MW_DDI_SLOT S_Dpc = MW_DDI_SLOT_INIT(L"Dpc");
 
 static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG MessageNumber)
 {
@@ -2312,7 +2314,7 @@ static NTSTATUS APIENTRY MwSetPointerShape(IN_CONST_HANDLE hAdapter, const DXGKA
 /* Each wrapper also counts its calls in memory for the probe's watchdog
  * (probe.c): enters, exits and the last enter, at any IRQL. */
 #define TRACE_WITH(Name, Proto, Args, AdapterExpr)                             \
-    static MW_DDI_SLOT S_##Name = { L"" MW_W(#Name) };                         \
+    static MW_DDI_SLOT S_##Name = MW_DDI_SLOT_INIT(L"" MW_W(#Name));           \
     static NTSTATUS APIENTRY T_##Name Proto                                    \
     {                                                                          \
         MW_ADAPTER *a_ = (AdapterExpr);                                        \
@@ -2325,7 +2327,7 @@ static NTSTATUS APIENTRY MwSetPointerShape(IN_CONST_HANDLE hAdapter, const DXGKA
 /* The same, and the DDI's CPU time into Prof[Slot] (MW_ESCAPE_PERF). The
  * watchdog's slot as TRACE_WITH, so a probe journal still sees these DDIs. */
 #define TRACE_PROF(Name, Proto, Args, AdapterExpr, Slot)                       \
-    static MW_DDI_SLOT S_##Name = { L"" MW_W(#Name) };                         \
+    static MW_DDI_SLOT S_##Name = MW_DDI_SLOT_INIT(L"" MW_W(#Name));           \
     static NTSTATUS APIENTRY T_##Name Proto                                    \
     {                                                                          \
         MW_ADAPTER *a_ = (AdapterExpr);                                        \
@@ -2398,7 +2400,7 @@ TRACE_ADAPTER(QueryDependentEngineGroup, (IN_CONST_HANDLE hAdapter, DXGKARG_QUER
 TRACE_ADAPTER(CreateProcess, (IN_CONST_HANDLE hAdapter, DXGKARG_CREATEPROCESS *a), (hAdapter, a))
 TRACE_ADAPTER(DestroyProcess, (IN_CONST_HANDLE hAdapter, IN_CONST_HANDLE p), (hAdapter, p))
 TRACE_ADAPTER(SubmitCommandVirtual, (IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *a), (hAdapter, a))
-static MW_DDI_SLOT S_SetRootPageTable = { L"SetRootPageTable" };
+static MW_DDI_SLOT S_SetRootPageTable = MW_DDI_SLOT_INIT(L"SetRootPageTable");
 static VOID APIENTRY T_SetRootPageTable(IN_CONST_HANDLE hAdapter, const DXGKARG_SETROOTPAGETABLE *a)
 {
     MwDdiEnter(&S_SetRootPageTable);
@@ -2412,7 +2414,7 @@ TRACE_CONTEXT(StartDevice, (IN_CONST_PVOID Context, IN_PDXGK_START_INFO s, IN_PD
 TRACE_CONTEXT(StopDeviceAndReleasePostDisplayOwnership,
               (IN_CONST_PVOID Context, IN_CONST_D3DDDI_VIDEO_PRESENT_TARGET_ID t, PDXGK_DISPLAY_INFORMATION d),
               (Context, t, d))
-static MW_DDI_SLOT S_RemoveDevice = { L"RemoveDevice" };
+static MW_DDI_SLOT S_RemoveDevice = MW_DDI_SLOT_INIT(L"RemoveDevice");
 static NTSTATUS APIENTRY T_RemoveDevice(IN_CONST_PVOID Context)
 {
     MwDdiEnter(&S_RemoveDevice);
@@ -2421,7 +2423,7 @@ static NTSTATUS APIENTRY T_RemoveDevice(IN_CONST_PVOID Context)
 /* WDDM 2.x (wddm2x.c). SetStablePowerState returns nothing. */
 TRACE_ADAPTER(CalibrateGpuClock, (IN_CONST_HANDLE hAdapter, IN UINT32 n, IN UINT32 e, DXGKARG_CALIBRATEGPUCLOCK *a),
               (hAdapter, n, e, a))
-static MW_DDI_SLOT S_SetStablePowerState = { L"SetStablePowerState" };
+static MW_DDI_SLOT S_SetStablePowerState = MW_DDI_SLOT_INIT(L"SetStablePowerState");
 static VOID APIENTRY T_SetStablePowerState(IN_CONST_HANDLE hAdapter, const DXGKARG_SETSTABLEPOWERSTATE *a)
 {
     MwDdiEnter(&S_SetStablePowerState);

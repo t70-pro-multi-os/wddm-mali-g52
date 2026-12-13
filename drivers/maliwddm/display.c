@@ -288,7 +288,7 @@ static ULONG EdidLength(const UCHAR *E, ULONG Len)
     return min(blocks, have) * 128;
 }
 
-static NTSTATUS EvalEdid(MW_ADAPTER *A, ULONG Signature, PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize)
+static NTSTATUS EvalEdid(MW_ADAPTER *A, ULONG Signature, ACPI_EVAL_OUTPUT_BUFFER *Out, ULONG OutSize)
 {
     ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
 
@@ -310,11 +310,11 @@ static void ReadEdid(MW_ADAPTER *A)
     const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
                        (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
     const ULONG outSize = head + MW_EDID_MAX + 64;
-    PACPI_EVAL_OUTPUT_BUFFER out;
+    ACPI_EVAL_OUTPUT_BUFFER *out;
     NTSTATUS st;
 
     A->EdidSize = 0;
-    out = (PACPI_EVAL_OUTPUT_BUFFER)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
+    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
     if (out == NULL)
         return;
     /* dxgkrnl's documentation asks a driver with children to say
