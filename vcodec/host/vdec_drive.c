@@ -319,9 +319,11 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 	int e;
 
 	r->timeout_ms = timeout_ms;
-	r->pic = read_plan(plan, &r->pics, &max_len);
-	if (!r->pic)
-		return 1;
+	if (plan) {
+		r->pic = read_plan(plan, &r->pics, &max_len);
+		if (!r->pic)
+			return 1;
+	}
 	if (vcu_fake_wait_run(timeout_ms, &run)) {
 		rt_logf("RESULT the daemon did not say hello (IPI_VCU_INIT) in %lld ms", (long long)timeout_ms);
 		return 1;
@@ -332,6 +334,12 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 	if (e) {
 		rt_logf("RESULT decode failed: AP_IPIMSG_DEC_INIT gave %d (daemon status %d)", e, r->in.failure);
 		return 1;
+	}
+	if (!plan) {
+		e = vdec_inst_close(&r->in, timeout_ms);
+		rt_logf("RESULT codec %u INIT acknowledged, DEINIT %d, locks %u, IRQ waits %u",
+			codec, e, locks, D.irq_waits);
+		return e || locks || D.irq_waits;
 	}
 	r->b.size = (max_len + 0xFFFFu) & ~0xFFFFu;
 	r->bs = vcu_fake_alloc(r->b.size, &iova);

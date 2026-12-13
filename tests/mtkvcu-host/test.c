@@ -416,6 +416,43 @@ static void test_invalidate_timeout(void)
 	mmu_disp_release(&M, token);
 }
 
+static void test_codec_window(void)
+{
+	uint64_t pfn[259], first = 0, second = 0, retry = 0;
+
+	acquire();
+	for (unsigned i = 0; i < 259; ++i)
+		pfn[i] = (0x400000000ull >> 12) + 3 * i;
+	CHECK(mmu_disp_map(&M, token, wbase, pfn, 1) == MMU_OK);
+	CHECK(mmu_codec_map(&M, pfn, 0, &first) == MMU_E_RANGE);
+	CHECK(mmu_codec_map(&M, pfn, MMU_CODEC_BYTES / MMU_PAGE + 1, &first) == MMU_E_RANGE);
+	pfn[258] = MMU_PA_LIMIT / MMU_PAGE;
+	CHECK(mmu_codec_map(&M, pfn, 259, &first) == MMU_E_RANGE && !first);
+	CHECK(walk(MMU_CODEC_BASE) == ~0ull);
+	pfn[258]--;
+	CHECK(mmu_codec_map(&M, pfn, 259, &first) == MMU_OK && first == MMU_CODEC_BASE);
+	for (unsigned i = 0; i < 259; ++i)
+		CHECK(xlate(first + i * MMU_PAGE + 7) == pfn[i] * MMU_PAGE + 7);
+	CHECK(mmu_codec_map(&M, pfn + 1, 4, &second) == MMU_OK && second == first + 259 * MMU_PAGE);
+	CHECK(mmu_codec_unmap(&M, wbase, 1) == MMU_E_RANGE);
+	CHECK(mmu_codec_unmap(&M, first + 1, 1) == MMU_E_RANGE);
+	CHECK(mmu_codec_unmap(&M, second, 5) == MMU_E_RANGE);
+	CHECK(walk(second) == pfn[1] * MMU_PAGE);
+	CHECK(mmu_codec_unmap(&M, first, 259) == MMU_OK);
+	CHECK(mmu_codec_unmap(&M, first, 259) == MMU_E_RANGE);
+	CHECK(walk(first) == ~0ull && walk(second) == pfn[1] * MMU_PAGE);
+	CHECK(mmu_codec_map(&M, pfn + 2, 3, &retry) == MMU_OK && retry == first);
+	CHECK(xlate(first) == pfn[2] * MMU_PAGE);
+	stall_polls = MMU_INV_POLLS + 1;
+	CHECK(mmu_codec_unmap(&M, second, 4) == MMU_E_TIMEOUT && M.codec_fault);
+	CHECK(mmu_codec_map(&M, pfn, 1, &retry) == MMU_E_STATE);
+	CHECK(walk(wbase) == pfn[0] * MMU_PAGE);
+	stall_polls = 0;
+	mmu_disp_release(&M, token);
+	mmu_drop(&M);
+	CHECK(mmu_codec_map(&M, pfn, 1, &retry) == MMU_E_STATE);
+}
+
 static void test_ports(void)
 {
 	uint32_t *l0 = regs[MMU_BLK_LARB0], *l1 = regs[MMU_BLK_LARB1];
@@ -820,6 +857,7 @@ int main(void)
 	test_placements();
 	test_map();
 	test_invalidate_timeout();
+	test_codec_window();
 	test_ports();
 	test_faults();
 	test_restore();

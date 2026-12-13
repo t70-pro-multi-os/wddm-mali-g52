@@ -57,6 +57,16 @@ wpeutil.exe shutdown
 
 WINPESHL = '[LaunchApps]\n%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\VcuTest.cmd\n'
 CHECKS = ('tpidr', 'load', 'query-cap')
+SESSIONS = {"h264": 1, "hevc": 2, "vp9": 5}
+
+
+def session_commands():
+    lines = []
+    for name, codec in SESSIONS.items():
+        lines.append(fr'"%T%\vcuhost.exe" --root "%T%\stock" --strict --fake --codec {codec} '
+                     fr'--check-session --timeout-ms 20000 --log "%OUT%\{name}.log"')
+        lines.append(fr'echo {name} !errorlevel! >> "%OUT%\rc.txt"')
+    return "\n".join(lines) + "\n"
 
 
 def crlf(text):
@@ -93,7 +103,10 @@ def build(a):
         stdout=subprocess.DEVNULL)
     (iso_dir / 'sources/boot.wim').unlink()
     (work / 'winpeshl.ini').write_bytes(crlf(WINPESHL))
-    (work / 'VcuTest.cmd').write_bytes(crlf(RUN_CMD))
+    cmd = RUN_CMD
+    if a.sessions:
+        cmd = cmd.replace("echo end >>", session_commands() + "echo end >>")
+    (work / 'VcuTest.cmd').write_bytes(crlf(cmd))
     cmds = (f'add "{work / "winpeshl.ini"}" /Windows/System32/winpeshl.ini\n'
             f'add "{work / "VcuTest.cmd"}" /Windows/System32/VcuTest.cmd\n')
     run('wimlib-imagex', 'update', wim, '1', input=cmds.encode(), stdout=subprocess.DEVNULL)
@@ -192,7 +205,8 @@ def results(a):
     ver = (out / 'ver.txt').read_text(errors='replace').strip() if (out / 'ver.txt').is_file() else '?'
     print(f'Windows: {ver}')
     ok = True
-    for c in CHECKS:
+    sessions = "--check-session" in (work / "VcuTest.cmd").read_text()
+    for c in (*CHECKS, *(SESSIONS if sessions else ())):
         log = out / f'{c}.log'
         lines = log.read_text(errors='replace').splitlines() if log.is_file() else []
         print(f'--- {c}: exit {rc.get(c, "missing")}')
@@ -200,6 +214,9 @@ def results(a):
             if 'RESULT' in line or ' F ' in line or 'crash' in line:
                 print('   ', line)
         ok &= rc.get(c) == '0'
+        if c in SESSIONS:
+            marker = f"RESULT codec {SESSIONS[c]} INIT acknowledged, DEINIT 0, locks 0, IRQ waits 0"
+            ok &= any(marker in line for line in lines)
     print('PASS' if ok else 'FAIL')
     return 0 if ok else 1
 
@@ -210,6 +227,7 @@ def main():
     b = sub.add_parser('build')
     b.add_argument('--iso', required=True)
     b.add_argument('--exe', required=True)
+    b.add_argument('--sessions', action='store_true', help='also require H.264, HEVC and VP9 session handshakes')
     b.add_argument('--stock', required=True)
     b.add_argument('--work', required=True)
     r = sub.add_parser('run')

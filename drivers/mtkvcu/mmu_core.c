@@ -169,6 +169,7 @@ int mmu_take(struct mmu_core *m, const struct mmu_boot *b)
 	for (i = 0; i < 4; i++)
 		m->port_base[i] = b->port[i] & ~(LARB_MMU_EN | LARB_BANK_MASK);
 	program(m);
+	m->codec_fault = 0;
 	m->owned = 1;
 	return MMU_OK;
 }
@@ -359,6 +360,67 @@ static void clear_range(struct mmu_core *m, uint64_t iova, uint32_t pages)
 		if (p)
 			*p = 0;
 	}
+}
+
+/* Caller serializes both domains under the same table lock. No page
+ * number, address or port selection comes from the codec daemon here. */
+int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address)
+{
+	uint32_t i, run = 0, count = MMU_CODEC_BYTES / MMU_PAGE;
+	uint64_t va, bytes = (uint64_t)pages * MMU_PAGE;
+	int r;
+
+	if (!m->owned || m->codec_fault)
+		return MMU_E_STATE;
+	if (!pfn || !address || !pages || pages > count)
+		return MMU_E_RANGE;
+	for (i = 0; i < pages; ++i)
+		if (pfn[i] >= MMU_PA_LIMIT / MMU_PAGE)
+			return MMU_E_RANGE;
+	for (i = 0; i < count; ++i) {
+		volatile uint32_t *entry = pte(m, MMU_CODEC_BASE + (uint64_t)i * MMU_PAGE);
+
+		run = entry && *entry ? 0 : run + 1;
+		if (run == pages)
+			break;
+	}
+	if (i == count)
+		return MMU_E_NOMEM;
+	va = MMU_CODEC_BASE + (uint64_t)(i + 1 - pages) * MMU_PAGE;
+	r = attach(m, va, bytes);
+	if (r)
+		return r;
+	for (i = 0; i < pages; ++i)
+		*pte(m, va + (uint64_t)i * MMU_PAGE) = mmu_pte_page(pfn[i] * MMU_PAGE);
+	r = mmu_flush_range(m, va, bytes);
+	if (r)
+		m->codec_fault = 1;
+	else
+		*address = va;
+	return r;
+}
+
+int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages)
+{
+	uint64_t bytes = (uint64_t)pages * MMU_PAGE;
+	int r;
+
+	if (!m->owned || m->codec_fault)
+		return MMU_E_STATE;
+	if (!pages || bytes > MMU_CODEC_BYTES || (address & (MMU_PAGE - 1)) ||
+	    address < MMU_CODEC_BASE || address - MMU_CODEC_BASE > MMU_CODEC_BYTES - bytes)
+		return MMU_E_RANGE;
+	for (uint32_t i = 0; i < pages; ++i) {
+		volatile uint32_t *entry = pte(m, address + (uint64_t)i * MMU_PAGE);
+
+		if (!entry || !*entry)
+			return MMU_E_RANGE;
+	}
+	clear_range(m, address, pages);
+	r = mmu_flush_range(m, address, bytes);
+	if (r)
+		m->codec_fault = 1;
+	return r;
 }
 
 /* ---- the display lease ---- */

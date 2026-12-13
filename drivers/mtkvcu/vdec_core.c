@@ -89,7 +89,7 @@ static int handler(void *data, unsigned len, void *priv)
 	case VCU_IPIMSG_DEC_WAITISR:
 		hw = (unsigned)m->h.status;
 		d->irq_waits++;
-		m->h.status = hw < MTK_VDEC_HW_NUM ? d->ops->wait_irq(d->ctx, hw, VDEC_IRQ_TIMEOUT_MS) : -1;
+		m->h.status = d->ops->wait_irq && hw < MTK_VDEC_HW_NUM ? d->ops->wait_irq(d->ctx, hw, VDEC_IRQ_TIMEOUT_MS) : -1;
 		if (m->h.status)
 			d->irq_timeouts++;
 		ret = 1;
@@ -118,7 +118,8 @@ static int handler(void *data, unsigned len, void *priv)
 		case VCU_IPIMSG_DEC_LOCK_LAT:
 		case VCU_IPIMSG_DEC_LOCK_CORE:
 			hw = m->h.msg_id == VCU_IPIMSG_DEC_LOCK_LAT ? MTK_VDEC_LAT : MTK_VDEC_CORE;
-			r = d->ops->hw_lock(d->ctx, hw, hw == MTK_VDEC_CORE && m->payload);
+			r = d->ops->hw_lock && d->ops->hw_unlock ?
+				d->ops->hw_lock(d->ctx, hw, hw == MTK_VDEC_CORE && m->payload) : VCU_E_PERM;
 			if (r) {
 				m->h.status = r;
 				d->lock_refused++;
@@ -128,7 +129,10 @@ static int handler(void *data, unsigned len, void *priv)
 		case VCU_IPIMSG_DEC_UNLOCK_LAT:
 		case VCU_IPIMSG_DEC_UNLOCK_CORE:
 			hw = m->h.msg_id == VCU_IPIMSG_DEC_UNLOCK_LAT ? MTK_VDEC_LAT : MTK_VDEC_CORE;
-			d->ops->hw_unlock(d->ctx, hw, hw == MTK_VDEC_CORE && m->payload);
+			if (d->ops->hw_lock && d->ops->hw_unlock)
+				d->ops->hw_unlock(d->ctx, hw, hw == MTK_VDEC_CORE && m->payload);
+			else
+				m->h.status = VCU_E_PERM;
 			ret = 1;
 			break;
 		case VCU_IPIMSG_DEC_GET_FRAME_BUFFER:

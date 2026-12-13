@@ -9,6 +9,8 @@
  *   --root DIR        where tools/stock-vcodec put vendor/bin and vendor/lib64
  *   --driver          use the Windows VCU device and its own boot devinfo
  *   --fake            serve /dev/vcu from this process (no hardware)
+ *   --check-session   with --fake: run INIT and DEINIT against the real
+ *                     daemon without requesting a picture or a hardware lock
  *   --query-cap       with --fake: after the daemon's hello, ask it for the
  *                     decoder's and the encoder's formats and frame sizes
  *                     as the kernel does
@@ -405,7 +407,7 @@ static int parse_int(const char *s)
 int host_main(int argc, char **argv, char **envp)
 {
 	const char *root = 0, *log = 0, *devinfo_path = 0, *plan = 0, *enc = 0;
-	int driver = 0, fake = 0, query_cap = 0, load_only = 0, tp_test = 0, from_driver = 0, i;
+	int driver = 0, fake = 0, session = 0, query_cap = 0, load_only = 0, tp_test = 0, from_driver = 0, i;
 	int64_t timeout_ms = 10000;
 	uint32_t codec = VDEC_H264;
 	struct elfobj *exe;
@@ -437,6 +439,7 @@ int host_main(int argc, char **argv, char **envp)
 		else if (!strcmp(a, "--driver")) driver = 1;
 		else if (!strcmp(a, "--devinfo-driver")) from_driver = 1;
 		else if (!strcmp(a, "--query-cap")) query_cap = 1;
+		else if (!strcmp(a, "--check-session")) session = 1;
 		else if (!strcmp(a, "--load-only")) load_only = 1;
 		else if (!strcmp(a, "--strict")) elf_strict = 1;
 		else if (!strcmp(a, "--tpidr-test")) tp_test = 1;
@@ -463,7 +466,8 @@ int host_main(int argc, char **argv, char **envp)
 	vfs_add_gen_file("/proc/self/maps", elf_maps_text);
 	/* The stock device tree's root model (drv_getchipname reads it). */
 	vfs_add_file("/proc/device-tree/model", "MT6789", 7);
-	if (driver == fake || (driver && (from_driver || devinfo_path || query_cap || plan || enc || load_only))) {
+	if (driver == fake || (driver && (from_driver || devinfo_path || query_cap || plan || enc || load_only)) ||
+	    (session && (!fake || plan || enc || load_only || query_cap))) {
 		rt_logf("select exactly one transport. --driver takes its devinfo from mtkvcu and accepts no model commands");
 		return 2;
 	}
@@ -521,7 +525,7 @@ int host_main(int argc, char **argv, char **envp)
 			(unsigned long long)vcu_fake_count(8));
 		plat_exit(r);
 	}
-	if (plan)
+	if (plan || session)
 		plat_exit(vdec_drive(plan, codec, timeout_ms));
 	if (enc)
 		plat_exit(venc_drive(enc, timeout_ms));

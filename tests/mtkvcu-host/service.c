@@ -14,6 +14,15 @@ static struct vfs_dev devices[2];
 static uint8_t memory[VCU_SHMEM_SIZE];
 static pthread_barrier_t waiting;
 static int short_result;
+static uint8_t dma[8192];
+static unsigned releases;
+void rt_lock_take(rt_lock *l) { assert(!l->v); l->v = 1; }
+void rt_lock_give(rt_lock *l) { assert(l->v); l->v = 0; }
+void plat_release(void *va, size_t bytes)
+{
+	assert(va == dma && bytes == sizeof(dma));
+	++releases;
+}
 
 void vfs_add_dev(const struct vfs_dev *d)
 {
@@ -23,6 +32,8 @@ void vfs_add_dev(const struct vfs_dev *d)
 
 void *plat_map(size_t size, int prot)
 {
+	if (size == sizeof(dma) && prot == (PLAT_R | PLAT_W))
+		return dma;
 	assert(size == sizeof(memory) && prot == (PLAT_R | PLAT_W));
 	return memory;
 }
@@ -44,6 +55,27 @@ int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t len, void
 	*got = size - short_result;
 	if (short_result)
 		return 0;
+	if (c->cmd == VCU_MVA_ALLOCATION || c->cmd == VCU_MVA_FREE) {
+		struct mem_obj m;
+		memcpy(&m, c->arg, sizeof(m));
+		assert(m.va == (uintptr_t)dma && m.len == 0x1600);
+		if (c->cmd == VCU_MVA_ALLOCATION) {
+			assert(!m.iova && !m.pa);
+			m.iova = 0x120000000ull;
+		} else {
+			assert(m.iova == 0x120000000ull);
+			memset(&m, 0, sizeof(m));
+		}
+		memcpy(c->arg, &m, sizeof(m));
+		return 0;
+	}
+	if (c->cmd == VCU_SET_OBJECT) {
+		struct share_obj answer;
+		memcpy(&answer, c->arg, sizeof(answer));
+		answer.share_buf[0] = 42;
+		memcpy(c->arg, &answer, sizeof(answer));
+		return 0;
+	}
 	struct share_obj msg;
 	memcpy(&msg, c->arg, sizeof(msg));
 	assert(c->cmd == VCU_GET_OBJECT && (msg.id == 1 || msg.id == 2));
@@ -78,7 +110,21 @@ int main(void)
 	assert((intptr_t)d->mmap(NULL, NULL, 4096, 3, UINT64_MAX - 4) == -E_INVAL);
 	assert(d->ioctl(NULL, VCU_GET_OBJECT, NULL) == -E_INVAL);
 	assert(d->ioctl(NULL, 0, NULL) == -E_NOTTY);
+	struct mem_obj m = { .len = 0x1600 };
+	struct map_obj select = { .map_type = MAP_TYPE_SHMEM_MM };
+	assert(d->ioctl(NULL, VCU_MVA_ALLOCATION, &m) == 0 && m.iova == 0x120000000ull);
+	assert(d->ioctl(NULL, VCU_SET_MMAP_TYPE, &select) == 0);
+	assert(d->mmap(NULL, NULL, 4096, 3, 0x20000000) == dma);
+	assert(d->mmap(NULL, NULL, 4096, 3, m.iova + 4096) == dma + 4096);
+	assert((intptr_t)d->mmap(NULL, NULL, 4097, 3, m.iova + 4096) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, 0x16000000) == -E_INVAL);
+	select.map_type = MAP_TYPE_NONE;
+	assert(!d->ioctl(NULL, VCU_SET_MMAP_TYPE, &select));
+	assert(d->mmap(NULL, NULL, 4096, 3, MAP_SHMEM_MM_BASE + m.iova) == dma);
+	assert(!d->ioctl(NULL, VCU_MVA_FREE, &m) && !m.iova && releases == 1);
+	assert((intptr_t)d->mmap(NULL, NULL, 4096, 3, MAP_SHMEM_MM_BASE + 0x120000000ull) == -E_INVAL);
 	struct share_obj obj = {0};
+	assert(!d->ioctl(NULL, VCU_SET_OBJECT, &obj) && obj.share_buf[0] == 42);
 	short_result = 1;
 	assert(d->ioctl(NULL, VCU_GET_OBJECT, &obj) == -E_IO);
 	short_result = 0;

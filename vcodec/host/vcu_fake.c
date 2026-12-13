@@ -250,7 +250,9 @@ static int64_t dev_ioctl(void *priv, uint64_t req, void *arg)
 	case VCU_GET_OBJECT:
 		return ipi_get(arg);
 	case VCU_SET_MMAP_TYPE:
-		V.map_type = ((struct map_obj *)arg)->map_type;
+		if (!arg || ((struct map_obj *)arg)->map_type > MAP_TYPE_SHMEM_MM_PA)
+			return -E_INVAL;
+		__atomic_store_n(&V.map_type, ((struct map_obj *)arg)->map_type, __ATOMIC_RELEASE);
 		return 0;
 	case VCU_MVA_ALLOCATION:
 	case VCU_UBE_MVA_ALLOCATION:
@@ -290,7 +292,24 @@ static void *dev_mmap(void *priv, void *addr, size_t len, int prot, uint64_t off
 {
 	int i;
 
+	uint32_t type = __atomic_load_n(&V.map_type, __ATOMIC_ACQUIRE);
+
 	(void)priv, (void)prot;
+	if (!len || off > UINT64_MAX - len)
+		return (void *)(intptr_t)-E_INVAL;
+	/* VCU_SET_MMAP_TYPE selects a plain IOVA even below 1 GiB.
+	 * Resolve an owned allocation before interpreting a register offset. */
+	if (type != MAP_TYPE_NONE && off < MAP_SHMEM_MM_BASE) {
+		struct buf *b;
+		void *p = (void *)(intptr_t)-E_INVAL;
+
+		rt_lock_take(&V.lock);
+		b = buf_at(off);
+		if (!addr && b && len <= b->len - (off - b->iova))
+			p = (char *)b->va + (off - b->iova);
+		rt_lock_give(&V.lock);
+		return p;
+	}
 	if (addr && !(off >= MAP_SHMEM_COMMIT_BASE && off + len <= MAP_SHMEM_COMMIT_BASE + VCU_SHMEM_SIZE)) {
 		rt_logf("vcu: MAP_FIXED is only for the shared memory");
 		return (void *)(intptr_t)-E_INVAL;

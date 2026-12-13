@@ -7,36 +7,35 @@
  *
  * It does the IPI contract (vcu_core.c, the same code the host tests
  * run), takes the daemon's shared memory, keeps the record, and checks the
- * ACPI resources. It never maps or touches a codec register: that needs
- * VDEC and VENC powered, which needs SPM0's codec lease, which MtkSpm does
- * not have yet. Until then IOCTL_MTKVCU_MAP and the buffer, cache and GCE
- * calls are refused, and the daemon gets the error the Linux driver would
- * give for a call it cannot serve.
+ * ACPI resources. MtkSpm supplies an exclusive codec power lease. DISP
+ * is checked independently of any decoder or encoder transaction. Codec
+ * mappings require a powered block, a voltage vote and live DMA ownership.
  *
  * It also owns the multimedia IOMMU and the SMI larbs (mmu_core.c, the
  * same code tests/mtkvcu-host runs), which sit in the DISP domain, not the
  * codecs': it takes the IOMMU when the firmware left no table in use, and
- * leases the display a window of it (MtkMmIommuInterface.h). Until MtkSpm
- * reports DISP's power to it, DISP is taken to be on whenever the panel
- * is, which the firmware's display handoff requires.
+ * leases the display a window of it (MtkMmIommuInterface.h). Verify DISP
+ * through the provider on the initial snapshot and at each D0 entry.
  *
  * At each start it evaluates VCU0's DVIN, LK's devinfo as the firmware
  * republishes it (vcu_devinfo.h), and gives it to the service, which
  * serves it to the stock files as their device tree property.
  *
  * Decode requests come from maliwddm in decode sessions, kernel-mode opens
- * of MTK_VDEC_INTERFACE_GUID (video/mtk/mtk_vdec_kmd.h). Without the codec
- * lease a decoder cannot be opened: IOCTL_MTK_VDEC_OPEN fails and the
- * record says so.
+ * of MTK_VDEC_INTERFACE_GUID (video/mtk/mtk_vdec_kmd.h). OPEN requires
+ * an actual decoder acknowledgement and valid VSI. Frame execution is
+ * separate from session control.
  */
 #include <ntddk.h>
 #include <wdf.h>
 #include <acpiioct.h>
 #include "vcu_core.h"
+#include "vdec_core.h"
 #include "mmu_core.h"
 #include "vcu_devinfo.h"
 #include "mtkvcu_ioctl.h"
 #include "MtkMmIommuInterface.h"
+#include "VcodecPowerInterface.h"
 #include "../../video/mtk/mtk_vdec_kmd.h"
 
 #define TAG 'uCtM'
@@ -104,12 +103,15 @@ enum {
 	IO_EV_NO_TABLE = 6,	/* the tables could not be allocated */
 	IO_EV_NO_IRQ = 7,	/* no GSIV 335 to connect: interrupts, first and last raw vector */
 };
+
+/* Reserved in the record ABI for drivers that predate the DISP lease.
+ * An event after a confirmed ParentGet leaves this bit clear. */
 #define IO_DISP_ASSUMED 0x100u
 
 /* VCU_LEASE's events (V[0]) */
 enum { LEASE_ACQUIRE = 1, LEASE_RELEASE = 2 };
 
-/* VCU_DECODE's events (V[0]); the first 8 refusals are recorded, then every
+/* VCU_DECODE events (V[0]). Record the first 8 requests, then every
  * 64th */
 enum { VDEC_EV_OPEN = 1 };
 
@@ -136,7 +138,29 @@ typedef struct {
 C_ASSERT(sizeof(REC_HEADER) == 32 && sizeof(REC_ENTRY) == 32 && sizeof(RECORD) == 16384);
 
 typedef struct {
+	PMDL Pages;
+	ULONGLONG Iova, User;
+	ULONG Count;
+} VCU_BUFFER;
+
+typedef struct {
+	WDFFILEOBJECT File;
+	struct vdec_inst Instance;
+} VCU_SESSION;
+
+typedef struct {
 	WDFDEVICE Device;
+	struct vdec_core Decoder;
+	FAST_MUTEX DecoderLock;
+	KMUTEX SessionLock;
+	VCU_SESSION Sessions[VDEC_CORE_INSTS];
+	KMUTEX BufferLock;
+	BOOLEAN DmaReady;
+	VCU_BUFFER Buffers[128];
+	WDFIOTARGET PowerTarget;
+	MTK_VCODEC_POWER_INTERFACE Power;
+	ULONGLONG PowerToken;
+	BOOLEAN PowerQueried, ParentHeld;
 	struct vcu_core Core;
 	KEVENT Slot[VCU_SLOTS];
 	FAST_MUTEX InstLock[VCU_CODEC_MAX];
@@ -163,7 +187,7 @@ typedef struct {
 	/* LK's devinfo from DVIN; DevinfoLen 0: none */
 	UCHAR Devinfo[VCU_DEVINFO_MAX_BYTES];
 	ULONG DevinfoLen;
-	volatile LONG VdecRefused;
+	volatile LONG VdecOpens;
 } DEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, Ctx)
 
@@ -323,6 +347,111 @@ static NTSTATUS MmuStatus(int r)
 	}
 }
 
+/* The IOMMU is in DISP, independently of the VDEC/VENC power gates.
+ * The ACPI dependency supplies ordering. Ask the active SPM0 instance to
+ * confirm the live domain before any IOMMU or larb register access. */
+static NTSTATUS SpmQueryRemove(WDFIOTARGET target)
+{
+	UNREFERENCED_PARAMETER(target);
+	return STATUS_DEVICE_BUSY;
+}
+
+static NTSTATUS SpmParent(DEVICE_CONTEXT *c, BOOLEAN get)
+{
+	MTK_VCODEC_POWER_INTERFACE *v = &c->Power;
+	PVOID ctx = v->Header.Context;
+	NTSTATUS s;
+
+	if (!c->PowerToken)
+		return STATUS_DEVICE_NOT_READY;
+	if (get == c->ParentHeld)
+		return STATUS_SUCCESS;
+	s = v->Enter(ctx, c->PowerToken);
+	if (s != STATUS_SUCCESS)
+		return s;
+	s = get ? v->ParentGet(ctx, c->PowerToken) : v->ParentPut(ctx, c->PowerToken);
+	if (s == STATUS_SUCCESS)
+		c->ParentHeld = get;
+	v->Leave(ctx, c->PowerToken, FALSE);
+	return s;
+}
+
+static void SpmClose(DEVICE_CONTEXT *c)
+{
+	MTK_VCODEC_POWER_INTERFACE *v = &c->Power;
+	PVOID ctx = v->Header.Context;
+
+	if (c->PowerToken) {
+		if (c->ParentHeld)
+			(void)SpmParent(c, FALSE);
+		(void)v->Release(ctx, c->PowerToken);
+		c->PowerToken = 0;
+		c->ParentHeld = FALSE;
+	}
+	if (c->PowerQueried && v->Header.InterfaceDereference)
+		v->Header.InterfaceDereference(ctx);
+	c->PowerQueried = FALSE;
+	RtlZeroMemory(v, sizeof(*v));
+	if (c->PowerTarget) {
+		WdfIoTargetClose(c->PowerTarget);
+		WdfObjectDelete(c->PowerTarget);
+		c->PowerTarget = NULL;
+	}
+}
+
+static NTSTATUS SpmConnect(DEVICE_CONTEXT *c)
+{
+	MTK_VCODEC_POWER_INTERFACE *v = &c->Power;
+	PZZWSTR paths = NULL;
+	UNICODE_STRING link;
+	WDF_IO_TARGET_OPEN_PARAMS params;
+	WDF_OBJECT_ATTRIBUTES attrs;
+	NTSTATUS s;
+
+	s = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_VCODEC_POWER, NULL, 0, &paths);
+	if (s != STATUS_SUCCESS)
+		return s;
+	if (!paths)
+		return STATUS_DEVICE_NOT_READY;
+	RtlInitUnicodeString(&link, paths);
+	if (!link.Length || paths[link.Length / sizeof(WCHAR)] || paths[link.Length / sizeof(WCHAR) + 1]) {
+		ExFreePool(paths);
+		return STATUS_DEVICE_NOT_READY;
+	}
+	WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+	attrs.ParentObject = c->Device;
+	s = WdfIoTargetCreate(c->Device, &attrs, &c->PowerTarget);
+	if (NT_SUCCESS(s)) {
+		WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&params, &link, FILE_READ_ATTRIBUTES);
+		params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+		params.EvtIoTargetQueryRemove = SpmQueryRemove;
+		s = WdfIoTargetOpen(c->PowerTarget, &params);
+		if (!NT_SUCCESS(s)) {
+			WdfObjectDelete(c->PowerTarget);
+			c->PowerTarget = NULL;
+		}
+	}
+	ExFreePool(paths);
+	if (!NT_SUCCESS(s))
+		return s;
+	s = WdfIoTargetQueryForInterface(c->PowerTarget, &GUID_MTK_VCODEC_POWER_INTERFACE_V1,
+					 &v->Header, sizeof(*v), MTK_VCODEC_POWER_INTERFACE_VERSION, NULL);
+	if (s == STATUS_SUCCESS) {
+		c->PowerQueried = TRUE;
+		if (v->Header.Version != MTK_VCODEC_POWER_INTERFACE_VERSION || v->Header.Size < sizeof(*v) ||
+		    !v->Header.InterfaceDereference || !v->Acquire || !v->Enter || !v->Leave || !v->Release ||
+		    !v->ParentGet || !v->ParentPut || !v->Read32 || !v->Write32 || !v->SetVcoreFloor)
+			s = STATUS_DEVICE_CONFIGURATION_ERROR;
+		else
+			s = v->Acquire(v->Header.Context, &c->PowerToken);
+	}
+	if (s == STATUS_SUCCESS)
+		s = SpmParent(c, TRUE);
+	if (s != STATUS_SUCCESS)
+		SpmClose(c);
+	return s;
+}
+
 /* The display lease (MtkMmIommuInterface.h): the context is the device's. */
 C_ASSERT(sizeof(PFN_NUMBER) == sizeof(uint64_t));
 
@@ -438,7 +567,7 @@ static void MmuPrepare(DEVICE_CONTEXT *c, WDFCMRESLIST raw, WDFCMRESLIST transla
 		skip.QuadPart = 0;
 		c->Table = MmAllocateContiguousMemorySpecifyCache(TABLE_BYTES, low, high, skip, MmWriteCombined);
 		if (!c->Table) {
-			RecWrite(c, VCU_IOMMU, STATUS_INSUFFICIENT_RESOURCES, IO_EV_NO_TABLE | IO_DISP_ASSUMED,
+			RecWrite(c, VCU_IOMMU, STATUS_INSUFFICIENT_RESOURCES, IO_EV_NO_TABLE,
 				 TABLE_BYTES, 0, 0);
 			return;
 		}
@@ -453,12 +582,12 @@ static void MmuPrepare(DEVICE_CONTEXT *c, WDFCMRESLIST raw, WDFCMRESLIST transla
 	mmu_core_init(&c->Mmu, &MmuOps, c, (volatile uint32_t *)va, l1, (volatile uint32_t *)(va + MMU_L1_BYTES),
 		      l1 + MMU_L1_BYTES, L2_POOL, c->L2Of, c->L2Used, l1 + MMU_L1_BYTES + L2_POOL * MMU_L2_BYTES);
 	mmu_snapshot(&c->Mmu, b);
-	RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_BOOT | IO_DISP_ASSUMED, b->pt_base, b->ctrl,
+	RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_BOOT, b->pt_base, b->ctrl,
 		 (b->int_control0 & 0xffff) | b->int_main << 16);
-	RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_BOOT_PORTS | IO_DISP_ASSUMED,
+	RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_BOOT_PORTS,
 		 (b->port[0] & 0xffff) | b->port[1] << 16, (b->port[2] & 0xffff) | b->port[3] << 16, b->fault_st1);
 	if (mmu_verdict(b) != MMU_VERDICT_OWN) {
-		RecWrite(c, VCU_IOMMU, STATUS_DEVICE_BUSY, IO_EV_RUNNING | IO_DISP_ASSUMED, b->pt_base,
+		RecWrite(c, VCU_IOMMU, STATUS_DEVICE_BUSY, IO_EV_RUNNING, b->pt_base,
 			 (b->port[0] & 1) | (b->port[1] & 1) << 1 | (b->port[2] & 1) << 2 | (b->port[3] & 1) << 3, 0);
 		return;
 	}
@@ -484,32 +613,53 @@ static void MmuPrepare(DEVICE_CONTEXT *c, WDFCMRESLIST raw, WDFCMRESLIST transla
 		break;
 	}
 	if (!c->MmuMine)
-		RecWrite(c, VCU_IOMMU, STATUS_NOT_FOUND, IO_EV_NO_IRQ | IO_DISP_ASSUMED, seen, first, last);
+		RecWrite(c, VCU_IOMMU, STATUS_NOT_FOUND, IO_EV_NO_IRQ, seen, first, last);
 }
 
+static void DropBuffers(DEVICE_CONTEXT *c);
 static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
 	DEVICE_CONTEXT *c = Ctx(device);
 	BOOLEAN was;
 	int r;
 
-	/* Taken at the first entry, restored at every later one: DISP is
-	 * taken to be on (MtkSpm does not report its power yet), so the IOMMU
-	 * kept its state through our own Dx, and restoring is harmless. */
+	NTSTATUS power;
+
 	UNREFERENCED_PARAMETER(previous);
+	if (c->PowerToken) {
+		power = SpmParent(c, TRUE);
+		if (power != STATUS_SUCCESS)
+			return power;
+	}
 	if (!c->MmuMine)
 		return STATUS_SUCCESS;
 	ExAcquireFastMutex(&c->MmuLock);
 	was = c->Mmu.owned != 0;
 	r = was ? mmu_restore(&c->Mmu) : mmu_take(&c->Mmu, &c->Boot);
 	ExReleaseFastMutex(&c->MmuLock);
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	c->DmaReady = (r == MMU_OK && c->ParentHeld);
+	KeReleaseMutex(&c->BufferLock, FALSE);
 	if (!was)
-		RecWrite(c, VCU_IOMMU, MmuStatus(r), IO_EV_TAKEN | IO_DISP_ASSUMED, mmu_ttbr(c->Mmu.l1_pa),
+		RecWrite(c, VCU_IOMMU, MmuStatus(r), IO_EV_TAKEN, mmu_ttbr(c->Mmu.l1_pa),
 			 (ULONG)(c->Mmu.l1_pa >> 32), L2_POOL);
 	else
-		RecWrite(c, VCU_IOMMU, MmuStatus(r), IO_EV_RESTORED | IO_DISP_ASSUMED,
+		RecWrite(c, VCU_IOMMU, MmuStatus(r), IO_EV_RESTORED,
 			 MmuRd(c, MMU_BLK_IOMMU, MMU_PT_BASE), 0, 0);
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
+{
+	DEVICE_CONTEXT *c = Ctx(device);
+
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	c->DmaReady = FALSE;
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	/* Keep the final reference for the IOMMU register teardown. */
+	if (target == WdfPowerDeviceD3Final || !c->ParentHeld)
+		return STATUS_SUCCESS;
+	return SpmParent(c, FALSE);
 }
 
 static void MmuRelease(DEVICE_CONTEXT *c)
@@ -520,7 +670,7 @@ static void MmuRelease(DEVICE_CONTEXT *c)
 		ExAcquireFastMutex(&c->MmuLock);
 		mmu_drop(&c->Mmu);
 		ExReleaseFastMutex(&c->MmuLock);
-		RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_STOP | IO_DISP_ASSUMED, c->Mmu.faults, c->Mmu.last_st1,
+		RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_STOP, c->Mmu.faults, c->Mmu.last_st1,
 			 c->Mmu.last_va);
 	}
 	c->MmuMine = FALSE;
@@ -542,7 +692,10 @@ static void MmuRelease(DEVICE_CONTEXT *c)
  * device stays while it does. */
 static NTSTATUS EvtQueryStopRemove(WDFDEVICE device)
 {
-	return InterlockedCompareExchange(&Ctx(device)->LeaseRefs, 0, 0) ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+	DEVICE_CONTEXT *c = Ctx(device);
+
+	return c->Service || InterlockedCompareExchange(&c->LeaseRefs, 0, 0) ?
+		STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
 static VOID EvtDeviceCleanup(WDFOBJECT device)
@@ -554,12 +707,145 @@ static VOID EvtDeviceCleanup(WDFOBJECT device)
 	c->Table = NULL;
 }
 
+/* mtkvcu owns the DMA address space. The daemon only supplies its own
+ * writable pages. Never accept a physical page number or choose a mapping
+ * from a caller-provided register address. */
+static void UnlockBuffer(VCU_BUFFER *b)
+{
+	MmUnlockPages(b->Pages);
+	IoFreeMdl(b->Pages);
+	RtlZeroMemory(b, sizeof(*b));
+}
+
+static int PinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b, struct mem_obj *m)
+{
+	PMDL mdl;
+	int r;
+	ULONG pages;
+	ULONGLONG iova = 0;
+
+	if (!m->len || m->len > MMU_CODEC_BYTES || !m->va || (m->va & (PAGE_SIZE - 1)) ||
+	    m->va > (ULONG_PTR)MmHighestUserAddress - m->len || m->pa || m->iova)
+		return VCU_E_INVAL;
+	pages = BYTES_TO_PAGES(m->len);
+	mdl = IoAllocateMdl((PVOID)(ULONG_PTR)m->va, pages * PAGE_SIZE, FALSE, FALSE, NULL);
+	if (!mdl)
+		return -12;
+	__try {
+		MmProbeAndLockPages(mdl, UserMode, IoModifyAccess);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		IoFreeMdl(mdl);
+		return VCU_E_FAULT;
+	}
+	KeFlushIoBuffers(mdl, FALSE, TRUE);
+	b->Pages = mdl;
+	b->User = m->va;
+	b->Count = pages;
+	ExAcquireFastMutex(&c->MmuLock);
+	r = mmu_codec_map(&c->Mmu, (const uint64_t *)MmGetMdlPfnArray(mdl), pages, &iova);
+	ExReleaseFastMutex(&c->MmuLock);
+	if (r) {
+		/* An unconfirmed TLB flush retains the pin until PT_BASE is cleared. */
+		if (r != MMU_E_TIMEOUT)
+			UnlockBuffer(b);
+		return r == MMU_E_TIMEOUT ? VCU_E_TIMEDOUT : -12;
+	}
+	b->Iova = iova;
+	m->iova = iova;
+	return 0;
+}
+
+static int UnpinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b)
+{
+	int r = MMU_OK;
+
+	if (c->Mmu.owned) {
+		if (!c->ParentHeld || !b->Iova)
+			return VCU_E_PERM;
+		ExAcquireFastMutex(&c->MmuLock);
+		r = mmu_codec_unmap(&c->Mmu, b->Iova, b->Count);
+		ExReleaseFastMutex(&c->MmuLock);
+	}
+	if (r)
+		return r == MMU_E_TIMEOUT ? VCU_E_TIMEDOUT : VCU_E_PERM;
+	UnlockBuffer(b);
+	return 0;
+}
+
+static void DropBuffers(DEVICE_CONTEXT *c)
+{
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	for (ULONG i = 0; i < RTL_NUMBER_OF(c->Buffers); ++i)
+		if (c->Buffers[i].Pages)
+			(void)UnpinBuffer(c, &c->Buffers[i]);
+	KeReleaseMutex(&c->BufferLock, FALSE);
+}
+
+static int32_t VcuBufferCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
+{
+	struct mem_obj m;
+	int alloc = call->cmd == VCU_MVA_ALLOCATION || call->cmd == VCU_UBE_MVA_ALLOCATION;
+	int freeRequest = call->cmd == VCU_MVA_FREE || call->cmd == VCU_UBE_MVA_FREE;
+	int all = call->cmd == VCU_CACHE_FLUSH_ALL;
+	int result = alloc ? -12 : all ? 0 : VCU_E_INVAL;
+
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+		return VCU_E_PERM;
+	RtlCopyMemory(&m, call->arg, sizeof(m));
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	if (!c->DmaReady || !c->Mmu.owned || !c->ParentHeld) {
+		result = VCU_E_PERM;
+		goto done;
+	}
+	for (ULONG i = 0; i < RTL_NUMBER_OF(c->Buffers); ++i) {
+		VCU_BUFFER *b = &c->Buffers[i];
+
+		if (alloc) {
+			if (b->Pages)
+				continue;
+			result = PinBuffer(c, b, &m);
+			break;
+		}
+		if (!b->Pages || !b->Iova || (!all && m.iova != b->Iova))
+			continue;
+		if (freeRequest) {
+			if (m.va != b->User)
+				break;
+			result = UnpinBuffer(c, b);
+			if (!result)
+				RtlZeroMemory(&m, sizeof(m));
+		} else {
+			if (!all && m.len > b->Count * PAGE_SIZE)
+				break;
+			KeFlushIoBuffers(b->Pages, call->cmd == VCU_CACHE_INVALIDATE_BUFF, TRUE);
+			result = 0;
+		}
+		if (!all)
+			break;
+	}
+	if (!result)
+		RtlCopyMemory(call->arg, &m, sizeof(m));
+done:
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	return result;
+}
+
 /* The service's calls. */
 static int32_t VcuCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
 {
 	struct share_obj *obj = (struct share_obj *)call->arg;
 	int r;
 
+	switch (call->cmd) {
+	case VCU_MVA_ALLOCATION:
+	case VCU_UBE_MVA_ALLOCATION:
+	case VCU_MVA_FREE:
+	case VCU_UBE_MVA_FREE:
+	case VCU_CACHE_FLUSH_BUFF:
+	case VCU_CACHE_INVALIDATE_BUFF:
+	case VCU_CACHE_FLUSH_ALL:
+		return VcuBufferCall(c, call);
+	}
 	switch (VCU_IOC_NR(call->cmd)) {
 	case VCU_IOC_NR(VCU_SET_OBJECT):
 		if (call->cmd != VCU_SET_OBJECT)
@@ -584,7 +870,7 @@ static int32_t VcuCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
 	case 12: /* VCU_SET_LOG */
 		return 0;
 	default:
-		/* Buffers, cache maintenance and GCE need the IOMMU and power. */
+		/* GCE and its physical pages require the command-queue owner. */
 		return -95; /* EOPNOTSUPP */
 	}
 }
@@ -635,6 +921,84 @@ static BOOLEAN IsVdecSession(WDFFILEOBJECT file)
 	return name && RtlEqualUnicodeString(name, &VdecRef, TRUE);
 }
 
+static void DecoderLock(void *ctx)
+{
+	ExAcquireFastMutex(&((DEVICE_CONTEXT *)ctx)->DecoderLock);
+}
+
+static void DecoderUnlock(void *ctx)
+{
+	ExReleaseFastMutex(&((DEVICE_CONTEXT *)ctx)->DecoderLock);
+}
+
+static void DecoderPause(void *ctx)
+{
+	LARGE_INTEGER delay;
+	UNREFERENCED_PARAMETER(ctx);
+	delay.QuadPart = -10000;
+	KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+/* INIT and DEINIT use only the IPI queues and mapped working buffers. These
+ * operations do not grant ownership of the hardware or signal a frame IRQ. */
+static const struct vdec_core_ops DecoderOps = {
+	NULL, NULL, NULL, DecoderLock, DecoderUnlock, DecoderPause
+};
+
+static NTSTATUS OpenDecoder(DEVICE_CONTEXT *c, WDFFILEOBJECT file, const MTK_VDEC_OPEN_IN *o)
+{
+	VCU_SESSION *slot = NULL;
+	NTSTATUS s = STATUS_DEVICE_NOT_READY;
+	int r;
+
+	if ((o->Codec != VDEC_H264 && o->Codec != VDEC_H265 && o->Codec != VDEC_VP9) ||
+	    o->Planes != 2 || !o->Width || !o->Height || o->Width > 4096 || o->Height > 2304 ||
+	    o->reserved[0] || o->reserved[1] || o->reserved[2] || o->reserved[3])
+		return STATUS_INVALID_PARAMETER;
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+		return STATUS_INVALID_DEVICE_STATE;
+	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
+	if (!file || !c->Service || !c->ShmemMdl || !c->PowerToken || !c->DmaReady ||
+	    !c->ParentHeld || !c->Mmu.owned || c->Mmu.codec_fault || c->Core.run_seen != 1)
+		goto out;
+	for (ULONG i = 0; i < RTL_NUMBER_OF(c->Sessions); ++i) {
+		if (c->Sessions[i].File == file) {
+			s = STATUS_DEVICE_BUSY;
+			goto out;
+		}
+		if (!c->Sessions[i].File && !slot)
+			slot = &c->Sessions[i];
+	}
+	if (!slot) {
+		s = STATUS_INSUFFICIENT_RESOURCES;
+		goto out;
+	}
+	r = vdec_inst_open(&c->Decoder, &slot->Instance, o->Codec, o->Planes, 3000);
+	if (r) {
+		s = r == VCU_E_TIMEDOUT ? STATUS_IO_TIMEOUT : STATUS_DEVICE_PROTOCOL_ERROR;
+		goto out;
+	}
+	slot->File = file;
+	s = STATUS_SUCCESS;
+out:
+	KeReleaseMutex(&c->SessionLock, FALSE);
+	return s;
+}
+
+static void CloseDecoders(DEVICE_CONTEXT *c, WDFFILEOBJECT file)
+{
+	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
+	for (ULONG i = 0; i < RTL_NUMBER_OF(c->Sessions); ++i) {
+		VCU_SESSION *slot = &c->Sessions[i];
+
+		if (slot->File && (!file || slot->File == file)) {
+			(void)vdec_inst_close(&slot->Instance, 1000);
+			slot->File = NULL;
+		}
+	}
+	KeReleaseMutex(&c->SessionLock, FALSE);
+}
+
 /* A decode session's call (mtk_vdec_kmd.h), from maliwddm in kernel mode. */
 static void VdecCall(DEVICE_CONTEXT *c, WDFREQUEST request, ULONG code)
 {
@@ -649,11 +1013,9 @@ static void VdecCall(DEVICE_CONTEXT *c, WDFREQUEST request, ULONG code)
 		s = WdfRequestRetrieveInputBuffer(request, sizeof(MTK_VDEC_OPEN_IN), &in, NULL);
 		if (NT_SUCCESS(s)) {
 			const MTK_VDEC_OPEN_IN *o = in;
-			LONG n = InterlockedIncrement(&c->VdecRefused);
+			LONG n = InterlockedIncrement(&c->VdecOpens);
 
-			/* No codec lease on SPM0 (section 7): VDEC cannot be
-			 * powered, so there is no decoder to open. */
-			s = STATUS_DEVICE_NOT_READY;
+			s = OpenDecoder(c, WdfRequestGetFileObject(request), o);
 			if (n <= 8 || n % 64 == 0)
 				RecWrite(c, VCU_DECODE, s, VDEC_EV_OPEN, o->Codec, (o->Width & 0xFFFF) | o->Height << 16,
 					 (ULONG)n);
@@ -709,7 +1071,7 @@ static VOID EvtIoInCallerContext(WDFDEVICE device, WDFREQUEST request)
 		if (NT_SUCCESS(s)) {
 			const struct mtkvcu_map *m = in;
 
-			/* No codec power yet: a register access would stall the bus. */
+			/* Do not access a gated block through a user mapping. */
 			s = STATUS_DEVICE_NOT_READY;
 			RecWrite(c, VCU_MAP, s, (ULONG)m->offset, (ULONG)m->len, 0, 0);
 		}
@@ -769,10 +1131,15 @@ static VOID EvtFileCleanup(WDFFILEOBJECT file)
 {
 	DEVICE_CONTEXT *c = Ctx(WdfFileObjectGetDevice(file));
 
-	if (c->Service != file)
+	if (c->Service != file) {
+		if (IsVdecSession(file))
+			CloseDecoders(c, file);
 		return;
+	}
 	vcu_core_daemon_gone(&c->Core);
+	CloseDecoders(c, NULL);
 	DropShmem(c);
+	DropBuffers(c);
 	RecWrite(c, VCU_SERVICE, STATUS_SUCCESS, HandleToULong(PsGetCurrentProcessId()), 0, c->Core.sends,
 		 c->Core.timeouts);
 	InterlockedExchangePointer((PVOID volatile *)&c->Service, NULL);
@@ -865,11 +1232,14 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 	}
 	s = c->Found == (1u << NRANGES) - 1 ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
 	RecWrite(c, VCU_START, s, c->Found, c->Ranges, c->Interrupts, unknown);
-	/* MtkSpm has no codec lease yet (docs/MT6789-VIDEO.md section 7). */
-	RecWrite(c, VCU_SPM_LEASE, STATUS_NOT_FOUND, 0, 0, 0, 0);
 	DevinfoRead(c);
-	if (NT_SUCCESS(s))
-		MmuPrepare(c, raw, translated);
+	if (NT_SUCCESS(s)) {
+		NTSTATUS power = SpmConnect(c);
+
+		RecWrite(c, VCU_SPM_LEASE, power, c->Power.Header.Version, c->ParentHeld, 0, 0);
+		if (power == STATUS_SUCCESS)
+			MmuPrepare(c, raw, translated);
+	}
 	return s;
 }
 
@@ -879,6 +1249,8 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 
 	UNREFERENCED_PARAMETER(translated);
 	MmuRelease(c);
+	DropBuffers(c);
+	SpmClose(c);
 	RecWrite(c, VCU_STOP, STATUS_SUCCESS, c->Core.sends, c->Core.timeouts, c->Hellos, 0);
 	if (c->Rec) {
 		ExFreePoolWithTag(c->Rec, TAG);
@@ -891,6 +1263,7 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 {
 	WDF_PNPPOWER_EVENT_CALLBACKS pnp;
 	WDF_FILEOBJECT_CONFIG fo;
+	WDF_OBJECT_ATTRIBUTES fileAttrs;
 	WDF_OBJECT_ATTRIBUTES attr;
 	WDF_IO_QUEUE_CONFIG q;
 	WDF_QUERY_INTERFACE_CONFIG qi;
@@ -905,11 +1278,14 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	pnp.EvtDevicePrepareHardware = EvtPrepareHardware;
 	pnp.EvtDeviceReleaseHardware = EvtReleaseHardware;
 	pnp.EvtDeviceD0Entry = EvtD0Entry;
+	pnp.EvtDeviceD0Exit = EvtD0Exit;
 	pnp.EvtDeviceQueryStop = EvtQueryStopRemove;
 	pnp.EvtDeviceQueryRemove = EvtQueryStopRemove;
 	WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
 	WDF_FILEOBJECT_CONFIG_INIT(&fo, EvtFileCreate, WDF_NO_EVENT_CALLBACK, EvtFileCleanup);
-	WdfDeviceInitSetFileObjectConfig(init, &fo, WDF_NO_OBJECT_ATTRIBUTES);
+	WDF_OBJECT_ATTRIBUTES_INIT(&fileAttrs);
+	fileAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+	WdfDeviceInitSetFileObjectConfig(init, &fo, &fileAttrs);
 	WdfDeviceInitSetIoInCallerContextCallback(init, EvtIoInCallerContext);
 
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, DEVICE_CONTEXT);
@@ -925,8 +1301,12 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 		ExInitializeFastMutex(&c->InstLock[i]);
 	KeInitializeEvent(&c->Never, NotificationEvent, FALSE);
 	KeInitializeMutex(&c->RecLock, 0);
+	KeInitializeMutex(&c->BufferLock, 0);
 	ExInitializeFastMutex(&c->MmuLock);
+	ExInitializeFastMutex(&c->DecoderLock);
+	KeInitializeMutex(&c->SessionLock, 0);
 	vcu_core_init(&c->Core, &OsOps, c);
+	vdec_core_init(&c->Decoder, &c->Core, &DecoderOps, c);
 
 	WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&q, WdfIoQueueDispatchParallel);
 	q.EvtIoDeviceControl = EvtIoDeviceControl;

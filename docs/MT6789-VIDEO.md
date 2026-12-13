@@ -10,13 +10,13 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys, the kernel side of /dev/vcu on Windows | IPI contract (shared with the host tests), shared memory, record, resource check; no codec register access until SPM0 has the codec lease |
+| mtkvcu.sys | Service IPI, shared memory, pinned working buffers and decoder session control. Register mappings and GCE execution remain unavailable. |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode (H.264 first) | H.264, HEVC and VP9 access units from DXVA (`video/mtk`) and mtkvcu's decoder messages (`drivers/mtkvcu/vdec_core.c`) written and tested on the host against a made-up decoder; maliwddm's escape reaches mtkvcu's decode sessions, which refuse to open a decoder (`VCU_DECODE`) until SPM0 has the codec lease; the calls for buffers and pictures and the UMD's use of them come with the lease |
+| DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The MediaTek frame submission, output surfaces and hardware completion path still need integration with the UMD. |
 | H.264/HEVC encoder MFT | mtkvcu's encoder messages (`drivers/mtkvcu/venc_core.c`) written and tested on the host against a made-up H.264 encoder; the MFT designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
-| SPM0 interface for codec power | specified below; not in MtkSpm yet |
+| SPM0 interface for codec power | V1 supplies the DISP parent check and limited register operations. A nonzero DVFSRC vote is unsupported. |
 
 ## 1. What the hardware needs
 
@@ -124,9 +124,9 @@ words").
   messages). The escape is the VDPU383 path's `MW_ESCAPE_VDEC_CALL`
   with the MT6789's calls (`video/mtk/mtk_vdec_kmd.h`); maliwddm makes
   them in a decode session of mtkvcu, a kernel-mode open of its decode
-  interface that a process cannot make. Without the codec lease
-  `IOCTL_MTK_VDEC_OPEN` fails with `STATUS_DEVICE_NOT_READY` (recorded as
-  `VCU_DECODE`) and the UMD offers no MT6789 decoding.
+  interface that a process cannot make. OPEN negotiates INIT and requires
+  a valid VSI. Each file owns a session until DEINIT or service cleanup.
+  Hardware decode requires additional frame submission and completion calls.
 - **The stock files** are never in this repository; the install kit runs
   `tools/stock-vcodec/stock-vcodec.py` on the official package and
   installs its output with the service.
@@ -376,20 +376,19 @@ framebuffer placement the window must avoid, and a random run of
 mapping, unmapping, invalidating and port switching that compares every
 translation with the entries the display was given.
 
-### DISP taken to be on
+### DISP ownership
 
-MtkSpm does not report DISP's power to anyone yet; the codec lease's
-`ParentGet` and `ParentPut` (section 7) are where it will. Until then
-mtkvcu takes DISP to be on whenever its device is in D0, which holds as
-long as nothing on Windows turns DISP off: the firmware leaves it on for
-the panel and no driver gates it. Every `VCU_IOMMU` entry carries bit 8
-in V[0] while this assumption is in force, so a record shows which
-entries were made under it. With `ParentGet` the IOMMU part holds DISP
-while the display's lease is held or a codec runs, and restores the
-IOMMU at each power-on.
+MtkSpm publishes a codec power interface. Its exclusive token is independent
+of the display IOMMU lease. ParentGet checks both SPM status words and the
+DISP control word before the initial MMIO snapshot and on each return to D0.
+Only older records carry the assumed-power bit. The display continues to own
+its domain. The codec must never cycle DISP under a live screen.
 
-The codec larbs (larb4, larb7) are in the VDEC and VENC domains; their
-ports are switched only under the codec lease.
+The service allocates a private buffer, and the kernel pins it and chooses
+a bank 1 IO address in a 64 MiB window. Only owned buffers can be resolved
+by the service's mapping callback. A failed invalidation retains the pinned
+pages until teardown. Hardware work also requires the codec larb ports, the
+command queue, the corresponding IRQ and a confirmed voltage request.
 
 ## 4. Running the stock daemon on Windows (`vcodec/host`)
 
@@ -485,7 +484,7 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | Step | Name | V[0] | V[1] | V[2] | V[3] |
 |---|---|---|---|---|---|
 | 0xE0 | VCU_START | _CRS ranges found, a bit each in section 6's order | memory ranges | interrupts | ranges at no known address |
-| 0xE1 | VCU_SPM_LEASE | interface version (`STATUS_NOT_FOUND` until MtkSpm has the codec lease) | | | |
+| 0xE1 | VCU_SPM_LEASE | interface version | DISP parent held | | |
 | 0xE2 | VCU_POWER | domain (1 VDEC, 2 VENC) | 1 on, 0 off | PWR_CON after | bus protection status after |
 | 0xE3 | VCU_LARB | larb | ports enabled | MMU_EN of port 0 before | after |
 | 0xE4 | VCU_IOMMU | event, below; bit 8: DISP taken to be on (section 3) | | | |
@@ -703,55 +702,21 @@ block for MtkThermal), but it gives other values than Android's for
 LK's special words and moves the source of the values away from the
 bootloader, so it is not done.
 
-## 7. What MtkSpm needs to add
+## 7. SPM0 codec lease
 
-A second lease on SPM0, next to MFG, for the codec. It follows
-`Windows/MtkSpm/MfgPowerInterface.h` of Mu-Silicium; the WoA session owns
-it and picks the GUIDs.
+The shared contract is in the two copies of VcodecPowerInterface.h under
+drivers/common and Mu-Silicium/Windows/MtkSpm. The V1 token spans hardware
+operations. Enter takes the common SPM gate and Leave releases it on the
+same thread. The parent hold prevents the supplier from suspending during
+an active operation. VDEC and VENC use control words 0x340 and 0x348 and
+only bus protection bits 24 through 27. Clock control is limited to the
+two gate bits and update strobes. The mux parents remain untouched.
+A nonzero SetVcoreFloor fails until an owner for DVFSRC can grant the vote.
 
-```
-GUID_DEVINTERFACE_MTK_VCODEC_POWER     (new)
-GUID_MTK_VCODEC_POWER_INTERFACE_V1      (new)
-#define MTK_VCODEC_POWER_INTERFACE_VERSION 1U
-
-typedef enum {
-    MtkVcodecPowerSpm = 0,       /* 0x10006000 */
-    MtkVcodecPowerInfra = 1,     /* 0x10001000 */
-    MtkVcodecPowerTopckgen = 2,  /* 0x10000000 */
-} MTK_VCODEC_POWER_REGION;
-
-typedef enum { MtkVcodecDomainVdec = 0, MtkVcodecDomainVenc = 1 } MTK_VCODEC_DOMAIN;
-
-typedef struct {
-    INTERFACE Header;
-    NTSTATUS (NTAPI *Acquire)(PVOID Context, PULONGLONG Token);
-    NTSTATUS (NTAPI *Enter)(PVOID Context, ULONGLONG Token);
-    NTSTATUS (NTAPI *Read32)(PVOID Context, ULONGLONG Token, MTK_VCODEC_POWER_REGION Region,
-                             ULONG Offset, PULONG Value);
-    NTSTATUS (NTAPI *Write32)(PVOID Context, ULONGLONG Token, MTK_VCODEC_POWER_REGION Region,
-                              ULONG Offset, ULONG Value);
-    /* Reference-counted parent (DISP/MM) domain: on at the first get, off
-     * at the last put, shared with the display's own requests. */
-    NTSTATUS (NTAPI *ParentGet)(PVOID Context, ULONGLONG Token);
-    NTSTATUS (NTAPI *ParentPut)(PVOID Context, ULONGLONG Token);
-    /* Lowest Vcore the codec needs, in microvolts (0: no request); the
-     * provider turns it into a DVFSRC request. */
-    NTSTATUS (NTAPI *SetVcoreFloor)(PVOID Context, ULONGLONG Token, ULONG Microvolts);
-    VOID (NTAPI *Leave)(PVOID Context, ULONGLONG Token, BOOLEAN Quarantine);
-    NTSTATUS (NTAPI *Release)(PVOID Context, ULONGLONG Token);
-} MTK_VCODEC_POWER_INTERFACE;
-```
-
-Rules, as for MFG: one exclusive lease; Read32 and Write32 only between
-Enter and Leave on the same thread, one access each, dword-aligned
-offsets below 0x1000; Enter serialises with the other leases on the same
-hardware gate (INFRACFG_AO bus protection and the SPM registers are
-shared); Leave with Quarantine poisons only this lease. The client owns
-the VDEC and VENC sequences (PWR_CON bits, bus protection bits 24 to 27,
-the TOPCKGEN muxes 43 and 44); the provider owns the parent domain and
-Vcore because other clients share them. The provider's policy may limit
-Write32 to the VDEC and VENC PWR_CON words, the bus protection set and
-clear words with bits 24 to 27, and the two mux registers.
+The Windows transport is selected with --driver. It requires a SYSTEM
+caller, opens a single active mtkvcu interface and uses a distinct overlapped
+event per message. The alternate --fake mode is for the host models only.
+The --check-session operation in that mode stops after INIT and DEINIT.
 
 ## 8. The encoder MFT
 
@@ -834,9 +799,8 @@ offsets checked at compile time):
 
 ## 10. Open questions
 
-- The GUIDs of the SPM0 codec lease, and whether SPM0 can own the Vcore
-  floor (DVFSRC) on Windows; this is the WoA session's call.
-- When MtkSpm reports DISP's power (`ParentGet`, `ParentPut`), so the
-  IOMMU part no longer takes DISP to be on.
+- How to request and release a measured DVFSRC floor alongside other clients.
+- How to complete the bring-up of GCE, codec interrupts and frame submission
+  with the stock libraries and the MediaTek user-mode backend.
 - Secure video (Widevine L1 on Windows) is out of scope: the stock
   secure path (`svp-mtee`) runs in the TEE.

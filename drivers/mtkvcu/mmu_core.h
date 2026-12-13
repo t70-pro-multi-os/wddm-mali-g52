@@ -145,6 +145,7 @@ struct mmu_core {
 	uint8_t *l2_used;	/* per second-level table */
 	uint64_t prot_pa;	/* where faulting accesses go (IVRP) */
 	int owned;
+	int codec_fault;
 	uint64_t generation;
 	uint32_t port_base[4];	/* the ports' words without MMU_EN and BANK_SEL */
 	struct mmu_disp disp;
@@ -179,6 +180,15 @@ int mmu_disp_invalidate(struct mmu_core *m, uint64_t token, uint32_t iova, uint3
 int mmu_disp_ports(struct mmu_core *m, uint64_t token, uint32_t ovl, int translate);
 uint32_t mmu_disp_faults(struct mmu_core *m, uint64_t token, uint32_t *last_iova);
 void mmu_disp_release(struct mmu_core *m, uint64_t token);
+
+/* The stock VCU and VDEC dma-ranges select bank 1 (4 to 8 GiB).
+ * Carve out 64 MiB above the low register windows. The page tables stay
+ * attached while the IOMMU is live. Only the owner passes page numbers.
+ * If invalidation times out, retain the pages until teardown. */
+#define MMU_CODEC_BASE 0x120000000ull
+#define MMU_CODEC_BYTES 0x4000000u
+int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address);
+int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages);
 
 /* Entry encodings, for the tests. */
 uint32_t mmu_pte_page(uint64_t pa);

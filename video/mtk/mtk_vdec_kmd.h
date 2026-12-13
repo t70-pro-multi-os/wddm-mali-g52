@@ -10,12 +10,10 @@
  * opens to kernel callers only. mtkvcu turns the calls into the decoder's
  * messages (drivers/mtkvcu/vdec_core.c).
  *
- * Until SPM0 has the codec lease (section 7) mtkvcu cannot power VDEC, so
- * IOCTL_MTK_VDEC_OPEN fails with STATUS_DEVICE_NOT_READY and the record
- * says so (VCU_DECODE); the UMD then offers no MT6789 decoding. The calls
- * that give the decoder its buffers and pictures come with the lease, as
- * they map the application's textures into the codec's IOMMU ports.
- *
+ * OPEN negotiates a decoder instance and its VSI with the stock service.
+ * It requires an active parent lease, the multimedia IOMMU and the daemon's
+ * hello. The frame submission ABI and hardware completion path are pending.
+ * An open session alone does not establish DXVA decoding support.
  * Shared by the UMD, maliwddm, mtkvcu and the host tests; plain C, no C
  * library, kernel-safe. The escape's check needs video/vdec_kmd.h
  * included first; mtkvcu, which gets the calls themselves, does not.
