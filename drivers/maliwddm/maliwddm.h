@@ -58,6 +58,7 @@ typedef struct _MW_PANEL {
     ULONG High, From, Target, Tick;
     ULONG BadState, BadHigh, BadCon1;   /* a CON1 read-back that differed: 1 to record, 2 recorded */
     BOOLEAN Started, Dark, Smooth, PwmLive, RecLevel;
+    BOOLEAN PwmPaused;         /* Lock held: defer brightness writes outside adapter D0. */
     ULONG Sets, Ramps;
 } MW_PANEL;
 

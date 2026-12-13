@@ -1179,7 +1179,8 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
 #endif
     } else if (a != NULL) {
 #ifdef MALI_SOC_MT6789
-        /* The panel goes dark before scanout stops and lights last. */
+        /* Suspend panel writes before scanout stops. A system power
+         * transition also blanks the panel and restores it last. */
         if (State != PowerDeviceD0)
             MwPanelAdapterPower(a, State, Action);
 #endif

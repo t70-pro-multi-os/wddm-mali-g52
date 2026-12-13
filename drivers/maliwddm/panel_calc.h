@@ -187,6 +187,7 @@ typedef struct _PNL {
     ULONG OffAt;                /* NowMs when the rails went off */
     ULONG Timing[PNL_TIMINGS];  /* static video and PHY timing at takeover */
     BOOLEAN OffAtValid, AdapterOff, ChildOff;
+    BOOLEAN AdapterResume;     /* A system power transition needs a panel recheck in D0. */
     ULONG Offs, Ons, Unwinds;
 } PNL;
 
@@ -198,5 +199,5 @@ BOOLEAN PnlDsiFound(PNL *P);
 NTSTATUS PnlOff(PNL *P);
 NTSTATUS PnlOn(PNL *P);
 /* Serialized by the owner. Adapter and child power can arrive in either
- * order. The requested action is recorded, never used as evidence of a boot. */
+ * order. Adapter-only idle leaves the current panel state in place. */
 NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action);

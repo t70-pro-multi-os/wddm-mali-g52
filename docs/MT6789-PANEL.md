@@ -143,12 +143,12 @@ the next start finds it lit; the pins keep their levels after a close
   cover (LID0, PNP0C0D, makes Windows turn the display off; no lid DDI is
   needed). Windows takes no failure from `DxgkDdiSetPowerState`; a failed
   sequence is in the record.
-- The first request to power down turns the backlight off. Child
-  requests while the adapter is down update the requested state without
-  touching panel hardware. Both must be in D0 before the backlight returns.
-- On adapter D0 the driver reads the current PWM and DSI registers and
-  keeps the rail timer. A hibernate request can be cancelled. The action
-  alone tells us nothing about whether firmware ran.
+- A child power-down or an adapter system power transition turns the
+  backlight off. Adapter-only idle keeps the current panel state. Child
+  power and brightness changes while the adapter is away take effect on D0.
+- On adapter D0 after a system transition the driver reads the current
+  PWM and DSI registers and keeps the rail timer. A hibernate request can
+  be cancelled. The action alone tells us nothing about whether firmware ran.
 - If a previously streaming link has stopped or its settings changed,
   the driver checks the static video and PHY timing against the takeover
   snapshot, even at depth 0 or 1. It stops video before restoring changed

@@ -1,0 +1,38 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: unwind failed compressed texture staging maps
+
+Creating or mapping a staging texture can fail. Return an unmapped result
+and release the references held by the transfer so callers can retry.
+
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1687,7 +1687,8 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+        drm_is_afrc(rsrc->modifier)) {
+       struct panfrost_resource *staging =
+          pan_alloc_staging(ctx, rsrc, level, box);
+-      assert(staging);
++      if (!staging)
++         goto staging_failed;
+ 
+       /* Staging resources have one LOD: level 0. Query the strides
+        * on this LOD.
+@@ -1716,7 +1717,17 @@ panfrost_ptr_map_body(struct pipe_context *pctx, struct pipe_resource *resource,
+       }
+ 
+       if (panfrost_bo_mmap(staging->bo))
+-         return NULL;
++         goto staging_failed;
+ 
+       return staging->bo->ptr.cpu;
++
++staging_failed:
++      *out_transfer = NULL;
++      pipe_resource_reference(&transfer->staging.rsrc, NULL);
++      pipe_resource_reference(&transfer->base.resource, NULL);
++      if (usage & PIPE_MAP_THREAD_SAFE)
++         FREE(transfer);
++      else
++         ralloc_free(transfer);
++      return NULL;
+    }

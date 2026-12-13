@@ -151,7 +151,7 @@ static VOID RampDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     UNREFERENCED_PARAMETER(Arg2);
 
     KeAcquireSpinLock(&p->Lock, &irql);
-    if (!p->Dark && p->Tick < PN_RAMP_TICKS) {
+    if (!p->Dark && !p->PwmPaused && p->Tick < PN_RAMP_TICKS) {
         LONG64 from = p->From, to = p->Target;
         p->Tick++;
         PwmSetLocked(a, (ULONG)(from + (to - from) * p->Tick / PN_RAMP_TICKS));
@@ -403,8 +403,8 @@ static NTSTATUS PnSet(PVOID Context, UCHAR Brightness)
     KeAcquireSpinLock(&p->Lock, &irql);
     p->Level = Brightness > 100 ? 100 : Brightness;
     p->Sets++;
-    /* Dark: remembered, shown when the panel is on again. */
-    if (!p->Dark)
+    /* Remember the level while the panel is dark or the adapter is away. */
+    if (!p->Dark && !p->PwmPaused)
         GoLocked(a, TargetHigh(p), p->Smooth);
     KeReleaseSpinLock(&p->Lock, irql);
     PwmCheck(a);
@@ -476,7 +476,7 @@ static VOID PnPassiveCooling(PVOID Context, ULONG Percentage)
     KeAcquireSpinLock(&p->Lock, &irql);
     was = p->Cap;
     p->Cap = Percentage;
-    if (!p->Dark && Percentage != was)
+    if (!p->Dark && !p->PwmPaused && Percentage != was)
         GoLocked(a, TargetHigh(p), p->Smooth);
     KeReleaseSpinLock(&p->Lock, irql);
     PwmCheck(a);
@@ -807,8 +807,16 @@ static void PanelPower(MW_ADAPTER *A, BOOLEAN Adapter, DEVICE_POWER_STATE State,
         KeReleaseMutex(&p->Seq, FALSE);
         return;
     }
+    if (Adapter && !on) {
+        KIRQL irql;
+        KeAcquireSpinLock(&p->Lock, &irql);
+        p->PwmPaused = TRUE;
+        p->Tick = PN_RAMP_TICKS;
+        KeCancelTimer(&p->Timer);
+        KeReleaseSpinLock(&p->Lock, irql);
+    }
     ons = p->Pnl.Ons;
-    if (Adapter && on && p->Pnl.AdapterOff && p->PwmVa != NULL) {
+    if (Adapter && on && p->Pnl.AdapterResume && p->PwmVa != NULL) {
         ULONG en, con0, con1, source;
         KIRQL irql;
         Rec(A, MT_STEP_BEGIN | MT_STEP_PANEL_PWM, STATUS_PENDING, 0, 0, 0, 0);
@@ -829,6 +837,17 @@ static void PanelPower(MW_ADAPTER *A, BOOLEAN Adapter, DEVICE_POWER_STATE State,
         Rec(A, MT_STEP_PANEL_PWM, STATUS_SUCCESS, en, con0, con1, source);
     }
     st = PnlPower(&p->Pnl, Adapter, on, (ULONG)Action);
+    if (Adapter && on) {
+        KIRQL irql;
+        KeAcquireSpinLock(&p->Lock, &irql);
+        if (p->PwmPaused) {
+            p->PwmPaused = FALSE;
+            if (!p->Dark)
+                GoLocked(A, TargetHigh(p), p->Smooth);
+        }
+        KeReleaseSpinLock(&p->Lock, irql);
+        PwmCheck(A);
+    }
     if (p->Pnl.State == PNL_LIT && p->Pnl.Ons != ons)
         BridgeCheck(A, 1);
     MwLog(A, L"PanelState", p->Pnl.State);

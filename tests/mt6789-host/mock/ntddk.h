@@ -16,6 +16,8 @@ typedef int32_t LONG, NTSTATUS;
 typedef uint64_t ULONG64, ULONGLONG;
 typedef int64_t LONG64;
 
+enum { PowerActionNone = 0 };
+
 #define TRUE 1
 #define FALSE 0
 #define STATUS_SUCCESS                  ((NTSTATUS)0)

@@ -837,6 +837,52 @@ static void TestHibernate(void)
 
 }
 
+static void TestAdapterIdle(void)
+{
+    MODEL m;
+    PNL p;
+    BOOLEAN stayedLit = TRUE;
+
+    Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
+    for (unsigned i = 0; i < 87; ++i) {
+        Clear(&m);
+        if (!NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 0)) ||
+            !p.AdapterOff || !m.Light || m.N)
+            stayedLit = FALSE;
+        if (!NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) ||
+            p.AdapterOff || !m.Light || m.N)
+            stayedLit = FALSE;
+    }
+    CHECK(stayedLit && !p.Offs && !p.Ons, "adapter-only D3/D0 leaves a lit panel untouched");
+
+    /* A monitor notification still controls the panel, even when it
+     * arrives while the adapter is away and must be applied on D0. */
+    Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 0)) && m.Light, "idle ahead of monitor off");
+    Clear(&m);
+    CHECK(NT_SUCCESS(PnlPower(&p, FALSE, FALSE, 0)) && m.Light && !m.N && p.ChildOff,
+          "monitor off waits for adapter D0");
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && !m.Light && p.Offs == 1,
+          "pending monitor off is applied on adapter D0");
+    Clear(&m);
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 0)) && !m.Light && !m.N,
+          "adapter idle while the monitor is off");
+    CHECK(NT_SUCCESS(PnlPower(&p, FALSE, TRUE, 0)) && !m.Light && !m.N && !p.ChildOff,
+          "monitor on waits for adapter D0");
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && m.Light && p.Ons == 1,
+          "pending monitor on is applied on adapter D0");
+
+    /* A system transition can follow an idle D3. It must not touch
+     * the gated registers, but the next D0 must check the link. */
+    Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 0)), "idle ahead of system sleep");
+    Clear(&m);
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 3)) && m.Light && !m.N,
+          "hibernate while already in idle D3 does no panel writes");
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && m.Light &&
+          Last(&m, MT_STEP_PANEL_FOUND), "system wake still rechecks the link");
+}
+
 int main(void)
 {
     TestCurve();
@@ -848,6 +894,7 @@ int main(void)
     TestDsi();
     TestOpen();
     TestHibernate();
+    TestAdapterIdle();
     printf("panel-host: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

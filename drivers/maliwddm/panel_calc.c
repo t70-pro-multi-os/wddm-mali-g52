@@ -719,9 +719,9 @@ out:
     return st;
 }
 
-/* Only the adapter's D0 permits register access. Child changes while
- * it is away update intent only. A failed S4 transition and a real resume
- * both pass through here, with the same checks and the same rail timer. */
+/* Child changes while the adapter is away update intent only. The panel
+ * stays as it is during adapter-only idle. A system transition still
+ * prepares the panel for sleep and rechecks it on D0. */
 NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action)
 {
     NTSTATUS st = STATUS_SUCCESS;
@@ -729,15 +729,22 @@ NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action)
     BOOLEAN wasOff = P->AdapterOff;
     ULONG request = (Adapter ? 1u : 0u) | (On ? 2u : 0u);
 
-    if (Adapter)
+    if (Adapter) {
         P->AdapterOff = !On;
-    else
+        if (!On) {
+            if (Action == PowerActionNone)
+                goto out;
+            P->AdapterResume = TRUE;
+        }
+    } else {
         P->ChildOff = !On;
+    }
     if (wasOff && P->AdapterOff)
         goto out;
 
-    if (Adapter && On && wasOff) {
+    if (Adapter && On && P->AdapterResume) {
         ULONG mode = 0, start = 0;
+        P->AdapterResume = FALSE;
         if (P->Io.Dsi.Rd != NULL) {
             mode = DsiRd(P, PNL_DSI_MODE_CTRL);
             start = DsiRd(P, PNL_DSI_START);
@@ -745,7 +752,8 @@ NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action)
         /* The owner invalidated its PWM cache. Even a newly lit firmware
          * display must remain dark until the child and adapter agree. */
         P->Io.Backlight(P->Io.Ctx, FALSE);
-        if (P->State == PNL_OFF && DsiStreaming(P))
+        if (P->State == PNL_LIT ||
+            (P->State == PNL_OFF && DsiStreaming(P)))
             P->State = PNL_BROKEN;
         Rec(P, MT_STEP_PANEL_FOUND, P->Mode && !DsiReadable(P) ?
             STATUS_DEVICE_NOT_READY : STATUS_SUCCESS, was, P->State, mode, (start & 0xffu) | P->Open << 8);
