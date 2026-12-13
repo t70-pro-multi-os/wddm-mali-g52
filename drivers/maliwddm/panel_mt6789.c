@@ -40,6 +40,7 @@
  *
  * Every sequence goes to the record (docs/MT6789-RECORD.md, steps 0x80 on).
  */
+#include <ntifs.h>
 #include "maliwddm.h"
 
 #ifdef MALI_SOC_MT6789
@@ -278,27 +279,7 @@ static NTSTATUS ConnIoctl(MW_CONN *C, ULONG Code, PVOID In, ULONG InLen, PVOID O
     return st;
 }
 
-/* PNL_IO GpioOpen: each role of Roles not open yet, for output. A role
- * GPU0 has no connection for fails it; what opened stays open. */
-static NTSTATUS IoGpioOpen(void *Ctx, ULONG Roles, ULONG *Opened)
-{
-    MW_PANEL *p = Pn((MW_ADAPTER *)Ctx);
-    NTSTATUS st = STATUS_SUCCESS;
-
-    for (ULONG r = 0; r < PNL_ROLES && NT_SUCCESS(st); r++) {
-        if ((Roles & PNL_ROLE(r)) == 0 || p->Gpio[r].Handle != NULL)
-            continue;
-        if ((p->Pnl.Have & PNL_ROLE(r)) == 0)
-            st = STATUS_NOT_FOUND;
-        else
-            st = ConnOpen(&p->Gpio[r], p->GpioId[r], GENERIC_WRITE);
-    }
-    *Opened = 0;
-    for (ULONG r = 0; r < PNL_ROLES; r++)
-        if (p->Gpio[r].Handle != NULL)
-            *Opened |= PNL_ROLE(r);
-    return st;
-}
+#include "panel_gpio.h"
 
 /* PNL_IO GpioWr: one pin, one bit (IOCTL_GPIO_WRITE_PINS). */
 static NTSTATUS IoGpioWr(void *Ctx, ULONG Role, ULONG Level)
@@ -572,7 +553,7 @@ NTSTATUS MwPanelQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi)
 /* ---- start and stop ---- */
 
 /* As mt6789.c evaluates DFBI. */
-static NTSTATUS EvalPnlg(MW_ADAPTER *A, ULONG Signature, PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize)
+static NTSTATUS EvalPnlg(MW_ADAPTER *A, ULONG Signature, ACPI_EVAL_OUTPUT_BUFFER *Out, ULONG OutSize)
 {
     ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
 
@@ -590,11 +571,11 @@ static NTSTATUS ReadPnlg(MW_ADAPTER *A, UCHAR *Pins, ULONG Max, ULONG *Count)
     const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
                        (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
     const ULONG outSize = head + 64;
-    PACPI_EVAL_OUTPUT_BUFFER out;
+    ACPI_EVAL_OUTPUT_BUFFER *out;
     NTSTATUS st;
 
     *Count = 0;
-    out = (PACPI_EVAL_OUTPUT_BUFFER)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
+    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
     if (out == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 #ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN

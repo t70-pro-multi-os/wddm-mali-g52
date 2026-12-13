@@ -11,8 +11,12 @@ DEPS = $(SRC) $(WDDM)/panel_calc.h ../mt6789-host/mock/ntddk.h ../../drivers/com
 panel-host: $(DEPS)
 	$(CC) $(CFLAGS) -o $@ $(SRC)
 
-run: panel-host
+gpio-ready: gpio-ready.c $(WDDM)/panel_gpio.h $(WDDM)/panel_calc.h ../mt6789-host/mock/ntddk.h
+	$(CC) $(CFLAGS) -o $@ gpio-ready.c
+
+run: panel-host gpio-ready
 	./panel-host
+	./gpio-ready
 
 clean:
-	rm -f panel-host
+	rm -f panel-host gpio-ready
