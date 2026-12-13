@@ -20,4 +20,7 @@ typedef int (*vcu_driver_ioctl_fn)(intptr_t h, uint32_t code, const void *in, ui
  * or -errno. */
 int32_t vcu_driver_devinfo(vcu_driver_ioctl_fn ioctl, intptr_t h, uint8_t *buf);
 
+/* Keep the exclusive handle open for the lifetime of the daemon. */
+int vcu_service_start(intptr_t file);
+
 #endif

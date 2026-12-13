@@ -16,7 +16,7 @@ DLLTOOL ?= llvm-dlltool
 LLD_LINK ?= lld-link
 
 CORE = ../../drivers/mtkvcu
-SRC = elf.c main.c rt_fmt.c rt_io.c rt_mem.c rt_misc.c rt_thread.c shims.c vcu_driver.c vcu_fake.c vdec_drive.c \
+SRC = elf.c main.c rt_fmt.c rt_io.c rt_mem.c rt_misc.c rt_thread.c shims.c vcu_driver.c vcu_device.c vcu_fake.c vdec_drive.c \
       venc_drive.c $(CORE)/vcu_core.c $(CORE)/vdec_core.c $(CORE)/venc_core.c
 HDR = plat.h rt.h vcu_driver.h vcu_fake.h ../../video/mtk/mtk_vdec_frames.h ../include/mtkvcu_ioctl.h ../include/vcu_uapi.h $(CORE)/vcu_core.h $(CORE)/vdec_core.h $(CORE)/vcu_devinfo.h \
       $(CORE)/venc_core.h ../tests/fakevpud/fakedec.h ../tests/fakevpud/fakeenc.h

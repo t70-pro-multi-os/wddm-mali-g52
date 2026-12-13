@@ -7,6 +7,7 @@
  *   vcuhost --root DIR [options]
  *
  *   --root DIR        where tools/stock-vcodec put vendor/bin and vendor/lib64
+ *   --driver          use the Windows VCU device and its own boot devinfo
  *   --fake            serve /dev/vcu from this process (no hardware)
  *   --query-cap       with --fake: after the daemon's hello, ask it for the
  *                     decoder's and the encoder's formats and frame sizes
@@ -404,7 +405,7 @@ static int parse_int(const char *s)
 int host_main(int argc, char **argv, char **envp)
 {
 	const char *root = 0, *log = 0, *devinfo_path = 0, *plan = 0, *enc = 0;
-	int fake = 0, query_cap = 0, load_only = 0, tp_test = 0, from_driver = 0, i;
+	int driver = 0, fake = 0, query_cap = 0, load_only = 0, tp_test = 0, from_driver = 0, i;
 	int64_t timeout_ms = 10000;
 	uint32_t codec = VDEC_H264;
 	struct elfobj *exe;
@@ -433,6 +434,7 @@ int host_main(int argc, char **argv, char **envp)
 			}
 			i++;
 		} else if (!strcmp(a, "--fake")) fake = 1;
+		else if (!strcmp(a, "--driver")) driver = 1;
 		else if (!strcmp(a, "--devinfo-driver")) from_driver = 1;
 		else if (!strcmp(a, "--query-cap")) query_cap = 1;
 		else if (!strcmp(a, "--load-only")) load_only = 1;
@@ -461,6 +463,10 @@ int host_main(int argc, char **argv, char **envp)
 	vfs_add_gen_file("/proc/self/maps", elf_maps_text);
 	/* The stock device tree's root model (drv_getchipname reads it). */
 	vfs_add_file("/proc/device-tree/model", "MT6789", 7);
+	if (driver == fake || (driver && (from_driver || devinfo_path || query_cap || plan || enc || load_only))) {
+		rt_logf("select exactly one transport. --driver takes its devinfo from mtkvcu and accepts no model commands");
+		return 2;
+	}
 	if (devinfo_path && from_driver) {
 		rt_logf("--devinfo and --devinfo-driver: one or the other");
 		return 2;
@@ -471,8 +477,21 @@ int host_main(int argc, char **argv, char **envp)
 		vcu_fake_init();
 		vcu_fake_add_devices();
 	} else {
-		rt_logf("only --fake is available in this build");
-		return 2;
+		static uint8_t buf[MTKVCU_DEVINFO_MAX];
+		intptr_t file = plat_vcu_open();
+		int32_t n;
+
+		if (file < 0) {
+			rt_logf("cannot open mtkvcu (%d)", (int)file);
+			return 1;
+		}
+		n = vcu_driver_devinfo(plat_vcu_ioctl, file, buf);
+		if (n < 0 || vcu_service_start(file) < 0) {
+			plat_close(file);
+			rt_logf("cannot initialize mtkvcu transport");
+			return 1;
+		}
+		serve_devinfo(buf, (uint32_t)n, "mtkvcu");
 	}
 
 	exe = elf_load("/vendor/bin/v3avpud-64b", 1);

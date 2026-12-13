@@ -36,6 +36,8 @@ IMP __attribute__((noreturn)) void ExitThread(DWORD);
 IMP __attribute__((noreturn)) void ExitProcess(unsigned);
 IMP DWORD WaitForSingleObject(HANDLE, DWORD);
 IMP BOOL CloseHandle(HANDLE);
+IMP HANDLE CreateEventW(void *, BOOL, BOOL, const WCHAR *);
+IMP BOOL GetOverlappedResult(HANDLE, void *, DWORD *, BOOL);
 IMP BOOL SwitchToThread(void);
 IMP void Sleep(DWORD);
 IMP BOOL QueryPerformanceCounter(LARGE_INTEGER *);
@@ -418,7 +420,7 @@ intptr_t plat_vcu_open(void)
 	    CM_Get_Device_Interface_ListW(&g, 0, list, sizeof(list) / sizeof(list[0]), 0) || !list[0])
 		return -19;
 	/* GENERIC_READ | GENERIC_WRITE, not shared: the one service handle. */
-	h = CreateFileW(list, 0xC0000000u, 0, 0, 3 /* OPEN_EXISTING */, 0x80, 0);
+	h = CreateFileW(list, 0xC0000000u, 0, 0, 3 /* OPEN_EXISTING */, 0x40000080u /* OVERLAPPED */, 0);
 	if (h == (HANDLE)-1)
 		return vcu_errno(GetLastError());
 	return (intptr_t)h;
@@ -429,9 +431,27 @@ int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, v
 {
 	DWORD n = 0;
 
+	/* An IPI receiver can block while a different daemon thread must
+	 * reply on the same file object. Each request needs its own event. */
+	struct {
+		uintptr_t internal, high;
+		DWORD offset, offset_high;
+		HANDLE event;
+	} ov = {0};
+	DWORD error = 0;
+
 	*got = 0;
-	if (!DeviceIoControl((HANDLE)h, code, (void *)in, in_len, out, out_len, &n, 0))
+	ov.event = CreateEventW(0, 1, 0, 0);
+	if (!ov.event)
 		return vcu_errno(GetLastError());
+	if (!DeviceIoControl((HANDLE)h, code, (void *)in, in_len, out, out_len, &n, &ov)) {
+		error = GetLastError();
+		if (error == 997 /* ERROR_IO_PENDING */)
+			error = GetOverlappedResult((HANDLE)h, &ov, &n, 1) ? 0 : GetLastError();
+	}
+	CloseHandle(ov.event);
+	if (error)
+		return vcu_errno(error);
 	*got = (uint32_t)n;
 	return 0;
 }

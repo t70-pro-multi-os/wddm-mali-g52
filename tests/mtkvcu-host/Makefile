@@ -14,11 +14,15 @@ DEPS = $(SRC) $(MTKVCU)/mmu_core.h $(MTKVCU)/vcu_devinfo.h $(HOST)/vcu_driver.h 
 mtkvcu-host: $(DEPS)
 	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(HOST) -I$(INC) -o $@ $(SRC)
 
-run: mtkvcu-host
+service: service.c $(HOST)/vcu_device.c $(HOST)/rt.h $(HOST)/plat.h $(HOST)/vcu_driver.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
+	$(CC) $(CFLAGS) -I$(HOST) -I$(INC) -pthread -o $@ service.c $(HOST)/vcu_device.c
+
+run: mtkvcu-host service
 	./mtkvcu-host
+	./service
 
 record:
 	python3 record-test.py
 
 clean:
-	rm -f mtkvcu-host
+	rm -f mtkvcu-host service

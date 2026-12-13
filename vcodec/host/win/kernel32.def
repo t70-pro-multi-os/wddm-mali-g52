@@ -8,6 +8,8 @@ CreateFileW
 CreateThread
 CreateWaitableTimerExW
 DeviceIoControl
+CreateEventW
+GetOverlappedResult
 ExitProcess
 ExitThread
 FlushInstructionCache
