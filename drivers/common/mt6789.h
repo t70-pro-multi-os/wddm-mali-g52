@@ -49,6 +49,8 @@ typedef struct _MT_RES {
 #define MT_HAVE_RDMA            0x20u
 #define MT_HAVE_MMSYS           0x40u
 #define MT_HAVE_PQ              0x80u
+#define MT_HAVE_DISPLAY_ALL     (MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM | \
+                                 MT_HAVE_RDMA | MT_HAVE_MMSYS | MT_HAVE_PQ)
 
 typedef struct _MT_RES_PICK {
     ULONG Have;                 /* MT_HAVE_* */
@@ -62,6 +64,12 @@ typedef struct _MT_RES_PICK {
  * STATUS_SUCCESS with the GPU and MFG_TOP both found exactly once,
  * STATUS_DEVICE_CONFIGURATION_ERROR otherwise (Have says what was found). */
 NTSTATUS MtResPick(const MT_RES *Res, ULONG Count, MT_RES_PICK *Pick);
+BOOLEAN MtResFullDisplay(ULONG Have); /* all blocks required before boot-display ownership */
+/* Bounds of one ACPI_EVAL_OUTPUT_BUFFER buffer argument (head is the offset
+ * of Argument[0].Data). Do not read DataLength bytes merely because they fit
+ * the allocation: ACPI's returned Length must cover them too. */
+BOOLEAN MtAcpiBufferBounds(ULONG Length, ULONG Count, ULONG Type, ULONG DataLength,
+                           ULONG Capacity, ULONG Head, ULONG BufferType, ULONG Min, ULONG Max);
 
 /* ---- the operating points ----
  * The T70 Pro's mtk_gpufreq_mt6789.ko g_default_gpu table: frequency, the
@@ -544,6 +552,7 @@ NTSTATUS MtGuardRun(const MT_GUARD *G, const MT_GUARD_IO *Io,
 #define MT_STEP_PANEL_PREPARE   0x94u
 #define MT_STEP_PANEL_POWER     0x95u
 #define MT_STEP_PANEL_TIMING    0x96u
+#define MT_STEP_PANEL_ACPI      0x97u           /* before display ownership: eight panel connections and PNLG */
 
 /* 0xC0..0xCF: the GPU's runtime power, from maliwddm (fstate_calc.h,
  * docs/MT6789-RUNTIME-POWER.md) */

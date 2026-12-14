@@ -49,6 +49,18 @@ NTSTATUS MtResPick(const MT_RES *Res, ULONG Count, MT_RES_PICK *Pick)
     return STATUS_SUCCESS;
 }
 
+BOOLEAN MtResFullDisplay(ULONG Have)
+{
+    return (Have & MT_HAVE_DISPLAY_ALL) == MT_HAVE_DISPLAY_ALL;
+}
+
+BOOLEAN MtAcpiBufferBounds(ULONG Length, ULONG Count, ULONG Type, ULONG DataLength,
+                           ULONG Capacity, ULONG Head, ULONG BufferType, ULONG Min, ULONG Max)
+{
+    return Count == 1 && Type == BufferType && Head <= Length && Length <= Capacity &&
+           DataLength <= Length - Head && Min <= DataLength && DataLength <= Max;
+}
+
 /* ---- the operating points ---- */
 
 /* kHz, VGPU and VSRAM_GPU in uV, post-divider as 2^n: the 45 rows of the

@@ -1153,6 +1153,7 @@ PUNICODE_STRING MwParamsKey(void);
 /* mt6789.c: the MT6789's GPU0 resources, GPU power and record */
 #ifdef MALI_SOC_MT6789
 NTSTATUS MwMt6789Open(MW_ADAPTER *A);  /* StartDevice, first: the record, the start guard, resources by address */
+NTSTATUS MwMt6789PowerReady(MW_ADAPTER *A); /* bind SPM0 before taking over the boot display */
 NTSTATUS MwMt6789MapGpu(MW_ADAPTER *A);
 NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A); /* PASSIVE: the lease and the power sequence */
 void MwMt6789GpuOff(MW_ADAPTER *A);    /* PASSIVE, the GPU not ready */
@@ -1185,6 +1186,7 @@ ULONG MwMt6789GpuHz(MW_ADAPTER *A, PULONG Raw);
 ULONG MwMt6789MaxHz(MW_ADAPTER *A);
 /* The panel (panel_mt6789.c). */
 void MwPanelStart(MW_ADAPTER *A);       /* PASSIVE, StartDevice after the display */
+NTSTATUS MwPanelCheckAcpi(MW_ADAPTER *A); /* PASSIVE, before acquiring boot display ownership */
 void MwPanelStop(MW_ADAPTER *A);        /* PASSIVE, the stop and RemoveDevice; lit again; safe to repeat */
 void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action);  /* the child's SetPowerState */
 void MwPanelAdapterPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action);

@@ -1,0 +1,95 @@
+Subject: [PATCH] panfrost: handle failed Valhall varying descriptor allocation
+
+The draw paths must stop before packing into an unallocated CPU mapping or
+using an invalid GPU address. Keep the fragment state dirty so a later draw
+can retry the allocation.
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3110,7 +3110,7 @@
+     PAN_DIRTY_OQ)
+ 
+ #if PAN_ARCH >= 9
+-static uint64_t
++static bool
+ panfrost_val_emit_varying_descriptors(struct panfrost_batch *batch)
+ {
+    struct panfrost_compiled_shader *vs =
+@@ -3124,12 +3124,20 @@
+    pan_varying_layout_require_format(fs_format);
+ 
+    const uint32_t fs_in_slots = fs_format->count;
++   if (!fs_in_slots) {
++      batch->attribs[MESA_SHADER_FRAGMENT] = 0;
++      batch->nr_varying_attribs[MESA_SHADER_FRAGMENT] = 0;
++      return true;
++   }
+ 
+    struct pan_ptr bufs =
+       pan_pool_alloc_desc_array(&batch->pool.base, fs_in_slots, ATTRIBUTE);
++   if (!bufs.cpu || !bufs.gpu) {
++      mesa_loge("Failed to allocate Valhall varying descriptors");
++      return false;
++   }
++
+    struct mali_attribute_packed *descs = bufs.cpu;
+-
+-   batch->nr_varying_attribs[MESA_SHADER_FRAGMENT] = fs_in_slots;
+ 
+    for (uint32_t i = 0; i < fs_in_slots; i++) {
+       const struct pan_varying_slot *fs_slot =
+@@ -3165,9 +3173,23 @@
+       }
+    }
+ 
+-   return bufs.gpu;
+-}
+-#endif
++   batch->attribs[MESA_SHADER_FRAGMENT] = bufs.gpu;
++   batch->nr_varying_attribs[MESA_SHADER_FRAGMENT] = fs_in_slots;
++   return true;
++}
++#endif
++
++static inline bool
++panfrost_prepare_draw_varyings(struct panfrost_batch *batch)
++{
++#if PAN_ARCH >= 9
++   if (batch->ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_SHADER)
++      return panfrost_val_emit_varying_descriptors(batch);
++#else
++   (void)batch;
++#endif
++   return true;
++}
+ 
+ static inline void
+ panfrost_update_shader_state(struct panfrost_batch *batch,
+@@ -3201,9 +3223,6 @@
+    }
+ 
+ #if PAN_ARCH >= 9
+-   if ((dirty & PAN_DIRTY_STAGE_SHADER) && frag)
+-      batch->attribs[st] = panfrost_val_emit_varying_descriptors(batch);
+-
+    if (dirty & PAN_DIRTY_STAGE_IMAGE) {
+       batch->images[st] =
+          ctx->image_mask[st] ? panfrost_emit_images(batch, st) : 0;
+@@ -3443,6 +3462,8 @@
+    struct panfrost_context *ctx = batch->ctx;
+ 
+    panfrost_update_active_prim(ctx, info);
++   if (!panfrost_prepare_draw_varyings(batch))
++      return;
+ 
+    /* Take into account a negative bias */
+    ctx->vertex_count =
+@@ -3602,5 +3623,7 @@
+                             MESA_SHADER_VERTEX);
+ 
+    panfrost_update_active_prim(ctx, &tmp_info);
++   if (!panfrost_prepare_draw_varyings(batch))
++      return;
+ 
+    ctx->drawid = drawid_offset;

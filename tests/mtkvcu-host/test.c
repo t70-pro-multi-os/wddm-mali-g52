@@ -721,8 +721,13 @@ static void test_devinfo(void)
 	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
 	put32(out + VCU_ACPI_OUT_COUNT, 0);
 	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1);
+	put32(out + VCU_ACPI_OUT_COUNT, 2);
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1);
 	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
 	out[0] ^= 1;
+	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1);
+	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
+	put32(out + VCU_ACPI_OUT_LENGTH, VCU_ACPI_OUT_ARG_DATA - 1);
 	CHECK(vcu_acpi_buffer(out, n, &data, &len) == -1);
 	n = acpi_answer(out, VCU_ACPI_ARG_BUFFER, lk, sizeof(lk));
 	CHECK(vcu_acpi_buffer(out, n - 1, &data, &len) == -1);

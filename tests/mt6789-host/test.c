@@ -126,6 +126,15 @@ static void TestResources(void)
                   p.Have == (MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_MMSYS | MT_HAVE_PQ |
                              MT_HAVE_RDMA),
               "display ranges: 0x%X", (unsigned)p.Have);
+        CHECK(!MtResFullDisplay(p.Have), "no PWM must fail display handoff");
+        for (ULONG bit = 1; bit <= MT_HAVE_PQ; bit <<= 1)
+            CHECK(!MtResFullDisplay(MT_HAVE_DISPLAY_ALL & ~bit), "missing display block 0x%X", (unsigned)bit);
+        CHECK(MtResFullDisplay(MT_HAVE_DISPLAY_ALL), "complete accelerated display resources");
+        CHECK(MtAcpiBufferBounds(64, 1, 2, 48, 80, 16, 2, 48, 48), "one DFBI buffer");
+        CHECK(!MtAcpiBufferBounds(20, 1, 2, 48, 80, 16, 2, 48, 48), "ACPI Length truncates data");
+        CHECK(!MtAcpiBufferBounds(64, 2, 2, 48, 80, 16, 2, 48, 48), "extra ACPI argument");
+        CHECK(!MtAcpiBufferBounds(64, 1, 0, 48, 80, 16, 2, 48, 48), "not a buffer");
+        CHECK(!MtAcpiBufferBounds(88, 1, 2, 48, 80, 16, 2, 48, 48), "Length past allocation");
         CHECK(MtResPick(disp, 6, &p) == STATUS_SUCCESS && !(p.Have & MT_HAVE_RDMA), "RDMA0 inside OVL's range");
         r[0] = disp[0];
         r[1] = disp[1];

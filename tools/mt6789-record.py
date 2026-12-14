@@ -809,6 +809,8 @@ STEPS = {
                                         panel_state(v[3] & 255) + " -> " + panel_state(v[3] >> 8)]),
     0x96: ("PANEL_TIMING", lambda w, v: ["changed " + h(v[0]), "remaining " + h(v[1]),
                                          "VACT_NL saved %d read %d" % (v[2], v[3])]),
+    0x97: ("PANEL_ACPI", lambda w, v: ["roles %s (%s)" % (h(v[0]), roles(v[0])),
+                                       "GpioIo %d, PNLG entries %d" % (v[1], v[2])]),
     0xA0: ("SCAN_RESOURCES", lambda w, v: ["blocks %s (%s)" % (h(v[0]), bits(v[0], DISP_BLOCKS)),
                                            "interrupts %d, GSIV 333 %d" % (v[1] & 0xFFFF, v[1] >> 16),
                                            "first vector %d" % v[2], "last vector %d" % v[3]]),

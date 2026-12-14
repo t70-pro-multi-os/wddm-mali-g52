@@ -976,11 +976,29 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     st = MwMt6789Open(a);
     if (!NT_SUCCESS(st))
         return MwRet(a, a->Mt.Refused ? L"Fail_Guard" : L"Fail_Resources", st);
+#if !MW_RENDER_ONLY
+    st = MwPanelCheckAcpi(a);
+    if (!NT_SUCCESS(st))
+        return MwRet(a, L"Fail_PanelAcpi", st);
+#endif
+    st = MwMt6789PowerReady(a);
+    if (!NT_SUCCESS(st)) {
+        (void)MwRet(a, L"Fail_SpmDependency", st);
+        MwMt6789Close(a);
+        return st;
+    }
 #endif
 #if !MW_RENDER_ONLY
     st = MwDisplayStart(a);
-    if (!NT_SUCCESS(st))
+    if (!NT_SUCCESS(st)) {
+#ifdef MALI_SOC_MT6789
+        (void)MwRet(a, L"Fail_StartDisplay", st);
+        MwMt6789Close(a);
+        return st;
+#else
         return MwRet(a, L"Fail_StartDisplay", st);
+#endif
+    }
 #endif
 
     /* The GPU is optional to starting: without it the adapter still

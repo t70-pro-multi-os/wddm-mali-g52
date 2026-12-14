@@ -87,6 +87,11 @@ NTSTATUS MwMt6789Open(MW_ADAPTER *A)
         }
         st = MtResPick(res, n, &pick);
     }
+    /* The accelerated panel build cannot safely take the boot display if
+     * any of its scanout, DSI or PWM blocks are absent. The older resource
+     * picker still accepts render-only configurations; this adapter does not. */
+    if (NT_SUCCESS(st) && !MtResFullDisplay(pick.Have))
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
     MtRecPut(&m->Rec, MT_STEP_RESOURCES, st, pick.Have, total, pick.Unknown, pick.Short);
     MwLog(A, L"Mt6789Resources", NT_SUCCESS(st) ? pick.Have : (ULONG)st);
     if (!NT_SUCCESS(st))
@@ -110,14 +115,14 @@ NTSTATUS MwMt6789MapGpu(MW_ADAPTER *A)
 
 static void DvfsStart(MW_ADAPTER *A);
 
-/* PASSIVE_LEVEL. The lease (once), then the power sequence. */
-NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
+/* PASSIVE_LEVEL. Acquire the SPM0 MFG lease before the display takeover,
+ * without switching rails or reading GPU registers. A missing or invalid
+ * power provider then leaves the firmware framebuffer with Basic Display. */
+NTSTATUS MwMt6789PowerReady(MW_ADAPTER *A)
 {
     MW_MT6789 *m = &A->Mt;
     NTSTATUS st = STATUS_SUCCESS;
 
-    if (A->Gpu.Powered)
-        return STATUS_SUCCESS;
     if (!m->Attached) {
         st = MtHostAttach(&m->Host, &m->Rec, m->MfgTopPa);
         m->Attached = NT_SUCCESS(st);
@@ -127,6 +132,18 @@ NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
                 (void)MtHostSetCap(&m->Host, m->CapPercent);
         }
     }
+    return st;
+}
+
+/* PASSIVE_LEVEL. The lease (once), then the power sequence. */
+NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
+{
+    MW_MT6789 *m = &A->Mt;
+    NTSTATUS st;
+
+    if (A->Gpu.Powered)
+        return STATUS_SUCCESS;
+    st = MwMt6789PowerReady(A);
     if (NT_SUCCESS(st))
         st = MtHostPowerOn(&m->Host);
     MwLog(A, L"Mt6789PowerOn", (ULONG)st);
@@ -241,10 +258,10 @@ static NTSTATUS ReadDfbi(MW_ADAPTER *A, MT_DFBI *D)
 #endif
         st = EvalDfbi(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
     if (NT_SUCCESS(st)) {
-        if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count < 1 || out->Length > outSize ||
-            out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
-            head + (ULONG)out->Argument[0].DataLength > outSize ||
-            out->Argument[0].DataLength < sizeof(MT_DFBI))
+        if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+            !MtAcpiBufferBounds(out->Length, out->Count, out->Argument[0].Type,
+                                out->Argument[0].DataLength, outSize, head, ACPI_METHOD_ARGUMENT_BUFFER,
+                                sizeof(MT_DFBI), sizeof(MT_DFBI)))
             st = STATUS_INVALID_PARAMETER;
         else
             RtlCopyMemory(D, out->Argument[0].Data, sizeof(*D));
@@ -371,9 +388,10 @@ static void DvfsStart(MW_ADAPTER *A)
 #endif
             st = EvalDvin(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
         if (NT_SUCCESS(st)) {
-            if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count < 1 || out->Length > outSize ||
-                out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
-                head + (ULONG)out->Argument[0].DataLength > outSize) {
+            if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+                !MtAcpiBufferBounds(out->Length, out->Count, out->Argument[0].Type,
+                                    out->Argument[0].DataLength, outSize, head, ACPI_METHOD_ARGUMENT_BUFFER,
+                                    0, 4u + 4u * MT_DEVINFO_MAX)) {
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 buf = out->Argument[0].Data;

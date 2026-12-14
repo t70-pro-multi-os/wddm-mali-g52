@@ -325,17 +325,21 @@ static void ReadEdid(MW_ADAPTER *A)
     if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND)
 #endif
         st = EvalEdid(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
-    MwLog(A, L"EdidEval", (ULONG)st);
-    if (NT_SUCCESS(st) && out->Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE && out->Count >= 1 &&
+    if (NT_SUCCESS(st) && out->Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE && out->Count == 1 &&
+        out->Length >= head && out->Length <= outSize &&
         out->Argument[0].Type == ACPI_METHOD_ARGUMENT_BUFFER &&
-        head + (ULONG)out->Argument[0].DataLength <= outSize) {
+        out->Argument[0].DataLength >= 128 && out->Argument[0].DataLength <= MW_EDID_MAX &&
+        out->Argument[0].DataLength <= out->Length - head) {
         ULONG len = EdidLength(out->Argument[0].Data, out->Argument[0].DataLength);
         if (len != 0) {
             RtlCopyMemory(A->Edid, out->Argument[0].Data, len);
             A->EdidSize = len;
-        }
-    }
+        } else
+            st = STATUS_INVALID_PARAMETER;
+    } else if (NT_SUCCESS(st))
+        st = STATUS_INVALID_PARAMETER;
     ExFreePoolWithTag(out, MW_TAG);
+    MwLog(A, L"EdidEval", (ULONG)st);
     MwLog(A, L"EdidBytes", A->EdidSize);
 #ifdef MALI_SOC_MT6789
     MwMt6789Rec(A, MT_STEP_EDID, st, A->EdidSize, A->EdidSize >= 128 ? (ULONG)A->Edid[8] << 8 | A->Edid[9] : 0,

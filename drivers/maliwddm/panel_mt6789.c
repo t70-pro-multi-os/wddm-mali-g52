@@ -584,9 +584,10 @@ static NTSTATUS ReadPnlg(MW_ADAPTER *A, UCHAR *Pins, ULONG Max, ULONG *Count)
 #endif
         st = EvalPnlg(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
     if (NT_SUCCESS(st)) {
-        if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count < 1 || out->Length > outSize ||
-            out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
-            head + (ULONG)out->Argument[0].DataLength > outSize || out->Argument[0].DataLength > Max)
+        if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+            !MtAcpiBufferBounds(out->Length, out->Count, out->Argument[0].Type,
+                                out->Argument[0].DataLength, outSize, head, ACPI_METHOD_ARGUMENT_BUFFER,
+                                PNL_ROLES, PNL_ROLES) || out->Argument[0].DataLength > Max)
             st = STATUS_INVALID_PARAMETER;
         else {
             *Count = out->Argument[0].DataLength;
@@ -594,6 +595,54 @@ static NTSTATUS ReadPnlg(MW_ADAPTER *A, UCHAR *Pins, ULONG Max, ULONG *Count)
         }
     }
     ExFreePoolWithTag(out, MW_TAG);
+    return st;
+}
+
+/* Check the ACPI route before MwDisplayStart takes the firmware framebuffer.
+ * Do not open GPIO pins here: GpioClx may change their levels on connect.
+ * Their resource-hub IDs are opened only by the existing panel sequence. */
+NTSTATUS MwPanelCheckAcpi(MW_ADAPTER *A)
+{
+    DXGK_DEVICE_INFO info;
+    UCHAR pins[PNL_ROLES], role[PNL_ROLES];
+    LARGE_INTEGER ids[PNL_ROLES];
+    ULONG gpio = 0, count = 0, have = 0;
+    NTSTATUS st = A->Dxgk.DxgkCbGetDeviceInformation(A->Dxgk.DeviceHandle, &info);
+
+    if (NT_SUCCESS(st)) {
+        PCM_RESOURCE_LIST list = info.TranslatedResourceList;
+        if (list == NULL)
+            st = STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (ULONG l = 0; NT_SUCCESS(st) && l < list->Count; l++) {
+            PCM_PARTIAL_RESOURCE_LIST pl = &list->List[l].PartialResourceList;
+            for (ULONG i = 0; i < pl->Count; i++) {
+                PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &pl->PartialDescriptors[i];
+                if (d->Type == CmResourceTypeConnection &&
+                    d->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_GPIO &&
+                    d->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_GPIO_IO) {
+                    if (gpio < PNL_ROLES) {
+                        ids[gpio].LowPart = d->u.Connection.IdLowPart;
+                        ids[gpio].HighPart = (LONG)d->u.Connection.IdHighPart;
+                        for (ULONG j = 0; j < gpio; j++)
+                            if (ids[j].QuadPart == ids[gpio].QuadPart)
+                                st = STATUS_DEVICE_CONFIGURATION_ERROR;
+                    }
+                    gpio++;
+                }
+            }
+        }
+        if (NT_SUCCESS(st) && gpio != PNL_ROLES)
+            st = STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (NT_SUCCESS(st))
+        st = ReadPnlg(A, pins, sizeof(pins), &count);
+    if (NT_SUCCESS(st) && count != PNL_ROLES)
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (NT_SUCCESS(st))
+        st = PnlMatchPins(pins, count, role, &have);
+    if (NT_SUCCESS(st) && have != PNL_ALL_ROLES)
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+    Rec(A, MT_STEP_PANEL_ACPI, st, have, gpio, count, 0);
     return st;
 }
 

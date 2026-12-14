@@ -85,7 +85,7 @@ static inline int vcu_acpi_buffer(const uint8_t *out, uint32_t n, const uint8_t 
 	if (!out || n < VCU_ACPI_OUT_ARG_DATA || vcu_devinfo_le32(out) != VCU_ACPI_OUT_SIGNATURE)
 		return -1;
 	length = vcu_devinfo_le32(out + VCU_ACPI_OUT_LENGTH);
-	if (length > n || vcu_devinfo_le32(out + VCU_ACPI_OUT_COUNT) < 1)
+    if (length < VCU_ACPI_OUT_ARG_DATA || length > n || vcu_devinfo_le32(out + VCU_ACPI_OUT_COUNT) != 1)
 		return -1;
 	if ((uint32_t)(out[VCU_ACPI_OUT_ARG_TYPE] | out[VCU_ACPI_OUT_ARG_TYPE + 1] << 8) != VCU_ACPI_ARG_BUFFER)
 		return -1;
