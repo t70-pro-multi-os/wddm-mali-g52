@@ -4,6 +4,7 @@
  * escapes, and the registry trace that found every M5.1 bug.
  */
 #include "maliwddm.h"
+#include "../common/malisoc_km.h"
 #include "wddm2.h"
 
 /* ---- settings: DWORDs in the device's Device Parameters key ---- */
@@ -138,6 +139,18 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
     if (a == NULL)
         return STATUS_NO_MEMORY;
     a->Pdo = (PDEVICE_OBJECT)Pdo;
+#ifdef MALI_SOC_RK3576
+    /* Which SoC GPU0 is (../common/malisoc.h), from its hardware ID: an
+     * unknown one is refused here, before any address is mapped. */
+    a->Gpu.Soc = MkSocFromPdo(a->Pdo);
+    MwLog(a, L"Soc", a->Gpu.Soc != NULL ? a->Gpu.Soc->Id : 0);
+    if (a->Gpu.Soc == NULL) {
+        MkSocLogRefusal(a->Pdo, STATUS_NOT_SUPPORTED,
+                        L"maliwddm: GPU0's hardware ID is not RKCP7402 (RK3576) or RKCP6402 (RK3566); refused");
+        ExFreePoolWithTag(a, MW_TAG);
+        return STATUS_NOT_SUPPORTED;
+    }
+#endif
     ExInitializeFastMutex(&a->MmuLock);
     ExInitializeFastMutex(&a->UmdLock);
     MwVdecInit(a);
@@ -412,6 +425,15 @@ static void GpuRailInit(MW_ADAPTER *A)
     /* Temperature and clock for Task Manager (QAI 24 to 27, 2.x only). */
     A->PerfData = MwSetting(A, L"PerfData", 1);
     A->PerfSeen = 0;
+    /* A SoC whose GPU clock, rail and TSADC are not this driver's
+     * (malisoc.h): none of it is read or mapped, no clock above the
+     * firmware's, no guard; the rest (the lock, the trace's work item)
+     * as always. */
+    if (!MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK)) {
+        A->GpuClkHigh = 0;
+        MwLog(A, L"GpuClkHighSetting", 0);
+        goto common;
+    }
 
     RtlZeroMemory(&r, sizeof(r));
     if (NT_SUCCESS(ExGetFirmwareEnvironmentVariable(&name, &MwGpuRailGuid, &r, &len, &attr)) &&
@@ -464,6 +486,7 @@ static void GpuRailInit(MW_ADAPTER *A)
      * 600 MHz (GpuClkWrite checks ThermOn). The TSADC stays mapped for the
      * start either way once it runs, which also lets the perf escape show
      * temperatures without PerfTemp. */
+common:
     KeInitializeSpinLock(&A->ClkLock);
     RtlZeroMemory(&A->Therm, sizeof(A->Therm));
     A->GpuClkWanted = 0;
@@ -478,7 +501,7 @@ static void GpuRailInit(MW_ADAPTER *A)
         if (A->ClkLogItem != NULL)
             IoInitializeWorkItem(MwDriverObject, A->ClkLogItem);
     }
-    if (A->TsadcVa == NULL)
+    if (A->TsadcVa == NULL && MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
         A->TsadcVa = TsadcMapIfRunning(A);
     if (A->GpuClkHigh != 0 && A->TsadcVa != NULL) {
         LARGE_INTEGER due;
@@ -713,6 +736,9 @@ static NTSTATUS GpuClk(MW_ADAPTER *A, MW_ESCAPE_GPUCLK_DATA *D, ULONG Size)
 {
     NTSTATUS st = STATUS_SUCCESS;
 
+    /* Only the RK3576's clock is ours to set (malisoc.h). */
+    if (D->Mode != 0 && !MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
+        return STATUS_NOT_SUPPORTED;
     if (D->Mode == 1 || D->Mode == 2) {
         st = GpuClkWrite(A, D->Parent, D->Div);
         if (NT_SUCCESS(st) && D->Mode == 2)
@@ -833,27 +859,43 @@ static void PublishIdentity(MW_ADAPTER *A)
     static const WCHAR bios[] = L"UEFI (Mu-Silicium, Teclast T70 Pro)";
 #else
     static const WCHAR chip[] = L"Arm Mali-G52 (Bifrost)";
-    static const WCHAR name[] = L"Rockchip RK3576 Mali-G52";
     static const WCHAR dac[] = L"Rockchip VOP2, HDMI";
     static const WCHAR dsi[] = L"Rockchip VOP2, MIPI DSI";   /* an internal panel, backlight.c */
-    static const WCHAR bios[] = L"UEFI (edk2-rk3576)";
+    static const WCHAR fwfb[] = L"Firmware framebuffer";
+    static const WCHAR r68dsi[] = L"Rockchip VOP2, MIPI DSI and HDMI";
+    static const WCHAR r68hdmi[] = L"Rockchip VOP2, HDMI";
+    const MK_SOC *soc = A->Gpu.Soc;
+    PCWSTR name = soc->AdapterString;
+    PCWSTR bios = soc->BiosString;
 #endif
-    static const struct { PCWSTR Name; const WCHAR *Text; ULONG Bytes; } v[] = {
+    struct { PCWSTR Name; const WCHAR *Text; ULONG Bytes; } v[] = {
         { L"HardwareInformation.ChipType", chip, sizeof(chip) },
-        { L"HardwareInformation.AdapterString", name, sizeof(name) },
+        { L"HardwareInformation.AdapterString", name, 0 },
         { L"HardwareInformation.DacType", dac, sizeof(dac) },
-        { L"HardwareInformation.BiosString", bios, sizeof(bios) },
+        { L"HardwareInformation.BiosString", bios, 0 },
     };
     HANDLE key;
     UNICODE_STRING n;
 
+#ifdef MALI_SOC_RK3576
+    if (A->Hdmi.R68) {
+        v[2].Text = A->Hdmi.R68Dsi ? r68dsi : r68hdmi;
+        v[2].Bytes = A->Hdmi.R68Dsi ? sizeof(r68dsi) : sizeof(r68hdmi);
+    } else if (!MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY)) {
+        v[2].Text = fwfb;
+        v[2].Bytes = sizeof(fwfb);
+    }
+#endif
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
         return;
     for (ULONG i = 0; i < ARRAYSIZE(v); i++) {
         BOOLEAN panel = v[i].Text == dac && A->BlVa != NULL;
+        ULONG bytes = v[i].Bytes;
+        if (bytes == 0)
+            bytes = (ULONG)((wcslen(v[i].Text) + 1) * sizeof(WCHAR));
         RtlInitUnicodeString(&n, v[i].Name);
         (void)ZwSetValueKey(key, &n, 0, REG_SZ, (PVOID)(panel ? dsi : v[i].Text),
-                            panel ? sizeof(dsi) : v[i].Bytes);
+                            panel ? sizeof(dsi) : bytes);
     }
     ZwClose(key);
 }
@@ -878,6 +920,14 @@ static NTSTATUS MapGpu(MW_ADAPTER *A)
         for (ULONG i = 0; i < p->Count; i++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &p->PartialDescriptors[i];
             if (d->Type == CmResourceTypeMemory && A->Gpu.Regs == NULL) {
+                /* Only the SoC's GPU block (malisoc.c): a DSDT that says
+                 * otherwise is refused rather than believed. */
+                if (!MkSocGpuRegsOk(A->Gpu.Soc, (ULONG64)d->u.Memory.Start.QuadPart, d->u.Memory.Length)) {
+                    MwLog(A, L"SocGpuPaMismatch", d->u.Memory.Start.LowPart);
+                    MkSocLogRefusal(A->Pdo, STATUS_DEVICE_CONFIGURATION_ERROR,
+                                    L"maliwddm: GPU0's register block is not where its SoC has the GPU; refused");
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+                }
                 A->Gpu.RegsLength = d->u.Memory.Length;
                 A->Gpu.Regs = (volatile ULONG *)MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length,
                                                                PAGE_READWRITE | PAGE_NOCACHE);
@@ -984,6 +1034,10 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
         ULONG need = GpuRequiredUv(a, 702000000u);
         BOOLEAN ok702 = a->ThermOn && need != 0 && a->RailUv != 0 && need <= a->RailUv && !a->RailNotPlain;
         ULONG clk = MwClkStartWant(MwSetting(a, L"GpuClk", 0), a->GpuClkHigh, ok702);
+        /* Not on a SoC whose GPU clock the firmware owns (malisoc.h):
+         * the RK3566's is TF-A's, through SCMI, as in mainline. */
+        if (!MwSocHas(a, MK_SOC_CAP_RK3576_GPUCLK))
+            clk = 0;
         if (a->GpuUp && clk != 0) {
             if (MwSetting(a, L"GpuClk", 0) == 0)
                 MwLog(a, L"GpuClkStartDefault", clk);
@@ -1429,6 +1483,16 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
         D->Valid = 0;
 }
 
+/* MT6789 has its own VCU path. Rockchip offers video only with VDPU383. */
+ULONG MwUmdVideo(MW_ADAPTER *A)
+{
+#ifdef MALI_SOC_RK3576
+    if (!MwSocHas(A, MK_SOC_CAP_VDPU383))
+        return 0;
+#endif
+    return MwSetting(A, L"UmdVideo", 2);
+}
+
 /* KMTQAITYPE_UMDRIVERPRIVATE: what the UMD may offer (MW_UMD_ADAPTER_INFO,
  * docs/D3D11-UMD.md). Read from the settings at each query, PASSIVE.
  * The UMD's input, if any, is not looked at. */
@@ -1446,7 +1510,7 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
     u.Ddi = MwSetting(A, L"UmdDdi", MW_UMD_DDI_D3D10_1);   /* 10_1 by default since 2026-11-25 */
     u.FeatureLevel = MwSetting(A, L"UmdFeatureLevel", 0xa000);
     u.Dxgi12 = MwSetting(A, L"UmdDxgi12", 0);
-    u.Video = MwSetting(A, L"UmdVideo", 2) & 0xFF;
+    u.Video = MwUmdVideo(A) & 0xFF;
     /* The decoder's own switches ride above UmdVideo (MW_UMD_VIDEO_*),
      * only when it is on: with UmdVideo 0 the UMD gets 0, as before. */
     if (u.Video)
@@ -1475,7 +1539,11 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
      * only, which its D3D11 video decoder needs (C1 of
      * docs/CHROMIUM-VIDEO.md). 0 turns it off. Read at each query like
      * UmdRedirect. */
+#ifdef MALI_SOC_MT6789
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11", 1) == 1 ? 1 : 0;
+#else
+    u.ReportFl11 = MwSetting(A, L"UmdReportFL11", MwSocHas(A, MK_SOC_CAP_VDPU383) ? 1 : 0) == 1 ? 1 : 0;
+#endif
     /* The switches MW_ESCAPE_UMD hands out, for the UMD's first frames,
      * before its first report. */
     u.UmdFlags = UmdFlags(A);
@@ -1526,6 +1594,8 @@ ULONG MwGpuClkHzNow(MW_ADAPTER *A)
     PUCHAR reg = A->CruClkVa;
     ULONG v;
 
+    if (!MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
+        return 0;
     if (reg == NULL) {
         pa.QuadPart = MW_CRU_CLKSEL165 & ~0xFFFu;
         reg = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
@@ -1594,6 +1664,12 @@ static NTSTATUS MwQueryPerfData(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *I
 #endif
 #ifdef MALI_SOC_RK3576
         d.Voltage = A->RailUv / 1000u;
+        if (!MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK)) {
+            /* The firmware's clock is not known here. Report the SoC's
+             * highest operating point as the maximum. */
+            d.MaxFrequency = d.MaxFrequencyOC = MkSocMaxHz(A->Gpu.Soc);
+            d.Voltage = 0;
+        }
 #else
         d.Voltage = MwMt6789RailUv(A) / 1000u;
 #endif
@@ -1991,7 +2067,7 @@ static void TempRead(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
     if (A->TsadcVa != NULL) {
         reg = A->TsadcVa;
     } else {
-        if (MwSetting(A, L"PerfTemp", 0) != 1)
+        if (MwSetting(A, L"PerfTemp", 0) != 1 || !MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
             return;
         pa.QuadPart = MW_TSADC_PA;
         reg = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
@@ -2047,10 +2123,11 @@ static NTSTATUS EscapePerf(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
     D->DpcTicks = A->DpcTicks;
     D->DpcMaxTicks = A->DpcMaxTicks;
     st = MwPerfSnapshot(A, D);
-    if (A->GpuUp)
 #ifdef MALI_SOC_RK3576
+    if (A->GpuUp && MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
         GpuClkRead(&D->ClkSel165, &D->GpuHz);
 #else
+    if (A->GpuUp)
         GpuClkRead(A, &D->ClkSel165, &D->GpuHz);
 #endif
     else

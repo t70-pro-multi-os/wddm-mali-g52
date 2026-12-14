@@ -29,4 +29,7 @@ void sim_reset(void);
  * and stands still while it is stopped. */
 extern int sim_cycle_on;
 extern ULONG64 sim_ts, sim_ts_step;
+/* The GPU of a SoC (MK_SOC_RK3576, MK_SOC_RK3566): sim_reset with its
+ * feature registers. */
+void sim_reset_soc(ULONG soc);
 void *sim_translate(ULONG64 va, int write, ULONG64 *leaf);

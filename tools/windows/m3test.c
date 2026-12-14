@@ -130,9 +130,9 @@ int main(void)
            param(0), param(1), param(2), param(4));
     printf("MMU_FEATURES 0x%llx  THREAD_FEATURES 0x%llx  MAX_THREADS %llu  JS_PRESENT 0x%llx\n",
            param(12), param(13), param(14), param(7));
-    /* The G52 (0x7402) on the RK3576 or the G57 (0x9093) on the MT6789. */
-    if (param(0) != 0x7402 && param(0) != 0x9093) {
-        printf("FAIL: not a Mali-G52 or Mali-G57\n");
+    /* The T70 Pro G57 and Panfrost's G52 model, including the RK3566. */
+    if (param(0) != 0x9093 && (param(0) & 0xf00f) != 0x7002) {
+        printf("FAIL: not a supported Mali-G52 or G57\n");
         return 1;
     }
     g_arch = (unsigned)(param(0) >> 12);

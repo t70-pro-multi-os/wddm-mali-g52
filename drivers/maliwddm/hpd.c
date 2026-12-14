@@ -81,18 +81,32 @@ void MwHpdSettings(MW_ADAPTER *A)
      * MwHpdLevelFor). The panel is known by GPU0's second memory resource,
      * which the firmware adds only for a lit DSI panel (backlight.c);
      * MwBacklightStart, which maps it, runs later. Trace: Hpd_LevelFrom 0
-     * from the setting, 1 the HDMI boot's default, 2 the panel's. */
+     * from the setting, 1 the HDMI boot's default, 2 the panel's, 3 a SoC
+     * without the RK3576's display hardware (malisoc.h), where whatever
+     * HdmiHpd says the level is 0 and nothing here runs. */
 #ifdef MALI_SOC_MT6789
     /* The MT6789 has no HDMI: level 0, so none of the RK3576 HDMI blocks
      * (hdmi.c) is ever mapped. */
     H->Level = 0;
     MwLog(A, L"Hpd_LevelFrom", 3u);
 #else
+    /* The RK3566's display path (rk356x.c) decides here whether it runs
+     * (Rk356xDisplay, on by default). It makes the driver's own mode sets
+     * the default on both kinds of boot, and with a panel two sources
+     * (HdmiExtend 1): the panel never leaves its port, so there is nothing
+     * of the RK3576's panel move to stay away from. */
+    if (!MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY) && !MwR68Settings(A)) {
+        H->Level = 0;
+        MwLog(A, L"Hpd_LevelFrom", 3);
+        return;
+    }
     {
         ULONG set = MwSetting(A, L"HdmiHpd", MW_HPD_UNSET);
         BOOLEAN panel = set == MW_HPD_UNSET && MwBacklightPresent(A);
         H->Level = MwHpdLevelFor(set, panel);
-        MwLog(A, L"Hpd_LevelFrom", set != MW_HPD_UNSET ? 0u : (panel ? 2u : 1u));
+        if (H->R68 && set == MW_HPD_UNSET)
+            H->Level = 3;
+        MwLog(A, L"Hpd_LevelFrom", set != MW_HPD_UNSET ? 0u : H->R68 ? 4u : (panel ? 2u : 1u));
     }
 #endif
     if (H->Level == 0)
@@ -108,7 +122,7 @@ void MwHpdSettings(MW_ADAPTER *A)
         H->DebounceMs = 300;
     if (H->DebounceMs > 10000)
         H->DebounceMs = 10000;
-    H->Audio = MwSetting(A, L"HdmiAudio", 1) != 0;
+    H->Audio = !H->R68 && MwSetting(A, L"HdmiAudio", 1) != 0;   /* no HDMI audio on the RK3566 yet */
     H->Diag = MwSetting(A, L"HdmiDiag", 0);
     /* On by default since the board run of c435f07: with one VidPN source
      * and both displays connected the session keeps the HDMI desktop black;
@@ -122,22 +136,27 @@ void MwHpdSettings(MW_ADAPTER *A)
     /* HdmiExtend (docs/DUAL-DISPLAY.md), off by default: on a DSI boot two
      * VidPN sources, the panel and HDMI at once. It replaces HdmiExclusive,
      * which exists only because there was one source. */
-    H->ExtendSetting = MwSetting(A, L"HdmiExtend", 0) != 0;
+    H->ExtendSetting = MwSetting(A, L"HdmiExtend", H->R68 ? 1 : 0) != 0;
     if (H->ExtendSetting)
         H->Exclusive = FALSE;
     H->LastSup = H->LastEnum = 0xFFFFFFFFu;
     /* UsbcDp (dp.c, docs/USBC-DP.md), off by default: on an HDMI boot whose
      * firmware entered DisplayPort Alt Mode, DP on VP1 as a second source.
      * Like HdmiExtend it needs the driver's own mode sets (level 3). */
-    H->Dp.Setting = MwSetting(A, L"UsbcDp", 0) != 0;
+    H->Dp.Setting = !H->R68 && MwSetting(A, L"UsbcDp", 0) != 0;
     MwLog(A, L"Dp_Setting", H->Dp.Setting);
     /* HdmiScrambling (default 1): TMDS above 340 MHz with scrambling, for a
      * sink whose EDID says it takes it (hdmi_calc.h MwEdidLimitsHf). */
-    H->ScrambleSetting = MwSetting(A, L"HdmiScrambling", 1) != 0;
+    H->ScrambleSetting = !H->R68 && MwSetting(A, L"HdmiScrambling", 1) != 0;    /* RK3566: up to 340 MHz */
     MwLog(A, L"Hpd_Scrambling", H->ScrambleSetting);
     /* 3840x2160 by default: a 33 MB framebuffer, which MwHpdReserve
      * lowers to 2560x1600 when that much contiguous memory is not there. */
-    H->ResMaxPixels = MwSetting(A, L"HdmiMaxPixels", 3840 * 2160);
+    /* RK3566: without the IOMMU (the default) every HDMI frame is a CPU
+     * copy into the reserved framebuffer: 1920x1080 at most unless set. */
+    H->R68Iommu = H->R68 && MwSetting(A, L"Rk356xIommu", 0) != 0;
+    MwLog(A, L"R68_Iommu", H->R68Iommu);
+    H->ResMaxPixels = MwSetting(A, L"HdmiMaxPixels",
+                                H->R68 ? (H->R68Iommu ? 2560 * 1440 : 1920 * 1080) : 3840 * 2160);
     if (H->ResMaxPixels > MW_VP0_MAX_W * MW_VP0_MAX_H)
         H->ResMaxPixels = MW_VP0_MAX_W * MW_VP0_MAX_H;
     if (H->ResMaxPixels < 1280 * 720)
@@ -167,7 +186,9 @@ NTSTATUS MwHpdReserve(MW_ADAPTER *A)
     H->FwFbVa = A->FbVa;
     H->FwFbSize = A->FbSize;
     n = (n + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
-    lo.QuadPart = 0x40000000ll;                 /* DRAM starts here; the IOMMU's IO addresses are below */
+    /* RK3576: DRAM starts at 1 GB, the IOMMU's IO addresses are below. The
+     * RK3566's starts at 0, and scanout.c puts the IO addresses around it. */
+    lo.QuadPart = H->R68 ? 0 : 0x40000000ll;
     hi.QuadPart = 0xFFFFFFFFll;
     none.QuadPart = 0;
     H->ResVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(n, lo, hi, none, MmWriteCombined);
@@ -276,6 +297,8 @@ static void UpdateEdid(MW_ADAPTER *A, const UCHAR *E, ULONG Len)
                        (H->HaveBootEdid && RtlCompareMemory(H->BootEdid, H->Edid, 128) == 128));
     if (H->Switch)
         n = MwHdmiModesHf(H->Edid, H->EdidSize, H->ResMaxPixels, m, MW_HDMI_MODES, H->ScrambleSetting);
+    if (H->R68)
+        n = MwR68Filter(m, n);              /* what the HPLL and dw-hdmi can drive */
     H->ModeCount = 0;
     if (same) {
         MW_TIMING fw = H->FwTiming, known;
@@ -391,7 +414,11 @@ void MwHpdBlackEvent(MW_ADAPTER *A, LONG Why)
  * Desc: DDI calls since start. Sup0..Sup5: IsSupportedVidPn answers by
  * reason since start (0 supported). IntOn, IntOff: vsync interrupt
  * switches since start. Mmu0, Mmu1, Fault: the IOMMU registers
- * MwScanCheck reads. Ms: ms since boot. */
+ * MwScanCheck reads; Faults, PagingOffs: the faults it took, and (RK3566)
+ * how often it then turned translation off; Fixes: pages it entered at a
+ * fault; Fault0, Fault0St, Fault0Pte: the first fault's address, status
+ * (instance in bit 31) and our own entry for that page (0: none);
+ * FaultPte: the same for the last. Ms: ms since boot. */
 static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
 {
     MW_HDMI *H = &A->Hdmi;
@@ -404,7 +431,8 @@ static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
         L"PrimCreates", L"LastPrim", L"LastPrimPitch", L"Describes", L"LastDesc", L"LastDescRef",
         L"Blts", L"Fills", L"LastPresent", L"LastPresentSrc", L"LastPresentDst", L"Ref", L"SharedRef",
         L"ToFbFrom", L"FbSkips", L"VisOff1Ms", L"VisOff2Ms", L"VisOff3Ms", L"VisOff4Ms", L"VisOffN",
-        L"Mmu0", L"Mmu1", L"Fault", L"Ms" };
+        L"Mmu0", L"Mmu1", L"Fault", L"Faults", L"PagingOffs",
+        L"Fixes", L"Fault0", L"Fault0St", L"Fault0Pte", L"FaultPte", L"Ms" };
     ULONG v[ARRAYSIZE(names)], fault = 0, k = 0;
     WCHAR buf[48];
     UNICODE_STRING us;
@@ -462,6 +490,13 @@ static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
     v[k++] = MwScanMmuStatus(A, 0, &fault);
     v[k++] = MwScanMmuStatus(A, 1, &fault);
     v[k++] = fault;
+    v[k++] = A->ScanFaults;
+    v[k++] = A->ScanPagingOffs;
+    v[k++] = A->ScanFixes;
+    v[k++] = A->ScanFault0Addr;
+    v[k++] = A->ScanFault0Status;
+    v[k++] = A->ScanFault0Pte;
+    v[k++] = A->ScanFaultPte;
     v[k++] = (ULONG)(KeQueryInterruptTime() / 10000);
     for (ULONG i = 0; i < k; i++) {
         RtlInitEmptyUnicodeString(&us, buf, sizeof(buf));
@@ -486,6 +521,9 @@ static void Periodic(MW_ADAPTER *A)
     if (H->CheckStage == 1 && now >= H->MsetTick + 3000ull * 10000) {
         Snapshot(A, L"Chk1");
         MwLog(A, L"Chk1_VpRaw", MwHdmiVpRawStatus(A));
+#ifdef MALI_SOC_RK3576
+        MwR68Readback(A, L"Chk1Rb");
+#endif
         H->CheckStage = 2;
     }
     if (!H->BlackLogged && H->BlackTick != 0) {
@@ -504,6 +542,9 @@ static void Periodic(MW_ADAPTER *A)
         MwLog(A, L"Per_Sup2Path", (ULONG)H->Sup2Path);
         if (H->Extend)
             DualSnapshot(A);
+#ifdef MALI_SOC_RK3576
+        MwR68Readback(A, L"PerRb");
+#endif
         MwLog(A, L"Per_N", ++H->PerN);
         H->NextPer = now + (now - H->MsetTick < 120000ull * 10000 ? 5000ull : 30000ull) * 10000;
     }
@@ -641,7 +682,7 @@ void MwHpdStart(MW_ADAPTER *A)
     if (H->Level == 0)
         return;
     InterlockedExchange(&H->Stop, 0);           /* a restart of the adapter */
-    H->Dsi = A->BlVa != NULL;
+    H->Dsi = A->BlVa != NULL || (H->R68 && H->R68Dsi);
     if (!NT_SUCCESS(MwHdmiMap(A))) {
         /* Nothing is reported or set; MwHpdDisplayStop still frees. */
         MwLog(A, L"Hpd_Off", 1);
@@ -658,6 +699,14 @@ void MwHpdStart(MW_ADAPTER *A)
     H->FwTiming.HTotal = (mwh_u16)A->TimingTotalW;
     H->FwTiming.VTotal = (mwh_u16)A->TimingTotalH;
     H->FwTiming.Fw = 1;
+#ifdef MALI_SOC_RK3576
+    if (H->R68) {
+        /* The panel's timing as its port runs it; only for the trace and
+         * the dual decisions: the panel is never programmed. */
+        H->HavePanel = MwR68PanelTiming(A, &H->Panel);
+        MwLog(A, L"R68_Panel", (ULONG)H->Panel.HDisplay << 16 | H->Panel.VDisplay);
+    } else
+#endif
     if (H->Dsi && A->Fb.Width == 800 && A->Fb.Height == 1280) {
         TspiPanel(&H->Panel);
         H->HavePanel = TRUE;
@@ -899,8 +948,11 @@ static ULONG TargetModes(MW_ADAPTER *A, ULONG Target, MW_TIMING *Out)
     n = H->ModeCount;
     RtlCopyMemory(Out, H->Modes, n * sizeof(MW_TIMING));
     Unlock(&H->StateLock);
-    if (n == 0)
+    if (n == 0) {
         n = MwHdmiModes(NULL, 0, H->ResMaxPixels, Out, MW_HDMI_MODES);
+        if (H->R68)
+            n = MwR68Filter(Out, n);
+    }
     return n;
 }
 
@@ -1767,8 +1819,19 @@ static NTSTATUS DualStep(MW_ADAPTER *A, ULONG Step, const MW_TIMING *Hdmi, ULONG
     switch (Step) {
     case MW_DSTEP_BL_OFF:
         MwBacklightPower(A, FALSE);
+        /* RK3566: no backlight of ours; the panel's window off instead. */
+#ifdef MALI_SOC_RK3576
+        Lock(&H->HwLock);
+        MwR68PanelWindow(A, FALSE);
+        Unlock(&H->HwLock);
+#endif
         break;
     case MW_DSTEP_BL_ON:
+#ifdef MALI_SOC_RK3576
+        Lock(&H->HwLock);
+        MwR68PanelWindow(A, TRUE);
+        Unlock(&H->HwLock);
+#endif
         MwBacklightPower(A, TRUE);
         break;
     case MW_DSTEP_PARK:
@@ -1890,7 +1953,11 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
         }
         return;
     }
-    have = (H->Dp.On ? MwDpDualWin(Target, &win) : MwDualWin(Target, H->PanelVp, &win)) != 0;
+    have = (H->Dp.On ? MwDpDualWin(Target, &win)
+#ifdef MALI_SOC_RK3576
+            : H->R68 ? MwR68Win(A, Target, &win)
+#endif
+                     : MwDualWin(Target, H->PanelVp, &win)) != 0;
     RtlZeroMemory(&sig, sizeof(sig));
     Signal(A, T, &sig);
     /* Already so (the first commit after boot, with the panel where the
@@ -1924,8 +1991,13 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
     Lock(&H->HwLock);
     InterlockedExchange(&H->Busy, 1);
     if (Src == 0) {
-        A->Win0Mst = have ? win.Mst : MW_ESMART_BASE(0) + MW_ESMART_YRGB_MST;
-        A->Win0Cfg = have ? win.CfgDone : MwCfgDone(0);
+        if (have) {
+            A->Win0Mst = win.Mst;
+            A->Win0Cfg = win.CfgDone;
+        } else if (!H->R68) {
+            A->Win0Mst = MW_ESMART_BASE(0) + MW_ESMART_YRGB_MST;
+            A->Win0Cfg = MwCfgDone(0);
+        }
         if (have)
             MwScanWinToFb(A, win.Mst, win.CfgDone, A->Fb.PhysicAddress.LowPart);
         A->ScanShowing = FALSE;

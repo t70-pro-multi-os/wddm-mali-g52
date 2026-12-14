@@ -1,14 +1,13 @@
 # wddm-mali
 
-> **This is the `mt6789` branch of a fork.** It ports the driver to the
-> Mali-G57 MC2 in the MediaTek MT6789 on the Teclast T70 Pro. What is known
-> about that hardware and the plan are in [docs/MT6789.md](docs/MT6789.md).
-> Everything below is upstream's README, about the RK3576.
+> **This fork supports the Mali-G57 MC2 in the MediaTek MT6789 on the Teclast
+> T70 Pro.** See [docs/MT6789.md](docs/MT6789.md) for the T70 package and build.
 
-A Windows (WDDM) driver for the Arm Mali-G52 GPU in the Rockchip RK3576.
+A Windows (WDDM) driver for the Arm Mali-G52 GPU in the Rockchip RK3576,
+and the Mali-G52 2EE in the RK3566 (JLCLab (LCKFB) TaishanPi 1M).
 The user-mode half is Mesa's Panfrost under Mesa's D3D10 frontend, with
 [our patches](mesa-patches/). The kernel-mode half, `maliwddm`, is new and
-owns the display as well. Windows on RK3576 boards
+owns the display as well on the RK3576. Windows on these boards
 ([woa-rockchip](https://github.com/gahingwoo/woa-rockchip)) otherwise draws its
 desktop on the CPU.
 
@@ -38,9 +37,14 @@ milestones ran on the ArmSoM CM5-IO. Switches and defaults:
 | OpenCL (rusticl) | board-tested | [OPENCL.md](docs/OPENCL.md) |
 | Vulkan 1.0 (panvk, not conformant, opt-in) | board-tested, windows at about 6 frames a second | [VULKAN.md](docs/VULKAN.md) |
 | DisplayPort over USB-C as a second display (`UsbcDp`) | off by default, not board-tested | [USBC-DP.md](docs/USBC-DP.md) |
+| RK3566 (TaishanPi 1M, `RKCP6402`): rendering on the Mali-G52 2EE; the DSI screen and HDMI (up to 1080p, hot-plug) as two displays, each frame copied by the CPU | board-tested (Windows 11 22631) | [RK3566.md](docs/RK3566.md) |
 
 Known limit: a heavy program makes the whole desktop wait.
 All docs: [docs/](docs/README.md).
+
+![Task Manager on the TaishanPi 1M: Rockchip RK3566 Mali-G52 2EE (WDDM), DirectX 11, feature level 10.1](docs/imgs/tspi1m-2026-12-12-taskmgr-gpu.png)
+
+![TaishanPi 1M: HDMI at 1920x1080 and the 480x800 DSI screen as an extended desktop](docs/imgs/tspi1m-2026-12-13-dual-display.png)
 
 ## Milestones
 
@@ -52,9 +56,13 @@ All docs: [docs/](docs/README.md).
 
 ## Installing
 
-Needs Windows 11 23H2 on ARM64, test signing on (Secure Boot off), and
+The RK3576 package needs Windows 11 23H2 on ARM64, test signing on
+(Secure Boot off), and
 [edk2-rk3576 0.5.0](https://github.com/gahingwoo/edk2-rk3576/releases/tag/0.5.0)
 or later, which powers the GPU and describes it in ACPI as `RKCP7402`.
+On the RK3566 (TaishanPi 1M, `RKCP6402`): Windows 11 23H2 or later and the
+[quartz64_uefi](https://github.com/gahingwoo/quartz64_uefi/releases)
+firmware v2.3-tspi1m.2 or later; see [RK3566.md](docs/RK3566.md).
 
 The driver is in the driver package of
 [woa-rockchip 0.5.0](https://github.com/gahingwoo/woa-rockchip/releases/tag/0.5.0)
@@ -64,7 +72,8 @@ the newest untested build; the steps are in
 [INSTALL.txt](drivers/maliwddm/INSTALL.txt). No Visual C++ runtime is
 needed: the user-mode driver has the C runtime linked in.
 
-Everything is built in GitHub CI; there is no local Windows toolchain.
+The fork's CI builds the MT6789 package. To build the Rockchip kernel
+projects with the Windows WDK, pass `/p:MaliTarget=rockchip` to MSBuild.
 
 ## Hardware
 
@@ -75,6 +84,9 @@ Everything is built in GitHub CI; there is no local Windows toolchain.
 | Interrupts | job SPI 347, MMU SPI 348, GPU SPI 349 (ACPI GSIV 379, 380, 381) |
 | Power | domain `PD_GPU`; supply `vdd_gpu_s0`, RK806 BUCK5, 750 mV at power-on |
 | Clock | `CLK_GPU`; the driver sets it, at most 600 MHz unless `GpuClkHigh` allows 702 |
+
+The RK3566 (Mali-G52 2EE, `0xFDE60000`, GSIV 72, 73, 71) gets its clock from
+the firmware; the RK3566 column of [RK3566.md](docs/RK3566.md) has the rest.
 
 ## Acknowledgements
 

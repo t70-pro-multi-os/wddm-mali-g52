@@ -12,6 +12,7 @@
 #pragma once
 #include <ntddk.h>
 #include "malimmu_calc.h"
+#include "malisoc.h"
 
 /* ---- the SoC this build is for ----
  * The mt6789 branch builds for the MediaTek MT6789 (Mali-G57 MC2, Valhall v9
@@ -19,7 +20,9 @@
  * gives upstream's RK3576 (Mali-G52 MC3, Bifrost) build. The register
  * interface the drivers use is the same on both; what differs is who powers
  * the GPU, the GPU_ID it expects, the core quirks and the page-table format. */
-#if !defined(MALI_SOC_RK3576) && !defined(MALI_SOC_MT6789)
+#if defined(MALI_SOC_RK3576) && defined(MALI_SOC_MT6789)
+#error "Select one Mali SoC family"
+#elif !defined(MALI_SOC_RK3576) && !defined(MALI_SOC_MT6789)
 #define MALI_SOC_MT6789 1
 #endif
 
@@ -226,6 +229,9 @@ typedef void (*MK_REC_FN)(void *Owner, ULONG Step, NTSTATUS Status, ULONG A, ULO
 #define MK_STEP_FIRST_JOB       0x60u   /* slot, done/error bits, JS_STATUS, MMU fault status */
 
 typedef struct _MK_GPU {
+    /* The SoC (malisoc.h), set by the owning driver before MkGpuInit;
+     * NULL: MkGpuInit refuses and touches nothing. */
+    const MK_SOC *Soc;
     volatile ULONG *Regs;
     SIZE_T RegsLength;
     BOOLEAN Ready;              /* powered and AS0 live: registers may be touched */

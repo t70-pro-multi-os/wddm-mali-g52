@@ -24,6 +24,9 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
 
   <PropertyGroup Label="Configuration">
+    <MaliTarget Condition="'$(MaliTarget)'==''">mt6789</MaliTarget>
+    <MaliInf Condition="'$(MaliTarget)'=='mt6789'">maliwddm.inf</MaliInf>
+    <MaliInf Condition="'$(MaliTarget)'=='rockchip'">maliwddm-rockchip.inf</MaliInf>
     <TargetVersion>Windows10</TargetVersion>
     <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
     <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
@@ -37,6 +40,11 @@
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
 
+  <PropertyGroup Condition="'$(MaliTarget)'=='rockchip'">
+    <IntDir>$(IntDir)rockchip\</IntDir>
+    <OutDir>$(OutDir)rockchip\</OutDir>
+  </PropertyGroup>
+
 
   <ItemDefinitionGroup>
     <ClCompile>
@@ -44,6 +52,8 @@
       <TreatWarningAsError>true</TreatWarningAsError>
       <!-- _KERNEL_MODE is predefined by the WDK toolset; redefining it is C4117. -->
       <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(MaliTarget)'=='mt6789'">MALI_SOC_MT6789=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(MaliTarget)'=='rockchip'">MALI_SOC_RK3576=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <PreprocessorDefinitions Condition="'$(GITHUB_RUN_NUMBER)'!=''">MW_BUILD=$(GITHUB_RUN_NUMBER);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- $(IntDir): maliwddmCounters.h, which ctrpp writes from maliwddm.man (pcw.c). -->
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\include;$(MSBuildThisFileDirectory)..\common;$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -79,14 +89,14 @@
     <ClCompile Include="memory.c" />
     <ClCompile Include="command.c" />
     <ClCompile Include="scanout.c" />
-    <ClCompile Include="scanout_mt6789.c" />
-    <ClCompile Include="color_mt6789.c" />
-    <ClCompile Include="iommu_mt6789.c" />
-    <ClCompile Include="mt6789.c" />
-    <ClCompile Include="panel_calc.c" />
-    <ClCompile Include="panel_mt6789.c" />
-    <ClCompile Include="fstate_calc.c" />
-    <ClCompile Include="fstate_mt6789.c" />
+    <ClCompile Include="scanout_mt6789.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="color_mt6789.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="iommu_mt6789.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="mt6789.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="panel_calc.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="panel_mt6789.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="fstate_calc.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="fstate_mt6789.c" Condition="'$(MaliTarget)'=='mt6789'" />
     <ClCompile Include="backlight.c" />
     <ClCompile Include="hdmi.c" />
     <ClCompile Include="hpd.c" />
@@ -98,9 +108,9 @@
     <ClCompile Include="vdecexport.c" />
     <ClCompile Include="vdecproxy.c" />
     <ClCompile Include="..\common\maligpu.c" />
-    <ClCompile Include="..\common\mt6789_calc.c" />
-    <ClCompile Include="..\common\mt6789_power.c" />
-    <ClCompile Include="..\common\mt6789_host.c" />
+    <ClCompile Include="..\common\mt6789_calc.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="..\common\mt6789_power.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="..\common\mt6789_host.c" Condition="'$(MaliTarget)'=='mt6789'" />
   </ItemGroup>
 
   <!-- DC CVAC / DC CIVAC, which have no compiler intrinsic (armasm64) -->
@@ -108,8 +118,13 @@
     <MASM Include="cache.asm" />
   </ItemGroup>
 
+  <ItemGroup Label="RockchipSources" Condition="'$(MaliTarget)'=='rockchip'">
+    <ClCompile Include="..\common\malisoc.c" />
+    <ClCompile Include="rk356x.c" />
+  </ItemGroup>
+
   <ItemGroup>
-    <Inf Include="maliwddm.inf" />
+    <Inf Include="$(MaliInf)" />
   </ItemGroup>
 
   <ItemGroup>
@@ -125,6 +140,10 @@
     <FilesToPackage Include="$(TargetPath)" />
     <FilesToPackage Include="@(Inf->'%(CopyOutput)')" Condition="'@(Inf)'!=''" />
   </ItemGroup>
+
+  <Target Name="ValidateMaliTarget" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(MaliInf)'==''" Text="MaliTarget must be mt6789 or rockchip." />
+  </Target>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -302,6 +302,9 @@ static BOOLEAN BlFindResource(MW_ADAPTER *A, PHYSICAL_ADDRESS *Pa, ULONG *Len)
     DXGK_DEVICE_INFO info;
     ULONG seen = 0;
 
+    /* The second resource is a PWM channel only on RK3576. */
+    if (!MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY))
+        return FALSE;
     if (!NT_SUCCESS(A->Dxgk.DxgkCbGetDeviceInformation(A->Dxgk.DeviceHandle, &info)))
         return FALSE;
     PCM_RESOURCE_LIST list = info.TranslatedResourceList;

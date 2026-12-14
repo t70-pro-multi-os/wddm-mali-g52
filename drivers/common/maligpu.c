@@ -20,26 +20,12 @@ static BOOLEAN Poll(MK_GPU *Gpu, ULONG Off, ULONG Mask, ULONG Want, ULONG Us)
 
 enum { STEP_PMU = 1, STEP_ID, STEP_RESET, STEP_POWER, STEP_MMU, STEP_READY };
 
-/* A GPU access while its power domain is off or its bus is idle is an
- * SError, so look before touching. On the RK3576 the firmware powers the
- * GPU and the PMU says whether it did; on the MT6789 the driver powers it
- * (mt6789.h) and says so in Gpu->Powered. */
+/* GPU registers are inaccessible before the power domain and bus are
+ * ready. Use the Rockchip SoC's PMU or the MT6789 power owner's result. */
 #ifdef MALI_SOC_RK3576
 static BOOLEAN PmuSaysGpuIsOn(MK_GPU *Gpu)
 {
-    PHYSICAL_ADDRESS pa;
-    volatile ULONG *pmu;
-    ULONG status, ack;
-
-    (void)Gpu;
-    pa.QuadPart = PMU_PA;
-    pmu = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-    if (pmu == NULL)
-        return FALSE;
-    status = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu + PMU_STATUS0));
-    ack = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu + PMU_ACK0));
-    MmUnmapIoSpace((PVOID)pmu, 0x1000);
-    return ((status >> 25) & 1) == 0 && (ack & 1) == 0;
+    return MkSocGpuPowered(Gpu->Soc);
 }
 #else
 static BOOLEAN PmuSaysGpuIsOn(MK_GPU *Gpu)
@@ -230,24 +216,36 @@ BOOLEAN MkGpuBringup(MK_GPU *Gpu)
 
 NTSTATUS MkGpuInit(MK_GPU *Gpu)
 {
-    ULONG id, how, which;
+    ULONG id, how, which, expected;
 
+#ifdef MALI_SOC_RK3576
+    if (Gpu->Soc == NULL)
+        return STATUS_NOT_SUPPORTED;
+    expected = Gpu->Soc->Prod;
+    MK_LOG(Gpu, L"Soc", Gpu->Soc->Id);
+#else
+    expected = MALI_GPU_ID;
+#endif
     Gpu->JobNoted = FALSE;
     MK_LOG(Gpu, L"Step", STEP_PMU);
     if (!PmuSaysGpuIsOn(Gpu)) {
-        MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_DEVICE_NOT_READY, 0, MALI_GPU_ID, 0, 0);
+        MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_DEVICE_NOT_READY, 0, expected, 0, 0);
         return STATUS_DEVICE_NOT_READY;
     }
 
     MK_LOG(Gpu, L"Step", STEP_ID);
-    MK_REC(Gpu, MK_STEP_GPU_ID | MK_STEP_BEGIN, STATUS_SUCCESS, 0, MALI_GPU_ID, 0, 0);
+    MK_REC(Gpu, MK_STEP_GPU_ID | MK_STEP_BEGIN, STATUS_SUCCESS, 0, expected, 0, 0);
     id = MK_RD(Gpu, GPU_ID);
     MK_LOG(Gpu, L"GpuId", id);
-    if ((id >> 16) != MALI_GPU_ID) {
-        MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_DEVICE_CONFIGURATION_ERROR, id, MALI_GPU_ID, 0, 0);
+#ifdef MALI_SOC_RK3576
+    if (!MkSocGpuIdOk(Gpu->Soc, id)) {
+#else
+    if ((id >> 16) != expected) {
+#endif
+        MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_DEVICE_CONFIGURATION_ERROR, id, expected, 0, 0);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_SUCCESS, id, MALI_GPU_ID, 0, 0);
+    MK_REC(Gpu, MK_STEP_GPU_ID, STATUS_SUCCESS, id, expected, 0, 0);
 
     MK_LOG(Gpu, L"Step", STEP_RESET);
     how = SoftReset(Gpu);

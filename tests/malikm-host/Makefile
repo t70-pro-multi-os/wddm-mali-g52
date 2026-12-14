@@ -6,10 +6,10 @@ DRV = ../../drivers/malikm
 
 COMMON = ../../drivers/common
 
-SRC = test.c sim.c mock.c $(DRV)/gpu.c $(DRV)/uapi.c $(COMMON)/maligpu.c
-DEPS = $(SRC) $(DRV)/malikm.h $(COMMON)/maligpu.h $(COMMON)/malimmu_calc.h mock/ntddk.h sim.h
+SRC = test.c sim.c mock.c $(DRV)/gpu.c $(DRV)/uapi.c $(COMMON)/maligpu.c $(COMMON)/malisoc.c
+DEPS = $(SRC) $(DRV)/malikm.h $(COMMON)/maligpu.h $(COMMON)/malimmu_calc.h $(COMMON)/malisoc.h mock/ntddk.h sim.h
 
-# The RK3576's G52 and the MT6789's G57 (the mt6789 branch's own build).
+# The RK3576 and RK3566 G52 rows, plus the MT6789 G57 compile-time path.
 malikm-host: $(DEPS)
 	$(CC) $(CFLAGS) -DMALI_SOC_RK3576 -o $@ $(SRC)
 

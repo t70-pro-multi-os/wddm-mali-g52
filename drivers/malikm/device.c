@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * KMDF plumbing for malikm: binds the firmware's GPU0 (ACPI\RKCP7402),
- * exposes \\.\MaliG52 and hands each request to uapi.c in the caller's
- * own thread. Progress and counters go to the device's registry key:
- *   HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters
+ * KMDF plumbing for malikm. It binds HANA678E on MT6789, or RKCP7402 and
+ * RKCP6402 on Rockchip, and hands requests to uapi.c in the caller's thread.
+ * Progress and counters go to the device's registry key.
  */
 #include "malikm.h"
 #ifdef MALI_SOC_MT6789
 #include "../common/mt6789.h"
+#elif defined(MALI_SOC_RK3576)
+#include "../common/malisoc_km.h"
 #endif
 
 DRIVER_INITIALIZE DriverEntry;
@@ -151,9 +152,15 @@ NTSTATUS MkEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST T
     for (ULONG i = 0; i < WdfCmResourceListGetCount(Translated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
         if (d->Type == CmResourceTypeMemory) {
-#ifndef MALI_SOC_MT6789
-            /* The RK3576's GPU0 lists the Mali's registers first. */
+#ifdef MALI_SOC_RK3576
+            /* The first memory resource must match the GPU's SoC row. */
             if (dev->Gpu.Regs == NULL) {
+                if (!MkSocGpuRegsOk(dev->Gpu.Soc, (ULONG64)d->u.Memory.Start.QuadPart, d->u.Memory.Length)) {
+                    MkLog(dev, L"SocGpuPaMismatch", d->u.Memory.Start.LowPart);
+                    MkSocLogRefusal(WdfDeviceWdmGetDeviceObject(Device), STATUS_DEVICE_CONFIGURATION_ERROR,
+                                    L"malikm: GPU0's register block does not match its SoC");
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+                }
                 dev->Gpu.RegsLength = d->u.Memory.Length;
                 dev->Gpu.Regs = (volatile ULONG *)MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length,
                                                             PAGE_READWRITE | PAGE_NOCACHE);
@@ -189,7 +196,7 @@ NTSTATUS MkEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     MkMmuFree(&dev->Gpu);
 #ifdef MALI_SOC_MT6789
     MtRelease(dev);
-#else
+#elif defined(MALI_SOC_RK3576)
     if (dev->Gpu.Regs != NULL) {
         MmUnmapIoSpace((PVOID)dev->Gpu.Regs, dev->Gpu.RegsLength);
         dev->Gpu.Regs = NULL;
@@ -385,6 +392,15 @@ NTSTATUS MkEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     dev->Device = device;
     dev->Gpu.Log = MkLogHook;
     dev->Gpu.LogOwner = dev;
+#ifdef MALI_SOC_RK3576
+    dev->Gpu.Soc = MkSocFromPdo(WdfDeviceWdmGetPhysicalDevice(device));
+    MkLog(dev, L"Soc", dev->Gpu.Soc != NULL ? dev->Gpu.Soc->Id : 0);
+    if (dev->Gpu.Soc == NULL) {
+        MkSocLogRefusal(WdfDeviceWdmGetDeviceObject(device), STATUS_NOT_SUPPORTED,
+                        L"malikm: GPU0's hardware ID is not RKCP7402 or RKCP6402");
+        return STATUS_NOT_SUPPORTED;
+    }
+#endif
     ExInitializeFastMutex(&dev->Lock);
     KeInitializeSpinLock(&dev->QueueLock);
     InitializeListHead(&dev->Queue);

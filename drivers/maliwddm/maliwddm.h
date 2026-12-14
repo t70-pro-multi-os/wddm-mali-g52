@@ -23,6 +23,7 @@
 #include "scale.h"
 #include "dual_calc.h"
 #include "dp_calc.h"
+#include "rk3568_calc.h"
 
 /* The adapter's own power and ACPI target (video.h; dispmprt.h has it in newer WDKs). */
 #ifndef DISPLAY_ADAPTER_HW_ID
@@ -379,6 +380,23 @@ typedef struct _MW_HDMI {
     MW_SRC2 S2;
 
     MW_DP Dp;
+
+    /* RK3566/RK3568 (rk356x.c), behind MK_SOC_CAP_RK3568_DISPLAY and the
+     * Rk356xDisplay setting (on by default; 0: the firmware framebuffer
+     * and CPU copies, as before). R68 says this path runs; then hdmi.c's
+     * functions are rk356x.c's. R68Dsi: the firmware lit a DSI panel, on
+     * port R68PanelVp; HDMI then gets Smart0 on VP0 (R68HdmiEsmart, the
+     * R68_ESMART index: Esmart0 on an HDMI boot, Smart0 next to a panel). */
+    BOOLEAN R68, R68Dsi;
+    BOOLEAN R68Iommu;           /* Rk356xIommu (default 0): scan-out through the VOP2 IOMMU */
+    ULONG R68PanelVp, R68HdmiEsmart, R68Mix, R68Version, R68PhyType;
+    PUCHAR R68Vop, R68Hdmi, R68Cru, R68PmuCru, R68Grf;
+    /* What the firmware's enabled windows read when the driver starts
+     * (rk356x.c WindowsAtStart): each entered at its own address in the
+     * VOP2 IOMMU by MwScanStart, with a guard after it. */
+#define MW_R68_WINS 6
+    ULONG R68WinPa[MW_R68_WINS], R68WinBytes[MW_R68_WINS];
+    ULONG R68Wins;
 } MW_HDMI;
 
 typedef struct _MW_DEVICE {
@@ -632,6 +650,9 @@ struct _MW_ADAPTER {
 #define MW_SCAN_SLOTS 6
 #define MW_SCAN_SLOTS_MAX 10    /* HdmiExtend: two sources' primaries */
     PUCHAR VopVa;
+    /* The SoC's VOP2 for scanout.c (MwScanStart): where it is, how much is
+     * mapped, its two IOMMU instances, and the first IO address of the slots. */
+    ULONG VopPa, VopMapSize, VopMmu0, VopMmu1, ScanIovaBase;
     PVOID ScanTables;
     PHYSICAL_ADDRESS ScanTablesPa;
     ULONG ScanTablesUsed, ScanTablesTotal, ScanSlotBytes;
@@ -651,6 +672,11 @@ struct _MW_ADAPTER {
      * its size, to compare with the framebuffer's. */
     BOOLEAN ScanSetting, ScanResume;
     ULONG ScanAutoOff;
+    /* RK3566 (scanout.c R68FaultCheck): translation turned off after
+     * faults, pages entered at a fault, the first fault (address, status
+     * with the instance in bit 31, our entry for it) and the last's entry. */
+    ULONG ScanPagingOffs, ScanFixes;
+    ULONG ScanFault0Addr, ScanFault0Status, ScanFault0Pte, ScanFaultPte;
     ULONG ScanLastW, ScanLastH, ScanLastPitch;
     /* Which way each flip went (MwSetVidPnSourceAddress): scanned out there,
      * or left to the copy, and why (MwScanWhy). */
@@ -880,6 +906,14 @@ struct _MW_ADAPTER {
 #endif
 };
 
+/* What GPU0's SoC allows (../common/malisoc.h): the RK3576's display
+ * hardware, its GPU clock and temperature, its video decoder. The SoC is
+ * known from AddDevice on; an adapter without one never exists. */
+static __inline BOOLEAN MwSocHas(const MW_ADAPTER *A, ULONG Cap)
+{
+    return MkSocHas(A->Gpu.Soc, Cap);
+}
+
 /* The picture's size in the framebuffer: the firmware's, unless the window
  * is scaling a smaller source mode up (MwScanScale). Any IRQL. */
 static __inline UINT MwScrW(const MW_ADAPTER *A)
@@ -999,6 +1033,7 @@ DXGKDDI_CONTROLINTERRUPT MwControlInterrupt;
 DXGKDDI_GETSCANLINE MwGetScanLine;
 BOOLEAN MwJobInterrupt(MW_ADAPTER *A);    /* from the ISR, at DIRQL */
 ULONG MwSetting(MW_ADAPTER *A, PCWSTR Name, ULONG Default);
+ULONG MwUmdVideo(MW_ADAPTER *A);     /* adapter.c: UmdVideo, 0 without the VDPU383 */
 /* adapter.c: the GPU's temperature (hotter TSADC channel, 0 = no reading)
  * and clock (Hz, 0 = not known) now; pcw.c: the "RK3576 GPU" counters. */
 int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC);
@@ -1186,6 +1221,23 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
 void MwDpPark(MW_ADAPTER *A);
 void MwDpUnmap(MW_ADAPTER *A);
 ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
+
+/* rk356x.c: the RK3566/RK3568 display hardware (hdmi.c's functions when
+ * A->Hdmi.R68). MwR68Settings decides R68 (from MwHpdSettings). */
+BOOLEAN MwR68Settings(MW_ADAPTER *A);
+NTSTATUS MwR68Map(MW_ADAPTER *A);
+void MwR68Unmap(MW_ADAPTER *A);
+BOOLEAN MwR68Powered(MW_ADAPTER *A);
+BOOLEAN MwR68ReadHpd(MW_ADAPTER *A, ULONG *Raw);
+NTSTATUS MwR68ReadEdid(MW_ADAPTER *A, UCHAR *Buf, ULONG Max, ULONG *Len);
+NTSTATUS MwR68ModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
+NTSTATUS MwR68DsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch);
+NTSTATUS MwR68PanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN FromVp0);
+void MwR68PanelWindow(MW_ADAPTER *A, BOOLEAN On);
+ULONG MwR68VpRawStatus(MW_ADAPTER *A);
+int MwR68Win(MW_ADAPTER *A, ULONG Target, MW_DUAL_WIN *W);
+BOOLEAN MwR68PanelTiming(MW_ADAPTER *A, MW_TIMING *T);
+void MwR68Readback(MW_ADAPTER *A, PCWSTR Prefix);
 
 /* hpd.c: hot-plug as Windows sees it */
 void MwHpdSettings(MW_ADAPTER *A);

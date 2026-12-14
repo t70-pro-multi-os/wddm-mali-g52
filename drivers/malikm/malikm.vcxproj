@@ -24,6 +24,9 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
 
   <PropertyGroup Label="Configuration">
+    <MaliTarget Condition="'$(MaliTarget)'==''">mt6789</MaliTarget>
+    <MaliInf Condition="'$(MaliTarget)'=='mt6789'">malikm.inf</MaliInf>
+    <MaliInf Condition="'$(MaliTarget)'=='rockchip'">malikm-rockchip.inf</MaliInf>
     <TargetVersion>Windows10</TargetVersion>
     <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
     <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
@@ -40,6 +43,11 @@
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
 
+  <PropertyGroup Condition="'$(MaliTarget)'=='rockchip'">
+    <IntDir>$(IntDir)rockchip\</IntDir>
+    <OutDir>$(OutDir)rockchip\</OutDir>
+  </PropertyGroup>
+
 
   <ItemDefinitionGroup>
     <ClCompile>
@@ -47,6 +55,8 @@
       <TreatWarningAsError>true</TreatWarningAsError>
       <!-- _KERNEL_MODE is predefined by the WDK toolset; redefining it is C4117. -->
       <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(MaliTarget)'=='mt6789'">MALI_SOC_MT6789=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(MaliTarget)'=='rockchip'">MALI_SOC_RK3576=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Inf>
@@ -65,13 +75,17 @@
     <ClCompile Include="gpu.c" />
     <ClCompile Include="uapi.c" />
     <ClCompile Include="..\common\maligpu.c" />
-    <ClCompile Include="..\common\mt6789_calc.c" />
-    <ClCompile Include="..\common\mt6789_power.c" />
-    <ClCompile Include="..\common\mt6789_host.c" />
+    <ClCompile Include="..\common\mt6789_calc.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="..\common\mt6789_power.c" Condition="'$(MaliTarget)'=='mt6789'" />
+    <ClCompile Include="..\common\mt6789_host.c" Condition="'$(MaliTarget)'=='mt6789'" />
+  </ItemGroup>
+
+  <ItemGroup Label="RockchipSources" Condition="'$(MaliTarget)'=='rockchip'">
+    <ClCompile Include="..\common\malisoc.c" />
   </ItemGroup>
 
   <ItemGroup>
-    <Inf Include="malikm.inf" />
+    <Inf Include="$(MaliInf)" />
   </ItemGroup>
 
 
@@ -80,6 +94,10 @@
     <FilesToPackage Include="$(TargetPath)" />
     <FilesToPackage Include="@(Inf->'%(CopyOutput)')" Condition="'@(Inf)'!=''" />
   </ItemGroup>
+
+  <Target Name="ValidateMaliTarget" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(MaliInf)'==''" Text="MaliTarget must be mt6789 or rockchip." />
+  </Target>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

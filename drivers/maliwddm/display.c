@@ -401,7 +401,8 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
 #ifdef MALI_SOC_MT6789
     A->ScaledModes = FALSE;     /* no scaler set up on the MT6789 (scanout_mt6789.c) */
 #else
-    A->ScaledModes = MwSetting(A, L"ScaledModes", 1) != 0 && A->ScanReady && A->Hdmi.Level < 3;
+    /* Not on the RK3566: scale.h's window values are the RK3576 Esmart's. */
+    A->ScaledModes = MwSetting(A, L"ScaledModes", 1) != 0 && A->ScanReady && A->Hdmi.Level < 3 && !A->Hdmi.R68;
 #endif
     A->ModeCount = MwSclModes(A->Fb.Width, A->Fb.Height, A->EdidSize ? A->Edid : NULL, A->EdidSize,
                               A->ScaledModes, A->Modes, MW_SCL_MAX_MODES);

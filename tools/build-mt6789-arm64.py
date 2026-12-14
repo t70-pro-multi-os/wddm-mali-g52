@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "10.0.26100.0"
+MT6789_DRIVER_BUILD = 60
 
 
 def counters(src, dest):
@@ -181,7 +182,9 @@ def build(args):
         target.mkdir(exist_ok=True)
         project = ET.parse(src / (driver + ".vcxproj"))
         sources = [(src / el.attrib["Include"].replace("\\", "/")).resolve()
-                   for el in project.findall(".//{*}ClCompile[@Include]")]
+                   for group in project.findall("{*}ItemGroup")
+                   if group.get("Label") != "RockchipSources"
+                   for el in group.findall("{*}ClCompile[@Include]")]
         assert sources and len(set(f.stem for f in sources)) == len(sources)
         objects = [target / (f.stem + ".obj") for f in sources]
         if driver == "maliwddm":
@@ -211,7 +214,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--toolchain", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--build", type=int, required=True)
+    parser.add_argument("--build", type=int, default=MT6789_DRIVER_BUILD,
+                        help=f"MT6789 driver build number (default: {MT6789_DRIVER_BUILD})")
     parser.add_argument("--package-dir", type=Path, help="new destination for both driver folders")
     parser.add_argument("--mesa-bundle", type=Path, help="compatible UMD bundle with SHA256SUMS and maliwddm/")
     options = parser.parse_args()
