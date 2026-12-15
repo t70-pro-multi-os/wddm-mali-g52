@@ -936,8 +936,18 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
     A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
     A->Queue[A->QHead].ResumeTail = 0;
     gpu->Resets++;
+#ifdef MALI_SOC_MT6789
+    /* An ISR must not poll GPU reset/core/AS registers for up to 81 ms.
+     * Hold new jobs, mask this GPU's IRQs and let the PASSIVE worker reset
+     * it after the DPC has left interrupt level. */
+    A->GpuHeld = TRUE;
+    MkGpuStop(gpu);
+    InterlockedExchange(&A->GpuRecover, 1);
+    A->NeedDpc = TRUE;
+#else
     if (!MkGpuBringup(gpu))
         A->GpuUp = FALSE;
+#endif
     return TRUE;
 }
 
@@ -1669,6 +1679,31 @@ void MwCommandGpuRelease(MW_ADAPTER *A)
         A->GpuHeld = FALSE;
 }
 
+/* PASSIVE_LEVEL, between MwFsRecoveryBegin/End. No mutex or interrupt lock
+ * is held across GPU reset; D-state and Stop wait for the recovery event.
+ * The ISR has already masked the GPU and held submissions. */
+void MwCommandGpuRecover(MW_ADAPTER *A)
+{
+#ifdef MALI_SOC_MT6789
+    BOOLEAN up;
+
+    if (InterlockedExchange(&A->GpuRecover, 0) == 0)
+        return;
+    if (MwFsStopping(A))
+        return;              /* Stop owns the masked GPU and queue teardown */
+    /* A D3/F1 transition took the GPU down first. Its normal D0/F0 path
+     * will reinitialize it; never touch powered-off MMIO. */
+    if (!A->Mt.Fs.S.D0 || !A->Mt.Fs.S.On)
+        return;
+    up = A->Gpu.Regs != NULL && A->Gpu.Powered && MkGpuBringup(&A->Gpu);
+    A->GpuUp = up;
+    MwLog(A, L"GpuRecover", up ? 1 : 0);
+    MwCommandGpuRelease(A);
+#else
+    UNREFERENCED_PARAMETER(A);
+#endif
+}
+
 void MwCommandStop(MW_ADAPTER *A)
 {
     A->Stopping = TRUE;
@@ -1960,7 +1995,15 @@ static BOOLEAN SyncReset(PVOID Context)
 #endif
     } else if (a->Gpu.Regs != NULL) {
         a->Gpu.Resets++;
+#ifdef MALI_SOC_MT6789
+        /* Only bounded masking under the interrupt lock. The reset DDI is
+         * PASSIVE_LEVEL and does the slow bringup after Synchronize returns. */
+        a->GpuHeld = TRUE;
+        MkGpuStop(&a->Gpu);
+        InterlockedExchange(&a->GpuRecover, 1);
+#else
         a->GpuUp = MkGpuBringup(&a->Gpu);
+#endif
     }
     return TRUE;
 }
@@ -1969,7 +2012,15 @@ NTSTATUS APIENTRY MwResetFromTimeout(IN_CONST_HANDLE hAdapter)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     a->TdrNode = 0xFFFFFFFFu;
+#ifdef MALI_SOC_MT6789
+    if (!MwFsRecoveryBegin(a))
+        return STATUS_SUCCESS;
+#endif
     (void)Synchronize(a, SyncReset, a);
+#ifdef MALI_SOC_MT6789
+    MwCommandGpuRecover(a);
+    MwFsRecoveryEnd(a);
+#endif
     MwTdrLogQueue(a);
     return STATUS_SUCCESS;
 }
@@ -2034,7 +2085,17 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
         return STATUS_SUCCESS;
     }
     a->TdrNode = Arg->NodeOrdinal;
+#ifdef MALI_SOC_MT6789
+    if (!MwFsRecoveryBegin(a)) {
+        Arg->LastAbortedFenceId = a->LastCompletedFence;
+        return STATUS_SUCCESS;
+    }
+#endif
     (void)Synchronize(a, SyncReset, a);
+#ifdef MALI_SOC_MT6789
+    MwCommandGpuRecover(a);
+    MwFsRecoveryEnd(a);
+#endif
     Arg->LastAbortedFenceId = a->LastCompletedFence;
     MwTdrLogQueue(a);
     return STATUS_SUCCESS;

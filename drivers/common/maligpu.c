@@ -210,6 +210,18 @@ BOOLEAN MkGpuBringup(MK_GPU *Gpu)
         MK_WR(Gpu, JOB_INT_MASK, 0x00070007);   /* done and error, slots 0-2 */
         CycleRestart(Gpu);
     }
+#ifdef MALI_SOC_MT6789
+    else if (Gpu->Powered && Gpu->Regs != NULL) {
+        /* A partial reset can have re-enabled GPU fault interrupts. No ISR
+         * may claim the device after a failed PASSIVE recovery. */
+        MK_WR(Gpu, JOB_INT_MASK, 0);
+        MK_WR(Gpu, MMU_INT_MASK, 0);
+        MK_WR(Gpu, GPU_INT_MASK, 0);
+    }
+#endif
+    /* Deferred fault recovery masks the old IRQs with MkGpuStop first.
+     * Publish readiness only after the reset and address space are back. */
+    Gpu->Ready = ok;
     MK_REC(Gpu, MK_STEP_GPU_AGAIN, ok ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY, Gpu->Resets, 0, 0, 0);
     return ok;
 }

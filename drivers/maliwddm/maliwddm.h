@@ -74,6 +74,8 @@ typedef struct _MW_FS {
     BOOLEAN Stop, Worker;       /* the worker told to end; it runs */
     ULONG Inline;               /* requests completed without the worker */
     KEVENT Event;
+    KEVENT RecoverIdle;          /* signaled when no PASSIVE GPU reset is running */
+    BOOLEAN Recovering;          /* guarded by Lock; D-state/Stop wait outside it */
     PKTHREAD Thread;
     BOOLEAN Read, Wanted, DetailAll;   /* RuntimePower, RuntimePowerTrace, read once */
     BOOLEAN Live;               /* FsStart has run since StartDevice */
@@ -591,6 +593,7 @@ struct _MW_ADAPTER {
      * reset does not bring the GPU up. Changed inside the interrupt's lock. */
     BOOLEAN GpuHeld;
     volatile LONG GpuWake;
+    volatile LONG GpuRecover;    /* fault/TDR reset requested; consumed at PASSIVE_LEVEL */
     ULONG HeldResets;
     PKTHREAD LogQuiet;          /* MwLog writes nothing from this thread */
 
@@ -1114,6 +1117,7 @@ void MwCommandGpuStop(MW_ADAPTER *A);  /* PASSIVE: MkGpuStop against the ISR and
  * while a chain runs or anything is queued. Release: held no longer. */
 BOOLEAN MwCommandGpuQuiesce(MW_ADAPTER *A, BOOLEAN Force, PULONG Running, PULONG Queued);
 void MwCommandGpuRelease(MW_ADAPTER *A);
+void MwCommandGpuRecover(MW_ADAPTER *A); /* PASSIVE_LEVEL, runtime-power mutex held */
 NTSTATUS MwEscapeGpuTimestamp(MW_ADAPTER *A, MW_ESCAPE_GPU_TIMESTAMP_DATA *D);   /* PASSIVE */
 
 /* The start's look at the GPU's timestamp against the generic timer
@@ -1199,6 +1203,10 @@ void MwFsStart(MW_ADAPTER *A);          /* StartDevice, the GPU up or not */
 void MwFsStop(MW_ADAPTER *A);           /* the stop and RemoveDevice; safe to repeat */
 void MwFsDstate(MW_ADAPTER *A, BOOLEAN D0);
 void MwFsWake(MW_ADAPTER *A);           /* DISPATCH_LEVEL or below: GpuWake was set */
+void MwFsRecoverWake(MW_ADAPTER *A);    /* DISPATCH_LEVEL: fault ISR requested recovery */
+BOOLEAN MwFsRecoveryBegin(MW_ADAPTER *A); /* PASSIVE: reserve recovery, then release Lock */
+void MwFsRecoveryEnd(MW_ADAPTER *A);      /* PASSIVE: publish idle and wake power/Stop */
+BOOLEAN MwFsStopping(MW_ADAPTER *A);      /* snapshot Stop under AskLock */
 NTSTATUS MwFsQuery(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info);
 DXGKDDISETPOWERCOMPONENTFSTATE MwSetPowerComponentFState;
 DXGKDDIPOWERRUNTIMECONTROLREQUEST MwPowerRuntimeControlRequest;

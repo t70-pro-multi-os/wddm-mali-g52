@@ -1350,6 +1350,8 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
 #ifdef MALI_SOC_MT6789
     /* Record entries made at interrupt level (a job's result, a reset). */
     MtRecKick(&a->Mt.Rec);
+    if (InterlockedCompareExchange(&a->GpuRecover, 0, 0) != 0)
+        MwFsRecoverWake(a);
     /* Work found the GPU off between uses: the power-on (fstate_mt6789.c). */
     if (InterlockedExchange(&a->GpuWake, 0) != 0)
         MwFsWake(a);

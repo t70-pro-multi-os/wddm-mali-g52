@@ -112,6 +112,57 @@ static void IoRec(void *Ctx, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULON
 
 static KSTART_ROUTINE Worker;
 
+/* Only the short state transitions hold Lock. A slow GPU reset runs with
+ * Recovering set and no mutex or interrupt lock held; power changes wait
+ * for RecoverIdle before touching the same registers or lease. */
+static void LockReady(MW_FS *F)
+{
+    for (;;) {
+        (void)KeWaitForSingleObject(&F->Lock, Executive, KernelMode, FALSE, NULL);
+        if (!F->Recovering)
+            return;
+        KeReleaseMutex(&F->Lock, FALSE);
+        (void)KeWaitForSingleObject(&F->RecoverIdle, Executive, KernelMode, FALSE, NULL);
+    }
+}
+
+BOOLEAN MwFsStopping(MW_ADAPTER *A)
+{
+    MW_FS *f = &A->Mt.Fs;
+    KIRQL irql;
+    BOOLEAN stop;
+
+    KeAcquireSpinLock(&f->AskLock, &irql);
+    stop = f->Stop;
+    KeReleaseSpinLock(&f->AskLock, irql);
+    return stop || A->Stopped;
+}
+
+BOOLEAN MwFsRecoveryBegin(MW_ADAPTER *A)
+{
+    MW_FS *f = &A->Mt.Fs;
+
+    LockReady(f);
+    if (!f->Live || MwFsStopping(A)) {
+        KeReleaseMutex(&f->Lock, FALSE);
+        return FALSE;
+    }
+    f->Recovering = TRUE;
+    KeClearEvent(&f->RecoverIdle);
+    KeReleaseMutex(&f->Lock, FALSE);
+    return TRUE;
+}
+
+void MwFsRecoveryEnd(MW_ADAPTER *A)
+{
+    MW_FS *f = &A->Mt.Fs;
+
+    (void)KeWaitForSingleObject(&f->Lock, Executive, KernelMode, FALSE, NULL);
+    f->Recovering = FALSE;
+    KeSetEvent(&f->RecoverIdle, IO_NO_INCREMENT, FALSE);
+    KeReleaseMutex(&f->Lock, FALSE);
+}
+
 static VOID Worker(PVOID Context)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
@@ -141,7 +192,15 @@ static VOID Worker(PVOID Context)
         KeReleaseSpinLock(&f->AskLock, irql);
         if (stop)
             break;
-        (void)KeWaitForSingleObject(&f->Lock, Executive, KernelMode, FALSE, NULL);
+        if (InterlockedCompareExchange(&a->GpuRecover, 0, 0) != 0 && MwFsRecoveryBegin(a)) {
+            MwCommandGpuRecover(a);
+            MwFsRecoveryEnd(a);
+        }
+        LockReady(f);
+        if (MwFsStopping(a)) {
+            KeReleaseMutex(&f->Lock, FALSE);
+            break;
+        }
         wait = FsRun(&f->S, asked, want, at, wake, &complete);
         KeReleaseMutex(&f->Lock, FALSE);
         /* Outside the lock: dxgkrnl may answer it by calling in again. */
@@ -160,6 +219,7 @@ void MwFsInit(MW_ADAPTER *A)
     KeInitializeMutex(&f->Lock, 0);
     KeInitializeSpinLock(&f->AskLock);
     KeInitializeEvent(&f->Event, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&f->RecoverIdle, NotificationEvent, TRUE);
 }
 
 BOOLEAN MwFsWanted(MW_ADAPTER *A)
@@ -203,7 +263,9 @@ void MwFsStart(MW_ADAPTER *A)
     f->Stop = FALSE;
     f->Asked = f->Wake = FALSE;
     f->Live = TRUE;
-    if (f->Wanted) {
+    /* A fault still needs a PASSIVE recovery worker when runtime F-states
+     * are disabled. Wanted controls what dxgkrnl sees, not this thread. */
+    {
         InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
         st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, Worker, A);
         if (NT_SUCCESS(st)) {
@@ -250,9 +312,10 @@ void MwFsStop(MW_ADAPTER *A)
     want = f->Want;
     f->Asked = f->Wake = FALSE;
     KeReleaseSpinLock(&f->AskLock, irql);
-    (void)KeWaitForSingleObject(&f->Lock, Executive, KernelMode, FALSE, NULL);
+    LockReady(f);
     FsStop(&f->S, asked, want, (ULONG)A->Mt.Rec.Quieted, &complete);
     f->Live = FALSE;
+    InterlockedExchange(&A->GpuRecover, 0);
     KeReleaseMutex(&f->Lock, FALSE);
     if (complete)
         A->Dxgk.DxgkCbCompleteFStateTransition(A->Dxgk.DeviceHandle, FS_GPU);
@@ -264,7 +327,7 @@ void MwFsDstate(MW_ADAPTER *A, BOOLEAN D0)
 
     if (!f->Live)
         return;
-    (void)KeWaitForSingleObject(&f->Lock, Executive, KernelMode, FALSE, NULL);
+    LockReady(f);
     FsDstate(&f->S, D0);
     KeReleaseMutex(&f->Lock, FALSE);
     /* The hold-off of a GPU left on in F1 is the worker's to time. */
@@ -282,6 +345,29 @@ void MwFsWake(MW_ADAPTER *A)
         KeSetEvent(&f->Event, IO_NO_INCREMENT, FALSE);
     }
     KeReleaseSpinLock(&f->AskLock, irql);
+}
+
+void MwFsRecoverWake(MW_ADAPTER *A)
+{
+    MW_FS *f = &A->Mt.Fs;
+    KIRQL irql;
+    BOOLEAN available, stopping;
+
+    KeAcquireSpinLock(&f->AskLock, &irql);
+    stopping = f->Stop;
+    available = f->Worker && !stopping;
+    if (available)
+        KeSetEvent(&f->Event, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&f->AskLock, irql);
+    if (!available) {
+        /* No thread to recover on: fail submissions, never wait or reset
+         * at DPC level. During stop its own queue teardown owns the hold. */
+        InterlockedExchange(&A->GpuRecover, 0);
+        A->GpuUp = FALSE;
+        if (!stopping)
+            MwCommandGpuRelease(A);
+        MwMt6789Rec(A, MT_STEP_RPM_REFUSED, STATUS_DEVICE_NOT_READY, 1, 0, 0, 0);
+    }
 }
 
 /* ---- what dxgkrnl is told ---- */

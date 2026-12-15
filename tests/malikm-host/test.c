@@ -211,6 +211,16 @@ static void cycle_counter(void)
     MkCyclePut(g);
     CHECK(sim.cycle_stops == stops + 1 && g->CycleRefs == 0, "a put too many writes nothing");
     CHECK(MkGpuBringup(g) && !sim_cycle_on && sim.cycle_starts == starts + 3, "no users: not started after a reset");
+    /* The ISR masks IRQs and leaves the GPU not ready; only the later
+     * PASSIVE recovery is allowed to publish readiness and run work. */
+    MkGpuStop(g);
+    CHECK(!g->Ready, "fault IRQ masks the GPU before deferred recovery");
+#ifdef MALI_SOC_MT6789
+    g->Powered = FALSE;
+    CHECK(!MkGpuBringup(g) && !g->Ready, "powered-off recovery stays unavailable");
+    g->Powered = TRUE;
+#endif
+    CHECK(MkGpuBringup(g) && g->Ready, "PASSIVE recovery restores readiness");
 
     /* A carry between the reads (each read moves the simulated counter by
      * one): HI 1, LO 0xFFFFFFFF, HI 2, so LO and HI again, 0x2_00000001;
