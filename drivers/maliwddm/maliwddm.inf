@@ -238,7 +238,7 @@ LoadOrderGroup = Video
 [Strings]
 ProviderName  = "wddm-mali-g52"
 DiskName      = "MT6789 Mali-G57 WDDM driver"
-MW.DeviceDesc = "MediaTek MT6789 Mali-G57 MC2 (WDDM)"
+MW.DeviceDesc = "MediaTek MT6789 Mali-G57 MC2 + Display Controller (WDDM)"
 MW.SvcDesc    = "MT6789 Mali-G57 WDDM driver"
 REG_DWORD     = 0x00010001
 REG_SZ        = 0x00000000
