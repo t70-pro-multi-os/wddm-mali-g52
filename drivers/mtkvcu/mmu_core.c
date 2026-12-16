@@ -169,7 +169,7 @@ int mmu_take(struct mmu_core *m, const struct mmu_boot *b)
 	for (i = 0; i < 4; i++)
 		m->port_base[i] = b->port[i] & ~(LARB_MMU_EN | LARB_BANK_MASK);
 	program(m);
-	m->codec_fault = 0;
+	ASET(&m->codec_fault, 0);
 	m->owned = 1;
 	return MMU_OK;
 }
@@ -180,18 +180,22 @@ int mmu_restore(struct mmu_core *m)
 
 	if (!m->owned)
 		return MMU_E_STATE;
+	if (mmu_codec_routed(m))
+		return MMU_E_BUSY;
 	program(m);
 	for (o = 0; o < MMU_DISP_OVLS; o++)
 		apply_ovl(m, o);
 	return MMU_OK;
 }
 
-void mmu_drop(struct mmu_core *m)
+int mmu_drop(struct mmu_core *m)
 {
 	unsigned i;
 
+	if (mmu_codec_routed(m))
+		return MMU_E_BUSY;
 	if (!m->owned)
-		return;
+		return MMU_OK;
 	ASET(&m->disp.ports, 0);
 	for (i = 0; i < 4; i++)
 		write_port(m, i, 0);
@@ -200,6 +204,7 @@ void mmu_drop(struct mmu_core *m)
 	WR(m, MMU_BLK_IOMMU, MMU_PT_BASE, 0);
 	(void)mmu_flush_all(m);
 	m->owned = 0;
+	return MMU_OK;
 }
 
 int mmu_flush_all(struct mmu_core *m)
@@ -250,14 +255,15 @@ int mmu_isr(struct mmu_core *m)
 	st1 = RD(m, MMU_BLK_IOMMU, MMU_FAULT_ST1);
 	if (!st0 && !st1)
 		return 0;
-	if (st1 & MMU_FAULT_ST1_TF) {
-		int mmu1 = !(st1 & 1u);
-
-		id = RD(m, MMU_BLK_IOMMU, mmu1 ? MMU1_INT_ID : MMU0_INT_ID);
-		va = RD(m, MMU_BLK_IOMMU, mmu1 ? MMU1_FAULT_VA : MMU0_FAULT_VA);
+	for (unsigned unit = 0; unit < 2; unit++) {
+		if (!(st1 & (1u << (7 * unit))))
+			continue;
+		id = RD(m, MMU_BLK_IOMMU, unit ? MMU1_INT_ID : MMU0_INT_ID);
+		va = RD(m, MMU_BLK_IOMMU, unit ? MMU1_FAULT_VA : MMU0_FAULT_VA);
 		iova = (va & 0xfffff000u) | ((uint64_t)((va >> 9) & 7u) << 32);
-		/* The display's domain is bank 0, and only its ports use it. */
-		if (iova < MMU_DISP_LIMIT && m->disp.held) {
+		if ((iova >> 32) == MMU_CODEC_BANK)
+			ASET(&m->codec_fault, 1);
+		else if (iova < MMU_DISP_LIMIT && m->disp.held) {
 			ASET(&m->disp.last_iova, (uint32_t)iova);
 			AINC(&m->disp.faults);
 		}
@@ -362,6 +368,75 @@ static void clear_range(struct mmu_core *m, uint64_t iova, uint32_t pages)
 	}
 }
 
+/* The effective MT6789 DT gives VDEC ports 0–11 and VDEC_FMT ports
+ * 12–13 on larb4, and VENC ports 0–12 on larb7. They share the 4–8 GiB
+ * domain on the multimedia IOMMU. No caller specifies a port or a bank. */
+static const struct {
+	unsigned block, ports;
+} codec_larb[MMU_CODEC_ENGINES] = {
+	{ MMU_BLK_LARB4, MMU_CODEC_PORTS_MAX },
+	{ MMU_BLK_LARB7, 13 },
+};
+
+int mmu_codec_faulted(const struct mmu_core *m)
+{
+	return AGET(&m->codec_fault) != 0;
+}
+
+int mmu_codec_routed(const struct mmu_core *m)
+{
+	return m->routes[MMU_CODEC_VDEC].active || m->routes[MMU_CODEC_VENC].active;
+}
+
+#define CODEC_ROUTE_MASK (LARB_MMU_EN | LARB_BANK_MASK)
+
+static int codec_port(struct mmu_core *m, unsigned block, unsigned port, uint32_t route)
+{
+	uint32_t off = LARB_PORT(port), live = RD(m, block, off);
+
+	if (live == 0xffffffffu)
+		return MMU_E_IO;
+	if ((live & CODEC_ROUTE_MASK) == route)
+		return MMU_OK;
+	WR(m, block, off, (live & ~CODEC_ROUTE_MASK) | route);
+	live = RD(m, block, off);
+	return live != 0xffffffffu && (live & CODEC_ROUTE_MASK) == route ? MMU_OK : MMU_E_IO;
+}
+
+int mmu_codec_route(struct mmu_core *m, enum mmu_codec_engine engine, int enable)
+{
+	if ((unsigned)engine >= MMU_CODEC_ENGINES)
+		return MMU_E_RANGE;
+	struct mmu_codec_route *route = &m->routes[engine];
+	const unsigned block = codec_larb[engine].block, count = codec_larb[engine].ports;
+
+	if (!enable && !route->active)
+		return MMU_OK;
+	if (!m->owned || (enable && mmu_codec_faulted(m)))
+		return MMU_E_STATE;
+	if (enable) {
+		if (route->active)
+			return MMU_E_BUSY;
+		for (unsigned port = 0; port < count; port++) {
+			uint32_t live = RD(m, block, LARB_PORT(port));
+
+			if (live == 0xffffffffu)
+				return MMU_E_IO;
+			route->saved[port] = (uint16_t)(live & CODEC_ROUTE_MASK);
+		}
+		route->active = 1;
+		for (unsigned port = 0; port < count; port++)
+			if (codec_port(m, block, port, LARB_MMU_EN | LARB_BANK_SEL(MMU_CODEC_BANK)) != MMU_OK)
+				return MMU_E_IO;
+	} else {
+		for (unsigned port = count; port > 0; port--)
+			if (codec_port(m, block, port - 1, route->saved[port - 1]) != MMU_OK)
+				return MMU_E_IO;
+		route->active = 0;
+	}
+	return MMU_OK;
+}
+
 /* Caller serializes both domains under the same table lock. No page
  * number, address or port selection comes from the codec daemon here. */
 int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address)
@@ -370,7 +445,7 @@ int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint6
 	uint64_t va, bytes = (uint64_t)pages * MMU_PAGE;
 	int r;
 
-	if (!m->owned || m->codec_fault)
+	if (!m->owned || mmu_codec_faulted(m))
 		return MMU_E_STATE;
 	if (!pfn || !address || !pages || pages > count)
 		return MMU_E_RANGE;
@@ -394,7 +469,7 @@ int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint6
 		*pte(m, va + (uint64_t)i * MMU_PAGE) = mmu_pte_page(pfn[i] * MMU_PAGE);
 	r = mmu_flush_range(m, va, bytes);
 	if (r)
-		m->codec_fault = 1;
+		ASET(&m->codec_fault, 1);
 	else
 		*address = va;
 	return r;
@@ -405,7 +480,7 @@ int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages)
 	uint64_t bytes = (uint64_t)pages * MMU_PAGE;
 	int r;
 
-	if (!m->owned || m->codec_fault)
+	if (!m->owned || mmu_codec_faulted(m))
 		return MMU_E_STATE;
 	if (!pages || bytes > MMU_CODEC_BYTES || (address & (MMU_PAGE - 1)) ||
 	    address < MMU_CODEC_BASE || address - MMU_CODEC_BASE > MMU_CODEC_BYTES - bytes)
@@ -419,7 +494,7 @@ int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages)
 	clear_range(m, address, pages);
 	r = mmu_flush_range(m, address, bytes);
 	if (r)
-		m->codec_fault = 1;
+		ASET(&m->codec_fault, 1);
 	return r;
 }
 

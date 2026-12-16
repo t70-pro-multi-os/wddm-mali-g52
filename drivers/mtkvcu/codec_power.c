@@ -203,6 +203,15 @@ static int island_off(struct codec_power *p, enum codec_engine engine)
 	const struct domain *d = &domains[engine];
 	struct codec_island *s = &p->island[engine];
 
+	/* The larb registers need the live island. The caller quiesces
+	 * frame submission before releasing its hardware lock. */
+	if (s->route_pending) {
+		if (power_status(p, d, d->status) || p->ops->route(p->ctx, engine, 0)) {
+			(void)protect(p, d, 1);
+			return -1;
+		}
+		s->route_pending = 0;
+	}
 	if (s->domain_written) {
 		if (protect(p, d, 1))
 			return -1;
@@ -266,6 +275,7 @@ static int island_on(struct codec_power *p, enum codec_engine engine)
 	const uint32_t off = ISO | CLK_DIS | SRAM_PDN;
 	const uint32_t protection = d->protection | (d->protection << 1);
 	uint32_t a, b, mux, uv, previous = p->floor_uv;
+	int result;
 
 	if (read_word(p, CODEC_SPM, STATUS_A, &a) || read_word(p, CODEC_SPM, STATUS_B, &b))
 		return CODEC_POWER_IO;
@@ -281,7 +291,14 @@ static int island_on(struct codec_power *p, enum codec_engine engine)
 		return CODEC_POWER_OFFLINE;
 
 	s->mux_saved = (mux >> d->shift) & 0x8fu;
-	if (enable_island(p, d, s)) {
+	result = enable_island(p, d, s);
+	if (!result) {
+		/* The larb is accessible after releasing bus protection. Keep
+		 * a journal even when only some port writes completed. */
+		s->route_pending = 1;
+		result = p->ops->route(p->ctx, engine, 1);
+	}
+	if (result) {
 		if (island_off(p, engine) || vote(p, previous))
 			p->faulted = 1;
 		return CODEC_POWER_IO;

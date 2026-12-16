@@ -69,13 +69,16 @@ static const struct {
 };
 #define NRANGES (sizeof(known_ranges) / sizeof(known_ranges[0]))
 #define R_VDEC 0
+#define R_LARB7 2
 #define R_IOMMU 6
 #define R_LARB0 8
 #define R_LARB1 9
 #define R_VENC_GATE 10
 #define R_REQUIRED ((1u << R_VENC_GATE) - 1)
+#define VDEC_LARB_OFFSET 0x2e000u
 #define VDEC_GATE_OFFSET 0x2f000u
-#define CODEC_GATE_BYTES 0x1000u
+#define VCU_REGISTER_BYTES 0x1000u
+#define DISPLAY_PORTS_CLOSED ((LONG)MINLONG)
 C_ASSERT(NRANGES == R_VENC_GATE + 1);
 #define IOMMU_GSIV 335
 
@@ -179,7 +182,9 @@ typedef struct {
 	BOOLEAN CodecReady;
 	PUCHAR CodecGates[CODEC_ENGINES];
 	KMUTEX BufferLock;
-	BOOLEAN DmaReady, BuffersPending;
+	BOOLEAN DmaReady, BuffersPending, RetainDma;
+	volatile LONG SurpriseRemoved;
+	NTSTATUS D0StopStatus;
 	VCU_BUFFER Buffers[128];
 	WDFIOTARGET PowerTarget;
 	MTK_VCODEC_POWER_INTERFACE Power;
@@ -208,6 +213,7 @@ typedef struct {
 	uint8_t L2Used[L2_POOL];
 	MTK_MM_IOMMU_DISPLAY_INTERFACE Lease;
 	volatile LONG LeaseRefs;
+	volatile LONG DisplayPortCalls;
 	/* LK's devinfo from DVIN; DevinfoLen 0: none */
 	UCHAR Devinfo[VCU_DEVINFO_MAX_BYTES];
 	ULONG DevinfoLen;
@@ -373,6 +379,8 @@ static NTSTATUS MmuStatus(int r)
 		return STATUS_IO_TIMEOUT;
 	case MMU_E_BUSY:
 		return STATUS_DEVICE_BUSY;
+	case MMU_E_IO:
+		return STATUS_DEVICE_HARDWARE_ERROR;
 	default:
 		return STATUS_DEVICE_NOT_READY;
 	}
@@ -556,7 +564,26 @@ static void CodecDelay(void *ctx, unsigned us)
 	KeStallExecutionProcessor(us);
 }
 
-static const struct codec_power_ops CodecOps = { CodecRead, CodecWrite, CodecFloor, CodecDelay };
+static unsigned CodecLarb(enum codec_engine engine)
+{
+	return engine == CODEC_VDEC ? MMU_BLK_LARB4 : MMU_BLK_LARB7;
+}
+
+static int CodecRoute(void *ctx, enum codec_engine engine, int enable)
+{
+	DEVICE_CONTEXT *c = ctx;
+	enum mmu_codec_engine mmuEngine = engine == CODEC_VDEC ? MMU_CODEC_VDEC : MMU_CODEC_VENC;
+	int r;
+
+	if (!c->Regs[CodecLarb(engine)])
+		return CODEC_POWER_OFFLINE;
+	ExAcquireFastMutex(&c->MmuLock);
+	r = mmu_codec_route(&c->Mmu, mmuEngine, enable);
+	ExReleaseFastMutex(&c->MmuLock);
+	return r == MMU_OK ? CODEC_POWER_OK : CODEC_POWER_IO;
+}
+
+static const struct codec_power_ops CodecOps = { CodecRead, CodecWrite, CodecFloor, CodecDelay, CodecRoute };
 
 enum codec_action { CodecGet, CodecPut, CodecDrop, CodecDrain };
 
@@ -585,7 +612,7 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 	int r = CODEC_POWER_OFFLINE;
 	NTSTATUS s;
 
-	if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL || InterlockedCompareExchange(&c->SurpriseRemoved, 0, 0))
 		return r;
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
 	if (action == CodecDrain)
@@ -599,8 +626,8 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 		r = action == CodecPut ? CODEC_POWER_INVALID : CODEC_POWER_OK;
 		goto out;
 	}
-	if ((action == CodecGet && (!c->CodecReady || !c->CodecGates[engine] ||
-				    c->Mmu.codec_fault || c->Core.run_seen != 1)) ||
+	if ((action == CodecGet && (!c->CodecReady || !c->CodecGates[engine] || !c->Regs[CodecLarb(engine)] ||
+				    mmu_codec_faulted(&c->Mmu) || c->Core.run_seen != 1)) ||
 	    !c->PowerQueried || v->Header.Version != MTK_VCODEC_POWER_CLOCK_VERSION ||
 	    !c->PowerToken || !c->ParentHeld)
 		goto out;
@@ -644,6 +671,11 @@ static VOID NTAPI LeaseDereference(PVOID ctx)
 	InterlockedDecrement(&((DEVICE_CONTEXT *)ctx)->LeaseRefs);
 }
 
+static BOOLEAN DisplayLeaseReady(DEVICE_CONTEXT *c)
+{
+	return InterlockedCompareExchange(&c->DisplayPortCalls, 0, 0) >= 0;
+}
+
 static NTSTATUS NTAPI LeaseAcquire(PVOID ctx, ULONGLONG FbPa, ULONG FbBytes, PULONGLONG Token, PULONG WindowBase,
 				   PULONG WindowSize)
 {
@@ -655,7 +687,8 @@ static NTSTATUS NTAPI LeaseAcquire(PVOID ctx, ULONGLONG FbPa, ULONG FbBytes, PUL
 	if (!Token || !WindowBase || !WindowSize || KeGetCurrentIrql() != PASSIVE_LEVEL)
 		return STATUS_INVALID_PARAMETER;
 	ExAcquireFastMutex(&c->MmuLock);
-	s = MmuStatus(mmu_disp_acquire(&c->Mmu, FbPa, FbBytes, &token, &base, &size));
+	s = DisplayLeaseReady(c) ? MmuStatus(mmu_disp_acquire(&c->Mmu, FbPa, FbBytes, &token, &base, &size)) :
+				   STATUS_DEVICE_NOT_READY;
 	ExReleaseFastMutex(&c->MmuLock);
 	*Token = token;
 	*WindowBase = base;
@@ -670,7 +703,8 @@ static NTSTATUS NTAPI LeaseMap(PVOID ctx, ULONGLONG Token, ULONG Iova, const PFN
 	NTSTATUS s;
 
 	ExAcquireFastMutex(&c->MmuLock);
-	s = MmuStatus(mmu_disp_map(&c->Mmu, Token, Iova, (const uint64_t *)Pfn, Pages));
+	s = DisplayLeaseReady(c) ? MmuStatus(mmu_disp_map(&c->Mmu, Token, Iova, (const uint64_t *)Pfn, Pages)) :
+				   STATUS_DEVICE_NOT_READY;
 	ExReleaseFastMutex(&c->MmuLock);
 	return s;
 }
@@ -680,7 +714,8 @@ static VOID NTAPI LeaseUnmap(PVOID ctx, ULONGLONG Token, ULONG Iova, ULONG Pages
 	DEVICE_CONTEXT *c = ctx;
 
 	ExAcquireFastMutex(&c->MmuLock);
-	mmu_disp_unmap(&c->Mmu, Token, Iova, Pages);
+	if (DisplayLeaseReady(c))
+		mmu_disp_unmap(&c->Mmu, Token, Iova, Pages);
 	ExReleaseFastMutex(&c->MmuLock);
 }
 
@@ -690,15 +725,41 @@ static NTSTATUS NTAPI LeaseInvalidate(PVOID ctx, ULONGLONG Token, ULONG Iova, UL
 	NTSTATUS s;
 
 	ExAcquireFastMutex(&c->MmuLock);
-	s = MmuStatus(mmu_disp_invalidate(&c->Mmu, Token, Iova, Bytes));
+	s = DisplayLeaseReady(c) ? MmuStatus(mmu_disp_invalidate(&c->Mmu, Token, Iova, Bytes)) :
+				   STATUS_DEVICE_NOT_READY;
 	ExReleaseFastMutex(&c->MmuLock);
 	return s;
 }
 
-/* Up to the display's interrupt: register writes only, no lock. */
+/* The display can call at its interrupt IRQL. The sign bit closes
+ * admission, and the low bits account for MMIO that is already in use. */
 static NTSTATUS NTAPI LeasePorts(PVOID ctx, ULONGLONG Token, ULONG Ovl, BOOLEAN Translate)
 {
-	return MmuStatus(mmu_disp_ports(&((DEVICE_CONTEXT *)ctx)->Mmu, Token, Ovl, Translate != FALSE));
+	DEVICE_CONTEXT *c = ctx;
+	LONG count = InterlockedCompareExchange(&c->DisplayPortCalls, 0, 0);
+
+	while (count >= 0 && count < MAXLONG) {
+		LONG observed = InterlockedCompareExchange(&c->DisplayPortCalls, count + 1, count);
+
+		if (observed == count) {
+			int r = mmu_disp_ports(&c->Mmu, Token, Ovl, Translate != FALSE);
+
+			InterlockedDecrement(&c->DisplayPortCalls);
+			return MmuStatus(r);
+		}
+		count = observed;
+	}
+	return STATUS_DEVICE_NOT_READY;
+}
+
+static void CloseDisplayPorts(DEVICE_CONTEXT *c)
+{
+	LARGE_INTEGER interval;
+
+	interval.QuadPart = -10000;
+	InterlockedOr(&c->DisplayPortCalls, DISPLAY_PORTS_CLOSED);
+	while (InterlockedCompareExchange(&c->DisplayPortCalls, 0, 0) != DISPLAY_PORTS_CLOSED)
+		KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
 static ULONG NTAPI LeaseFaults(PVOID ctx, ULONGLONG Token, PULONG LastIova)
@@ -714,8 +775,9 @@ static VOID NTAPI LeaseRelease(PVOID ctx, ULONGLONG Token)
 
 	ExAcquireFastMutex(&c->MmuLock);
 	d = c->Mmu.disp;
-	mine = c->Mmu.owned && d.held && d.token == Token;
-	mmu_disp_release(&c->Mmu, Token);
+	mine = DisplayLeaseReady(c) && c->Mmu.owned && d.held && d.token == Token;
+	if (mine)
+		mmu_disp_release(&c->Mmu, Token);
 	ExReleaseFastMutex(&c->MmuLock);
 	if (mine && KeGetCurrentIrql() == PASSIVE_LEVEL)
 		RecWrite(c, VCU_LEASE, STATUS_SUCCESS, LEASE_RELEASE, d.maps | d.unmaps << 16,
@@ -814,6 +876,8 @@ static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 	ExAcquireFastMutex(&c->MmuLock);
 	was = c->Mmu.owned != 0;
 	r = was ? mmu_restore(&c->Mmu) : mmu_take(&c->Mmu, &c->Boot);
+	if (r == MMU_OK && !c->SurpriseRemoved)
+		InterlockedCompareExchange(&c->DisplayPortCalls, 0, DISPLAY_PORTS_CLOSED);
 	ExReleaseFastMutex(&c->MmuLock);
 	if (r == MMU_OK && c->BuffersPending)
 		cleanup = DropBuffers(c);
@@ -834,53 +898,74 @@ static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 	return MmuStatus(r);
 }
 
+static NTSTATUS StopMmu(DEVICE_CONTEXT *c)
+{
+	BOOLEAN owned;
+	NTSTATUS s;
+
+	ExAcquireFastMutex(&c->MmuLock);
+	owned = c->Mmu.owned != 0;
+	s = owned && !c->ParentHeld ? STATUS_DEVICE_NOT_READY : MmuStatus(mmu_drop(&c->Mmu));
+	ExReleaseFastMutex(&c->MmuLock);
+	if (owned)
+		RecWrite(c, VCU_IOMMU, s, IO_EV_STOP, c->Mmu.faults, c->Mmu.last_st1, c->Mmu.last_va);
+	return s;
+}
+
 static NTSTATUS EvtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
 	DEVICE_CONTEXT *c = Ctx(device);
+	const BOOLEAN final = target == WdfPowerDeviceD3Final;
+	NTSTATUS s;
 
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
 	c->DmaReady = FALSE;
 	KeReleaseMutex(&c->BufferLock, FALSE);
-	NTSTATUS s = CodecStatus(CodecTransition(c, CodecDrain, CODEC_VDEC, 0, 0));
-	if (s != STATUS_SUCCESS || target == WdfPowerDeviceD3Final)
-		return s;
-
-	/* Senders which were already negotiating INIT can finish before
-	 * the DISP reference goes away. No new send can pass DmaReady. */
-	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
-	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
-	if (c->ParentHeld)
-		s = SpmParent(c, FALSE);
-	KeReleaseMutex(&c->BufferLock, FALSE);
-	KeReleaseMutex(&c->SessionLock, FALSE);
+	if (final)
+		CloseDisplayPorts(c);
+	if (InterlockedCompareExchange(&c->SurpriseRemoved, 0, 0)) {
+		c->D0StopStatus = STATUS_DEVICE_REMOVED;
+		return c->D0StopStatus;
+	}
+	s = CodecStatus(CodecTransition(c, CodecDrain, CODEC_VDEC, 0, 0));
+	if (s == STATUS_SUCCESS) {
+		/* Finish the last hardware accesses before dropping DISP. */
+		KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
+		KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+		if (final)
+			s = StopMmu(c);
+		if (s == STATUS_SUCCESS && c->ParentHeld)
+			s = SpmParent(c, FALSE);
+		KeReleaseMutex(&c->BufferLock, FALSE);
+		KeReleaseMutex(&c->SessionLock, FALSE);
+	}
+	c->D0StopStatus = s;
 	return s;
 }
 
+/* The framework has stopped the hardware by ReleaseHardware. If D0
+ * exit could not detach the table, keep everything DMA could still see. */
 static NTSTATUS MmuRelease(DEVICE_CONTEXT *c)
 {
-	ULONG i;
-
-	if (c->Mmu.owned && c->ParentHeld) {
-		ExAcquireFastMutex(&c->MmuLock);
-		mmu_drop(&c->Mmu);
-		ExReleaseFastMutex(&c->MmuLock);
-		RecWrite(c, VCU_IOMMU, STATUS_SUCCESS, IO_EV_STOP, c->Mmu.faults, c->Mmu.last_st1,
-			 c->Mmu.last_va);
+	CloseDisplayPorts(c);
+	ExAcquireFastMutex(&c->MmuLock);
+	if (c->Mmu.owned) {
+		c->RetainDma = TRUE;
+		c->Mmu.owned = 0;
 	}
+	ExReleaseFastMutex(&c->MmuLock);
+
 	c->MmuMine = FALSE;
-	for (i = 0; i < MMU_BLKS; i++) {
+	for (ULONG i = 0; i < MMU_BLKS; i++) {
 		if (c->Regs[i])
-			MmUnmapIoSpace(c->Regs[i], 0x1000);
+			MmUnmapIoSpace(c->Regs[i], VCU_REGISTER_BYTES);
 		c->Regs[i] = NULL;
 	}
-	/* Only a surprise removal gets here with the lease referenced (the
-	 * query callbacks below refuse otherwise): its calls fail from here on
-	 * (mmu_drop), and the tables stay until the device goes. */
-	if (c->Table && !c->Mmu.owned && !InterlockedCompareExchange(&c->LeaseRefs, 0, 0)) {
+	if (c->Table && !c->RetainDma && !InterlockedCompareExchange(&c->LeaseRefs, 0, 0)) {
 		MmFreeContiguousMemorySpecifyCache(c->Table, TABLE_BYTES, MmWriteCombined);
 		c->Table = NULL;
 	}
-	return c->Mmu.owned ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+	return c->RetainDma ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_SUCCESS;
 }
 
 /* The display holds the lease's interface from another device stack: the
@@ -893,11 +978,19 @@ static NTSTATUS EvtQueryStopRemove(WDFDEVICE device)
 		STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
+static VOID EvtSurpriseRemoval(WDFDEVICE device)
+{
+	DEVICE_CONTEXT *c = Ctx(device);
+
+	InterlockedExchange(&c->SurpriseRemoved, 1);
+	InterlockedOr(&c->DisplayPortCalls, DISPLAY_PORTS_CLOSED);
+}
+
 static VOID EvtDeviceCleanup(WDFOBJECT device)
 {
 	DEVICE_CONTEXT *c = Ctx(device);
 
-	if (c->Table && !c->Mmu.owned) {
+	if (c->Table && !c->RetainDma && !c->Mmu.owned) {
 		MmFreeContiguousMemorySpecifyCache(c->Table, TABLE_BYTES, MmWriteCombined);
 		c->Table = NULL;
 	}
@@ -955,6 +1048,8 @@ static int UnpinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b)
 {
 	int r = MMU_OK;
 
+	if (c->RetainDma)
+		return VCU_E_PERM;
 	if (c->Mmu.owned) {
 		if (!c->ParentHeld || !b->Iova)
 			return VCU_E_PERM;
@@ -971,6 +1066,15 @@ static int UnpinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b)
 static int DropBuffers(DEVICE_CONTEXT *c)
 {
 	int failure = 0;
+	int routed;
+
+	ExAcquireFastMutex(&c->MmuLock);
+	routed = mmu_codec_routed(&c->Mmu);
+	ExReleaseFastMutex(&c->MmuLock);
+	if (routed || c->RetainDma) {
+		c->BuffersPending = TRUE;
+		return VCU_E_PERM;
+	}
 
 	for (ULONG i = 0; i < RTL_NUMBER_OF(c->Buffers); ++i) {
 		if (c->Buffers[i].Pages) {
@@ -996,7 +1100,7 @@ static int32_t VcuBufferCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
 		return VCU_E_PERM;
 	RtlCopyMemory(&m, call->arg, sizeof(m));
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
-	if (!c->DmaReady || !c->Mmu.owned || !c->ParentHeld) {
+	if (!c->DmaReady || !c->Mmu.owned || !c->ParentHeld || mmu_codec_faulted(&c->Mmu)) {
 		result = VCU_E_PERM;
 		goto done;
 	}
@@ -1186,8 +1290,8 @@ static BOOLEAN CanOpenCodec(DEVICE_CONTEXT *c)
 	BOOLEAN ready;
 
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
-	ready = c->DmaReady && c->Service && c->ShmemMdl && c->Mmu.owned &&
-		!c->Mmu.codec_fault && c->Core.run_seen == 1;
+	ready = c->DmaReady && c->Service && c->ShmemMdl && c->Mmu.owned && !c->SurpriseRemoved &&
+		!mmu_codec_faulted(&c->Mmu) && c->Core.run_seen == 1;
 	KeReleaseMutex(&c->BufferLock, FALSE);
 	return ready;
 }
@@ -1248,7 +1352,8 @@ static NTSTATUS OpenEncoder(DEVICE_CONTEXT *c, WDFFILEOBJECT file, const MTK_VEN
 	if (!file || !CanOpenCodec(c))
 		goto out;
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
-	ready = c->CodecReady && c->CodecGates[CODEC_VENC] && c->Power.Header.Version == MTK_VCODEC_POWER_CLOCK_VERSION;
+	ready = c->CodecReady && c->CodecGates[CODEC_VENC] && c->Regs[MMU_BLK_LARB7] &&
+		c->Power.Header.Version == MTK_VCODEC_POWER_CLOCK_VERSION;
 	KeReleaseMutex(&c->CodecLock, FALSE);
 	if (!ready)
 		goto out;
@@ -1525,21 +1630,21 @@ static void DevinfoRead(DEVICE_CONTEXT *c)
 		 c->DevinfoLen ? vcu_devinfo_le32(c->Devinfo) : 0, word);
 }
 
-static void MapCodecGate(DEVICE_CONTEXT *c, enum codec_engine engine, ULONG range, ULONG offset,
-			 const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw, const CM_PARTIAL_RESOURCE_DESCRIPTOR *translated)
+static PUCHAR MapVcuPage(ULONG range, ULONG offset, const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw,
+			 const CM_PARTIAL_RESOURCE_DESCRIPTOR *translated)
 {
 	const USHORT access = CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY;
 	PHYSICAL_ADDRESS pa;
 
-	if (c->CodecGates[engine] || !raw || raw->Type != CmResourceTypeMemory ||
+	if (!raw || raw->Type != CmResourceTypeMemory ||
 	    (raw->Flags & access) || (translated->Flags & access) ||
 	    (ULONGLONG)raw->u.Memory.Start.QuadPart != known_ranges[range].pa ||
 	    raw->u.Memory.Length != known_ranges[range].len ||
 	    translated->u.Memory.Length != raw->u.Memory.Length ||
-	    offset + CODEC_GATE_BYTES > raw->u.Memory.Length)
-		return;
+	    offset + VCU_REGISTER_BYTES > raw->u.Memory.Length)
+		return NULL;
 	pa.QuadPart = translated->u.Memory.Start.QuadPart + offset;
-	c->CodecGates[engine] = MmMapIoSpaceEx(pa, CODEC_GATE_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
+	return MmMapIoSpaceEx(pa, VCU_REGISTER_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
 }
 
 static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
@@ -1548,6 +1653,9 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 	ULONG i, k, unknown = 0;
 	NTSTATUS s;
 
+	if (c->RetainDma)
+		return STATUS_DEVICE_HARDWARE_ERROR;
+	c->D0StopStatus = STATUS_SUCCESS;
 	RecOpen(c);
 	c->Found = c->Ranges = c->Interrupts = 0;
 	for (i = 0; i < WdfCmResourceListGetCount(translated); i++) {
@@ -1568,9 +1676,20 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 			c->Found |= 1u << k;
 		else
 			unknown++;
-		if ((k == R_VDEC || k == R_VENC_GATE) && i < WdfCmResourceListGetCount(raw))
-			MapCodecGate(c, k == R_VDEC ? CODEC_VDEC : CODEC_VENC, k, k == R_VDEC ? VDEC_GATE_OFFSET : 0,
-				     WdfCmResourceListGetDescriptor(raw, i), d);
+		if (i < WdfCmResourceListGetCount(raw)) {
+			PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(raw, i);
+
+			if (k == R_VDEC) {
+				if (!c->CodecGates[CODEC_VDEC])
+					c->CodecGates[CODEC_VDEC] = MapVcuPage(k, VDEC_GATE_OFFSET, r, d);
+				if (!c->Regs[MMU_BLK_LARB4])
+					c->Regs[MMU_BLK_LARB4] = MapVcuPage(k, VDEC_LARB_OFFSET, r, d);
+			} else if (k == R_LARB7 && !c->Regs[MMU_BLK_LARB7]) {
+				c->Regs[MMU_BLK_LARB7] = MapVcuPage(k, 0, r, d);
+			} else if (k == R_VENC_GATE && !c->CodecGates[CODEC_VENC]) {
+				c->CodecGates[CODEC_VENC] = MapVcuPage(k, 0, r, d);
+			}
+		}
 		if (k == R_IOMMU || k == R_LARB0 || k == R_LARB1) {
 			unsigned blk = k == R_IOMMU ? MMU_BLK_IOMMU : k == R_LARB0 ? MMU_BLK_LARB0 : MMU_BLK_LARB1;
 
@@ -1595,23 +1714,17 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 {
 	DEVICE_CONTEXT *c = Ctx(device);
-	NTSTATUS codec, mmu, power, result;
+	NTSTATUS mmu, power, result;
 	int cleanup;
 
 	UNREFERENCED_PARAMETER(translated);
-	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
-	c->DmaReady = FALSE;
-	KeReleaseMutex(&c->BufferLock, FALSE);
-	codec = CodecStatus(CodecTransition(c, CodecDrain, CODEC_VDEC, 0, 0));
-
 	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
-	if (c->Mmu.owned && !c->ParentHeld)
-		(void)SpmParent(c, TRUE);
+	c->DmaReady = c->CodecReady = FALSE;
 	mmu = MmuRelease(c);
 	cleanup = DropBuffers(c);
-	power = SpmClose(c);
+	power = c->RetainDma || c->Codec.faulted || c->Codec.floor_uv ? STATUS_DEVICE_BUSY : SpmClose(c);
 	if (power != STATUS_SUCCESS) {
 		/* The provider retains an unreleased or quarantined token.
 		 * Drop our interface reference so provider withdrawal can finish. */
@@ -1620,14 +1733,14 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 	}
 	for (ULONG i = 0; i < CODEC_ENGINES; ++i) {
 		if (c->CodecGates[i])
-			MmUnmapIoSpace(c->CodecGates[i], CODEC_GATE_BYTES);
+			MmUnmapIoSpace(c->CodecGates[i], VCU_REGISTER_BYTES);
 		c->CodecGates[i] = NULL;
 	}
 	KeReleaseMutex(&c->BufferLock, FALSE);
 	KeReleaseMutex(&c->CodecLock, FALSE);
 	KeReleaseMutex(&c->SessionLock, FALSE);
 
-	result = codec != STATUS_SUCCESS ? codec : mmu != STATUS_SUCCESS ? mmu : power;
+	result = c->D0StopStatus != STATUS_SUCCESS ? c->D0StopStatus : mmu != STATUS_SUCCESS ? mmu : power;
 	RecWrite(c, VCU_STOP, result, c->Core.sends, c->Core.timeouts, c->Hellos, (ULONG)cleanup);
 	KeWaitForSingleObject(&c->RecLock, Executive, KernelMode, FALSE, NULL);
 	if (c->Rec) {
@@ -1658,6 +1771,7 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	pnp.EvtDeviceReleaseHardware = EvtReleaseHardware;
 	pnp.EvtDeviceD0Entry = EvtD0Entry;
 	pnp.EvtDeviceD0Exit = EvtD0Exit;
+	pnp.EvtDeviceSurpriseRemoval = EvtSurpriseRemoval;
 	pnp.EvtDeviceQueryStop = EvtQueryStopRemove;
 	pnp.EvtDeviceQueryRemove = EvtQueryStopRemove;
 	WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
@@ -1674,6 +1788,7 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 		return s;
 	c = Ctx(device);
 	c->Device = device;
+	c->DisplayPortCalls = DISPLAY_PORTS_CLOSED;
 	for (i = 0; i < VCU_SLOTS; i++)
 		KeInitializeEvent(&c->Slot[i], SynchronizationEvent, FALSE);
 	for (i = 0; i < VCU_CODEC_MAX; i++)

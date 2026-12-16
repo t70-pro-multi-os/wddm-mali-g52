@@ -21,6 +21,7 @@ struct codec_power_ops {
 	int (*write)(void *, enum codec_region, uint32_t, uint32_t);
 	int (*floor)(void *, uint32_t);
 	void (*delay_us)(void *, unsigned);
+	int (*route)(void *, enum codec_engine, int enable);
 };
 
 #define CODEC_KEEPERS 16
@@ -32,7 +33,7 @@ struct codec_hold {
 struct codec_island {
 	uint32_t mux_saved, gate_saved[2], floor_uv, active_owner;
 	struct codec_hold idle[CODEC_KEEPERS];
-	uint8_t mux_changed, domain_written, sram_written, gates_read;
+	uint8_t mux_changed, domain_written, sram_written, gates_read, route_pending;
 };
 
 struct codec_power {

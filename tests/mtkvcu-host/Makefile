@@ -17,8 +17,10 @@ mtkvcu-host: $(DEPS)
 service: service.c $(HOST)/vcu_device.c $(HOST)/rt.h $(HOST)/plat.h $(HOST)/vcu_driver.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
 	$(CC) $(CFLAGS) -I$(HOST) -I$(INC) -pthread -o $@ service.c $(HOST)/vcu_device.c
 
-codec-power: codec-power.c $(MTKVCU)/codec_power.c $(MTKVCU)/codec_power.h $(INC)/mtkvcu_ioctl.h
-	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ codec-power.c $(MTKVCU)/codec_power.c
+POWER_SRC = codec-power.c $(MTKVCU)/codec_power.c $(MTKVCU)/mmu_core.c
+
+codec-power: $(POWER_SRC) $(MTKVCU)/codec_power.h $(MTKVCU)/mmu_core.h $(INC)/mtkvcu_ioctl.h
+	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ $(POWER_SRC)
 
 run: mtkvcu-host service codec-power
 	./mtkvcu-host

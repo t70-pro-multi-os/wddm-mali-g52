@@ -43,6 +43,7 @@ static unsigned short l2_of[MMU_L1_ENTRIES];
 static uint8_t l2_used[L2_COUNT];
 static uint32_t regs[MMU_BLKS][0x400];
 static unsigned writes, inval_all, inval_range, stall_polls, syncs;
+static unsigned stuck_block, stuck_offset;
 static uint32_t last_wr_off[64];
 static unsigned last_wr_n;
 
@@ -74,6 +75,8 @@ static void m_wr(void *ctx, unsigned blk, uint32_t off, uint32_t val)
 {
 	(void)ctx;
 	writes++;
+	if (stuck_offset && blk == stuck_block && off == stuck_offset)
+		return;
 	if (blk == MMU_BLK_IOMMU && last_wr_n < 64)
 		last_wr_off[last_wr_n++] = off;
 	if (blk == MMU_BLK_IOMMU && off == MMU_INVALIDATE) {
@@ -453,6 +456,96 @@ static void test_codec_window(void)
 	CHECK(mmu_codec_map(&M, pfn, 1, &retry) == MMU_E_STATE);
 }
 
+/* A codec issues a 32-bit address. The larb adds the routed high bits
+ * before the request reaches the shared IOMMU table. */
+static uint64_t codec_xlate(unsigned block, unsigned port, uint32_t address)
+{
+	uint32_t word = regs[block][LARB_PORT(port) / 4];
+	unsigned bank = (word >> 8) & 3u;
+
+	if (!(word & LARB_MMU_EN))
+		return address;
+	CHECK((word & LARB_BANK_MASK) == LARB_BANK_SEL(bank));
+	return xlate(((uint64_t)bank << 32) | address);
+}
+
+static void test_codec_routes(void)
+{
+	const uint32_t mask = LARB_MMU_EN | LARB_BANK_MASK;
+	const uint32_t cfg = 0x00400008u | LARB_BANK_SEL(2);
+	const uint32_t routed = (cfg & ~mask) | LARB_BANK_SEL(1) | LARB_MMU_EN;
+	uint64_t pfn = 0x176543, iova = 0;
+	uint32_t *d = regs[MMU_BLK_LARB4], *e = regs[MMU_BLK_LARB7];
+
+	acquire();
+	for (unsigned port = 0; port <= 14; port++) {
+		d[LARB_PORT(port) / 4] = cfg;
+		e[LARB_PORT(port) / 4] = cfg;
+	}
+	CHECK(mmu_disp_map(&M, token, wbase, &pfn, 1) == MMU_OK);
+	CHECK(mmu_codec_map(&M, &pfn, 1, &iova) == MMU_OK && iova == MMU_CODEC_BASE);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_OK);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_E_BUSY);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 1) == MMU_OK);
+	for (unsigned port = 0; port < 14; port++) {
+		CHECK(d[LARB_PORT(port) / 4] == routed);
+		CHECK(codec_xlate(MMU_BLK_LARB4, port, (uint32_t)iova + 3) == pfn * MMU_PAGE + 3);
+	}
+	for (unsigned port = 0; port < 13; port++) {
+		CHECK(e[LARB_PORT(port) / 4] == routed);
+		CHECK(codec_xlate(MMU_BLK_LARB7, port, (uint32_t)iova) == pfn * MMU_PAGE);
+	}
+	CHECK(d[LARB_PORT(14) / 4] == cfg && e[LARB_PORT(13) / 4] == cfg);
+	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == 0x2);
+	CHECK(mmu_codec_routed(&M) && mmu_restore(&M) == MMU_E_BUSY && mmu_drop(&M) == MMU_E_BUSY);
+	CHECK(walk(wbase) == pfn * MMU_PAGE);
+
+	/* The journal only restores routing bits. A later QoS change stays. */
+	d[LARB_PORT(1) / 4] |= 0x1000000;
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK);
+	CHECK(d[LARB_PORT(1) / 4] == (cfg | 0x1000000));
+	CHECK(d[LARB_PORT(13) / 4] == cfg && e[LARB_PORT(0) / 4] == routed);
+	CHECK(mmu_codec_routed(&M) && mmu_drop(&M) == MMU_E_BUSY);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_OK);
+	CHECK(e[LARB_PORT(12) / 4] == cfg && !mmu_codec_routed(&M));
+	CHECK(mmu_codec_unmap(&M, iova, 1) == MMU_OK);
+	mmu_disp_release(&M, token);
+	CHECK(mmu_drop(&M) == MMU_OK);
+}
+
+static void test_codec_route_failures(void)
+{
+	uint32_t *d = regs[MMU_BLK_LARB4], *e = regs[MMU_BLK_LARB7];
+	unsigned before;
+
+	take();
+	d[LARB_PORT(13) / 4] = 0xffffffffu;
+	before = writes;
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_E_IO);
+	CHECK(!mmu_codec_routed(&M) && writes == before);
+	d[LARB_PORT(13) / 4] = 0;
+
+	stuck_block = MMU_BLK_LARB4;
+	stuck_offset = LARB_PORT(5);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_E_IO);
+	CHECK(d[LARB_PORT(4) / 4] == (LARB_BANK_SEL(1) | LARB_MMU_EN));
+	CHECK(d[LARB_PORT(6) / 4] == 0 && mmu_codec_routed(&M));
+	CHECK(mmu_drop(&M) == MMU_E_BUSY && M.owned);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK);
+	CHECK(!mmu_codec_routed(&M) && d[LARB_PORT(4) / 4] == 0);
+
+	stuck_offset = 0;
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 1) == MMU_OK);
+	stuck_block = MMU_BLK_LARB7;
+	stuck_offset = LARB_PORT(6);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_E_IO);
+	CHECK(e[LARB_PORT(7) / 4] == 0 && (e[LARB_PORT(6) / 4] & LARB_MMU_EN));
+	CHECK(mmu_codec_routed(&M) && mmu_drop(&M) == MMU_E_BUSY);
+	stuck_offset = 0;
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_OK && !mmu_codec_routed(&M));
+	CHECK(mmu_drop(&M) == MMU_OK);
+}
+
 static void test_ports(void)
 {
 	uint32_t *l0 = regs[MMU_BLK_LARB0], *l1 = regs[MMU_BLK_LARB1];
@@ -498,14 +591,17 @@ static void test_faults(void)
 	CHECK(r[MMU_FAULT_ST1 / 4] == 0 && r[MMU_INT_CONTROL0 / 4] == MMU_INT_CONTROL0_EN);
 	CHECK(writes == 1);	/* only the clear */
 	CHECK(r[MMU_PT_BASE / 4] == pt && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == p1);
-	/* On MMU 1, in the video domain (bank 1): not the display's. */
-	r[MMU_FAULT_ST1 / 4] = 1u << 7;
+	/* A codec fault on MMU 1 can coincide with a display fault on MMU 0. */
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 1) == MMU_OK);
+	r[MMU_FAULT_ST1 / 4] = 1u | (1u << 7);
 	r[MMU1_FAULT_VA / 4] = 0x00200000u | (1u << 9);
 	CHECK(mmu_isr(&M) == 1);
-	CHECK(mmu_disp_faults(&M, token, &last) == 1 && M.faults == 2);
+	CHECK(mmu_disp_faults(&M, token, &last) == 2 && M.faults == 2);
+	CHECK(mmu_codec_faulted(&M) && mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_E_STATE);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_OK);
 	/* Another error only. */
 	r[MMU_FAULT_ST0 / 4] = 1u << 2;
-	CHECK(mmu_isr(&M) == 1 && mmu_disp_faults(&M, token, NULL) == 1);
+	CHECK(mmu_isr(&M) == 1 && mmu_disp_faults(&M, token, NULL) == 2);
 	CHECK(mmu_disp_faults(&M, token + 2, &last) == 0 && last == 0);
 	mmu_disp_release(&M, token);
 }
@@ -863,6 +959,8 @@ int main(void)
 	test_map();
 	test_invalidate_timeout();
 	test_codec_window();
+	test_codec_routes();
+	test_codec_route_failures();
 	test_ports();
 	test_faults();
 	test_restore();

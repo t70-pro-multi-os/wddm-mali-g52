@@ -10,7 +10,7 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, and codec power transitions. Frame submission, command queues and codec IRQ completion remain to be implemented. |
+| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, codec power, and the stock larb4 and larb7 DMA routes. Frame submission, command queues and codec IRQ completion remain to be implemented. |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
 | DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The MediaTek frame submission, output surfaces and hardware completion path still need integration with the UMD. |
@@ -343,12 +343,12 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
   bank1 to bank4 nodes are 0x14017000 to 0x1401A000); the secure banks
   are the TEE's. Domains as
   on Android: the display's IO addresses 0 to 4 GiB (bank 0), the
-  codecs' 4 to 8 GiB (bank 1 through the larb's `BANK_SEL`, later);
+  codecs' 4 to 8 GiB (bank 1 through the larb's `BANK_SEL`);
 - the IOMMU's interrupt (GSIV 335) records translation faults and
   clears them. Unlike the Linux driver it does not invalidate the TLB:
   a range invalidation the display is waiting for must not be
-  interleaved with another, and an entry only ever goes in after its
-  range is invalidated;
+  interleaved with another. A reported translation fault in the codec
+  domain also prevents new codec power locks and DMA mappings;
 - at every D0 entry after the first, the registers, the table base and
   the leased ports' setting are written again and the TLB invalidated.
 
@@ -390,8 +390,16 @@ its domain. The codec must never cycle DISP under a live screen.
 The service allocates a private buffer, and the kernel pins it and chooses
 a bank 1 IO address in a 64 MiB window. Only owned buffers can be resolved
 by the service's mapping callback. A failed invalidation retains the pinned
-pages until teardown. Hardware work also requires the codec larb ports, the
-command queue, the corresponding IRQ and a confirmed voltage request.
+pages until the IOMMU detaches its table.
+
+The effective MT6789 DT puts VDEC and VDEC_FMT on larb4 ports 0 through
+13 and VENC on larb7 ports 0 through 12. After power and bus acknowledgments,
+mtkvcu saves those ports' routing fields and sets MMU_EN and BANK_SEL(1).
+It verifies each write and preserves the other fields. The final power
+release restores the saved routing while larb MMIO is still accessible.
+An unverified restoration closes bus protection and retains the power
+vote and DMA table. Command queue execution and codec interrupts are
+separate requirements for frame work.
 
 ## 4. Running the stock daemon on Windows (`vcodec/host`)
 
@@ -730,9 +738,12 @@ be confirmed, the provider retains the vote and quarantines the token.
 
 Codec IPI lock and power messages hold the corresponding instance's
 references. File and daemon cleanup release those references. D0 exit
-closes admissions and drains codec power before releasing DISP.
-Firmware-owned running islands are rejected. The host fixture covers
-the power sequence with software registers. Frame DMA, GCE and codec
+closes admissions and drains codec routes and power before releasing DISP.
+The final D0 exit detaches the multimedia IOMMU table while DISP is held.
+ReleaseHardware unmaps MMIO. If detachment could not be verified, it
+retains the backing pages until restart. Firmware-owned running islands
+are rejected. Host fixtures cover the power and DMA routing sequences
+with software registers and an IOMMU page walker. Frame DMA, GCE and codec
 interrupts still require integration.
 
 The Windows transport is selected with --driver. It requires a SYSTEM

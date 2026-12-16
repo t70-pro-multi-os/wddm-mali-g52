@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "codec_power.h"
+#include "mmu_core.h"
 
 #define BIT(n) (1u << (n))
 #define DISP BIT(21)
@@ -21,6 +22,7 @@
 #define ENC_LANE 0x008fu
 #define INIT_MUX 0xa5008583u
 #define VOTE (CODEC_ENC_GATE + 1)
+#define ROUTE (VOTE + 1)
 
 struct event {
 	int region;
@@ -31,8 +33,10 @@ struct model {
 	uint32_t ctl[2], a, b, spm_clock, protect, protect_ack, mux, shadow, pll, uv;
 	uint32_t dec_gate[2], enc_gate;
 	uint32_t stuck_clear, missing_on, stuck_off, stuck_sram;
-	int reject_vote;
-	struct event trace[128];
+	int reject_vote, fail_route_enable, fail_route_restore;
+	struct mmu_core mmu;
+	uint32_t larb[CODEC_ENGINES][MMU_CODEC_PORTS_MAX];
+	struct event trace[256];
 	unsigned count;
 };
 
@@ -205,15 +209,54 @@ static void delay(void *ctx, unsigned us)
 	assert(us == 10 || us == 100);
 }
 
+static uint32_t *larb_port(struct model *m, unsigned block, uint32_t off)
+{
+	enum codec_engine engine = block == MMU_BLK_LARB4 ? CODEC_VDEC : CODEC_VENC;
+	const unsigned ports = engine == CODEC_VDEC ? MMU_CODEC_PORTS_MAX : 13u;
+	const uint32_t axi = engine == CODEC_VDEC ? DEC_AXI : ENC_AXI;
+
+	assert(block == MMU_BLK_LARB4 || block == MMU_BLK_LARB7);
+	assert(off >= LARB_PORT(0) && off < LARB_PORT(ports) && !(off & 3u));
+	live(m, engine);
+	assert(!(m->protect & axi));
+	return &m->larb[engine][(off - LARB_PORT(0)) / 4u];
+}
+
+static uint32_t larb_read(void *ctx, unsigned block, uint32_t off)
+{
+	return *larb_port(ctx, block, off);
+}
+
+static void larb_write(void *ctx, unsigned block, uint32_t off, uint32_t value)
+{
+	struct model *m = ctx;
+	uint32_t *port = larb_port(m, block, off);
+
+	if (off == LARB_PORT(5) && ((value & LARB_MMU_EN) ? m->fail_route_enable : m->fail_route_restore))
+		return;
+	*port = value;
+}
+
+static int route(void *ctx, enum codec_engine engine, int enable)
+{
+	struct model *m = ctx;
+	enum mmu_codec_engine portEngine = engine == CODEC_VDEC ? MMU_CODEC_VDEC : MMU_CODEC_VENC;
+
+	record(m, ROUTE, engine, (uint32_t)enable);
+	return mmu_codec_route(&m->mmu, portEngine, enable);
+}
+
 static struct codec_power init(struct model *m)
 {
-	static const struct codec_power_ops ops = {read_register, write_register, set_floor, delay};
+	static const struct codec_power_ops ops = {read_register, write_register, set_floor, delay, route};
+	static const struct mmu_ops larb_ops = {.rd = larb_read, .wr = larb_write};
 
 	/* 1.794 GHz. The selected divisors yield 179.4 MHz and 299 MHz. */
 	*m = (struct model){.ctl = {OFF, OFF}, .a = DISP, .b = DISP,
 			   .protect = DEC_AXI | ENC_AXI, .protect_ack = DEC_AXI | ENC_AXI,
 			   .mux = INIT_MUX, .shadow = INIT_MUX, .pll = 69u << 14,
 			   .dec_gate = {0x40, 0x20}, .enc_gate = 0x240};
+	m->mmu = (struct mmu_core){.ops = &larb_ops, .ctx = m, .owned = 1};
 	return (struct codec_power){.ops = &ops, .ctx = m};
 }
 
@@ -233,6 +276,7 @@ static void off(const struct model *m)
 	assert(m->mux == INIT_MUX && m->shadow == INIT_MUX);
 	assert(m->protect == (DEC_AXI | ENC_AXI) && m->protect_ack == m->protect);
 	assert(m->dec_gate[0] == 0x40 && m->dec_gate[1] == 0x20 && m->enc_gate == 0x240);
+	assert(!mmu_codec_routed(&m->mmu));
 }
 
 static void both_engines(void)
@@ -250,7 +294,8 @@ static void both_engines(void)
 	i = then(&m, i, CODEC_DEC_GATE, 8, 1);
 	i = then(&m, i, CODEC_SPM, 0x340, ON | RESET | SRAM_ACK);
 	i = then(&m, i, CODEC_INFRA, 0x2d8, BIT(25));
-	(void)then(&m, i, CODEC_INFRA, 0x2d8, BIT(24));
+	i = then(&m, i, CODEC_INFRA, 0x2d8, BIT(24));
+	(void)then(&m, i, ROUTE, CODEC_VDEC, 1);
 
 	assert(codec_power_get(&p, CODEC_VDEC, 4, 0) == CODEC_POWER_BUSY);
 	assert(codec_power_put(&p, CODEC_VDEC, 4, 0) == CODEC_POWER_INVALID);
@@ -269,8 +314,10 @@ static void both_engines(void)
 	i = then(&m, i, CODEC_ENC_GATE, 4, 0x111);
 	i = then(&m, i, CODEC_INFRA, 0x2d8, BIT(27));
 	i = then(&m, i, CODEC_INFRA, 0x2d8, BIT(26));
+	i = then(&m, i, ROUTE, CODEC_VENC, 1);
 	assert(codec_power_put(&p, CODEC_VENC, 3, 0) == CODEC_POWER_OK);
 	assert(m.uv == 550000 && (m.mux & DEC_LANE) == 0x400 && !(m.a & ENC_GS));
+	i = then(&m, i, ROUTE, CODEC_VENC, 0);
 	i = then(&m, i, CODEC_INFRA, 0x2d4, BIT(26));
 	i = then(&m, i, CODEC_INFRA, 0x2d4, BIT(27));
 	i = then(&m, i, CODEC_SPM, 0x348, ON | RESET | SRAM_PDN);
@@ -328,12 +375,25 @@ static void power_failures(void)
 	m.stuck_sram = DEC_GS;
 	assert(codec_power_drain(&p) == CODEC_POWER_IO);
 	assert(p.faulted && m.uv == 550000 && m.a & DEC_GS && (m.protect & DEC_AXI) == DEC_AXI);
+
+	p = init(&m);
+	m.fail_route_enable = 1;
+	assert(codec_power_get(&p, CODEC_VDEC, 1, 0) == CODEC_POWER_IO && !p.faulted);
+	off(&m);
+
+	m.fail_route_enable = 0;
+	assert(codec_power_get(&p, CODEC_VENC, 1, 0) == CODEC_POWER_OK);
+	m.fail_route_restore = 1;
+	assert(codec_power_drain(&p) == CODEC_POWER_IO && p.faulted);
+	assert(mmu_codec_routed(&m.mmu) && (m.protect_ack & ENC_AXI) == ENC_AXI);
+	assert((m.larb[CODEC_VENC][5] & LARB_MMU_EN) != 0);
+	assert(m.uv == 600000 && (m.a & m.b & ENC_GS) == ENC_GS);
 }
 
 int main(void)
 {
 	both_engines();
 	power_failures();
-	puts("codec power: VDEC/VENC clocks and Vcore, nested owners, rollback and quarantine passed");
+	puts("codec power: VDEC/VENC clocks, Vcore and LARB routes, nested owners, rollback and quarantine passed");
 	return 0;
 }
