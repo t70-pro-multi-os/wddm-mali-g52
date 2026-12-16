@@ -396,8 +396,7 @@ void *vfs_load_host_file(const char *path, size_t *len)
 	return buf;
 }
 
-/* stdio. The stock code holds FILE * only through these functions and the
- * stdout and stderr pointers, so the struct is the host's. */
+/* Keep host stream state separate from legacy Bionic FILE handles. */
 struct vfile {
 	int fd;
 	int eof, err;
@@ -412,6 +411,18 @@ static struct vfile f_stderr = { 2, 0, 0, -1, 0, 0, { 0 } };
 struct vfile *sh_stdin = &f_stdin;
 struct vfile *sh_stdout = &f_stdout;
 struct vfile *sh_stderr = &f_stderr;
+_Alignas(uintptr_t) unsigned char sh___sF[3][152];
+
+static struct vfile *stdio_file(struct vfile *f)
+{
+	if ((void *)f == sh___sF[0])
+		return &f_stdin;
+	if ((void *)f == sh___sF[1])
+		return &f_stdout;
+	if ((void *)f == sh___sF[2])
+		return &f_stderr;
+	return f;
+}
 
 static void set_err(int e)
 {
@@ -442,6 +453,7 @@ int sh_fclose(struct vfile *f)
 {
 	int r;
 
+	f = stdio_file(f);
 	if (!f)
 		return -1;
 	r = vfs_close(f->fd);
@@ -479,6 +491,7 @@ size_t sh_fread(void *buf, size_t size, size_t count, struct vfile *f)
 	size_t want, got = 0;
 	char *b = buf;
 
+	f = stdio_file(f);
 	if (!size || !count)
 		return 0;
 	want = size * count;
@@ -521,6 +534,7 @@ size_t sh_fwrite(const void *buf, size_t size, size_t count, struct vfile *f)
 
 	if (!size || !count)
 		return 0;
+	f = stdio_file(f);
 	r = vfs_write(f->fd, buf, size * count);
 	if (r < 0) {
 		f->err = 1;
@@ -534,6 +548,7 @@ char *sh_fgets(char *s, int n, struct vfile *f)
 {
 	int i = 0;
 
+	f = stdio_file(f);
 	if (n <= 0)
 		return 0;
 	while (i < n - 1) {
@@ -553,7 +568,7 @@ char *sh_fgets(char *s, int n, struct vfile *f)
 
 int sh_feof(struct vfile *f)
 {
-	return f->eof;
+	return stdio_file(f)->eof;
 }
 
 int sh_fflush(struct vfile *f)
@@ -570,13 +585,14 @@ int sh_fsync(int fd)
 
 int sh_fileno(struct vfile *f)
 {
-	return f->fd;
+	return stdio_file(f)->fd;
 }
 
 int sh_fseek(struct vfile *f, int64_t off, int whence)
 {
 	int64_t r;
 
+	f = stdio_file(f);
 	if (whence == 1)
 		off -= (int64_t)(f->rlen - f->rpos) + (f->ungot >= 0);
 	f->rpos = f->rlen = 0;
@@ -626,11 +642,12 @@ static void file_out_fn(void *ctx, const char *s, size_t n)
 int sh_vfprintf(struct vfile *f, const char *fmt, struct aapcs_va *ap)
 {
 	struct file_out o;
+	struct aapcs_va args = *ap;
 	int r;
 
-	o.f = f;
+	o.f = stdio_file(f);
 	o.n = 0;
-	r = fmt_format(file_out_fn, &o, fmt, ap);
+	r = fmt_format(file_out_fn, &o, fmt, &args);
 	file_out_flush(&o);
 	return r;
 }
@@ -656,7 +673,7 @@ static void scan_unget_file(void *ctx, int c)
 
 int sh_vfscanf(struct vfile *f, const char *fmt, struct aapcs_va *ap)
 {
-	struct scan_src src = { scan_get_file, scan_unget_file, f };
+	struct scan_src src = { scan_get_file, scan_unget_file, stdio_file(f) };
 
 	return fmt_scan(&src, fmt, ap);
 }

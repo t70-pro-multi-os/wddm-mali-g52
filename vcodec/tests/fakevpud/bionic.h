@@ -12,7 +12,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct FILE FILE;
+/* The legacy bionic stdio array has 152-byte, pointer-aligned LP64 entries. */
+typedef struct FILE {
+	_Alignas(void *) unsigned char opaque[152];
+} FILE;
+_Static_assert(sizeof(FILE) == 152 && _Alignof(FILE) == 8, "AArch64 bionic FILE");
+extern FILE __sF[3];
+
 typedef long pthread_t;
 typedef struct { int32_t w[10]; } pthread_mutex_t;	/* 40 bytes on arm64 */
 typedef struct { int32_t w[12]; } pthread_cond_t;	/* 48 bytes */
@@ -30,6 +36,7 @@ size_t fread(void *buf, size_t size, size_t count, FILE *f);
 int fclose(FILE *f);
 int snprintf(char *s, size_t n, const char *fmt, ...);
 int vsnprintf(char *s, size_t n, const char *fmt, va_list ap);
+int vfprintf(FILE *f, const char *fmt, va_list ap);
 int sscanf(const char *s, const char *fmt, ...);
 char *strstr(const char *h, const char *n);
 int strcmp(const char *a, const char *b);

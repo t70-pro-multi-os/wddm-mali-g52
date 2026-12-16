@@ -32,6 +32,12 @@
       "what": "GCE and memory helpers"
     },
     {
+      "path": "lib64/libmtk_drvb.so",
+      "as": "vendor/lib64/libmtk_drvb.so",
+      "sha256": "e63fdbb090a8b81628f9e31c9aefa0d07dcb240f6118063c4937c131081e4acf",
+      "what": "codec memory integrity library"
+    },
+    {
       "path": "lib64/libvcodec_oal.so",
       "as": "vendor/lib64/libvcodec_oal.so",
       "sha256": "604443fe56d878e974818e447b845e0c9871b9288029365f5fb178b3e4fc959e",

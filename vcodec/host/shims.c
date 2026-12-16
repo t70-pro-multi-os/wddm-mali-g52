@@ -47,7 +47,7 @@
 		"ret\n")
 
 struct vfile;
-extern struct vfile *sh_stdout, *sh_stderr;
+extern struct vfile *sh_stdin, *sh_stdout, *sh_stderr;
 int sh_vfprintf(struct vfile *f, const char *fmt, struct aapcs_va *ap);
 int sh_vfscanf(struct vfile *f, const char *fmt, struct aapcs_va *ap);
 int sh_vsscanf(const char *str, const char *fmt, struct aapcs_va *ap);
@@ -202,7 +202,7 @@ D(atoll) D(atoi) D(qsort) D(sqrt) D(log) D(log10) D(exp2) D(pow) D(property_get)
 D(atrace_get_enabled_tags) D(atrace_begin_body)
 D(atrace_end_body) D(atrace_int_body) D(mt_ion_open) D(mt_ion_close) D(ion_alloc)
 D(ion_free) D(ion_share) D(ion_share_close) D(ion_custom_ioctl) D(perf_lock_acq)
-D(perf_lock_rel) D(sec_drv_base_check) D(sec_drv_info_update)
+D(perf_lock_rel)
 D(fopen) D(fclose) D(fread) D(__fread_chk) D(fwrite) D(fgets) D(feof) D(fflush)
 D(fsync) D(fileno) D(fseek) D(puts)
 D(pthread_attr_init) D(pthread_attr_destroy) D(pthread_attr_setdetachstate)
@@ -236,7 +236,7 @@ static const struct shim table[] = {
 	S(__android_log_vprint) S(atrace_get_enabled_tags) S(atrace_begin_body)
 	S(atrace_end_body) S(atrace_int_body) S(mt_ion_open) S(mt_ion_close) S(ion_alloc)
 	S(ion_free) S(ion_share) S(ion_share_close) S(ion_custom_ioctl) S(perf_lock_acq)
-	S(perf_lock_rel) S(sec_drv_base_check) S(sec_drv_info_update)
+	S(perf_lock_rel)
 	S(fopen) S(fclose) S(fread) S(__fread_chk) S(fwrite) S(fgets) S(feof) S(fflush)
 	S(fsync) S(fileno) S(fseek) S(puts)
 	S(pthread_attr_init) S(pthread_attr_destroy) S(pthread_attr_setdetachstate)
@@ -250,14 +250,14 @@ static const struct shim table[] = {
 	S(pthread_cond_broadcast) S(pthread_rwlock_init) S(pthread_rwlock_destroy)
 	S(pthread_rwlock_rdlock) S(pthread_rwlock_wrlock) S(pthread_rwlock_unlock)
 	S(pthread_once) S(sem_init) S(sem_destroy) S(sem_wait) S(sem_post) S(sem_getvalue)
-	S(vsnprintf) S(vsprintf) S(__vsnprintf_chk) S(__vsprintf_chk)
+	S(vfprintf) S(vsnprintf) S(vsprintf) S(__vsnprintf_chk) S(__vsprintf_chk)
 	S(dlopen) S(dlsym) S(dlclose) S(dlerror)
 	/* variadic, through the trampolines */
 	{ "printf", tr_printf }, { "fprintf", tr_fprintf }, { "sscanf", tr_sscanf },
 	{ "fscanf", tr_fscanf }, { "__android_log_print", tr_android_log_print },
 	{ "snprintf", tr_snprintf }, { "sprintf", tr_sprintf },
 	/* data */
-	{ "stdout", &sh_stdout }, { "stderr", &sh_stderr },
+	{ "stdin", &sh_stdin }, { "stdout", &sh_stdout }, { "stderr", &sh_stderr }, { "__sF", sh___sF },
 	{ "__stack_chk_guard", &rt_stack_guard },
 };
 #undef S
@@ -276,7 +276,7 @@ const struct shim *shim_find(const char *name)
 /* Sonames the host answers for. */
 static const char *const host_libs[] = {
 	"libc.so", "libm.so", "libdl.so", "liblog.so", "libcutils.so", "libutils.so",
-	"libc++.so", "libion.so", "libion_mtk.so", "libaedv.so", "libmtk_drvb.so",
+	"libc++.so", "libion.so", "libion_mtk.so", "libaedv.so",
 	"libmtkperf_client_vendor.so", "libbwc.so", "libmtcloader.so",
 };
 

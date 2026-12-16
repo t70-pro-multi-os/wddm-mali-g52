@@ -2264,6 +2264,10 @@ static NTSTATUS VdecSubmit(DEVICE_CONTEXT *c, VCU_SESSION *slot, const MTK_VDEC_
 
 	if ((o->Frame != MTK_VDEC_NO_FRAME && o->Frame >= DEC_MAX_FB_NUM) || o->Reserved[0] || o->Reserved[1])
 		return STATUS_INVALID_PARAMETER;
+	/* The stock validation library needs the boot data at first START.
+	 * The service can still start and answer capability queries. */
+	if (c->DevinfoLen <= sizeof(uint32_t))
+		return STATUS_DEVICE_NOT_READY;
 	if (slot->NeedsDrain || slot->NeedsFlush)
 		return STATUS_INVALID_DEVICE_STATE;
 	if (replay) {
@@ -2574,7 +2578,7 @@ static void VdecQuery(DEVICE_CONTEXT *c, MTK_VDEC_QUERY_OUT *out)
 	out->Version = MTK_VDEC_ABI_VERSION;
 	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
-	ready = !c->DecoderBlocked && CanOpenCodec(c) && c->CodecReady &&
+	ready = c->DevinfoLen > sizeof(uint32_t) && !c->DecoderBlocked && CanOpenCodec(c) && c->CodecReady &&
 		c->CodecGates[CODEC_VDEC] && c->Regs[CodecLarb(CODEC_VDEC)] &&
 		c->PowerQueried && c->PowerToken && c->ParentHeld &&
 		c->Power.Header.Version >= MTK_VCODEC_POWER_CLOCK_VERSION &&

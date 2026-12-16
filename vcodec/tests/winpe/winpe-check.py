@@ -16,11 +16,14 @@ the same disk and powers the VM off.
 and mtools; "run" needs only qemu-system-aarch64 and a UEFI build for it,
 so it can run where hardware acceleration is (HVF on a Mac, KVM on an
 AArch64 Linux machine), also on a share without file locks. The disk holds the stock files: it stays in the
-work directory and is not to be shared.
+work directory and is not to be shared. The build verifies the stock
+files against the checked-in pins and records input hashes in inputs.json.
 
 "results" exits 0 only if every check passed.
 """
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -30,6 +33,7 @@ from pathlib import Path
 
 TAG = 'VCUTEST.TAG'
 OFFSET = 1 << 20
+PINNED = Path(__file__).resolve().parents[3] / 'tools/stock-vcodec/pinned.json'
 
 RUN_CMD = r'''@echo off
 setlocal EnableExtensions EnableDelayedExpansion
@@ -84,12 +88,42 @@ def mtools_env():
     return dict(os.environ, MTOOLS_SKIP_CHECK='1')
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_inputs(stock, exe):
+    files = {}
+    try:
+        pinned = json.loads(PINNED.read_text(encoding='utf-8'))
+        for entry in pinned['files']:
+            name = entry['as']
+            path = stock / name
+            expected = entry['sha256']
+            actual = sha256_file(path)
+            if actual != expected:
+                sys.exit(f'{path}: SHA-256 mismatch (expected {expected}, got {actual})')
+            files[name] = actual
+        return {'stock': files, 'vcuhost_sha256': sha256_file(exe)}
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f'input preflight failed: {e}')
+
+
 def build(a):
+    stock = Path(a.stock)
+    exe = Path(a.exe)
+    inputs = verify_inputs(stock, exe)
+
     work = Path(a.work)
     if work.exists():
         shutil.rmtree(work)
     iso_dir = work / 'iso'
     iso_dir.mkdir(parents=True)
+    (work / 'inputs.json').write_text(json.dumps(inputs, indent=2) + '\n', encoding='utf-8')
     run('7z', 'x', '-y', f'-o{iso_dir}', a.iso, 'efi', 'boot', 'bootmgr.efi', 'sources/boot.wim',
         stdout=subprocess.DEVNULL)
     for rel in ('efi/boot/bootaa64.efi', 'efi/microsoft/boot/bcd', 'boot/boot.sdi', 'bootmgr.efi',
@@ -111,11 +145,8 @@ def build(a):
             f'add "{work / "VcuTest.cmd"}" /Windows/System32/VcuTest.cmd\n')
     run('wimlib-imagex', 'update', wim, '1', input=cmds.encode(), stdout=subprocess.DEVNULL)
 
-    stock = Path(a.stock)
-    if not (stock / 'vendor/bin/v3avpud-64b').is_file():
-        sys.exit(f'{stock} is not what tools/stock-vcodec writes')
     total = sum(f.stat().st_size for f in iso_dir.rglob('*') if f.is_file())
-    total += wim.stat().st_size + Path(a.exe).stat().st_size
+    total += wim.stat().st_size + exe.stat().st_size
     total += sum(f.stat().st_size for f in stock.rglob('*') if f.is_file())
     size_mib = max(512, (total >> 20) + 256)
 
@@ -134,7 +165,7 @@ def build(a):
     run('mcopy', '-Q', '-i', dst, wim, '::/sources/boot.wim', env=env)
     (work / TAG).write_bytes(b'vcuhost check\r\n')
     run('mcopy', '-Q', '-i', dst, work / TAG, '::/', env=env)
-    run('mcopy', '-Q', '-i', dst, a.exe, '::/VCUTEST/vcuhost.exe', env=env)
+    run('mcopy', '-Q', '-i', dst, exe, '::/VCUTEST/vcuhost.exe', env=env)
     run('mcopy', '-s', '-Q', '-i', dst, stock / 'vendor', '::/VCUTEST/stock/', env=env)
     shutil.rmtree(iso_dir)
     wim.unlink()

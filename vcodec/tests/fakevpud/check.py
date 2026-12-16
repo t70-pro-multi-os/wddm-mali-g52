@@ -145,16 +145,19 @@ def main():
     root = os.path.abspath(a.root)
     failed = []
     with tempfile.TemporaryDirectory() as tmp:
-        def step(name, args, want_rc, want):
+        def step(name, args, want_rc, want, *, log_suffixes=()):
             log = os.path.join(tmp, name + '.log')
             rc = run(host, args, log)
             lines, got = results(log) if os.path.exists(log) else ([], [])
             missing = [w for w in want if not any(matches(w, g) for g in got)]
-            ok = rc == want_rc and not missing
+            missing_lines = [s for s in log_suffixes if not any(l.endswith(s) for l in lines)]
+            ok = rc == want_rc and not missing and not missing_lines
             print('%s %s (exit %d)' % ('ok:  ' if ok else 'FAIL:', name, rc))
             if not ok:
                 for w in missing:
                     print('    missing: RESULT %s' % w)
+                for s in missing_lines:
+                    print('    missing log suffix: %s' % s)
                 for l in lines[-40:]:
                     print('    | ' + l)
                 failed.append(name)
@@ -167,7 +170,8 @@ def main():
              ['loaded and relocated, 0 imports not provided', 'constructors ran'])
         query = ['--root', root, '--fake', '--strict', '--query-cap', '--timeout-ms', '10000',
                  '--log-level', '3']
-        step('query-cap', query, 0, EXPECTED + [NO_DEVINFO])
+        step('query-cap', query, 0, EXPECTED + [NO_DEVINFO],
+             log_suffixes=(' stdout: fake stdio 23 1.25', ' stderr: fake stdio 47'))
 
         # LK's devinfo as LK writes it: 220 words, word 3 the codec's eFuse.
         words = [0] * 220

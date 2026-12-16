@@ -663,7 +663,3 @@ int sh_ion_custom_ioctl(int fd, unsigned cmd, void *arg) { (void)fd, (void)cmd, 
 /* MediaTek's perf service: no boost here. */
 int sh_perf_lock_acq(int h, int dur, int *list, int n) { (void)dur, (void)list, (void)n; return h ? h : 1; }
 int sh_perf_lock_rel(int h) { (void)h; return 0; }
-
-/* The secure-path loader: there is no secure video path. */
-int sh_sec_drv_base_check(void) { return -1; }
-int sh_sec_drv_info_update(void) { return -1; }

@@ -64,6 +64,17 @@ static int format_v(char *buf, size_t n, const char *fmt, ...)
 	return r;
 }
 
+static int print_v(FILE *stream, const char *fmt, ...)
+{
+	va_list ap;
+	int r;
+
+	va_start(ap, fmt);
+	r = vfprintf(stream, fmt, ap);
+	va_end(ap);
+	return r;
+}
+
 static pthread_mutex_t lock;
 static pthread_cond_t cond;
 static int counter, started;
@@ -126,6 +137,12 @@ int fakecodec_selftest(char *why, size_t n)
 	if (strcmp(buf, "v=0.5,9,1.2,123456789012,1.00,2.00,3.00,4.00,5.00,6.00,7.00") &&
 	    strcmp(buf, "v=0.5,9,1.3,123456789012,1.00,2.00,3.00,4.00,5.00,6.00,7.00"))
 		fail(&f, "va_list made in the library", buf);
+
+	if (print_v(&__sF[1], "fake stdio %d %.2f\n", 23, 1.25) !=
+	    (int)sizeof("fake stdio 23 1.25\n") - 1)
+		fail(&f, "vfprintf stdout byte count", "");
+	if (print_v(&__sF[2], "fake stdio %d\n", 47) != (int)sizeof("fake stdio 47\n") - 1)
+		fail(&f, "vfprintf stderr byte count", "");
 
 	if (sscanf("17 0x1f 2.5 word 6.25", "%d %x %f %15s %lf", &d, &x, &fl, word, &db) != 5 || d != 17 ||
 	    x != 31 || fl != 2.5f || strcmp(word, "word") || db != 6.25)

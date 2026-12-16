@@ -101,6 +101,9 @@ char *strstr(const char *h, const char *n);
 char *rt_strdup(const char *s);
 size_t rt_strlcpy(char *d, const char *s, size_t n);
 
+/* The legacy Bionic FILE array on LP64. Its entries are opaque handles. */
+extern unsigned char sh___sF[3][152];
+
 /* Formatting. out(ctx, buf, n) receives the text in pieces. */
 typedef void (*fmt_out)(void *ctx, const char *s, size_t n);
 int fmt_format(fmt_out out, void *ctx, const char *f, struct aapcs_va *ap);

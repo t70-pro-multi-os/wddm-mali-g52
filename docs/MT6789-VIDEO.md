@@ -433,11 +433,15 @@ library for AArch64 Linux and Windows ARM64:
   hashes) and links the daemon and its libraries, keeps RELRO, and runs
   constructors; `dlopen` of `/vendor/lib/lib*.ca7.so` maps to the 64-bit
   library of the same name;
-- the bionic functions the stock files import (143 of them), with
-  bionic's pthread, mutex, condition and semaphore layouts; variadic
-  imports go through trampolines that build an AAPCS64 `va_list`,
-  because Windows passes variadic floating point arguments in integer
-  registers;
+- the bionic functions the stock files import, with bionic's pthread,
+  mutex, condition and semaphore layouts. Variadic imports go through
+  trampolines that build an AAPCS64 `va_list` because Windows passes
+  variadic floating point arguments in integer registers.
+- the pinned extraction includes the original `libmtk_drvb.so`. The
+  loader resolves the codec memory validation imports to that library.
+  The host provides `vfprintf` and maps the LP64 Bionic `__sF` entries to
+  the individual standard streams. Both are exercised by the fake codec
+  fixture with ordinary text output.
 - the stock code reads its stack guard at TPIDR_EL0 + 0x28 (bionic's
   slot 5) and x18 is never used by it, so the host owns TPIDR_EL0 on
   every thread it starts; Windows keeps that register per thread
@@ -719,11 +723,12 @@ and keeps the buffer when it is LK's devinfo: a count of at most
 (`drivers/mtkvcu/vcu_devinfo.h`, shared with vcuhost and the host
 tests). The codec service takes it with `IOCTL_MTKVCU_DEVINFO`, and
 vcuhost serves it as `/proc/device-tree/chosen/atag,devinfo`
-(`libvcodec_oal.so` falls back to it, as the `dev_info` file does not
-exist). No `DVIN`, an empty buffer, a failed evaluation or bytes that are
-not LK's devinfo mean no file, which the stock files handle as above;
-the start goes on in every case, and `VCU_DEVINFO` records which it
-was (section 5). `vcuhost --devinfo-driver` takes them from mtkvcu
+(`libvcodec_oal.so` falls back to it when the `dev_info` file is absent).
+An empty or invalid `DVIN` result leaves the file absent. Capability
+queries and the instance handshake can still complete. The pinned
+stock library's first-picture validation requires a successful run
+with the actual boot data. `VCU_DEVINFO` records the acquisition result
+(section 5). `vcuhost --devinfo-driver` takes them from mtkvcu
 that way, as the service will (as SYSTEM, while no other service holds
 mtkvcu: the handle is the service's, and is closed again), so the stock
 decoder sees the tablet's eFuse words and resolution class even before
@@ -878,13 +883,15 @@ offsets checked at compile time):
 
 ### Stock service probe in the host model
 
-The pinned stock daemon answers QUERY_CAP and H.264 INIT/DEINIT when
-the model accepts register mappings and when it refuses them like
-the current Windows driver. The first H.264 START aborts in the
-utility library's stack protection check in both models, before
-either logs a register mapping request. The model isolates an
-earlier service or ABI issue from the remaining hardware register
-access work. Actual frame execution needs a run past that boundary.
+The host resolves all imports in the 16-file stock extraction and
+runs QUERY_CAP and the H.264, HEVC and VP9 INIT/DEINIT pairs. The model
+leaves the real boot data absent. With the original validation library
+loaded, its first H.264 START reports vendor status 0x1004 before the
+utility library's stack protection check terminates the host. The
+native decoder query therefore leaves the profile mask empty when the
+validated boot data has no words, and SUBMIT returns DEVICE_NOT_READY.
+Actual frame execution needs a run with the firmware's boot data and
+the VDEC register resources.
 
 ## 9. Only the tablet can show
 
@@ -917,8 +924,9 @@ access work. Actual frame execution needs a run past that boundary.
 ## 10. Open questions
 
 - How to request and release a measured DVFSRC floor alongside other clients.
-- Resolve the stock host's first START abort, then validate register
-  access and output on the tablet, including GCE and direct codec interrupts.
+- Validate the original library's first START with the tablet's boot data,
+  then verify register access and output on the tablet, including GCE
+  and direct codec interrupts.
 - Validate the Windows DXVA texture path with the shipping service and
   extend profile coverage to VP9 and 10-bit output.
 - Secure video (Widevine L1 on Windows) is out of scope: the stock

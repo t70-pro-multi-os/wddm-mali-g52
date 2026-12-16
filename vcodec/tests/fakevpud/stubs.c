@@ -16,5 +16,6 @@ S(malloc) S(calloc) S(realloc) S(free) S(abort) S(usleep)
 S(pthread_create) S(pthread_join) S(pthread_mutex_init) S(pthread_mutex_lock)
 S(pthread_mutex_unlock) S(pthread_cond_init) S(pthread_cond_wait) S(pthread_cond_broadcast)
 S(pthread_once) S(sem_init) S(sem_wait) S(sem_post) S(__libc_init) S(__stack_chk_fail)
-S(property_get)
+S(property_get) S(vfprintf)
+_Alignas(void *) unsigned char __sF[3 * 152];
 #endif
