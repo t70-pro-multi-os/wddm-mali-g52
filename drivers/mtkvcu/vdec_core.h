@@ -34,7 +34,7 @@ struct vdec_core_ops {
 	int (*hw_lock)(void *ctx, uint32_t instance, unsigned hw, int power_only);
 	int (*hw_unlock)(void *ctx, uint32_t instance, unsigned hw, int power_only);
 	/* hw's done interrupt: 0, or -1 when it did not come in timeout_ms. */
-	int (*wait_irq)(void *ctx, unsigned hw, unsigned timeout_ms);
+	int (*wait_irq)(void *ctx, uint32_t owner, unsigned hw, unsigned timeout_ms);
 	/* The instance table: held to find an instance, never across a wait. */
 	void (*lock)(void *ctx);
 	void (*unlock)(void *ctx);

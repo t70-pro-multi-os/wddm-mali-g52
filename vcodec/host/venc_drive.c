@@ -107,8 +107,9 @@ static int hw_unlock(void *ctx, uint32_t instance, unsigned core)
 }
 
 /* No encoder here: its interrupt is taken to have come. */
-static int wait_irq(void *ctx, unsigned core, unsigned timeout_ms, uint32_t *irq_status)
+static int wait_irq(void *ctx, uint32_t owner, unsigned core, unsigned timeout_ms, uint32_t *irq_status)
 {
+	(void)owner;
 	(void)ctx, (void)core, (void)timeout_ms;
 	*irq_status = 1;
 	return 0;

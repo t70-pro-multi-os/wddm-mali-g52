@@ -22,13 +22,26 @@ POWER_SRC = codec-power.c $(MTKVCU)/codec_power.c $(MTKVCU)/mmu_core.c
 codec-power: $(POWER_SRC) $(MTKVCU)/codec_power.h $(MTKVCU)/mmu_core.h $(INC)/mtkvcu_ioctl.h
 	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ $(POWER_SRC)
 
-run: mtkvcu-host service codec-power
+IRQ_SRC = $(MTKVCU)/codec_irq_core.c
+IRQ_HDR = $(MTKVCU)/codec_irq_core.h $(MTKVCU)/codec_power.h $(INC)/mtkvcu_ioctl.h
+
+codec-irq-test: codec-irq.c $(IRQ_SRC) $(IRQ_HDR)
+	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ codec-irq.c $(IRQ_SRC)
+
+IRQ_WDM_SRC = codec-irq-wdm.c $(MTKVCU)/codec_interrupt.c $(IRQ_SRC)
+
+codec-irq-wdm-test: $(IRQ_WDM_SRC) $(MTKVCU)/codec_interrupt.h $(IRQ_HDR) irq-shim/ntddk.h irq-shim/wdf.h
+	$(CC) $(CFLAGS) -Iirq-shim -I$(MTKVCU) -I$(INC) -o $@ $(IRQ_WDM_SRC)
+
+run: mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test
 	./mtkvcu-host
 	./service
 	./codec-power
+	./codec-irq-test
+	./codec-irq-wdm-test
 
 record:
 	python3 record-test.py
 
 clean:
-	rm -f mtkvcu-host service codec-power
+	rm -f mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test

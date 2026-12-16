@@ -1,2 +1,5 @@
 mtkvcu-host
 service
+codec-power
+codec-irq-test
+codec-irq-wdm-test

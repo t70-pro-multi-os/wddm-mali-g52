@@ -64,8 +64,9 @@ static int hw_unlock(void *ctx, uint32_t instance, unsigned hw, int power_only)
 }
 
 /* No decoder here: its interrupt is taken to have come. */
-static int wait_irq(void *ctx, unsigned hw, unsigned timeout_ms)
+static int wait_irq(void *ctx, uint32_t owner, unsigned hw, unsigned timeout_ms)
 {
+	(void)owner;
 	(void)ctx, (void)hw, (void)timeout_ms;
 	return 0;
 }

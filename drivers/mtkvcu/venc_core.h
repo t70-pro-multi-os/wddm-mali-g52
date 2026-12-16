@@ -41,7 +41,7 @@ struct venc_core_ops {
 	int (*hw_unlock)(void *ctx, uint32_t instance, unsigned core);
 	/* core's done interrupt: 0 and its status, or -1 when it did not
 	 * come in timeout_ms. */
-	int (*wait_irq)(void *ctx, unsigned core, unsigned timeout_ms, uint32_t *irq_status);
+	int (*wait_irq)(void *ctx, uint32_t owner, unsigned core, unsigned timeout_ms, uint32_t *irq_status);
 	/* The instance table: held to find an instance and for its lists,
 	 * never across a wait. */
 	void (*lock)(void *ctx);

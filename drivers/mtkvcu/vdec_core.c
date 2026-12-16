@@ -89,7 +89,7 @@ static int handler(void *data, unsigned len, void *priv)
 	case VCU_IPIMSG_DEC_WAITISR:
 		hw = (unsigned)m->h.status;
 		d->irq_waits++;
-		m->h.status = d->ops->wait_irq && hw < MTK_VDEC_HW_NUM ? d->ops->wait_irq(d->ctx, hw, VDEC_IRQ_TIMEOUT_MS) : -1;
+		m->h.status = d->ops->wait_irq && hw < MTK_VDEC_HW_NUM ? d->ops->wait_irq(d->ctx, in->id, hw, VDEC_IRQ_TIMEOUT_MS) : -1;
 		if (m->h.status)
 			d->irq_timeouts++;
 		ret = 1;

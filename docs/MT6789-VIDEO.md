@@ -10,7 +10,7 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, codec power, and the stock larb4 and larb7 DMA routes. Frame submission, command queues and codec IRQ completion remain to be implemented. |
+| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, codec power, the stock DMA routes and direct codec interrupt waits. Frame submission and command queues remain to be implemented. |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
 | DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The MediaTek frame submission, output surfaces and hardware completion path still need integration with the UMD. |
@@ -399,8 +399,8 @@ mtkvcu saves those ports' routing fields and sets MMU_EN and BANK_SEL(1).
 It verifies each write and preserves the other fields. The final power
 release restores the saved routing while larb MMIO is still accessible.
 An unverified restoration closes bus protection and retains the power
-vote and DMA table. Command queue execution and codec interrupts are
-separate requirements for frame work.
+vote and DMA table. Command queue execution and frame submission are separate requirements
+for hardware video.
 
 ## 4. Running the stock daemon on Windows (`vcodec/host`)
 
@@ -503,7 +503,7 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xE5 | VCU_SERVICE | service process id | 1 attached, 0 gone | messages sent | timeouts |
 | 0xE6 | VCU_HELLO | firmware version, first 4 bytes | decoder capability | encoder capability | hellos since start |
 | 0xE7 | VCU_IPI_TIMEOUT | IPI id | message id | instance | ms waited |
-| 0xE8 | VCU_IRQ | VDEC or VENC | status register | | |
+| 0xE8 | VCU_IRQ | 1 VDEC, 2 VENC | sampled status | wait or interrupt failure | |
 | 0xE9 | VCU_MAP | mmap offset, low | length | | |
 | 0xEA | VCU_LEASE | 1 display lease acquired, 2 released | acquired: window base; released: maps, unmaps << 16 | acquired: framebuffer address, low; released: invalidations, timeouts << 16 | acquired: framebuffer bytes; released: faults, port switches << 16 |
 | 0xEB | VCU_DEVINFO | 0 none (no `DVIN`, or an empty buffer), 1 served, 2 `DVIN` failed or not LK's devinfo; the status is the evaluation's | bytes served | the count (word 0) | word 3, the codec's eFuse word |
@@ -744,8 +744,33 @@ The final D0 exit detaches the multimedia IOMMU table while DISP is held.
 ReleaseHardware unmaps MMIO. If detachment could not be verified, it
 retains the backing pages until restart. Firmware-owned running islands
 are rejected. Host fixtures cover the power and DMA routing sequences
-with software registers and an IOMMU page walker. Frame DMA, GCE and codec
-interrupts still require integration.
+with software registers and an IOMMU page walker. Frame submission and
+GCE execution still require integration.
+
+### Native codec interrupts
+
+VDEC uses the level-high line GSIV 490 and VENC core 0 uses GSIV 374.
+For an active codec lock, mtkvcu powers the island and verifies DMA routing
+before it clears stale status and activates the line. The codec ISR runs
+at passive level. A lightweight WDM interrupt activation lets the driver
+reuse the connection for later locks while the device stays in D0.
+
+VDEC checks the active bit, completion, CRC state and MCORE selector,
+then acknowledges the primary VDEC_MISC status through the two stock
+writes at 0x160250A4. The board's decoder resource list omits VDEC_SOC_GCON.
+The driver rejects MCORE mode. VENC core 0 uses VENC_SYS and acknowledges
+the known status bits at 0x17020060, in the order used by stock.
+
+A generation tags each active owner. The codec wait messages use the
+calling instance ID and consume only that owner's queued completions.
+The decoder waits up to 1 second and the encoder up to 500 ms. Lock
+release and D0 exit wake pending waiters, close admissions and fence off
+register access before power-down. Timeouts and persistent unhandled
+interrupts make the source inactive. A verified power-off clears the
+interrupt fault for the next acquisition. The host suite exercises both the
+register sequences and the Windows adapter against simulated interrupts.
+Windows device-side IRQ delivery and first-frame setup still require
+hardware validation.
 
 The Windows transport is selected with --driver. It requires a SYSTEM
 caller, opens a single active mtkvcu interface and uses a distinct overlapped
@@ -834,7 +859,7 @@ offsets checked at compile time):
 ## 10. Open questions
 
 - How to request and release a measured DVFSRC floor alongside other clients.
-- How to complete the bring-up of GCE, codec interrupts and frame submission
-  with the stock libraries and the MediaTek user-mode backend.
+- Complete GCE and frame submission with the stock libraries and exercise
+  direct codec interrupts on the tablet.
 - Secure video (Widevine L1 on Windows) is out of scope: the stock
   secure path (`svp-mtee`) runs in the TEE.

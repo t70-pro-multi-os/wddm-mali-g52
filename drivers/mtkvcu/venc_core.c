@@ -199,7 +199,7 @@ static int handler(void *data, unsigned len, void *priv)
 			struct venc_vcu_ipi_msg_waitisr *w = data;
 
 			e->irq_waits++;
-			r = e->ops->wait_irq ? e->ops->wait_irq(e->ctx, core, VENC_IRQ_TIMEOUT_MS, &irq) : -1;
+			r = e->ops->wait_irq ? e->ops->wait_irq(e->ctx, in->id, core, VENC_IRQ_TIMEOUT_MS, &irq) : -1;
 			if (r)
 				e->irq_timeouts++;
 			w->irq_status = irq;

@@ -64,6 +64,8 @@
     <ClCompile Include="vcu_core.c" />
     <ClCompile Include="mmu_core.c" />
     <ClCompile Include="codec_power.c" />
+    <ClCompile Include="codec_irq_core.c" />
+    <ClCompile Include="codec_interrupt.c" />
     <ClCompile Include="vdec_core.c" />
     <ClCompile Include="venc_core.c" />
   </ItemGroup>

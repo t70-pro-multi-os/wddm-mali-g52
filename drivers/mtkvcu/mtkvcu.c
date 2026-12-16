@@ -33,6 +33,7 @@
 #include "vdec_core.h"
 #include "venc_core.h"
 #include "codec_power.h"
+#include "codec_interrupt.h"
 #include "mmu_core.h"
 #include "vcu_devinfo.h"
 #include "mtkvcu_ioctl.h"
@@ -70,6 +71,7 @@ static const struct {
 #define NRANGES (sizeof(known_ranges) / sizeof(known_ranges[0]))
 #define R_VDEC 0
 #define R_LARB7 2
+#define R_VENC_SYS 3
 #define R_IOMMU 6
 #define R_LARB0 8
 #define R_LARB1 9
@@ -77,6 +79,9 @@ static const struct {
 #define R_REQUIRED ((1u << R_VENC_GATE) - 1)
 #define VDEC_LARB_OFFSET 0x2e000u
 #define VDEC_GATE_OFFSET 0x2f000u
+#define VDEC_MISC_OFFSET 0x25000u
+#define VDEC_GSIV 490u
+#define VENC_GSIV 374u
 #define VCU_REGISTER_BYTES 0x1000u
 #define DISPLAY_PORTS_CLOSED ((LONG)MINLONG)
 C_ASSERT(NRANGES == R_VENC_GATE + 1);
@@ -100,6 +105,7 @@ enum {
 	VCU_IOMMU = 0xE4,
 	VCU_SERVICE = 0xE5,
 	VCU_HELLO = 0xE6,
+	VCU_IRQ = 0xE8,
 	VCU_MAP = 0xE9,
 	VCU_LEASE = 0xEA,
 	VCU_DEVINFO = 0xEB,
@@ -181,6 +187,7 @@ typedef struct {
 	KMUTEX CodecLock;
 	BOOLEAN CodecReady;
 	PUCHAR CodecGates[CODEC_ENGINES];
+	VCU_CODEC_IRQ CodecIrq[CODEC_ENGINES];
 	KMUTEX BufferLock;
 	BOOLEAN DmaReady, BuffersPending, RetainDma;
 	volatile LONG SurpriseRemoved;
@@ -603,6 +610,32 @@ static NTSTATUS CodecStatus(int r)
 	}
 }
 
+static void CloseCodecIrqs(DEVICE_CONTEXT *c)
+{
+	for (ULONG i = 0; i < CODEC_ENGINES; i++)
+		VcuIrqPark(&c->CodecIrq[i], TRUE);
+}
+
+static VOID EvtCodecIrqFault(WDFWORKITEM work)
+{
+	WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(work);
+	DEVICE_CONTEXT *c = Ctx(device);
+
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	for (ULONG i = 0; i < CODEC_ENGINES; i++) {
+		ULONG rawStatus;
+		int fault = VcuIrqMaskFault(&c->CodecIrq[i], &rawStatus);
+
+		if (fault) {
+			NTSTATUS s = fault == CODEC_IRQ_TIMEOUT ? STATUS_IO_TIMEOUT :
+				     fault == CODEC_IRQ_UNSUPPORTED ? STATUS_NOT_SUPPORTED : STATUS_DEVICE_HARDWARE_ERROR;
+
+			RecWrite(c, VCU_IRQ, s, i + 1, rawStatus, (ULONG)fault, 0);
+		}
+	}
+	KeReleaseMutex(&c->CodecLock, FALSE);
+}
+
 /* CodecLock serializes admission, the journal and D0 teardown. The
  * provider mutex spans one transition on the same PASSIVE_LEVEL thread. */
 static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum codec_engine engine,
@@ -615,8 +648,13 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 	if (KeGetCurrentIrql() != PASSIVE_LEVEL || InterlockedCompareExchange(&c->SurpriseRemoved, 0, 0))
 		return r;
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
-	if (action == CodecDrain)
+	if (action == CodecDrain) {
 		c->CodecReady = FALSE;
+		CloseCodecIrqs(c);
+	} else if (((action == CodecPut && !powerOnly) || action == CodecDrop) &&
+		   c->Codec.island[engine].active_owner == owner && owner) {
+		VcuIrqPark(&c->CodecIrq[engine], FALSE);
+	}
 	if (c->Codec.faulted) {
 		r = CODEC_POWER_IO;
 		goto out;
@@ -627,7 +665,8 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 		goto out;
 	}
 	if ((action == CodecGet && (!c->CodecReady || !c->CodecGates[engine] || !c->Regs[CodecLarb(engine)] ||
-				    mmu_codec_faulted(&c->Mmu) || c->Core.run_seen != 1)) ||
+				    mmu_codec_faulted(&c->Mmu) || c->Core.run_seen != 1 ||
+				    (!powerOnly && !VcuIrqAvailable(&c->CodecIrq[engine])))) ||
 	    !c->PowerQueried || v->Header.Version != MTK_VCODEC_POWER_CLOCK_VERSION ||
 	    !c->PowerToken || !c->ParentHeld)
 		goto out;
@@ -651,6 +690,29 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 		break;
 	}
 	v->Leave(v->Header.Context, c->PowerToken, c->Codec.faulted != 0);
+	if ((action == CodecPut || action == CodecDrop) && r == CODEC_POWER_OK &&
+	    !c->Codec.island[engine].floor_uv)
+		VcuIrqReset(&c->CodecIrq[engine]);
+	if (action == CodecGet && !powerOnly && r == CODEC_POWER_OK) {
+		VCU_CODEC_IRQ *irq = &c->CodecIrq[engine];
+
+		r = VcuIrqArm(irq, WdfDeviceWdmGetPhysicalDevice(c->Device), owner);
+		if (r != CODEC_POWER_OK) {
+			VcuIrqPark(irq, FALSE);
+			s = v->Enter(v->Header.Context, c->PowerToken);
+			if (s == STATUS_SUCCESS) {
+				int rollback = codec_power_put(&c->Codec, engine, owner, 0);
+
+				v->Leave(v->Header.Context, c->PowerToken, c->Codec.faulted != 0);
+				if (rollback != CODEC_POWER_OK)
+					r = CODEC_POWER_IO;
+				else if (!c->Codec.island[engine].floor_uv)
+					VcuIrqReset(irq);
+			} else {
+				r = CODEC_POWER_IO;
+			}
+		}
+	}
 out:
 	if (r != CODEC_POWER_OK)
 		RecWrite(c, VCU_CODEC_POWER, CodecStatus(r), action, engine, owner, c->Codec.floor_uv);
@@ -885,7 +947,10 @@ static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 	KeReleaseMutex(&c->BufferLock, FALSE);
 
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
-	c->CodecReady = dmaReady && !c->Codec.faulted;
+	c->CodecReady = FALSE;
+	if (dmaReady && !c->Codec.faulted)
+		for (ULONG i = 0; i < CODEC_ENGINES; i++)
+			VcuIrqReset(&c->CodecIrq[i]);
 	KeReleaseMutex(&c->CodecLock, FALSE);
 	if (cleanup)
 		RecWrite(c, VCU_SERVICE, STATUS_DEVICE_NOT_READY, 0, 0, (ULONG)cleanup, 0);
@@ -896,6 +961,33 @@ static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 		RecWrite(c, VCU_IOMMU, MmuStatus(r), IO_EV_RESTORED,
 			 MmuRd(c, MMU_BLK_IOMMU, MMU_PT_BASE), 0, 0);
 	return MmuStatus(r);
+}
+
+static NTSTATUS EvtCodecInterruptsStarted(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+	DEVICE_CONTEXT *c = Ctx(device);
+
+	UNREFERENCED_PARAMETER(previous);
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	c->CodecReady = c->DmaReady && !c->Codec.faulted && !c->SurpriseRemoved;
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	KeReleaseMutex(&c->CodecLock, FALSE);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtCodecInterruptsStopping(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
+{
+	DEVICE_CONTEXT *c = Ctx(device);
+
+	UNREFERENCED_PARAMETER(target);
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	c->CodecReady = c->DmaReady = FALSE;
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	CloseCodecIrqs(c);
+	KeReleaseMutex(&c->CodecLock, FALSE);
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS StopMmu(DEVICE_CONTEXT *c)
@@ -984,6 +1076,10 @@ static VOID EvtSurpriseRemoval(WDFDEVICE device)
 
 	InterlockedExchange(&c->SurpriseRemoved, 1);
 	InterlockedOr(&c->DisplayPortCalls, DISPLAY_PORTS_CLOSED);
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	c->CodecReady = FALSE;
+	CloseCodecIrqs(c);
+	KeReleaseMutex(&c->CodecLock, FALSE);
 }
 
 static VOID EvtDeviceCleanup(WDFOBJECT device)
@@ -1276,13 +1372,27 @@ static void EncoderUnlock(void *ctx)
 	ExReleaseFastMutex(&((DEVICE_CONTEXT *)ctx)->EncoderLock);
 }
 
-/* Session control has no command-queue or interrupt-completion owner. */
+static int DecoderWait(void *ctx, uint32_t owner, unsigned core, unsigned timeoutMs)
+{
+	DEVICE_CONTEXT *c = ctx;
+	uint32_t status;
+
+	return core == MTK_VDEC_CORE ? VcuIrqWait(&c->CodecIrq[CODEC_VDEC], owner, timeoutMs, &status) : -1;
+}
+
+static int EncoderWait(void *ctx, uint32_t owner, unsigned core, unsigned timeoutMs, uint32_t *status)
+{
+	DEVICE_CONTEXT *c = ctx;
+
+	return core == MTK_VENC_CORE_0 ? VcuIrqWait(&c->CodecIrq[CODEC_VENC], owner, timeoutMs, status) : -1;
+}
+
 static const struct vdec_core_ops DecoderOps = {
-	DecoderGet, DecoderPut, NULL, DecoderLock, DecoderUnlock, SessionPause
+	DecoderGet, DecoderPut, DecoderWait, DecoderLock, DecoderUnlock, SessionPause
 };
 
 static const struct venc_core_ops EncoderOps = {
-	EncoderGet, EncoderPut, NULL, EncoderLock, EncoderUnlock, SessionPause
+	EncoderGet, EncoderPut, EncoderWait, EncoderLock, EncoderUnlock, SessionPause
 };
 
 static BOOLEAN CanOpenCodec(DEVICE_CONTEXT *c)
@@ -1568,6 +1678,9 @@ static VOID EvtFileCleanup(WDFFILEOBJECT file)
 		return;
 	}
 	vcu_core_daemon_gone(&c->Core);
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	CloseCodecIrqs(c);
+	KeReleaseMutex(&c->CodecLock, FALSE);
 	CloseSessions(c, NULL);
 	DropShmem(c);
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
@@ -1647,6 +1760,41 @@ static PUCHAR MapVcuPage(ULONG range, ULONG offset, const CM_PARTIAL_RESOURCE_DE
 	return MmMapIoSpaceEx(pa, VCU_REGISTER_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
 }
 
+static void MapCodecInterruptPages(DEVICE_CONTEXT *c, ULONG range, const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw,
+				   const CM_PARTIAL_RESOURCE_DESCRIPTOR *translated)
+{
+	PUCHAR *decode = c->CodecIrq[CODEC_VDEC].Regs;
+	PUCHAR *encode = c->CodecIrq[CODEC_VENC].Regs;
+
+	if (range == R_VDEC) {
+		if (!decode[CODEC_IRQ_DEC_BASE])
+			decode[CODEC_IRQ_DEC_BASE] = MapVcuPage(range, 0, raw, translated);
+		if (!decode[CODEC_IRQ_DEC_MISC])
+			decode[CODEC_IRQ_DEC_MISC] = MapVcuPage(range, VDEC_MISC_OFFSET, raw, translated);
+	} else if (range == R_VENC_SYS && !encode[CODEC_IRQ_ENC_CORE]) {
+		encode[CODEC_IRQ_ENC_CORE] = MapVcuPage(range, 0, raw, translated);
+	}
+}
+
+static void RememberCodecInterrupt(DEVICE_CONTEXT *c, const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw,
+				   const CM_PARTIAL_RESOURCE_DESCRIPTOR *translated)
+{
+	enum codec_engine engine;
+
+	if (!raw || raw->Type != CmResourceTypeInterrupt)
+		return;
+	if (raw->u.Interrupt.Vector == VDEC_GSIV)
+		engine = CODEC_VDEC;
+	else if (raw->u.Interrupt.Vector == VENC_GSIV)
+		engine = CODEC_VENC;
+	else
+		return;
+	if ((raw->Flags & (CM_RESOURCE_INTERRUPT_LATCHED | CM_RESOURCE_INTERRUPT_MESSAGE)) ||
+	    raw->ShareDisposition == CmResourceShareShared)
+		translated = NULL;
+	VcuIrqResource(&c->CodecIrq[engine], translated);
+}
+
 static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated)
 {
 	DEVICE_CONTEXT *c = Ctx(device);
@@ -1656,6 +1804,8 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 	if (c->RetainDma)
 		return STATUS_DEVICE_HARDWARE_ERROR;
 	c->D0StopStatus = STATUS_SUCCESS;
+	for (i = 0; i < CODEC_ENGINES; i++)
+		c->CodecIrq[i].Seen = c->CodecIrq[i].Assigned = FALSE;
 	RecOpen(c);
 	c->Found = c->Ranges = c->Interrupts = 0;
 	for (i = 0; i < WdfCmResourceListGetCount(translated); i++) {
@@ -1663,6 +1813,8 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 
 		if (d->Type == CmResourceTypeInterrupt) {
 			c->Interrupts++;
+			if (i < WdfCmResourceListGetCount(raw))
+				RememberCodecInterrupt(c, WdfCmResourceListGetDescriptor(raw, i), d);
 			continue;
 		}
 		if (d->Type != CmResourceTypeMemory)
@@ -1679,6 +1831,7 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 		if (i < WdfCmResourceListGetCount(raw)) {
 			PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(raw, i);
 
+			MapCodecInterruptPages(c, k, r, d);
 			if (k == R_VDEC) {
 				if (!c->CodecGates[CODEC_VDEC])
 					c->CodecGates[CODEC_VDEC] = MapVcuPage(k, VDEC_GATE_OFFSET, r, d);
@@ -1722,6 +1875,7 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
 	c->DmaReady = c->CodecReady = FALSE;
+	CloseCodecIrqs(c);
 	mmu = MmuRelease(c);
 	cleanup = DropBuffers(c);
 	power = c->RetainDma || c->Codec.faulted || c->Codec.floor_uv ? STATUS_DEVICE_BUSY : SpmClose(c);
@@ -1735,6 +1889,11 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 		if (c->CodecGates[i])
 			MmUnmapIoSpace(c->CodecGates[i], VCU_REGISTER_BYTES);
 		c->CodecGates[i] = NULL;
+		for (ULONG page = 0; page < CODEC_IRQ_PAGES; ++page) {
+			if (c->CodecIrq[i].Regs[page])
+				MmUnmapIoSpace(c->CodecIrq[i].Regs[page], VCU_REGISTER_BYTES);
+			c->CodecIrq[i].Regs[page] = NULL;
+		}
 	}
 	KeReleaseMutex(&c->BufferLock, FALSE);
 	KeReleaseMutex(&c->CodecLock, FALSE);
@@ -1759,6 +1918,8 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	WDF_OBJECT_ATTRIBUTES attr;
 	WDF_IO_QUEUE_CONFIG q;
 	WDF_QUERY_INTERFACE_CONFIG qi;
+	WDF_WORKITEM_CONFIG irqWork;
+	WDFWORKITEM faultWork = NULL;
 	UNICODE_STRING ref;
 	DEVICE_CONTEXT *c;
 	WDFDEVICE device;
@@ -1770,6 +1931,8 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	pnp.EvtDevicePrepareHardware = EvtPrepareHardware;
 	pnp.EvtDeviceReleaseHardware = EvtReleaseHardware;
 	pnp.EvtDeviceD0Entry = EvtD0Entry;
+	pnp.EvtDeviceD0EntryPostInterruptsEnabled = EvtCodecInterruptsStarted;
+	pnp.EvtDeviceD0ExitPreInterruptsDisabled = EvtCodecInterruptsStopping;
 	pnp.EvtDeviceD0Exit = EvtD0Exit;
 	pnp.EvtDeviceSurpriseRemoval = EvtSurpriseRemoval;
 	pnp.EvtDeviceQueryStop = EvtQueryStopRemove;
@@ -1803,6 +1966,21 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	KeInitializeMutex(&c->CodecLock, 0);
 	c->Codec.ops = &CodecOps;
 	c->Codec.ctx = c;
+
+	WDF_WORKITEM_CONFIG_INIT(&irqWork, EvtCodecIrqFault);
+	irqWork.AutomaticSerialization = FALSE;
+	WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+	attr.ParentObject = device;
+	if (!NT_SUCCESS(WdfWorkItemCreate(&irqWork, &attr, &faultWork)))
+		faultWork = NULL;
+	for (i = 0; i < CODEC_ENGINES; i++) {
+		VCU_CODEC_IRQ *irq = &c->CodecIrq[i];
+
+		irq->Engine = (enum codec_engine)i;
+		irq->Removed = &c->SurpriseRemoved;
+		irq->FaultWork = faultWork;
+		ExInitializeFastMutex(&irq->Lock);
+	}
 	vcu_core_init(&c->Core, &OsOps, c);
 	vdec_core_init(&c->Decoder, &c->Core, &DecoderOps, c);
 	venc_core_init(&c->Encoder, &c->Core, &EncoderOps, c);

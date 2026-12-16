@@ -1030,7 +1030,8 @@ STEPS.update({
                                       "encoder capability " + h(v[2]), "hellos %d" % v[3]]),
     0xE7: ("VCU_IPI_TIMEOUT", lambda w, v: ["IPI %d" % v[0], "message " + h(v[1]), "instance %d" % v[2],
                                             "waited %d ms" % v[3]]),
-    0xE8: ("VCU_IRQ", lambda w, v: ["%s (%d)" % (VCU_DOMAIN.get(v[0], "?"), v[0]), "status " + h(v[1])]),
+    0xE8: ("VCU_IRQ", lambda w, v: ["%s (%d)" % (VCU_DOMAIN.get(v[0], "?"), v[0]), "status " + h(v[1])] +
+                                      (["IRQ result " + h(v[2])] if v[2] else [])),
     0xE9: ("VCU_MAP", lambda w, v: ["offset 0x%X" % v[0], "length 0x%X" % v[1]]),
     0xEA: ("VCU_LEASE", vcu_lease),
     0xEB: ("VCU_DEVINFO", lambda w, v: ["%d (%s)" % (v[0], VCU_DEVINFO_KIND.get(v[0], "?")), "bytes %d" % v[1],
