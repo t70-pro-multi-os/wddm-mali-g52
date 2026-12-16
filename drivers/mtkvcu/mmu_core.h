@@ -91,6 +91,7 @@ enum { MMU_BLK_IOMMU, MMU_BLK_LARB0, MMU_BLK_LARB1, MMU_BLK_LARB4, MMU_BLK_LARB7
 #define MMU_L2_ENTRIES 256u
 #define MMU_L2_BYTES (MMU_L2_ENTRIES * 4u)
 #define MMU_PA_LIMIT (1ull << 35)
+#define MMU_TABLE_PA_LIMIT (1ull << 32)
 #define MMU_PAGE 4096u
 #define MMU_SECTION 0x100000u
 
@@ -144,7 +145,7 @@ struct mmu_codec_route {
 struct mmu_core {
 	const struct mmu_ops *ops;
 	void *ctx;
-	/* Tables: write-combined, physically contiguous, as the walker sees them. */
+	/* The stock MT6789 table backing is physically contiguous below 4 GiB. */
 	volatile uint32_t *l1;
 	uint64_t l1_pa;
 	volatile uint32_t *l2;

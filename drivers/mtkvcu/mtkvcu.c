@@ -83,7 +83,7 @@ C_ASSERT(NRANGES == R_VENC_GATE + 1);
 #define IOMMU_GSIV 335
 
 /* The IOMMU's tables: one physically contiguous, write-combined block,
- * below 2^35 (the walker's reach), holding the 64 KiB first level on a
+ * below 4 GiB, holding the 64 KiB first level on a
  * 64 KiB boundary, the pool of second levels and the page faulting
  * accesses go to. 256 second levels cover 256 MiB: the display's window
  * and framebuffer. */
@@ -804,7 +804,7 @@ static void MmuPrepare(DEVICE_CONTEXT *c, WDFCMRESLIST raw, WDFCMRESLIST transla
 		return;
 	if (!c->Table) {
 		low.QuadPart = 0;
-		high.QuadPart = (LONGLONG)(MMU_PA_LIMIT - 1);
+		high.QuadPart = (LONGLONG)(MMU_TABLE_PA_LIMIT - 1);
 		skip.QuadPart = 0;
 		c->Table = MmAllocateContiguousMemorySpecifyCache(TABLE_BYTES, low, high, skip, MmWriteCombined);
 		if (!c->Table) {

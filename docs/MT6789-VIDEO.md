@@ -335,10 +335,11 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
 - one table shared by every domain, ARMv7 short descriptors with the
   MediaTek bits for physical addresses up to 35 bits and 34-bit IO
   addresses: a 64 KiB first level and 1 KiB second levels;
-- the tables are one physically contiguous, write-combined block below
-  2^35: the first level, 256 second levels (256 MiB, the display's
-  window and the framebuffer) and the page faulting accesses are sent
-  to; a barrier after each change makes it visible to the walker;
+- the tables occupy one physically contiguous, write-combined block
+  below 4 GiB, matching the stock MT6789 table configuration. It holds
+  the first level, 256 second levels and the fault protection page.
+  Leaf entries can resolve physical DMA pages up to 35 bits.
+  A barrier makes table writes visible to the walker.
 - bank 0 only (0x14016000, the IOMMU's own page; the stock tree's
   bank1 to bank4 nodes are 0x14017000 to 0x1401A000); the secure banks
   are the TEE's. Domains as
@@ -348,7 +349,7 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
   clears them. Unlike the Linux driver it does not invalidate the TLB:
   a range invalidation the display is waiting for must not be
   interleaved with another. A reported translation fault in the codec
-  domain also prevents new codec power locks and DMA mappings;
+  domain also prevents new codec power locks and DMA mappings.
 - at every D0 entry after the first, the registers, the table base and
   the leased ports' setting are written again and the TLB invalidated.
 

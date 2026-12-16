@@ -32,8 +32,8 @@ static int failures;
 
 /* ---- the model ---- */
 
-#define L1_PA 0x140000000ull	/* above 4 GiB: bit 32 in the base register */
-#define L2_PA 0x200100000ull	/* bit 33 in every table entry */
+#define L1_PA 0x41000000ull
+#define L2_PA 0x42000000ull
 #define PROT_PA 0x1fff0000ull
 #define L2_COUNT 256u
 #define TLB_SIZE 4096u
@@ -139,7 +139,7 @@ static uint64_t walk(uint64_t iova)
 
 	if (!base)
 		return ~0ull;
-	t1 = phys((base & ~7u) | ((uint64_t)(base & 7u) << 32));
+	t1 = phys(base);
 	if (!t1)
 		return ~0ull;
 	e1 = t1[(iova >> 20) & 0x3fff];
@@ -257,8 +257,8 @@ static void test_take(void)
 	CHECK(r[MMU_INT_CONTROL0 / 4] == MMU_INT_CONTROL0_EN);
 	CHECK(r[MMU_INT_MAIN_CONTROL / 4] == MMU_INT_MAIN_EN);
 	CHECK(r[MMU_IVRP_PADDR / 4] == (uint32_t)PROT_PA);
-	CHECK(r[MMU_PT_BASE / 4] == (0x40000000u | 1u));
-	CHECK(mmu_ttbr(L1_PA) == 0x40000001u);
+	CHECK(r[MMU_PT_BASE / 4] == L1_PA);
+	CHECK(mmu_ttbr(L1_PA) == L1_PA);
 	for (i = 0; i < last_wr_n; i++) {
 		if (last_wr_off[i] == MMU_PT_BASE)
 			pt = i;
@@ -272,13 +272,29 @@ static void test_take(void)
 	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(3) / 4] == 0x1);
 }
 
+static void test_table_address_range(void)
+{
+	struct mmu_boot b;
+
+	reset_model();
+	mmu_snapshot(&M, &b);
+	M.l1_pa = MMU_TABLE_PA_LIMIT;
+	CHECK(mmu_take(&M, &b) == MMU_E_RANGE && !M.owned && writes == 0);
+	M.l1_pa = L1_PA;
+	M.l2_pa = MMU_TABLE_PA_LIMIT - MMU_L2_BYTES;
+	CHECK(mmu_take(&M, &b) == MMU_E_RANGE && !M.owned && writes == 0);
+	M.l2_pa = L2_PA;
+	M.prot_pa = MMU_TABLE_PA_LIMIT;
+	CHECK(mmu_take(&M, &b) == MMU_E_RANGE && !M.owned && writes == 0);
+}
+
 static void test_encodings(void)
 {
 	CHECK(mmu_pte_page(0x7e001000ull) == (0x7e001000u | 0xc42u));
 	CHECK(mmu_pte_page(0x17e001000ull) == (0x7e001000u | 0xc42u | 0x200u));
 	CHECK(mmu_pte_page(0x27e001000ull) == (0x7e001000u | 0xc42u | 0x10u));
 	CHECK(mmu_pte_page(0x47e001000ull) == (0x7e001000u | 0xc42u | 0x20u));
-	CHECK(mmu_pte_table(0x200100400ull) == (0x00100400u | 0x9u | 0x10u));
+	CHECK(mmu_pte_table(L2_PA + MMU_L2_BYTES) == (L2_PA | MMU_L2_BYTES | 0x9u));
 	CHECK(mmu_ttbr(0x40000000ull) == 0x40000000u);
 }
 
@@ -951,6 +967,7 @@ int main(void)
 	l2_mem = aligned_alloc(4096, (size_t)L2_COUNT * MMU_L2_BYTES);
 	if (!l1_mem || !l2_mem)
 		return 2;
+	test_table_address_range();
 	test_encodings();
 	test_snapshot_and_verdict();
 	test_take();

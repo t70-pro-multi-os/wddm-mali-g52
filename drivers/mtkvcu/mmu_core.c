@@ -3,8 +3,8 @@
  * The MT6789 multimedia IOMMU and its larb port switches (mmu_core.h),
  * following MediaTek's mtk_iommu.c (mt6789_data: OUT_ORDER_WR_EN,
  * NOT_STD_AXI_MODE, WR_THROT_EN, IOVA_34_EN, SHARE_PGTABLE,
- * PGTABLE_PA_35_EN), io-pgtable-arm-v7s.c with the MediaTek quirks
- * (ARM_NS, NO_PERMS, ARM_MTK_EXT, ARM_MTK_TTBR_EXT) and mtk-smi.c.
+ * 35-bit output addresses), io-pgtable-arm-v7s.c with ARM_NS, NO_PERMS
+ * and ARM_MTK_EXT, and mtk-smi.c.
  *
  * Callers serialize everything here except mmu_disp_ports, mmu_disp_faults
  * and mmu_isr, which may run at any time against the rest.
@@ -49,17 +49,15 @@ uint32_t mmu_pte_page(uint64_t pa)
 	return ((uint32_t)pa & 0xfffff000u) | 0xc42u | mtk_pa_bits(pa);
 }
 
-/* A second-level table: type table, NS (ARM_NS), the table's physical
- * address bits 34:32 as a page's (ARM_MTK_TTBR_EXT). */
+/* Stock table pointers are 32-bit. Leaf entries carry the extended PA. */
 uint32_t mmu_pte_table(uint64_t pa)
 {
-	return ((uint32_t)pa & 0xfffffc00u) | 0x1u | 0x8u | mtk_pa_bits(pa);
+	return ((uint32_t)pa & 0xfffffc00u) | 0x1u | 0x8u;
 }
 
-/* REG_MMU_PT_BASE_ADDR: the first level's address, bits 34:32 in 2:0. */
 uint32_t mmu_ttbr(uint64_t pa)
 {
-	return (uint32_t)pa | (uint32_t)(pa >> 32);
+	return (uint32_t)pa;
 }
 
 void mmu_core_init(struct mmu_core *m, const struct mmu_ops *ops, void *ctx, volatile uint32_t *l1, uint64_t l1_pa,
@@ -132,7 +130,7 @@ static void program(struct mmu_core *m)
 	WR(m, MMU_BLK_IOMMU, MMU_MISC_CTRL, v);
 	WR(m, MMU_BLK_IOMMU, MMU_INT_CONTROL0, MMU_INT_CONTROL0_EN);
 	WR(m, MMU_BLK_IOMMU, MMU_INT_MAIN_CONTROL, MMU_INT_MAIN_EN);
-	WR(m, MMU_BLK_IOMMU, MMU_IVRP_PADDR, (uint32_t)m->prot_pa | (uint32_t)(m->prot_pa >> 32));
+	WR(m, MMU_BLK_IOMMU, MMU_IVRP_PADDR, (uint32_t)m->prot_pa);
 	m->ops->sync(m->ctx);
 	WR(m, MMU_BLK_IOMMU, MMU_PT_BASE, mmu_ttbr(m->l1_pa));
 	(void)mmu_flush_all(m);
@@ -158,6 +156,12 @@ static void apply_ovl(struct mmu_core *m, uint32_t ovl)
 	} while (((want ^ again) >> ovl & 1) && ++n < 4);
 }
 
+static int table_range(uint64_t pa, uint64_t bytes, uint32_t alignment)
+{
+	return bytes && pa < MMU_TABLE_PA_LIMIT && bytes <= MMU_TABLE_PA_LIMIT - pa &&
+	       !(pa & (alignment - 1u));
+}
+
 int mmu_take(struct mmu_core *m, const struct mmu_boot *b)
 {
 	unsigned i;
@@ -166,6 +170,10 @@ int mmu_take(struct mmu_core *m, const struct mmu_boot *b)
 		return MMU_E_STATE;
 	if (mmu_verdict(b) != MMU_VERDICT_OWN)
 		return MMU_E_BUSY;
+	if (!table_range(m->l1_pa, MMU_L1_BYTES, MMU_L1_BYTES) ||
+	    !table_range(m->l2_pa, (uint64_t)m->l2_count * MMU_L2_BYTES, MMU_L2_BYTES) ||
+	    !table_range(m->prot_pa, MMU_PAGE, MMU_PAGE))
+		return MMU_E_RANGE;
 	for (i = 0; i < 4; i++)
 		m->port_base[i] = b->port[i] & ~(LARB_MMU_EN | LARB_BANK_MASK);
 	program(m);
