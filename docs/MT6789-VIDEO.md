@@ -10,13 +10,13 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, codec power, the stock DMA routes and direct codec interrupt waits. Frame submission and command queues remain to be implemented. |
+| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, codec power, the stock DMA routes, direct interrupt waits and nonsecure GCE packet execution. The Windows frame-submission path and on-device GCE validation are pending. |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
 | DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The MediaTek frame submission, output surfaces and hardware completion path still need integration with the UMD. |
 | H.264/HEVC encoder MFT | mtkvcu's encoder messages (`drivers/mtkvcu/venc_core.c`) written and tested on the host against a made-up H.264 encoder; the MFT designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
-| SPM0 interface for codec power | The clock-aware lease adds MAINPLL readback and gated VDEC and VENC mux selection. MtkSpm 0.1.2.4 votes through the DVFSRC provider initialized by firmware. |
+| SPM0 interface for codec power | The clock-aware lease provides MAINPLL readback and gated VDEC and VENC mux selection. MtkSpm 0.1.2.5 adds the scoped GCE and timer clock hold alongside the DVFSRC vote. |
 
 ## 1. What the hardware needs
 
@@ -509,6 +509,7 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xEB | VCU_DEVINFO | 0 none (no `DVIN`, or an empty buffer), 1 served, 2 `DVIN` failed or not LK's devinfo; the status is the evaluation's | bytes served | the count (word 0) | word 3, the codec's eFuse word |
 | 0xEC | VCU_DECODE | 1 for OPEN, recorded for the first 8 requests and every 64th thereafter | codec (`enum mtk_codec_type`) | width, height << 16 | OPEN requests so far |
 | 0xED | VCU_CODEC_POWER | failed action (0 get, 1 put, 2 drop instance, 3 drain) | 0 VDEC, 1 VENC (both on drain) | instance ID | retained Vcore request in µV |
+| 0xEE | VCU_GCE | 0 VDEC, 1 VENC | GCE client index | flush order | error result |
 | 0xEF | VCU_STOP | messages sent | timeouts | hellos | buffer cleanup result |
 
 `VCU_IOMMU`'s events (V[0] bits 7 to 0) and their V[1] to V[3]:
@@ -744,8 +745,8 @@ The final D0 exit detaches the multimedia IOMMU table while DISP is held.
 ReleaseHardware unmaps MMIO. If detachment could not be verified, it
 retains the backing pages until restart. Firmware-owned running islands
 are rejected. Host fixtures cover the power and DMA routing sequences
-with software registers and an IOMMU page walker. Frame submission and
-GCE execution still require integration.
+with software registers and an IOMMU page walker. The user-mode video's
+frame submission and real hardware validation remain pending.
 
 ### Native codec interrupts
 
@@ -776,6 +777,31 @@ The Windows transport is selected with --driver. It requires a SYSTEM
 caller, opens a single active mtkvcu interface and uses a distinct overlapped
 event per message. The alternate --fake mode is for the host models only.
 The --check-session operation in that mode stops after INIT and DEINIT.
+
+### Nonsecure GCE packets
+
+The service converts each Linux flush IOCTL into a flat snapshot for
+mtkvcu and keeps the existing callback-wait IOCTL. The compiler emits
+checked register reads and writes, polls, waits for the selected codec's
+DT events and moves involving driver-owned scratch DMA addresses. The
+driver supplies branch targets and final instructions. VDEC uses thread
+7 and VENC's normal mailbox uses thread 12 or 23 on the board's GCE.
+
+The firmware assigns GCE MMIO to VCU0. The Windows driver checks that
+the codec's assigned channels are idle before touching their registers
+or clearing their event tokens. It uses nonsecure jobs, leaves global
+controller settings alone and holds both GCE clocks through SPM0.
+One command buffer uses a logical address from the Windows DMA adapter.
+The scheduler accepts a bounded queue and completes waits in submission
+order per handle. It keeps the relevant DMA pins until the thread has
+stopped and preserves the hardware references on an unconfirmed stop.
+
+Scratch can use a DMA common-buffer mapping of the service's locked
+page when the adapter supports it. The alternate common buffer copies
+scratch data at the job boundaries. Concurrent CPU changes during a
+job require the direct mapping. Completion uses thread status and the
+execution cookie, with a passive timer for timeout and abort. The host
+fixtures emulate the packet contents and thread registers.
 
 ## 8. The encoder MFT
 
@@ -859,7 +885,7 @@ offsets checked at compile time):
 ## 10. Open questions
 
 - How to request and release a measured DVFSRC floor alongside other clients.
-- Complete GCE and frame submission with the stock libraries and exercise
-  direct codec interrupts on the tablet.
+- Complete frame submission with the stock libraries and exercise GCE
+  and direct codec interrupts on the tablet.
 - Secure video (Widevine L1 on Windows) is out of scope: the stock
   secure path (`svp-mtee`) runs in the TEE.

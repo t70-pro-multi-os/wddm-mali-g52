@@ -15,6 +15,7 @@ static const GUID GUID_MTK_VCODEC_POWER_INTERFACE_V1 =
 #define MTK_VCODEC_POWER_INTERFACE_VERSION 1U
 /* V2 adds a read-only MAINPLL snapshot and gated codec mux selection. */
 #define MTK_VCODEC_POWER_CLOCK_VERSION 2U
+#define MTK_VCODEC_POWER_GCE_VERSION 3U
 typedef enum {
     MtkVcodecPowerSpm=0,       /* 0x10006000 */
     MtkVcodecPowerInfra=1,     /* 0x10001000 */
@@ -34,4 +35,9 @@ typedef struct {
     VOID (NTAPI *Leave)(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine);
     NTSTATUS (NTAPI *Release)(PVOID Context,ULONGLONG Token);
 } MTK_VCODEC_POWER_INTERFACE;
+
+typedef struct {
+    MTK_VCODEC_POWER_INTERFACE Codec;
+    NTSTATUS (NTAPI *SetGceClocks)(PVOID Context,ULONGLONG Token,BOOLEAN Enable);
+} MTK_VCODEC_POWER_GCE_INTERFACE;
 #endif

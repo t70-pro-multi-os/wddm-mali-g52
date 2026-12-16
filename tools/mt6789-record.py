@@ -1042,6 +1042,8 @@ STEPS.update({
     0xED: ("VCU_CODEC_POWER", lambda w, v: [VCU_CODEC_ACTION.get(v[0], "?"),
                                              "both engines" if v[0] == 3 else VCU_DOMAIN.get(v[1] + 1, "?"),
                                              "instance %d" % v[2], "Vcore vote %d µV" % v[3]]),
+    0xEE: ("VCU_GCE", lambda w, v: ["codec %s" % {0: "VDEC", 1: "VENC"}.get(v[0], "?"),
+                                       "core %d" % v[1], "flush order %d" % v[2], "result " + h(v[3])]),
     VCU_STOP: ("VCU_STOP", lambda w, v: ["messages sent %d" % v[0], "timeouts %d" % v[1], "hellos %d" % v[2]] +
                (["buffer cleanup " + h(v[3])] if v[3] else [])),
 })

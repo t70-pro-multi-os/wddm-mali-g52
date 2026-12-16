@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "rt.h"
 #include "vcu_driver.h"
@@ -15,11 +16,26 @@ static uint8_t memory[VCU_SHMEM_SIZE];
 static pthread_barrier_t waiting;
 static int short_result;
 static uint8_t dma[8192];
+_Alignas(PLAT_PAGE) static uint8_t pa_page[PLAT_PAGE];
 static unsigned releases;
+static unsigned pa_releases;
+static unsigned gce_calls;
+static uint32_t gce_expected_count = 2;
+static int gce_ioctl_result;
+static int gce_short_reply;
+static int32_t gce_reply_result;
+
+void *rt_malloc(size_t size) { return malloc(size); }
+void rt_free(void *ptr) { free(ptr); }
 void rt_lock_take(rt_lock *l) { assert(!l->v); l->v = 1; }
 void rt_lock_give(rt_lock *l) { assert(l->v); l->v = 0; }
 void plat_release(void *va, size_t bytes)
 {
+	if (va == pa_page) {
+		assert(bytes == sizeof(pa_page));
+		++pa_releases;
+		return;
+	}
 	assert(va == dma && bytes == sizeof(dma));
 	++releases;
 }
@@ -34,6 +50,8 @@ void *plat_map(size_t size, int prot)
 {
 	if (size == sizeof(dma) && prot == (PLAT_R | PLAT_W))
 		return dma;
+	if (size == sizeof(pa_page) && prot == (PLAT_R | PLAT_W))
+		return pa_page;
 	assert(size == sizeof(memory) && prot == (PLAT_R | PLAT_W));
 	return memory;
 }
@@ -41,6 +59,37 @@ void *plat_map(size_t size, int prot)
 int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t len, void *out, uint32_t size, uint32_t *got)
 {
 	assert(h == 77);
+	if (code == IOCTL_MTKVCU_GCE_SUBMIT) {
+		struct mtkvcu_gce_submit header;
+		struct mtkvcu_gce_op ops[2];
+		struct mtkvcu_gce_reply reply = { .result = gce_reply_result };
+
+		assert(in && out && in != out && got);
+		assert(size == sizeof(reply));
+		memcpy(&header, in, sizeof(header));
+		assert(len == sizeof(header) + header.count * sizeof(struct mtkvcu_gce_op));
+		assert(header.handle == 0x1122334455667788ull);
+		assert(header.order == 17 && header.codec == 2 && header.core == 3);
+		assert(header.count == gce_expected_count);
+		if (gce_expected_count) {
+			assert(gce_expected_count == 2);
+			memcpy(ops, (const uint8_t *)in + sizeof(header), sizeof(ops));
+			assert(ops[0].addr == 0x100000001ull && ops[0].data == 0xaabbccdd11223344ull);
+			assert(ops[0].mask == 0xf0f00f0fu && ops[0].dma_offset == 17 && ops[0].dma_size == 256);
+			assert(ops[0].opcode == CMD_WRITE && !ops[0].reserved[0] &&
+			       !ops[0].reserved[1] && !ops[0].reserved[2]);
+			assert(ops[1].addr == 0x200000000ull && ops[1].data == 0xdeadbeefcafeull);
+			assert(ops[1].mask == 0xaaaaaaaau && ops[1].dma_offset == 4096 && ops[1].dma_size == 1024);
+			assert(ops[1].opcode == CMD_MEM_MV && !ops[1].reserved[0] &&
+			       !ops[1].reserved[1] && !ops[1].reserved[2]);
+		}
+		++gce_calls;
+		if (gce_ioctl_result)
+			return gce_ioctl_result;
+		memcpy(out, &reply, sizeof(reply));
+		*got = size - gce_short_reply;
+		return 0;
+	}
 	if (code == IOCTL_MTKVCU_SHMEM) {
 		const struct mtkvcu_shmem *sh = in;
 		assert(len == sizeof(*sh) && sh->va == (uintptr_t)memory && sh->len == 0x34000);
@@ -67,6 +116,28 @@ int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t len, void
 			memset(&m, 0, sizeof(m));
 		}
 		memcpy(c->arg, &m, sizeof(m));
+		return 0;
+	}
+	if (c->cmd == VCU_PA_ALLOCATION || c->cmd == VCU_PA_FREE) {
+		struct mem_obj m;
+		memcpy(&m, c->arg, sizeof(m));
+		if (c->cmd == VCU_PA_ALLOCATION) {
+			assert(m.va == (uintptr_t)pa_page && m.len == 0x800);
+			assert(!m.iova && !m.pa);
+			m.pa = 0x12345000;
+		} else {
+			assert(m.va == (uintptr_t)pa_page && m.len == 0x800);
+			assert(!m.iova && m.pa == 0x12345000);
+			memset(&m, 0, sizeof(m));
+		}
+		memcpy(c->arg, &m, sizeof(m));
+		return 0;
+	}
+	if (c->cmd == VCU_GCE_WAIT_CALLBACK) {
+		struct gce_obj wait;
+		memcpy(&wait, c->arg, sizeof(wait));
+		assert(wait.gce_handle == 0x1020304050607080ull);
+		assert(wait.flush_order == 19 && wait.codec_type == 1);
 		return 0;
 	}
 	if (c->cmd == VCU_SET_OBJECT) {
@@ -110,10 +181,98 @@ int main(void)
 	assert((intptr_t)d->mmap(NULL, NULL, 4096, 3, UINT64_MAX - 4) == -E_INVAL);
 	assert(d->ioctl(NULL, VCU_GET_OBJECT, NULL) == -E_INVAL);
 	assert(d->ioctl(NULL, 0, NULL) == -E_NOTTY);
+
+	struct gce_cmds commands = {0};
+	commands.cmd[0] = CMD_WRITE;
+	commands.addr[0] = 0x100000001ull;
+	commands.data[0] = 0xaabbccdd11223344ull;
+	commands.mask[0] = 0xf0f00f0fu;
+	commands.dma_offset[0] = 17;
+	commands.dma_size[0] = 256;
+	commands.cmd[1] = CMD_MEM_MV;
+	commands.addr[1] = 0x200000000ull;
+	commands.data[1] = 0xdeadbeefcafeull;
+	commands.mask[1] = 0xaaaaaaaau;
+	commands.dma_offset[1] = 4096;
+	commands.dma_size[1] = 1024;
+	commands.cmd_cnt = 2;
+	struct gce_cmdq_obj submit = {
+		.cmds_user_ptr = (uintptr_t)&commands,
+		.gce_handle = 0x1122334455667788ull,
+		.flush_order = 17,
+		.codec_type = 2,
+		.core_id = 3,
+	};
+	assert(!d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &submit) && gce_calls == 1);
+	commands.cmd_cnt = 0;
+	gce_expected_count = 0;
+	assert(!d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &submit) && gce_calls == 2);
+	commands.cmd_cnt = 2;
+	gce_expected_count = 2;
+
+	unsigned gce_before = gce_calls;
+	struct gce_cmdq_obj invalid = submit;
+	invalid.secure = 1;
+	invalid.cmds_user_ptr = 0;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &invalid) == -E_ACCES);
+	invalid = submit;
+	invalid.cmds_user_ptr = 0;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &invalid) == -E_INVAL);
+	invalid = submit;
+	invalid.cmds_user_ptr = UINT64_MAX - 7;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &invalid) == -E_INVAL);
+	invalid = submit;
+	commands.cmd_cnt = VCODEC_CMDQ_CMD_MAX + 1;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &invalid) == -E_INVAL);
+	commands.cmd_cnt = 2;
+	commands.cmd[0] = CMD_SEC_WRITE;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &submit) == -E_ACCES);
+	commands.cmd[0] = CMD_WRITE;
+	assert(d->ioctl(NULL, VCU_IOC(VCU_IOC_W, 8, sizeof(struct gce_cmdq_obj) - 1),
+			&submit) == -E_INVAL);
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, NULL) == -E_INVAL);
+	assert(gce_calls == gce_before);
+
+	gce_reply_result = -E_AGAIN;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &submit) == -E_AGAIN);
+	gce_reply_result = 0;
+	gce_short_reply = 1;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &submit) == -E_IO);
+	gce_short_reply = 0;
+	gce_ioctl_result = -E_AGAIN;
+	assert(d->ioctl(NULL, VCU_GCE_SET_CMD_FLUSH, &submit) == -E_AGAIN);
+	gce_ioctl_result = 0;
+
+	struct gce_obj wait = {
+		.gce_handle = 0x1020304050607080ull,
+		.flush_order = 19,
+		.codec_type = 1,
+	};
+	assert(!d->ioctl(NULL, VCU_GCE_WAIT_CALLBACK, &wait));
+
 	struct mem_obj m = { .len = 0x1600 };
 	struct map_obj select = { .map_type = MAP_TYPE_SHMEM_MM };
 	assert(d->ioctl(NULL, VCU_MVA_ALLOCATION, &m) == 0 && m.iova == 0x120000000ull);
+	struct mem_obj bad_pa = { .len = PLAT_PAGE + 1 };
+	assert(d->ioctl(NULL, VCU_PA_ALLOCATION, &bad_pa) == -E_INVAL);
+	struct mem_obj pa = { .len = 0x800 };
+	assert(d->ioctl(NULL, VCU_PA_ALLOCATION, &pa) == 0);
+	assert(pa.va == (uintptr_t)pa_page && pa.pa == 0x12345000 && !pa.iova && pa.len == 0x800);
+	select.map_type = MAP_TYPE_SHMEM_MM_PA;
 	assert(d->ioctl(NULL, VCU_SET_MMAP_TYPE, &select) == 0);
+	assert(d->mmap(NULL, NULL, 128, 3, pa.pa + 64) == pa_page + 64);
+	assert(d->mmap(NULL, NULL, 128, 3, MAP_SHMEM_PA_BASE + pa.pa + 64) == pa_page + 64);
+	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, pa.pa + PLAT_PAGE) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, m.iova) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, pa_page, 1, 3, pa.pa) == -E_INVAL);
+	short_result = 1;
+	assert(d->ioctl(NULL, VCU_PA_FREE, &pa) == -E_IO && pa_releases == 0);
+	short_result = 0;
+	assert(d->mmap(NULL, NULL, 1, 3, pa.pa) == pa_page);
+	assert(!d->ioctl(NULL, VCU_PA_FREE, &pa) && !pa.pa && !pa.iova && pa_releases == 1);
+	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, 0x12345000) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, MAP_SHMEM_PA_BASE + 0x12345000) == -E_INVAL);
+	assert(d->ioctl(NULL, VCU_SET_MMAP_TYPE, &(struct map_obj){ .map_type = MAP_TYPE_SHMEM_MM }) == 0);
 	assert(d->mmap(NULL, NULL, 4096, 3, 0x20000000) == dma);
 	assert(d->mmap(NULL, NULL, 4096, 3, m.iova + 4096) == dma + 4096);
 	assert((intptr_t)d->mmap(NULL, NULL, 4097, 3, m.iova + 4096) == -E_INVAL);
@@ -134,6 +293,6 @@ int main(void)
 	for (unsigned i = 0; i < 2; ++i)
 		assert(!pthread_join(t[i], NULL));
 	assert(!pthread_barrier_destroy(&waiting));
-	puts("VCU driver transport: shared memory, refused mappings and simultaneous IPI receivers passed");
+	puts("VCU driver transport: shared memory, GCE snapshots, refused mappings and simultaneous IPI receivers passed");
 	return 0;
 }

@@ -33,15 +33,21 @@ IRQ_WDM_SRC = codec-irq-wdm.c $(MTKVCU)/codec_interrupt.c $(IRQ_SRC)
 codec-irq-wdm-test: $(IRQ_WDM_SRC) $(MTKVCU)/codec_interrupt.h $(IRQ_HDR) irq-shim/ntddk.h irq-shim/wdf.h
 	$(CC) $(CFLAGS) -Iirq-shim -I$(MTKVCU) -I$(INC) -o $@ $(IRQ_WDM_SRC)
 
-run: mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test
+GCE_SRC = gce.c $(MTKVCU)/gce_core.c $(MTKVCU)/gce_hw.c
+
+gce-test: $(GCE_SRC) $(MTKVCU)/gce_core.h $(MTKVCU)/gce_hw.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
+	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ $(GCE_SRC)
+
+run: mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test gce-test
 	./mtkvcu-host
 	./service
 	./codec-power
 	./codec-irq-test
 	./codec-irq-wdm-test
+	./gce-test
 
 record:
 	python3 record-test.py
 
 clean:
-	rm -f mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test
+	rm -f mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test gce-test

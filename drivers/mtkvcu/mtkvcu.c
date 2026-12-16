@@ -34,6 +34,7 @@
 #include "venc_core.h"
 #include "codec_power.h"
 #include "codec_interrupt.h"
+#include "gce_hw.h"
 #include "mmu_core.h"
 #include "vcu_devinfo.h"
 #include "mtkvcu_ioctl.h"
@@ -73,6 +74,7 @@ static const struct {
 #define R_LARB7 2
 #define R_VENC_SYS 3
 #define R_IOMMU 6
+#define R_GCE 7
 #define R_LARB0 8
 #define R_LARB1 9
 #define R_VENC_GATE 10
@@ -105,6 +107,7 @@ enum {
 	VCU_IOMMU = 0xE4,
 	VCU_SERVICE = 0xE5,
 	VCU_HELLO = 0xE6,
+	VCU_GCE = 0xEE,
 	VCU_IRQ = 0xE8,
 	VCU_MAP = 0xE9,
 	VCU_LEASE = 0xEA,
@@ -159,11 +162,50 @@ typedef struct {
 #pragma pack(pop)
 C_ASSERT(sizeof(REC_HEADER) == 32 && sizeof(REC_ENTRY) == 32 && sizeof(RECORD) == 16384);
 
+#define VCU_BUFFERS 128
+#define GCE_JOBS 8
+#define GCE_OWNER 0x80000000u
+#define GCE_JOB_MS 1000u
+#define GCE_POLL_MS 2
+#define GCE_PACKET_BYTES (VCU_GCE_MAX_WORDS * VCU_GCE_WORD_BYTES)
+
 typedef struct {
 	PMDL Pages;
-	ULONGLONG Iova, User;
-	ULONG Count;
+	ULONGLONG Iova, Pa, User;
+	PVOID Scratch, SystemVa;
+	ULONG Count, Bytes, GceUses;
 } VCU_BUFFER;
+
+typedef enum { GceFree, GceQueued, GceRunning, GceDone } VCU_GCE_STATE;
+
+typedef struct {
+	KEVENT Completion;
+	WDFFILEOBJECT Service;
+	VCU_GCE_STATE State;
+	BOOLEAN Waiting, Discard;
+	ULONGLONG Sequence, Handle;
+	ULONG Codec, Core, Order;
+	int32_t Result;
+	uint64_t *Words;
+	unsigned Count;
+	BOOLEAN Buffers[VCU_BUFFERS];
+} VCU_GCE_JOB;
+
+typedef struct {
+	PUCHAR Registers;
+	PVOID Packet;
+	PHYSICAL_ADDRESS PacketBus;
+	PDMA_ADAPTER Adapter;
+	WDFTIMER Timer;
+	struct vcu_gce_io Io;
+	struct vcu_gce_hw Hw;
+	VCU_GCE_JOB Jobs[GCE_JOBS];
+	VCU_GCE_JOB *Active;
+	ULONGLONG Sequence, Deadline;
+	enum codec_engine Engine;
+	ULONG EventsReady;
+	BOOLEAN ClockHeld, CodecHeld, Unsafe;
+} VCU_GCE_CONTEXT;
 
 typedef struct {
 	WDFFILEOBJECT File;
@@ -192,9 +234,11 @@ typedef struct {
 	BOOLEAN DmaReady, BuffersPending, RetainDma;
 	volatile LONG SurpriseRemoved;
 	NTSTATUS D0StopStatus;
-	VCU_BUFFER Buffers[128];
+	VCU_BUFFER Buffers[VCU_BUFFERS];
+	VCU_GCE_CONTEXT Gce;
 	WDFIOTARGET PowerTarget;
 	MTK_VCODEC_POWER_INTERFACE Power;
+	NTSTATUS (NTAPI *SetGceClocks)(PVOID, ULONGLONG, BOOLEAN);
 	ULONGLONG PowerToken;
 	BOOLEAN PowerQueried, ParentHeld;
 	struct vcu_core Core;
@@ -430,6 +474,7 @@ static void SpmDetach(DEVICE_CONTEXT *c)
 	if (c->PowerQueried && v->Header.InterfaceDereference)
 		v->Header.InterfaceDereference(ctx);
 	c->PowerQueried = FALSE;
+	c->SetGceClocks = NULL;
 	RtlZeroMemory(v, sizeof(*v));
 	if (c->PowerTarget) {
 		WdfIoTargetClose(c->PowerTarget);
@@ -463,7 +508,9 @@ static NTSTATUS SpmConnect(DEVICE_CONTEXT *c)
 	UNICODE_STRING link;
 	WDF_IO_TARGET_OPEN_PARAMS params;
 	WDF_OBJECT_ATTRIBUTES attrs;
-	USHORT version = MTK_VCODEC_POWER_CLOCK_VERSION;
+	MTK_VCODEC_POWER_GCE_INTERFACE gce = {0};
+	USHORT version = MTK_VCODEC_POWER_GCE_VERSION;
+	USHORT minimum = sizeof(gce);
 	NTSTATUS s;
 
 	if (c->PowerToken)
@@ -495,7 +542,16 @@ static NTSTATUS SpmConnect(DEVICE_CONTEXT *c)
 	if (!NT_SUCCESS(s))
 		return s;
 	s = WdfIoTargetQueryForInterface(c->PowerTarget, &GUID_MTK_VCODEC_POWER_INTERFACE_V1,
-					 &v->Header, sizeof(*v), version, NULL);
+					 &gce.Codec.Header, sizeof(gce), version, NULL);
+	if (s == STATUS_SUCCESS) {
+		*v = gce.Codec;
+		c->SetGceClocks = gce.SetGceClocks;
+	} else if (s == STATUS_NOT_SUPPORTED || s == STATUS_REVISION_MISMATCH) {
+		version = MTK_VCODEC_POWER_CLOCK_VERSION;
+		minimum = sizeof(*v);
+		s = WdfIoTargetQueryForInterface(c->PowerTarget, &GUID_MTK_VCODEC_POWER_INTERFACE_V1,
+						&v->Header, sizeof(*v), version, NULL);
+	}
 	if (s == STATUS_NOT_SUPPORTED || s == STATUS_REVISION_MISMATCH) {
 		version = MTK_VCODEC_POWER_INTERFACE_VERSION;
 		RtlZeroMemory(v, sizeof(*v));
@@ -504,7 +560,8 @@ static NTSTATUS SpmConnect(DEVICE_CONTEXT *c)
 	}
 	if (s == STATUS_SUCCESS) {
 		c->PowerQueried = TRUE;
-		if (v->Header.Version != version || v->Header.Size < sizeof(*v) ||
+		if (v->Header.Version != version || v->Header.Size < minimum ||
+		    (version == MTK_VCODEC_POWER_GCE_VERSION && !c->SetGceClocks) ||
 		    !v->Header.InterfaceDereference || !v->Acquire || !v->Enter || !v->Leave || !v->Release ||
 		    !v->ParentGet || !v->ParentPut || !v->Read32 || !v->Write32 || !v->SetVcoreFloor)
 			s = STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -636,6 +693,477 @@ static VOID EvtCodecIrqFault(WDFWORKITEM work)
 	KeReleaseMutex(&c->CodecLock, FALSE);
 }
 
+/* CodecLock owns queue scheduling and the GCE registers. BufferLock
+ * protects service pins, taken after CodecLock while a packet is bound. */
+static uint32_t GceRead(void *context, uint32_t offset)
+{
+	VCU_GCE_CONTEXT *g = context;
+
+	return READ_REGISTER_ULONG((volatile ULONG *)(g->Registers + offset));
+}
+
+static void GceWrite(void *context, uint32_t offset, uint32_t value)
+{
+	VCU_GCE_CONTEXT *g = context;
+
+	WRITE_REGISTER_ULONG((volatile ULONG *)(g->Registers + offset), value);
+}
+
+static int GcePowerGet(DEVICE_CONTEXT *c, enum codec_engine engine)
+{
+	VCU_GCE_CONTEXT *g = &c->Gce;
+	MTK_VCODEC_POWER_INTERFACE *v = &c->Power;
+	PVOID ctx = v->Header.Context;
+	NTSTATUS s = v->Enter(ctx, c->PowerToken);
+	int r;
+
+	if (s != STATUS_SUCCESS)
+		return VCU_GCE_OFFLINE;
+	r = VCU_GCE_OK;
+	if (!g->ClockHeld) {
+		s = c->SetGceClocks(ctx, c->PowerToken, TRUE);
+		if (s == STATUS_SUCCESS) {
+			g->ClockHeld = TRUE;
+			g->EventsReady = 0;
+		} else {
+			r = VCU_GCE_IO;
+		}
+	}
+	/* Check both channels sharing this engine's events before touching
+	 * the codec island or clearing the codec's event tokens. */
+	if (!r)
+		r = vcu_gce_channels_idle(&g->Io, engine == CODEC_VDEC ? VCU_VDEC : VCU_VENC);
+	if (!r) {
+		r = codec_power_get(&c->Codec, engine, GCE_OWNER, 1);
+		if (!r) {
+			g->CodecHeld = TRUE;
+			g->Engine = engine;
+		}
+	}
+	v->Leave(ctx, c->PowerToken, c->Codec.faulted != 0);
+	if (!r && !(g->EventsReady & (1u << engine))) {
+		vcu_gce_clear_events(&g->Io, engine == CODEC_VDEC ? VCU_VDEC : VCU_VENC);
+		g->EventsReady |= 1u << engine;
+	}
+	return r;
+}
+
+static int GcePowerPut(DEVICE_CONTEXT *c, BOOLEAN keepClock)
+{
+	VCU_GCE_CONTEXT *g = &c->Gce;
+	MTK_VCODEC_POWER_INTERFACE *v = &c->Power;
+	PVOID ctx = v->Header.Context;
+	NTSTATUS s;
+	int r = VCU_GCE_OK;
+
+	if (!g->CodecHeld && (keepClock || !g->ClockHeld))
+		return VCU_GCE_OK;
+	s = v->Enter(ctx, c->PowerToken);
+	if (s != STATUS_SUCCESS) {
+		c->Codec.faulted = 1;
+		return VCU_GCE_IO;
+	}
+	if (!keepClock && g->ClockHeld) {
+		s = c->SetGceClocks(ctx, c->PowerToken, FALSE);
+		if (s == STATUS_SUCCESS)
+			g->ClockHeld = FALSE;
+		else
+			r = VCU_GCE_IO;
+	}
+	if (!r && g->CodecHeld) {
+		r = codec_power_put(&c->Codec, g->Engine, GCE_OWNER, 1);
+		if (!r)
+			g->CodecHeld = FALSE;
+	}
+	if (r)
+		c->Codec.faulted = 1;
+	v->Leave(ctx, c->PowerToken, c->Codec.faulted != 0);
+	return r;
+}
+
+typedef struct {
+	DEVICE_CONTEXT *Device;
+	VCU_GCE_JOB *Job;
+} GCE_BINDING;
+
+static int GceOwnedScratch(void *arg, uint64_t pa, uint32_t bytes)
+{
+	GCE_BINDING *bind = arg;
+
+	for (ULONG i = 0; i < VCU_BUFFERS; i++) {
+		const VCU_BUFFER *b = &bind->Device->Buffers[i];
+
+		if (b->Pages && b->Pa && b->Bytes >= bytes && pa >= b->Pa && pa - b->Pa <= b->Bytes - bytes) {
+			bind->Job->Buffers[i] = TRUE;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void GceSyncScratch(DEVICE_CONTEXT *c, VCU_GCE_JOB *job, BOOLEAN finished)
+{
+	if (finished)
+		MmuSync(c);
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	for (ULONG i = 0; i < VCU_BUFFERS; i++) {
+		if (job->Buffers[i] && c->Buffers[i].Pa) {
+			VCU_BUFFER *b = &c->Buffers[i];
+
+			if (b->Scratch == b->SystemVa) {
+				if (!finished)
+					KeFlushIoBuffers(b->Pages, FALSE, TRUE);
+				KeFlushIoBuffers(b->Pages, TRUE, TRUE);
+			} else if (finished) {
+				RtlCopyMemory(b->SystemVa, b->Scratch, b->Bytes);
+			} else {
+				RtlCopyMemory(b->Scratch, b->SystemVa, b->Bytes);
+			}
+		}
+	}
+	KeReleaseMutex(&c->BufferLock, FALSE);
+}
+
+static void GceComplete(DEVICE_CONTEXT *c, VCU_GCE_JOB *job, int32_t result, BOOLEAN unpin)
+{
+	if (job->Words) {
+		ExFreePoolWithTag(job->Words, TAG);
+		job->Words = NULL;
+	}
+	if (unpin) {
+		KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+		for (ULONG i = 0; i < VCU_BUFFERS; i++)
+			if (job->Buffers[i])
+				c->Buffers[i].GceUses--;
+		KeReleaseMutex(&c->BufferLock, FALSE);
+	}
+	job->Result = result;
+	job->State = job->Discard && !job->Waiting ? GceFree : GceDone;
+	KeSetEvent(&job->Completion, IO_NO_INCREMENT, FALSE);
+}
+
+static void GcePoison(DEVICE_CONTEXT *c)
+{
+	MTK_VCODEC_POWER_INTERFACE *v = &c->Power;
+
+	c->Gce.Unsafe = TRUE;
+	c->Codec.faulted = 1;
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	c->RetainDma = TRUE;
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	if (c->PowerQueried && !c->SurpriseRemoved && v->Enter(v->Header.Context, c->PowerToken) == STATUS_SUCCESS)
+		v->Leave(v->Header.Context, c->PowerToken, TRUE);
+}
+
+static void GceFinish(DEVICE_CONTEXT *c, int32_t result, BOOLEAN unavailable)
+{
+	VCU_GCE_JOB *job = c->Gce.Active;
+	int stop;
+
+	if (!job)
+		return;
+	stop = unavailable ? VCU_GCE_IO : vcu_gce_stop(&c->Gce.Hw);
+	if (stop) {
+		GcePoison(c);
+		result = stop;
+	} else {
+		GceSyncScratch(c, job, TRUE);
+		if (GcePowerPut(c, TRUE))
+			result = VCU_GCE_IO;
+	}
+	c->Gce.Active = NULL;
+	if (result)
+		RecWrite(c, VCU_GCE, result == VCU_GCE_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_DEVICE_HARDWARE_ERROR,
+			 job->Codec, job->Core, job->Order, (ULONG)result);
+	GceComplete(c, job, result, !stop);
+}
+
+static void GceCancel(DEVICE_CONTEXT *c, BOOLEAN discard, BOOLEAN unavailable)
+{
+	VCU_GCE_CONTEXT *g = &c->Gce;
+
+	if (g->Timer)
+		(void)WdfTimerStop(g->Timer, FALSE);
+	GceFinish(c, VCU_E_INTR, unavailable || c->SurpriseRemoved || !c->ParentHeld);
+	for (ULONG i = 0; i < GCE_JOBS; i++) {
+		VCU_GCE_JOB *job = &g->Jobs[i];
+
+		if (job->State == GceFree)
+			continue;
+		job->Discard = job->Discard || discard;
+		if (job->State == GceQueued)
+			GceComplete(c, job, VCU_E_INTR, TRUE);
+		else if (discard && !job->Waiting && job->State == GceDone)
+			job->State = GceFree;
+	}
+	if (!unavailable && !g->Unsafe && !c->Codec.faulted && !c->SurpriseRemoved && c->ParentHeld)
+		(void)GcePowerPut(c, FALSE);
+}
+
+static VCU_GCE_JOB *GceOldest(VCU_GCE_CONTEXT *g, WDFFILEOBJECT service, const struct gce_obj *wait)
+{
+	VCU_GCE_JOB *oldest = NULL;
+
+	for (ULONG i = 0; i < GCE_JOBS; i++) {
+		VCU_GCE_JOB *job = &g->Jobs[i];
+		int match = wait ? job->State != GceFree && !job->Discard && job->Service == service &&
+				   job->Handle == wait->gce_handle && job->Codec == wait->codec_type :
+				   job->State == GceQueued;
+
+		if (match && (!oldest || job->Sequence < oldest->Sequence))
+			oldest = job;
+	}
+	return oldest;
+}
+
+static void GcePump(DEVICE_CONTEXT *c)
+{
+	VCU_GCE_CONTEXT *g = &c->Gce;
+	VCU_GCE_JOB *job;
+	int r;
+
+	if (g->Active) {
+		r = vcu_gce_poll(&g->Hw);
+		if (r == 1 && KeQueryInterruptTime() < g->Deadline) {
+			WdfTimerStart(g->Timer, WDF_REL_TIMEOUT_IN_MS(GCE_POLL_MS));
+			return;
+		}
+		GceFinish(c, r == 1 ? VCU_GCE_TIMEOUT : r, FALSE);
+	}
+	while (c->CodecReady && !c->Codec.faulted && (job = GceOldest(g, NULL, NULL)) != NULL) {
+		enum codec_engine engine = job->Codec == VCU_VDEC ? CODEC_VDEC : CODEC_VENC;
+
+		r = GcePowerGet(c, engine);
+		if (r) {
+			GceComplete(c, job, r, TRUE);
+			continue;
+		}
+		GceSyncScratch(c, job, FALSE);
+		RtlCopyMemory(g->Packet, job->Words, (size_t)job->Count * VCU_GCE_WORD_BYTES);
+		job->State = GceRunning;
+		g->Active = job;
+		g->Deadline = KeQueryInterruptTime() + (ULONGLONG)GCE_JOB_MS * 10000u;
+		r = vcu_gce_start(&g->Hw, (unsigned)vcu_gce_thread(job->Codec, job->Core), g->PacketBus.QuadPart,
+				  job->Count);
+		if (!r) {
+			WdfTimerStart(g->Timer, WDF_REL_TIMEOUT_IN_MS(GCE_POLL_MS));
+			return;
+		}
+		GceFinish(c, r, FALSE);
+	}
+	GceCancel(c, FALSE, FALSE);
+}
+
+static VOID EvtGceTimer(WDFTIMER timer)
+{
+	DEVICE_CONTEXT *c = Ctx((WDFDEVICE)WdfTimerGetParentObject(timer));
+
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	if (c->CodecReady && !c->SurpriseRemoved)
+		GcePump(c);
+	KeReleaseMutex(&c->CodecLock, FALSE);
+}
+
+/* BufferLock serializes the HAL adapter and its common buffers. The GCE
+ * controller's bus address need not equal the CPU physical address. */
+static PDMA_ADAPTER GceAdapter(DEVICE_CONTEXT *c)
+{
+	DEVICE_DESCRIPTION desc = {0};
+	ULONG registers;
+
+	if (!c->Gce.Adapter) {
+		desc.Version = DEVICE_DESCRIPTION_VERSION3;
+		desc.Master = TRUE;
+		desc.ScatterGather = TRUE;
+		desc.Dma32BitAddresses = TRUE;
+		desc.DmaAddressWidth = 32;
+		desc.MaximumLength = GCE_PACKET_BYTES;
+		desc.InterfaceType = Internal;
+		c->Gce.Adapter = IoGetDmaAdapter(WdfDeviceWdmGetPhysicalDevice(c->Device), &desc, &registers);
+	}
+	return c->Gce.Adapter;
+}
+
+static BOOLEAN GceBusRange(PHYSICAL_ADDRESS bus, ULONG bytes)
+{
+	return bus.QuadPart > 0 && (ULONGLONG)bus.QuadPart + bytes <= 0x100000000ull &&
+	       !(bus.LowPart & (VCU_GCE_WORD_BYTES - 1u));
+}
+
+static PVOID GceCommon(DEVICE_CONTEXT *c, ULONG bytes, PPHYSICAL_ADDRESS logical)
+{
+	PDMA_ADAPTER adapter = GceAdapter(c);
+	PVOID va;
+
+	if (!adapter)
+		return NULL;
+	va = adapter->DmaOperations->AllocateCommonBuffer(adapter, bytes, logical, FALSE);
+	if (va && !GceBusRange(*logical, bytes)) {
+		adapter->DmaOperations->FreeCommonBuffer(adapter, bytes, *logical, va, FALSE);
+		return NULL;
+	}
+	return va;
+}
+
+static int GcePacketAllocate(DEVICE_CONTEXT *c)
+{
+	VCU_GCE_CONTEXT *g = &c->Gce;
+
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	if (!g->Packet)
+		g->Packet = GceCommon(c, GCE_PACKET_BYTES, &g->PacketBus);
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	return g->Packet ? VCU_GCE_OK : VCU_GCE_NOSPACE;
+}
+
+static int GceMapScratch(DEVICE_CONTEXT *c, VCU_BUFFER *b)
+{
+	PDMA_ADAPTER a = GceAdapter(c);
+	PHYSICAL_ADDRESS logical = {0};
+
+	if (!a)
+		return VCU_GCE_OFFLINE;
+	b->SystemVa = MmGetSystemAddressForMdlSafe(b->Pages, NormalPagePriority | MdlMappingNoExecute);
+	if (!b->SystemVa)
+		return VCU_GCE_NOSPACE;
+	if (a->DmaOperations->Size >= FIELD_OFFSET(DMA_OPERATIONS, CreateCommonBufferFromMdl) +
+				      sizeof(a->DmaOperations->CreateCommonBufferFromMdl) &&
+	    a->DmaOperations->CreateCommonBufferFromMdl &&
+	    NT_SUCCESS(a->DmaOperations->CreateCommonBufferFromMdl(a, b->Pages, NULL, 0, &logical))) {
+		if (GceBusRange(logical, PAGE_SIZE))
+			b->Scratch = b->SystemVa;
+		else
+			a->DmaOperations->FreeCommonBuffer(a, PAGE_SIZE, logical, b->SystemVa, TRUE);
+	}
+	if (!b->Scratch)
+		b->Scratch = GceCommon(c, PAGE_SIZE, &logical);
+	if (!b->Scratch)
+		return VCU_GCE_NOSPACE;
+	b->Pa = logical.QuadPart;
+	return VCU_GCE_OK;
+}
+
+static int32_t GceSubmit(DEVICE_CONTEXT *c, WDFFILEOBJECT service, const struct mtkvcu_gce_submit *request,
+			 size_t length)
+{
+	VCU_GCE_CONTEXT *g = &c->Gce;
+	VCU_GCE_JOB *job = NULL;
+	GCE_BINDING binding;
+	int32_t r = VCU_GCE_OFFLINE;
+	unsigned capacity;
+
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL || length < sizeof(*request) ||
+	    !request->handle || request->count > VCODEC_CMDQ_CMD_MAX ||
+	    length != sizeof(*request) + (size_t)request->count * sizeof(struct mtkvcu_gce_op) ||
+	    vcu_gce_thread(request->codec, request->core) < 0)
+		return VCU_GCE_INVALID;
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	if (service != c->Service || !c->CodecReady || c->Codec.faulted || c->SurpriseRemoved ||
+	    !c->SetGceClocks || !g->Registers || !g->Timer || c->Core.run_seen != 1 || mmu_codec_faulted(&c->Mmu))
+		goto out;
+	for (ULONG i = 0; i < GCE_JOBS; i++) {
+		if (g->Jobs[i].State == GceFree) {
+			job = &g->Jobs[i];
+			break;
+		}
+	}
+	if (!job || g->Sequence == ~(ULONGLONG)0) {
+		r = VCU_GCE_BUSY;
+		goto out;
+	}
+	r = GcePacketAllocate(c);
+	if (r)
+		goto out;
+	capacity = request->count * 8u + 2u;
+	job->Words = ExAllocatePool2(POOL_FLAG_NON_PAGED, (size_t)capacity * sizeof(*job->Words), TAG);
+	if (!job->Words) {
+		r = VCU_GCE_NOSPACE;
+		goto out;
+	}
+	RtlZeroMemory(job->Buffers, sizeof(job->Buffers));
+	binding.Device = c;
+	binding.Job = job;
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	r = vcu_gce_compile(request, (const struct mtkvcu_gce_op *)(request + 1), GceOwnedScratch, &binding,
+			    g->PacketBus.QuadPart, job->Words, capacity, &job->Count);
+	if (!r) {
+		/* Codec address registers can refer to any valid codec IOVA.
+		 * Keep those mappings and the selected physical operands live. */
+		for (ULONG i = 0; i < VCU_BUFFERS; i++) {
+			if (c->Buffers[i].Iova)
+				job->Buffers[i] = TRUE;
+			if (job->Buffers[i])
+				c->Buffers[i].GceUses++;
+		}
+	}
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	if (r) {
+		ExFreePoolWithTag(job->Words, TAG);
+		job->Words = NULL;
+		goto out;
+	}
+	job->Service = service;
+	job->Sequence = ++g->Sequence;
+	job->Handle = request->handle;
+	job->Codec = request->codec;
+	job->Core = request->core;
+	job->Order = request->order;
+	job->Waiting = job->Discard = FALSE;
+	KeClearEvent(&job->Completion);
+	job->State = GceQueued;
+	if (!g->Active)
+		GcePump(c);
+out:
+	KeReleaseMutex(&c->CodecLock, FALSE);
+	return r;
+}
+
+static int32_t GceWait(DEVICE_CONTEXT *c, WDFFILEOBJECT service, const struct gce_obj *obj)
+{
+	VCU_GCE_JOB *job;
+	LARGE_INTEGER wait;
+	NTSTATUS s;
+	int32_t r;
+
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL || !obj->gce_handle ||
+	    (obj->codec_type != VCU_VDEC && obj->codec_type != VCU_VENC))
+		return VCU_GCE_INVALID;
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	job = GceOldest(&c->Gce, service, obj);
+	if (!job || job->Waiting) {
+		KeReleaseMutex(&c->CodecLock, FALSE);
+		return job ? VCU_GCE_BUSY : VCU_GCE_INVALID;
+	}
+	job->Waiting = TRUE;
+	KeReleaseMutex(&c->CodecLock, FALSE);
+
+	wait.QuadPart = -(LONGLONG)(GCE_JOBS + 1) * GCE_JOB_MS * 10000;
+	s = KeWaitForSingleObject(&job->Completion, Executive, UserMode, TRUE, &wait);
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	job->Waiting = FALSE;
+	if (job->State == GceDone && (s == STATUS_SUCCESS || job->Discard)) {
+		r = job->Discard ? VCU_E_INTR : job->Result;
+		job->State = GceFree;
+	} else {
+		r = s == STATUS_TIMEOUT ? VCU_GCE_TIMEOUT : VCU_E_INTR;
+	}
+	KeReleaseMutex(&c->CodecLock, FALSE);
+	return r;
+}
+
+static BOOLEAN GceEngineBusy(DEVICE_CONTEXT *c, enum codec_engine engine)
+{
+	ULONG codec = engine == CODEC_VDEC ? VCU_VDEC : VCU_VENC;
+
+	for (ULONG i = 0; i < GCE_JOBS; i++) {
+		VCU_GCE_JOB *job = &c->Gce.Jobs[i];
+
+		if ((job->State == GceQueued || job->State == GceRunning) && job->Codec == codec)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* CodecLock serializes admission, the journal and D0 teardown. The
  * provider mutex spans one transition on the same PASSIVE_LEVEL thread. */
 static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum codec_engine engine,
@@ -650,6 +1178,7 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
 	if (action == CodecDrain) {
 		c->CodecReady = FALSE;
+		GceCancel(c, FALSE, FALSE);
 		CloseCodecIrqs(c);
 	} else if (((action == CodecPut && !powerOnly) || action == CodecDrop) &&
 		   c->Codec.island[engine].active_owner == owner && owner) {
@@ -657,6 +1186,10 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 	}
 	if (c->Codec.faulted) {
 		r = CODEC_POWER_IO;
+		goto out;
+	}
+	if (action == CodecGet && !powerOnly && GceEngineBusy(c, engine)) {
+		r = CODEC_POWER_BUSY;
 		goto out;
 	}
 	if ((action == CodecDrain && !c->Codec.floor_uv) ||
@@ -667,7 +1200,7 @@ static int CodecTransition(DEVICE_CONTEXT *c, enum codec_action action, enum cod
 	if ((action == CodecGet && (!c->CodecReady || !c->CodecGates[engine] || !c->Regs[CodecLarb(engine)] ||
 				    mmu_codec_faulted(&c->Mmu) || c->Core.run_seen != 1 ||
 				    (!powerOnly && !VcuIrqAvailable(&c->CodecIrq[engine])))) ||
-	    !c->PowerQueried || v->Header.Version != MTK_VCODEC_POWER_CLOCK_VERSION ||
+	    !c->PowerQueried || v->Header.Version < MTK_VCODEC_POWER_CLOCK_VERSION ||
 	    !c->PowerToken || !c->ParentHeld)
 		goto out;
 	s = v->Enter(v->Header.Context, c->PowerToken);
@@ -985,6 +1518,7 @@ static NTSTATUS EvtCodecInterruptsStopping(WDFDEVICE device, WDF_POWER_DEVICE_ST
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
 	c->CodecReady = c->DmaReady = FALSE;
 	KeReleaseMutex(&c->BufferLock, FALSE);
+	GceCancel(c, FALSE, FALSE);
 	CloseCodecIrqs(c);
 	KeReleaseMutex(&c->CodecLock, FALSE);
 	return STATUS_SUCCESS;
@@ -1078,6 +1612,7 @@ static VOID EvtSurpriseRemoval(WDFDEVICE device)
 	InterlockedOr(&c->DisplayPortCalls, DISPLAY_PORTS_CLOSED);
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
 	c->CodecReady = FALSE;
+	GceCancel(c, TRUE, TRUE);
 	CloseCodecIrqs(c);
 	KeReleaseMutex(&c->CodecLock, FALSE);
 }
@@ -1102,15 +1637,15 @@ static void UnlockBuffer(VCU_BUFFER *b)
 	RtlZeroMemory(b, sizeof(*b));
 }
 
-static int PinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b, struct mem_obj *m)
+static int PinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b, struct mem_obj *m, int physical)
 {
 	PMDL mdl;
 	int r;
 	ULONG pages;
 	ULONGLONG iova = 0;
 
-	if (!m->len || m->len > MMU_CODEC_BYTES || !m->va || (m->va & (PAGE_SIZE - 1)) ||
-	    m->va > (ULONG_PTR)MmHighestUserAddress - m->len || m->pa || m->iova)
+	if (!m->len || m->len > (physical ? PAGE_SIZE : MMU_CODEC_BYTES) || !m->va ||
+	    (m->va & (PAGE_SIZE - 1)) || m->va > (ULONG_PTR)MmHighestUserAddress - m->len || m->pa || m->iova)
 		return VCU_E_INVAL;
 	pages = BYTES_TO_PAGES(m->len);
 	mdl = IoAllocateMdl((PVOID)(ULONG_PTR)m->va, pages * PAGE_SIZE, FALSE, FALSE, NULL);
@@ -1126,6 +1661,15 @@ static int PinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b, struct mem_obj *m)
 	b->Pages = mdl;
 	b->User = m->va;
 	b->Count = pages;
+	b->Bytes = m->len;
+	if (physical) {
+		r = GceMapScratch(c, b);
+		if (r)
+			UnlockBuffer(b);
+		else
+			m->pa = b->Pa;
+		return r;
+	}
 	ExAcquireFastMutex(&c->MmuLock);
 	r = mmu_codec_map(&c->Mmu, (const uint64_t *)MmGetMdlPfnArray(mdl), pages, &iova);
 	ExReleaseFastMutex(&c->MmuLock);
@@ -1146,7 +1690,15 @@ static int UnpinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b)
 
 	if (c->RetainDma)
 		return VCU_E_PERM;
-	if (c->Mmu.owned) {
+	if (b->GceUses)
+		return VCU_GCE_BUSY;
+	if (b->Pa) {
+		PHYSICAL_ADDRESS logical;
+
+		logical.QuadPart = b->Pa;
+		c->Gce.Adapter->DmaOperations->FreeCommonBuffer(c->Gce.Adapter, PAGE_SIZE, logical,
+							       b->Scratch, b->Scratch == b->SystemVa);
+	} else if (c->Mmu.owned) {
 		if (!c->ParentHeld || !b->Iova)
 			return VCU_E_PERM;
 		ExAcquireFastMutex(&c->MmuLock);
@@ -1184,11 +1736,14 @@ static int DropBuffers(DEVICE_CONTEXT *c)
 	return failure;
 }
 
-static int32_t VcuBufferCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
+static int32_t VcuBufferCall(DEVICE_CONTEXT *c, WDFFILEOBJECT service, struct mtkvcu_call *call)
 {
 	struct mem_obj m;
-	int alloc = call->cmd == VCU_MVA_ALLOCATION || call->cmd == VCU_UBE_MVA_ALLOCATION;
-	int freeRequest = call->cmd == VCU_MVA_FREE || call->cmd == VCU_UBE_MVA_FREE;
+	int physical = call->cmd == VCU_PA_ALLOCATION || call->cmd == VCU_PA_FREE;
+	int alloc = call->cmd == VCU_MVA_ALLOCATION || call->cmd == VCU_UBE_MVA_ALLOCATION ||
+		    call->cmd == VCU_PA_ALLOCATION;
+	int freeRequest = call->cmd == VCU_MVA_FREE || call->cmd == VCU_UBE_MVA_FREE ||
+			  call->cmd == VCU_PA_FREE;
 	int all = call->cmd == VCU_CACHE_FLUSH_ALL;
 	int result = alloc ? -12 : all ? 0 : VCU_E_INVAL;
 
@@ -1196,7 +1751,8 @@ static int32_t VcuBufferCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
 		return VCU_E_PERM;
 	RtlCopyMemory(&m, call->arg, sizeof(m));
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
-	if (!c->DmaReady || !c->Mmu.owned || !c->ParentHeld || mmu_codec_faulted(&c->Mmu)) {
+	if (service != c->Service || !c->DmaReady || !c->Mmu.owned || !c->ParentHeld ||
+	    (physical && !c->SetGceClocks) || mmu_codec_faulted(&c->Mmu)) {
 		result = VCU_E_PERM;
 		goto done;
 	}
@@ -1206,10 +1762,11 @@ static int32_t VcuBufferCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
 		if (alloc) {
 			if (b->Pages)
 				continue;
-			result = PinBuffer(c, b, &m);
+			result = PinBuffer(c, b, &m, physical);
 			break;
 		}
-		if (!b->Pages || !b->Iova || (!all && m.iova != b->Iova))
+		if (!b->Pages || (!all && (b->Pa ? !m.pa || m.pa != b->Pa : !m.iova || m.iova != b->Iova)) ||
+		    (freeRequest && physical != (b->Pa != 0)))
 			continue;
 		if (freeRequest) {
 			if (m.va != b->User)
@@ -1234,7 +1791,7 @@ done:
 }
 
 /* The service's calls. */
-static int32_t VcuCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
+static int32_t VcuCall(DEVICE_CONTEXT *c, WDFFILEOBJECT service, struct mtkvcu_call *call)
 {
 	struct share_obj *obj = (struct share_obj *)call->arg;
 	int r;
@@ -1242,12 +1799,20 @@ static int32_t VcuCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
 	switch (call->cmd) {
 	case VCU_MVA_ALLOCATION:
 	case VCU_UBE_MVA_ALLOCATION:
+	case VCU_PA_ALLOCATION:
+	case VCU_PA_FREE:
 	case VCU_MVA_FREE:
 	case VCU_UBE_MVA_FREE:
 	case VCU_CACHE_FLUSH_BUFF:
 	case VCU_CACHE_INVALIDATE_BUFF:
 	case VCU_CACHE_FLUSH_ALL:
-		return VcuBufferCall(c, call);
+		return VcuBufferCall(c, service, call);
+	case VCU_GCE_WAIT_CALLBACK: {
+		struct gce_obj wait;
+
+		RtlCopyMemory(&wait, call->arg, sizeof(wait));
+		return GceWait(c, service, &wait);
+	}
 	}
 	switch (VCU_IOC_NR(call->cmd)) {
 	case VCU_IOC_NR(VCU_SET_OBJECT):
@@ -1273,8 +1838,7 @@ static int32_t VcuCall(DEVICE_CONTEXT *c, struct mtkvcu_call *call)
 	case 12: /* VCU_SET_LOG */
 		return 0;
 	default:
-		/* GCE and its physical pages require the command-queue owner. */
-		return -95; /* EOPNOTSUPP */
+		return VCU_GCE_OFFLINE;
 	}
 }
 
@@ -1463,7 +2027,7 @@ static NTSTATUS OpenEncoder(DEVICE_CONTEXT *c, WDFFILEOBJECT file, const MTK_VEN
 		goto out;
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
 	ready = c->CodecReady && c->CodecGates[CODEC_VENC] && c->Regs[MMU_BLK_LARB7] &&
-		c->Power.Header.Version == MTK_VCODEC_POWER_CLOCK_VERSION;
+		c->Power.Header.Version >= MTK_VCODEC_POWER_CLOCK_VERSION;
 	KeReleaseMutex(&c->CodecLock, FALSE);
 	if (!ready)
 		goto out;
@@ -1594,10 +2158,24 @@ static VOID EvtIoInCallerContext(WDFDEVICE device, WDFREQUEST request)
 			/* METHOD_BUFFERED: in and out are the same system buffer. */
 			struct mtkvcu_call *call = out;
 
-			call->result = VcuCall(c, call);
+			call->result = VcuCall(c, WdfRequestGetFileObject(request), call);
 			info = sizeof(*call);
 		}
 		break;
+	case IOCTL_MTKVCU_GCE_SUBMIT: {
+		size_t length;
+
+		s = WdfRequestRetrieveInputBuffer(request, sizeof(struct mtkvcu_gce_submit), &in, &length);
+		if (NT_SUCCESS(s))
+			s = WdfRequestRetrieveOutputBuffer(request, sizeof(struct mtkvcu_gce_reply), &out, NULL);
+		if (NT_SUCCESS(s)) {
+			int32_t result = GceSubmit(c, WdfRequestGetFileObject(request), in, length);
+
+			((struct mtkvcu_gce_reply *)out)->result = result;
+			info = sizeof(struct mtkvcu_gce_reply);
+		}
+		break;
+	}
 	case IOCTL_MTKVCU_SHMEM:
 		s = WdfRequestRetrieveInputBuffer(request, sizeof(struct mtkvcu_shmem), &in, NULL);
 		if (NT_SUCCESS(s))
@@ -1679,6 +2257,7 @@ static VOID EvtFileCleanup(WDFFILEOBJECT file)
 	}
 	vcu_core_daemon_gone(&c->Core);
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	GceCancel(c, TRUE, FALSE);
 	CloseCodecIrqs(c);
 	KeReleaseMutex(&c->CodecLock, FALSE);
 	CloseSessions(c, NULL);
@@ -1841,6 +2420,8 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 				c->Regs[MMU_BLK_LARB7] = MapVcuPage(k, 0, r, d);
 			} else if (k == R_VENC_GATE && !c->CodecGates[CODEC_VENC]) {
 				c->CodecGates[CODEC_VENC] = MapVcuPage(k, 0, r, d);
+			} else if (k == R_GCE && !c->Gce.Registers) {
+				c->Gce.Registers = MapVcuPage(k, 0, r, d);
 			}
 		}
 		if (k == R_IOMMU || k == R_LARB0 || k == R_LARB1) {
@@ -1873,8 +2454,10 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 	UNREFERENCED_PARAMETER(translated);
 	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	c->CodecReady = FALSE;
+	GceCancel(c, TRUE, TRUE);
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
-	c->DmaReady = c->CodecReady = FALSE;
+	c->DmaReady = FALSE;
 	CloseCodecIrqs(c);
 	mmu = MmuRelease(c);
 	cleanup = DropBuffers(c);
@@ -1894,6 +2477,19 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 				MmUnmapIoSpace(c->CodecIrq[i].Regs[page], VCU_REGISTER_BYTES);
 			c->CodecIrq[i].Regs[page] = NULL;
 		}
+	}
+	if (c->Gce.Registers) {
+		MmUnmapIoSpace(c->Gce.Registers, VCU_REGISTER_BYTES);
+		c->Gce.Registers = NULL;
+	}
+	if (c->Gce.Packet && !c->Gce.Unsafe) {
+		c->Gce.Adapter->DmaOperations->FreeCommonBuffer(c->Gce.Adapter, GCE_PACKET_BYTES, c->Gce.PacketBus,
+							       c->Gce.Packet, FALSE);
+		c->Gce.Packet = NULL;
+	}
+	if (c->Gce.Adapter && !c->Gce.Unsafe && !c->RetainDma && !cleanup) {
+		c->Gce.Adapter->DmaOperations->PutDmaAdapter(c->Gce.Adapter);
+		c->Gce.Adapter = NULL;
 	}
 	KeReleaseMutex(&c->BufferLock, FALSE);
 	KeReleaseMutex(&c->CodecLock, FALSE);
@@ -1919,6 +2515,7 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	WDF_IO_QUEUE_CONFIG q;
 	WDF_QUERY_INTERFACE_CONFIG qi;
 	WDF_WORKITEM_CONFIG irqWork;
+	WDF_TIMER_CONFIG gceTimer;
 	WDFWORKITEM faultWork = NULL;
 	UNICODE_STRING ref;
 	DEVICE_CONTEXT *c;
@@ -1966,6 +2563,17 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 	KeInitializeMutex(&c->CodecLock, 0);
 	c->Codec.ops = &CodecOps;
 	c->Codec.ctx = c;
+	c->Gce.Io = (struct vcu_gce_io){&c->Gce, GceRead, GceWrite, MmuDelay, MmuSync};
+	c->Gce.Hw.io = &c->Gce.Io;
+	for (i = 0; i < GCE_JOBS; i++)
+		KeInitializeEvent(&c->Gce.Jobs[i].Completion, NotificationEvent, FALSE);
+	WDF_TIMER_CONFIG_INIT(&gceTimer, EvtGceTimer);
+	gceTimer.AutomaticSerialization = FALSE;
+	WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+	attr.ParentObject = device;
+	attr.ExecutionLevel = WdfExecutionLevelPassive;
+	if (!NT_SUCCESS(WdfTimerCreate(&gceTimer, &attr, &c->Gce.Timer)))
+		c->Gce.Timer = NULL;
 
 	WDF_WORKITEM_CONFIG_INIT(&irqWork, EvtCodecIrqFault);
 	irqWork.AutomaticSerialization = FALSE;

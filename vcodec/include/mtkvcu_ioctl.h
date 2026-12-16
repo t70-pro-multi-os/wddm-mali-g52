@@ -69,4 +69,20 @@ struct mtkvcu_map {
 #define IOCTL_MTKVCU_DEVINFO MTKVCU_CTL(0x903)
 #define MTKVCU_DEVINFO_MAX 1604
 
+/* A copied, flat GCE command batch. The request is followed by count ops;
+ * the nested daemon pointer never crosses the service boundary. */
+#define IOCTL_MTKVCU_GCE_SUBMIT MTKVCU_CTL(0x904)
+struct mtkvcu_gce_submit {
+	uint64_t handle;
+	uint32_t order, codec, core, count;
+};
+struct mtkvcu_gce_op {
+	uint64_t addr, data;
+	uint32_t mask, dma_offset, dma_size;
+	uint8_t opcode, reserved[3];
+};
+struct mtkvcu_gce_reply {
+	int32_t result;
+};
+
 #endif

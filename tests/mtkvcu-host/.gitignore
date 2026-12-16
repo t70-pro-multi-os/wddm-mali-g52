@@ -3,3 +3,4 @@ service
 codec-power
 codec-irq-test
 codec-irq-wdm-test
+gce-test
