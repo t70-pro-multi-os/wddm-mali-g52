@@ -8,8 +8,9 @@
  * the host sets it on every thread it starts (plat_thread_start) and checks
  * at start that the kernel keeps it across switches (vcuhost --tpidr-test).
  */
-#include "plat.h"
+#include "rt.h"
 #include "mtkvcu_ioctl.h"
+#include "vdec_mmio_decode.h"
 
 typedef int BOOL;
 typedef unsigned long DWORD;
@@ -458,6 +459,124 @@ int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, v
 	return 0;
 }
 
+
+/* User addresses are markers only. Keep the window pinned across a transfer
+ * so munmap cannot free or recycle it while the handler is using it. */
+struct vcu_reg_window {
+	uintptr_t base;
+	size_t len;
+	intptr_t file;
+	uint32_t offset;
+	int prot, closing;
+	volatile uint32_t in_flight;
+};
+
+static struct vcu_reg_window vcu_windows[64];
+static rt_lock vcu_windows_lock;
+static void *vcu_exception_handler;
+
+void *plat_vcu_reg_map(intptr_t file, uint32_t offset, size_t len, int prot)
+{
+	void *base;
+
+	if (file <= 0 || !len || ((offset | len) & (PLAT_PAGE - 1u)) ||
+	    offset >= MTKVCU_VDEC_REG_BYTES || len > MTKVCU_VDEC_REG_BYTES - offset ||
+	    (prot != PLAT_R && prot != (PLAT_R | PLAT_W)))
+		return (void *)(intptr_t)-E_INVAL;
+	if (!__atomic_load_n(&vcu_exception_handler, __ATOMIC_ACQUIRE))
+		return (void *)(intptr_t)-E_NOSYS;
+
+	base = plat_reserve(len); /* private PAGE_NOACCESS marker */
+	if (!base)
+		return (void *)(intptr_t)-E_NOMEM;
+
+	rt_lock_take(&vcu_windows_lock);
+	for (unsigned i = 0; i < sizeof(vcu_windows) / sizeof(*vcu_windows); i++) {
+		struct vcu_reg_window *w = &vcu_windows[i];
+
+		if (w->base)
+			continue;
+		w->base = (uintptr_t)base;
+		w->len = len;
+		w->file = file;
+		w->offset = offset;
+		w->prot = prot;
+		w->closing = 0;
+		rt_lock_give(&vcu_windows_lock);
+		return base;
+	}
+	rt_lock_give(&vcu_windows_lock);
+	plat_release(base, len);
+	return (void *)(intptr_t)-E_NOMEM;
+}
+
+int plat_vcu_reg_unmap(void *addr, size_t len)
+{
+	uintptr_t base = (uintptr_t)addr;
+	struct vcu_reg_window *w = 0;
+	uint32_t n;
+
+	rt_lock_take(&vcu_windows_lock);
+	for (unsigned i = 0; i < sizeof(vcu_windows) / sizeof(*vcu_windows); i++) {
+		struct vcu_reg_window *candidate = &vcu_windows[i];
+
+		if (!candidate->base ||
+		    (base >= candidate->base ? base - candidate->base >= candidate->len
+					     : len <= candidate->base - base))
+			continue;
+		if (base != candidate->base || len != candidate->len || candidate->closing) {
+			rt_lock_give(&vcu_windows_lock);
+			return -E_INVAL;
+		}
+		w = candidate;
+		w->closing = 1;
+		break;
+	}
+	rt_lock_give(&vcu_windows_lock);
+	if (!w)
+		return 0;
+
+	while ((n = __atomic_load_n(&w->in_flight, __ATOMIC_ACQUIRE)) != 0)
+		plat_wait32(&w->in_flight, n, -1);
+
+	rt_lock_take(&vcu_windows_lock);
+	int released = VirtualFree(addr, 0, MEM_RELEASE);
+
+	if (released)
+		w->base = 0;
+	else
+		w->closing = 0;
+	rt_lock_give(&vcu_windows_lock);
+	return released ? 1 : -E_IO;
+}
+
+static struct vcu_reg_window *vcu_reg_pin(uintptr_t addr, int write)
+{
+	struct vcu_reg_window *pinned = 0;
+
+	rt_lock_take(&vcu_windows_lock);
+	for (unsigned i = 0; i < sizeof(vcu_windows) / sizeof(*vcu_windows); i++) {
+		struct vcu_reg_window *w = &vcu_windows[i];
+
+		if (!w->base || w->closing || !(w->prot & (write ? PLAT_W : PLAT_R)) ||
+		    addr < w->base || addr - w->base > w->len - sizeof(uint32_t))
+			continue;
+		if (__atomic_load_n(&w->in_flight, __ATOMIC_RELAXED) != UINT32_MAX) {
+			__atomic_add_fetch(&w->in_flight, 1, __ATOMIC_RELAXED);
+			pinned = w;
+		}
+		break;
+	}
+	rt_lock_give(&vcu_windows_lock);
+	return pinned;
+}
+
+static void vcu_reg_unpin(struct vcu_reg_window *w)
+{
+	if (__atomic_sub_fetch(&w->in_flight, 1, __ATOMIC_RELEASE) == 0)
+		plat_wake32(&w->in_flight, 1);
+}
+
 int64_t plat_file_size(intptr_t h)
 {
 	LARGE_INTEGER s;
@@ -465,8 +584,7 @@ int64_t plat_file_size(intptr_t h)
 	return GetFileSizeEx((HANDLE)h, &s) ? s : -5;
 }
 
-/* Crash reports through a vectored handler: any error-class exception is a
- * crash here, as nothing in the host or the stock code uses SEH. */
+/* Crash reports and VDEC marker transfers through the vectored handler. */
 struct exc_record {
 	uint32_t code, flags;
 	void *next;
@@ -484,6 +602,55 @@ struct exc_pointers {
 	struct arm64_context *ctx;
 };
 
+
+static int vcu_reg_exception(const struct exc_record *rec, struct arm64_context *ctx)
+{
+	struct vdec_mmio_access access;
+	struct vcu_reg_window *window;
+	struct mtkvcu_vdec_reg32 request, reply;
+	uint32_t word, got;
+	uintptr_t address, pc;
+	int write, handled = 0;
+
+	/* Only continuable data AVs with both control and integer context. */
+	if (rec->flags || rec->nparams != 2 || rec->info[0] > 1 ||
+	    (ctx->flags & 0x00400003u) != 0x00400003u)
+		return 0;
+	address = (uintptr_t)rec->info[1];
+	pc = (uintptr_t)ctx->pc;
+	write = rec->info[0] == 1;
+	if (!pc || ((pc | address) & 3u) || pc > UINTPTR_MAX - 4 ||
+	    pc != (uintptr_t)rec->address)
+		return 0;
+
+	if (elf_rx_instruction(pc, &word) != 1 || !vdec_mmio_decode(word, ctx->x, &access) ||
+	    access.address != address || access.write != write)
+		return 0;
+	window = vcu_reg_pin(address, write);
+	if (!window)
+		return 0;
+
+	request.offset = window->offset + (uint32_t)(address - window->base);
+	request.op = write ? MTKVCU_VDEC_REG_WRITE : MTKVCU_VDEC_REG_READ;
+	request.value = write && access.rt != 31 ? (uint32_t)ctx->x[access.rt] : 0;
+	request.reserved = 0;
+	if (plat_vcu_ioctl(window->file, IOCTL_MTKVCU_VDEC_REG32, &request, sizeof(request),
+			   &reply, sizeof(reply), &got) ||
+	    got != sizeof(reply) || reply.offset != request.offset ||
+	    reply.op != request.op || reply.reserved)
+		goto out;
+
+	if (access.writeback)
+		ctx->x[access.rn] = address;
+	if (!write && access.rt != 31)
+		ctx->x[access.rt] = reply.value; /* Wt writes zero extend to Xt */
+	ctx->pc = pc + sizeof(word);
+	handled = 1;
+out:
+	vcu_reg_unpin(window);
+	return handled;
+}
+
 static plat_crash_fn crash_fn;
 
 static long on_exception(void *p)
@@ -494,7 +661,11 @@ static long on_exception(void *p)
 	if ((e->rec->code & 0xc0000000u) != 0xc0000000u)
 		return 0; /* EXCEPTION_CONTINUE_SEARCH */
 	switch (e->rec->code) {
-	case 0xc0000005: what = "access violation"; break;
+	case 0xc0000005:
+		if (vcu_reg_exception(e->rec, e->ctx))
+			return -1; /* EXCEPTION_CONTINUE_EXECUTION */
+		what = "access violation";
+		break;
 	case 0xc000001d: what = "illegal instruction"; break;
 	case 0xc00000fd: what = "stack overflow"; break;
 	case 0xc0000094: what = "integer divide by zero"; break;
@@ -509,7 +680,8 @@ static long on_exception(void *p)
 void plat_set_crash_handler(plat_crash_fn fn)
 {
 	crash_fn = fn;
-	AddVectoredExceptionHandler(1, on_exception);
+	__atomic_store_n(&vcu_exception_handler, AddVectoredExceptionHandler(1, on_exception),
+			 __ATOMIC_RELEASE);
 }
 
 /* Process entry. */

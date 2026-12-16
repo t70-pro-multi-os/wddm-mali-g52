@@ -168,6 +168,7 @@ int elf_run_init(struct elfobj *o);
 void *elf_sym(struct elfobj *o, const char *name);	/* o and its deps */
 void *elf_sym_global(const char *name);
 uintptr_t elf_entry(struct elfobj *o);
+int elf_rx_instruction(uintptr_t pc, uint32_t *word);
 const char *elf_describe(uintptr_t addr, char *buf, size_t n);
 /* /proc/self/maps lines for the loaded objects, as bionic maps them. */
 size_t elf_maps_text(char *buf, size_t cap);

@@ -38,16 +38,24 @@ GCE_SRC = gce.c $(MTKVCU)/gce_core.c $(MTKVCU)/gce_hw.c
 gce-test: $(GCE_SRC) $(MTKVCU)/gce_core.h $(MTKVCU)/gce_hw.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
 	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ $(GCE_SRC)
 
-run: mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test gce-test
+vdec-mmio-test: vdec-mmio.c $(MTKVCU)/vdec_mmio.h $(INC)/mtkvcu_ioctl.h
+	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ vdec-mmio.c
+
+vdec-mmio-decode-test: ../../vcodec/tests/vdec-mmio-decode.c $(HOST)/vdec_mmio_decode.h
+	$(CC) $(CFLAGS) -o $@ $<
+
+run: mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test gce-test vdec-mmio-test vdec-mmio-decode-test
 	./mtkvcu-host
 	./service
 	./codec-power
 	./codec-irq-test
 	./codec-irq-wdm-test
 	./gce-test
+	./vdec-mmio-test
+	./vdec-mmio-decode-test
 
 record:
 	python3 record-test.py
 
 clean:
-	rm -f mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test gce-test
+	rm -f mtkvcu-host service codec-power codec-irq-test codec-irq-wdm-test gce-test vdec-mmio-test vdec-mmio-decode-test

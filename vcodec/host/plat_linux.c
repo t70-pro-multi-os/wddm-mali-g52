@@ -373,6 +373,22 @@ int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, v
 	return -38;	/* ENOSYS */
 }
 
+void *plat_vcu_reg_map(intptr_t file, uint32_t offset, size_t len, int prot)
+{
+	(void)file;
+	(void)offset;
+	(void)len;
+	(void)prot;
+	return (void *)(intptr_t)-38;	/* ENOSYS */
+}
+
+int plat_vcu_reg_unmap(void *addr, size_t len)
+{
+	(void)addr;
+	(void)len;
+	return 0;
+}
+
 int64_t plat_file_size(intptr_t h)
 {
 	int64_t cur = plat_seek(h, 0, 1), end;

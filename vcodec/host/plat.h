@@ -95,6 +95,14 @@ intptr_t plat_vcu_open(void);
 int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t in_len, void *out, uint32_t out_len,
 		   uint32_t *got);
 
+
+/* Private marker for a page-aligned VDEC aperture window after ABI negotiation.
+ * Keep the service handle open until its markers have been unmapped.
+ * Map returns a pointer or -errno as a pointer. Unmap returns 1 for an
+ * exact removal, 0 for an unrelated range, or -errno. */
+void *plat_vcu_reg_map(intptr_t file, uint32_t offset, size_t len, int prot);
+int plat_vcu_reg_unmap(void *addr, size_t len);
+
 /* Crash reports: the handler gets the faulting pc, lr, sp, address and a
  * short description, and decides what to print; then the process ends. */
 typedef void (*plat_crash_fn)(uint64_t pc, uint64_t lr, uint64_t sp,

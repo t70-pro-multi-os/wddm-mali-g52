@@ -37,6 +37,7 @@
 #include "gce_hw.h"
 #include "mmu_core.h"
 #include "vcu_devinfo.h"
+#include "vdec_mmio.h"
 #include "mtkvcu_ioctl.h"
 #include "MtkMmIommuInterface.h"
 #include "VcodecPowerInterface.h"
@@ -95,6 +96,7 @@ static const struct {
 #define VDEC_GSIV 490u
 #define VENC_GSIV 374u
 #define VCU_REGISTER_BYTES 0x1000u
+C_ASSERT(VCU_VDEC_MMIO_PAGE_BYTES == VCU_REGISTER_BYTES);
 #define DISPLAY_PORTS_CLOSED ((LONG)MINLONG)
 C_ASSERT(NRANGES == R_VENC_GATE + 1);
 #define IOMMU_GSIV 335
@@ -263,6 +265,7 @@ typedef struct {
 	BOOLEAN CodecReady;
 	PUCHAR CodecGates[CODEC_ENGINES];
 	VCU_CODEC_IRQ CodecIrq[CODEC_ENGINES];
+	PUCHAR VdecCpuRegs[VCU_VDEC_MMIO_PAGE_COUNT];
 	KMUTEX BufferLock;
 	BOOLEAN DmaReady, BuffersPending, RetainDma;
 	volatile LONG SurpriseRemoved;
@@ -281,6 +284,7 @@ typedef struct {
 	ULONG Found;
 	ULONG Ranges, Interrupts;
 	WDFFILEOBJECT Service;
+	PEPROCESS ServiceProcess;	/* owned reference, under BufferLock */
 	PMDL ShmemMdl;
 	ULONG Hellos;
 	RECORD *Rec;
@@ -2027,6 +2031,80 @@ static void DropShmem(DEVICE_CONTEXT *c)
 	c->ShmemMdl = NULL;
 }
 
+static BOOLEAN VdecRegResourcesReady(const DEVICE_CONTEXT *c)
+{
+	for (ULONG i = 0; i < VCU_VDEC_MMIO_PAGE_COUNT; ++i)
+		if (!c->VdecCpuRegs[i])
+			return FALSE;
+	return TRUE;
+}
+
+/* VDEC word accesses from the service's CPU. The register pages are
+ * kernel mappings of VCU0 resources. Hold the codec and buffer locks
+ * through the transfer to serialize it with power-down and service
+ * handover. The table lock protects the VDEC larb's verified DMA route. */
+static NTSTATUS VdecReg32(DEVICE_CONTEXT *c, WDFREQUEST request, struct mtkvcu_vdec_reg32 *reg)
+{
+	NTSTATUS s = STATUS_DEVICE_NOT_READY;
+	int page = -1;
+
+	if (reg->op > MTKVCU_VDEC_REG_WRITE || reg->reserved ||
+	    (reg->op != MTKVCU_VDEC_REG_WRITE && reg->value) ||
+	    (reg->op == MTKVCU_VDEC_REG_QUERY && reg->offset))
+		return STATUS_INVALID_PARAMETER;
+	if (reg->op != MTKVCU_VDEC_REG_QUERY) {
+		page = vcu_vdec_mmio_access(reg->offset, reg->op == MTKVCU_VDEC_REG_WRITE);
+		if (page < 0)
+			return STATUS_ACCESS_DENIED;
+	}
+	if (WdfRequestGetRequestorMode(request) != UserMode)
+		return STATUS_ACCESS_DENIED;
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+		return STATUS_INVALID_DEVICE_STATE;
+
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	if (WdfRequestGetFileObject(request) != c->Service || PsGetCurrentProcess() != c->ServiceProcess) {
+		s = STATUS_ACCESS_DENIED;
+		goto done;
+	}
+	if (c->SurpriseRemoved)
+		goto done;
+	if (reg->op == MTKVCU_VDEC_REG_QUERY) {
+		if (!VdecRegResourcesReady(c))
+			goto done;
+		/* Negotiation does not touch the powered register block. */
+		reg->value = MTKVCU_VDEC_REG_ABI;
+		s = STATUS_SUCCESS;
+		goto done;
+	}
+	if (!c->CodecReady || !c->DmaReady || !c->ParentHeld || c->Codec.faulted ||
+	    c->Gce.Unsafe || c->Core.run_seen != 1 || !c->VdecCpuRegs[page] ||
+	    !c->Codec.island[CODEC_VDEC].active_owner)
+		goto done;
+	if (GceEngineBusy(c, CODEC_VDEC)) {
+		s = STATUS_DEVICE_BUSY;
+		goto done;
+	}
+
+	ExAcquireFastMutex(&c->MmuLock);
+	if (c->Mmu.owned && !mmu_codec_faulted(&c->Mmu) && c->Mmu.routes[MMU_CODEC_VDEC].active) {
+		volatile ULONG *p = (volatile ULONG *)(c->VdecCpuRegs[page] +
+			(reg->offset & (VCU_REGISTER_BYTES - 1)));
+
+		if (reg->op == MTKVCU_VDEC_REG_READ)
+			reg->value = READ_REGISTER_ULONG(p);
+		else
+			WRITE_REGISTER_ULONG(p, reg->value);
+		s = STATUS_SUCCESS;
+	}
+	ExReleaseFastMutex(&c->MmuLock);
+done:
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	KeReleaseMutex(&c->CodecLock, FALSE);
+	return s;
+}
+
 static BOOLEAN HasFileRef(WDFFILEOBJECT file, PCUNICODE_STRING ref)
 {
 	PUNICODE_STRING name = file ? WdfFileObjectGetFileName(file) : NULL;
@@ -2266,7 +2344,7 @@ static NTSTATUS VdecSubmit(DEVICE_CONTEXT *c, VCU_SESSION *slot, const MTK_VDEC_
 		return STATUS_INVALID_PARAMETER;
 	/* The stock validation library needs the boot data at first START.
 	 * The service can still start and answer capability queries. */
-	if (c->DevinfoLen <= sizeof(uint32_t))
+	if (c->DevinfoLen <= sizeof(uint32_t) || !VdecRegResourcesReady(c))
 		return STATUS_DEVICE_NOT_READY;
 	if (slot->NeedsDrain || slot->NeedsFlush)
 		return STATUS_INVALID_DEVICE_STATE;
@@ -2579,6 +2657,7 @@ static void VdecQuery(DEVICE_CONTEXT *c, MTK_VDEC_QUERY_OUT *out)
 	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
 	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
 	ready = c->DevinfoLen > sizeof(uint32_t) && !c->DecoderBlocked && CanOpenCodec(c) && c->CodecReady &&
+		VdecRegResourcesReady(c) &&
 		c->CodecGates[CODEC_VDEC] && c->Regs[CodecLarb(CODEC_VDEC)] &&
 		c->PowerQueried && c->PowerToken && c->ParentHeld &&
 		c->Power.Header.Version >= MTK_VCODEC_POWER_CLOCK_VERSION &&
@@ -2723,6 +2802,20 @@ static VOID EvtIoInCallerContext(WDFDEVICE device, WDFREQUEST request)
 		if (NT_SUCCESS(s))
 			s = TakeShmem(c, in);
 		break;
+	case IOCTL_MTKVCU_VDEC_REG32:
+		if (p.Parameters.DeviceIoControl.InputBufferLength != sizeof(struct mtkvcu_vdec_reg32) ||
+		    p.Parameters.DeviceIoControl.OutputBufferLength != sizeof(struct mtkvcu_vdec_reg32)) {
+			s = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		s = WdfRequestRetrieveOutputBuffer(request, sizeof(struct mtkvcu_vdec_reg32), &out, NULL);
+		if (NT_SUCCESS(s)) {
+			/* The buffered request shares its input and output. */
+			s = VdecReg32(c, request, out);
+			if (NT_SUCCESS(s))
+				info = sizeof(struct mtkvcu_vdec_reg32);
+		}
+		break;
 	case IOCTL_MTKVCU_MAP:
 		s = WdfRequestRetrieveInputBuffer(request, sizeof(struct mtkvcu_map), &in, NULL);
 		if (NT_SUCCESS(s)) {
@@ -2782,8 +2875,11 @@ static VOID EvtFileCreate(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJECT fi
 		s = STATUS_DEVICE_NOT_READY;
 	else if (InterlockedCompareExchangePointer((PVOID volatile *)&c->Service, file, NULL) != NULL)
 		s = STATUS_SHARING_VIOLATION;
-	else
+	else {
+		c->ServiceProcess = PsGetCurrentProcess();
+		ObReferenceObject(c->ServiceProcess);
 		c->DecoderBlocked = FALSE;
+	}
 	KeReleaseMutex(&c->BufferLock, FALSE);
 	KeReleaseMutex(&c->SessionLock, FALSE);
 	if (s == STATUS_SUCCESS)
@@ -2794,6 +2890,7 @@ static VOID EvtFileCreate(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJECT fi
 static VOID EvtFileCleanup(WDFFILEOBJECT file)
 {
 	DEVICE_CONTEXT *c = Ctx(WdfFileObjectGetDevice(file));
+	PEPROCESS serviceProcess;
 	int r;
 
 	if (c->Service != file) {
@@ -2812,8 +2909,11 @@ static VOID EvtFileCleanup(WDFFILEOBJECT file)
 	r = DropBuffers(c);
 	RecWrite(c, VCU_SERVICE, r ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS, HandleToULong(PsGetCurrentProcessId()),
 		 0, c->Core.sends, c->Core.timeouts);
+	serviceProcess = c->ServiceProcess;
+	c->ServiceProcess = NULL;
 	InterlockedExchangePointer((PVOID volatile *)&c->Service, NULL);
 	KeReleaseMutex(&c->BufferLock, FALSE);
+	ObDereferenceObject(serviceProcess);
 }
 
 /* VCU0's DVIN, LK's devinfo as the firmware republishes it, kept for the
@@ -2901,6 +3001,23 @@ static void MapCodecInterruptPages(DEVICE_CONTEXT *c, ULONG range, const CM_PART
 	}
 }
 
+static BOOLEAN VdecRegAlias(ULONG i)
+{
+	return i == VCU_VDEC_MMIO_PAGE_BASE || i == VCU_VDEC_MMIO_PAGE_MISC0 || i == VCU_VDEC_MMIO_PAGE_SYS;
+}
+
+static void MapVdecCpuPages(DEVICE_CONTEXT *c, const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw,
+			    const CM_PARTIAL_RESOURCE_DESCRIPTOR *translated)
+{
+	/* Reuse pages already mapped by the IRQ and island drivers. */
+	c->VdecCpuRegs[VCU_VDEC_MMIO_PAGE_BASE] = c->CodecIrq[CODEC_VDEC].Regs[CODEC_IRQ_DEC_BASE];
+	c->VdecCpuRegs[VCU_VDEC_MMIO_PAGE_MISC0] = c->CodecIrq[CODEC_VDEC].Regs[CODEC_IRQ_DEC_MISC];
+	c->VdecCpuRegs[VCU_VDEC_MMIO_PAGE_SYS] = c->CodecGates[CODEC_VDEC];
+	for (ULONG i = 0; i < VCU_VDEC_MMIO_PAGE_COUNT; ++i)
+		if (!VdecRegAlias(i) && !c->VdecCpuRegs[i])
+			c->VdecCpuRegs[i] = MapVcuPage(R_VDEC, vcu_vdec_mmio_pages[i] * VCU_REGISTER_BYTES, raw, translated);
+}
+
 static void RememberCodecInterrupt(DEVICE_CONTEXT *c, const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw,
 				   const CM_PARTIAL_RESOURCE_DESCRIPTOR *translated)
 {
@@ -2962,6 +3079,7 @@ static NTSTATUS EvtPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESL
 					c->CodecGates[CODEC_VDEC] = MapVcuPage(k, VDEC_GATE_OFFSET, r, d);
 				if (!c->Regs[MMU_BLK_LARB4])
 					c->Regs[MMU_BLK_LARB4] = MapVcuPage(k, VDEC_LARB_OFFSET, r, d);
+				MapVdecCpuPages(c, r, d);
 			} else if (k == R_LARB7 && !c->Regs[MMU_BLK_LARB7]) {
 				c->Regs[MMU_BLK_LARB7] = MapVcuPage(k, 0, r, d);
 			} else if (k == R_VENC_GATE && !c->CodecGates[CODEC_VENC]) {
@@ -3013,6 +3131,11 @@ static NTSTATUS EvtReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
 		 * Drop our interface reference so provider withdrawal can finish. */
 		SpmDetach(c);
 		RecWrite(c, VCU_SPM_LEASE, power, 0, c->ParentHeld, 0, 0);
+	}
+	for (ULONG i = 0; i < VCU_VDEC_MMIO_PAGE_COUNT; ++i) {
+		if (c->VdecCpuRegs[i] && !VdecRegAlias(i))
+			MmUnmapIoSpace(c->VdecCpuRegs[i], VCU_REGISTER_BYTES);
+		c->VdecCpuRegs[i] = NULL;
 	}
 	for (ULONG i = 0; i < CODEC_ENGINES; ++i) {
 		if (c->CodecGates[i])

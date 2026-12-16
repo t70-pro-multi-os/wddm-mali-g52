@@ -52,8 +52,8 @@ struct mtkvcu_shmem {
 	uint64_t len;
 };
 
-/* Map a register window (a /dev/vcu mmap offset below 1 GiB, inside the
- * codec's ranges) into the caller; out: the address. */
+/* Legacy register map request. The driver does not map codec MMIO into
+ * the service. Use the VDEC register transfer request below. */
 #define IOCTL_MTKVCU_MAP MTKVCU_CTL(0x902)
 struct mtkvcu_map {
 	uint64_t offset;
@@ -83,6 +83,21 @@ struct mtkvcu_gce_op {
 };
 struct mtkvcu_gce_reply {
 	int32_t result;
+};
+
+/* CPU register transfers through the VDEC driver's kernel mappings. An
+ * offset is relative to the MT6789 VDEC aperture in the stock VCU node.
+ * QUERY takes zero fields and returns the supported ABI in value.
+ * READ takes a zero value and returns the word. WRITE takes the word.
+ * The same service process must own the live decoder hardware lock for
+ * transfers. No address in the driver's address space is returned. */
+#define IOCTL_MTKVCU_VDEC_REG32 MTKVCU_CTL(0x905)
+#define MTKVCU_VDEC_REG_BASE 0x16000000ull
+#define MTKVCU_VDEC_REG_BYTES 0x40000u
+#define MTKVCU_VDEC_REG_ABI 1u
+enum mtkvcu_vdec_reg_op { MTKVCU_VDEC_REG_QUERY, MTKVCU_VDEC_REG_READ, MTKVCU_VDEC_REG_WRITE };
+struct mtkvcu_vdec_reg32 {
+	uint32_t offset, op, value, reserved;
 };
 
 #endif

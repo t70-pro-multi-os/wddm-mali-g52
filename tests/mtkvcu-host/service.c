@@ -24,6 +24,27 @@ static uint32_t gce_expected_count = 2;
 static int gce_ioctl_result;
 static int gce_short_reply;
 static int32_t gce_reply_result;
+static unsigned reg_queries, reg_maps, reg_unmaps;
+static uint32_t reg_abi = MTKVCU_VDEC_REG_ABI;
+static int reg_query_result, reg_short_reply;
+_Alignas(PLAT_PAGE) static uint8_t reg_marker[PLAT_PAGE];
+
+void *plat_vcu_reg_map(intptr_t file, uint32_t offset, size_t len, int prot)
+{
+	assert(file == 77 && offset == 0x20000 && len == PLAT_PAGE && prot == (PLAT_R | PLAT_W));
+	++reg_maps;
+	return reg_marker;
+}
+
+int plat_vcu_reg_unmap(void *addr, size_t len)
+{
+	if (addr != reg_marker)
+		return 0;
+	if (len != sizeof(reg_marker))
+		return -E_INVAL;
+	++reg_unmaps;
+	return 1;
+}
 
 void *rt_malloc(size_t size) { return malloc(size); }
 void rt_free(void *ptr) { free(ptr); }
@@ -97,8 +118,20 @@ int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t len, void
 		*got = 0;
 		return 0;
 	}
-	if (code == IOCTL_MTKVCU_MAP)
-		return -E_AGAIN;
+	if (code == IOCTL_MTKVCU_VDEC_REG32) {
+		struct mtkvcu_vdec_reg32 reply;
+
+		assert(in && out && got && len == sizeof(reply) && size == len);
+		memcpy(&reply, in, sizeof(reply));
+		assert(reply.op == MTKVCU_VDEC_REG_QUERY && !reply.offset && !reply.value && !reply.reserved);
+		++reg_queries;
+		if (reg_query_result)
+			return reg_query_result;
+		reply.value = reg_abi;
+		memcpy(out, &reply, sizeof(reply));
+		*got = size - reg_short_reply;
+		return 0;
+	}
 	struct mtkvcu_call *c = out;
 	assert(code == IOCTL_MTKVCU_CALL && in == out && len == sizeof(*c) && size == len);
 	*got = size - short_result;
@@ -176,8 +209,25 @@ int main(void)
 	struct vfs_dev *d = &devices[0];
 	assert(d->mmap(NULL, NULL, sizeof(memory), 3, MAP_SHMEM_ALLOC_BASE) == memory);
 	assert(d->mmap(NULL, memory, 0x34000, 3, MAP_SHMEM_COMMIT_BASE) == memory);
-	assert((intptr_t)d->mmap(NULL, NULL, 4096, 3, 0x16000000) == -E_AGAIN);
-	assert((intptr_t)d->mmap(NULL, NULL, 4096, PLAT_X, 0x16000000) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, 0x17020000) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, MTKVCU_VDEC_REG_BASE + 4) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, PLAT_X, MTKVCU_VDEC_REG_BASE) == -E_INVAL);
+	assert(!reg_queries && !reg_maps);
+	const uint64_t vld = MTKVCU_VDEC_REG_BASE + 0x20000;
+	reg_query_result = -E_AGAIN;
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, vld) == -E_AGAIN);
+	reg_query_result = 0;
+	reg_short_reply = 1;
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, vld) == -E_IO);
+	reg_short_reply = 0;
+	reg_abi = 0;
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, vld) == -E_IO);
+	assert(reg_queries == 3 && !reg_maps);
+	reg_abi = MTKVCU_VDEC_REG_ABI;
+	assert(d->mmap(NULL, NULL, PLAT_PAGE, 3, vld) == reg_marker);
+	assert(reg_queries == 4 && reg_maps == 1);
+	assert(d->munmap(NULL, reg_marker, PLAT_PAGE / 2) == -E_INVAL && !reg_unmaps);
+	assert(d->munmap(NULL, reg_marker, PLAT_PAGE) == 0 && reg_unmaps == 1);
 	assert((intptr_t)d->mmap(NULL, NULL, 4096, 3, UINT64_MAX - 4) == -E_INVAL);
 	assert(d->ioctl(NULL, VCU_GET_OBJECT, NULL) == -E_INVAL);
 	assert(d->ioctl(NULL, 0, NULL) == -E_NOTTY);
@@ -293,6 +343,6 @@ int main(void)
 	for (unsigned i = 0; i < 2; ++i)
 		assert(!pthread_join(t[i], NULL));
 	assert(!pthread_barrier_destroy(&waiting));
-	puts("VCU driver transport: shared memory, GCE snapshots, refused mappings and simultaneous IPI receivers passed");
+	puts("VCU driver transport: shared memory, GCE snapshots, VDEC register negotiation and simultaneous IPI receivers passed");
 	return 0;
 }

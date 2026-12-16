@@ -357,26 +357,33 @@ static void *service_map(void *opaque, void *addr, size_t len, int prot, uint64_
 		return (void *)(intptr_t)-E_INVAL;
 	if (off >= MAP_SHMEM_ALLOC_BASE && off + len <= MAP_SHMEM_ALLOC_BASE + VCU_SHMEM_SIZE)
 		return service.dmem + (off - MAP_SHMEM_ALLOC_BASE);
-	if (off < MAP_PA_BASE_1GB && off + len <= MAP_PA_BASE_1GB) {
-		struct mtkvcu_map req = { off, len, 0 };
-		rc = plat_vcu_ioctl(service.file, IOCTL_MTKVCU_MAP, &req, sizeof(req), &req, sizeof(req), &got);
+	if (off >= MTKVCU_VDEC_REG_BASE && off + len <= MTKVCU_VDEC_REG_BASE + MTKVCU_VDEC_REG_BYTES) {
+		struct mtkvcu_vdec_reg32 req = {0};
+		uint32_t offset = (uint32_t)(off - MTKVCU_VDEC_REG_BASE);
+
+		if (((offset | len) & (PLAT_PAGE - 1)) ||
+		    (prot != PLAT_R && prot != (PLAT_R | PLAT_W)))
+			return (void *)(intptr_t)-E_INVAL;
+		rc = plat_vcu_ioctl(service.file, IOCTL_MTKVCU_VDEC_REG32, &req, sizeof(req), &req, sizeof(req), &got);
 		if (rc < 0)
 			return (void *)(intptr_t)rc;
-		if (got != sizeof(req) || !req.va || req.len != len || req.offset != off)
+		if (got != sizeof(req) || req.op != MTKVCU_VDEC_REG_QUERY || req.offset || req.reserved ||
+		    req.value != MTKVCU_VDEC_REG_ABI)
 			return (void *)(intptr_t)-E_IO;
-		return (void *)(uintptr_t)req.va;
+		return plat_vcu_reg_map(service.file, offset, len, prot);
 	}
 	return (void *)(intptr_t)-E_INVAL;
 }
 
 static int service_unmap(void *opaque, void *ptr, size_t len)
 {
-	/* The committed data belongs to the library. The handle owns any
-	 * mappings that a driver retains for later IPI callbacks. */
+	/* The committed data belongs to the library. Release only the
+	 * register-window markers that the service reserved. */
+	int r;
+
 	(void)opaque;
-	(void)ptr;
-	(void)len;
-	return 0;
+	r = plat_vcu_reg_unmap(ptr, len);
+	return r < 0 ? r : 0;
 }
 
 int vcu_service_start(intptr_t file)

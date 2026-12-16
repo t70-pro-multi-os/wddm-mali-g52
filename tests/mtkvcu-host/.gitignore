@@ -2,5 +2,7 @@ mtkvcu-host
 service
 codec-power
 codec-irq-test
+vdec-mmio-test
+vdec-mmio-decode-test
 codec-irq-wdm-test
 gce-test

@@ -833,6 +833,31 @@ caller, opens a single active mtkvcu interface and uses a distinct overlapped
 event per message. The alternate --fake mode is for the host models only.
 The --check-session operation in that mode stops after INIT and DEINIT.
 
+### VDEC CPU register accesses
+
+The Windows service reserves an inaccessible marker for a VDEC register
+window requested through the stock mmap interface. The ARM64 exception
+handler recognizes the scalar 32-bit loads and stores used by the VDEC
+HAL. It checks the instruction against an executable vendor ELF segment
+and checks the effective address against the marker. A typed
+`IOCTL_MTKVCU_VDEC_REG32` carries a VDEC-relative word offset, operation
+and value to mtkvcu. A query on the same interface verifies compatibility
+when the service creates the marker.
+
+mtkvcu maps the selected VDEC pages in kernel space from VCU0's translated
+resources. The request must come from the service process that opened the
+file. A transfer requires the active decoder hardware lock and verified
+IOMMU route while the codec is powered. Transfers are serialized with
+power-down and with command-queue admission. The CPU policy protects the
+clock controls, larb routing and the registers involved in the kernel's
+completion and interrupt-acknowledgement protocol.
+
+Portable checks cover register-window negotiation, omitted pages, the
+CPU word encodings and the device's admission checks. An ARM64 WinPE
+fixture exercises load and store emulation through a model register
+backend. Native stock playback with actual boot data and VDEC hardware
+still requires verification.
+
 ### Nonsecure GCE packets
 
 The service converts each Linux flush IOCTL into a flat snapshot for

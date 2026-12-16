@@ -119,6 +119,7 @@ struct elfobj {
 	int nlocal;
 	int global;
 	int init_state;			/* 0, 1 running, 2 done */
+	int code_ready;			/* published after relocation and protection */
 	uint64_t relro_start, relro_end;
 };
 
@@ -743,7 +744,10 @@ static int relocate_object(struct elfobj *o)
 		return -1;
 	if (jmprel && apply_rela(o, (const Rela *)(o->bias + jmprel), pltsz))
 		return -1;
-	return protect_object(o);
+	if (protect_object(o))
+		return -1;
+	__atomic_store_n(&o->code_ready, 1, __ATOMIC_RELEASE);
+	return 0;
 }
 
 /* Loading order: map and link (which loads the dependencies) first, then
@@ -773,7 +777,8 @@ static struct elfobj *load_one(const char *name)
 		rt_free(o);
 		return fail("%s: not found under the root (%s)", soname, path);
 	}
-	objs[nobjs++] = o;
+	__atomic_store_n(&objs[nobjs], o, __ATOMIC_RELEASE);
+	++nobjs;
 	if (map_object(o))
 		return 0;
 	pending[npending++] = o;
@@ -899,6 +904,39 @@ void *elf_sym_global(const char *name)
 uintptr_t elf_entry(struct elfobj *o)
 {
 	return o->bias + o->entry;
+}
+
+/* Only published, executable file bytes may supply an instruction to
+ * the exception-time codec bridge. Text relocations are not supported.
+ * Objects and file backing remain allocated for the process lifetime. */
+int elf_rx_instruction(uintptr_t pc, uint32_t *word)
+{
+	if ((pc & 3u) || !word)
+		return 0;
+	for (int i = 0; i < MAX_OBJS; ++i) {
+		const struct elfobj *o = __atomic_load_n(&objs[i], __ATOMIC_ACQUIRE);
+
+		if (!o)
+			break;
+		if (!__atomic_load_n(&o->code_ready, __ATOMIC_ACQUIRE))
+			continue;
+		if (pc < (uintptr_t)o->base || pc - (uintptr_t)o->base >= o->span)
+			continue;
+		const Ehdr *eh = (const Ehdr *)o->file;
+		const Phdr *ph = (const Phdr *)(o->file + eh->phoff);
+		for (unsigned k = 0; k < eh->phnum; ++k) {
+			uintptr_t start = o->bias + ph[k].vaddr;
+
+			if (ph[k].type != PT_LOAD || (ph[k].flags & (PF_R | PF_W | PF_X)) != (PF_R | PF_X) ||
+			    ph[k].offset > o->file_len || ph[k].filesz > o->file_len - ph[k].offset ||
+			    pc < start || ph[k].filesz < sizeof(*word) ||
+			    pc - start > ph[k].filesz - sizeof(*word))
+				continue;
+			memcpy(word, o->file + ph[k].offset + (pc - start), sizeof(*word));
+			return 1;
+		}
+	}
+	return 0;
 }
 
 size_t elf_maps_text(char *buf, size_t cap)
