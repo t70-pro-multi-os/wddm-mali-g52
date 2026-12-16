@@ -1538,6 +1538,10 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
                    (MwSetting(A, L"UmdAv1Synth", 0) & 1) << 16 |
                    (MwSetting(A, L"UmdVp9Mpp", 0) & 3) << 18 |
                    (MwSetting(A, L"UmdVideoZeroCopy", 1) ? 0 : MW_UMD_VIDEO_NO_ZERO_COPY);
+#ifdef MALI_SOC_MT6789
+    if (u.Video)
+        u.Video |= MW_UMD_VIDEO_MT6789;
+#endif
     u.DecodeNode = MW_UMD_NO_NODE;      /* no decode engine yet (U5) */
     u.VirtualMode = 0;                  /* WDDM 1.3, physical (WDDM2.md P2 sets it) */
     u.KmdBuild = MW_BUILD;

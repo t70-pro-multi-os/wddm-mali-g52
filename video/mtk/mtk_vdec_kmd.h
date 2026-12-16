@@ -38,10 +38,33 @@
 #define IOCTL_MTK_VDEC_STATUS MTK_VDEC_KMD_CTL(0x912)
 #define IOCTL_MTK_VDEC_COPY   MTK_VDEC_KMD_CTL(0x913)
 #define IOCTL_MTK_VDEC_RESET  MTK_VDEC_KMD_CTL(0x914)
+#define IOCTL_MTK_VDEC_QUERY  MTK_VDEC_KMD_CTL(0x915)
+
+#define MTK_VDEC_ABI_VERSION 2u
+#define MTK_VDEC_CAP_H264 (1u << 0)
+#define MTK_VDEC_CAP_HEVC (1u << 1)
+#define MTK_VDEC_CAP_VP9  (1u << 2)
+
+#define MTK_VDEC_CODEC_H264 1u
+#define MTK_VDEC_CODEC_HEVC 2u
+#define MTK_VDEC_CODEC_VP9  5u
+
+#define MTK_VDEC_RES_CHANGE            (1u << 0)
+#define MTK_VDEC_HW_NOT_SUPPORT        (1u << 2)
+#define MTK_VDEC_NEED_SEQ_HEADER       (1u << 3)
+#define MTK_VDEC_NEED_MORE_OUTPUT_BUF  (1u << 4)
+#define MTK_VDEC_OUTPUT_NOT_GENERATED  (1u << 6)
 
 #define MTK_VDEC_NO_FRAME 0xffffffffu
 #define MTK_VDEC_FLUSH   0u
 #define MTK_VDEC_DRAIN   1u
+
+typedef struct MTK_VDEC_QUERY_OUT {
+    unsigned int Version;
+    unsigned int Codecs;
+    unsigned int MaxWidth[3];
+    unsigned int MaxHeight[3];
+} MTK_VDEC_QUERY_OUT;
 
 typedef struct MTK_VDEC_OPEN_IN {
     unsigned int Codec;         /* enum mtk_codec_type (vcodec/include/vcu_uapi.h) */
@@ -73,6 +96,7 @@ typedef struct MTK_VDEC_STATUS_OUT {
     unsigned int ReplayInput;          /* submit this input again with a frame */
     unsigned int Reserved;
     MTK_VDEC_LAYOUT Layout;            /* sequence layout, zero before header */
+    MTK_VDEC_LAYOUT NextLayout;        /* NextFrame layout, zero without an entry */
 } MTK_VDEC_STATUS_OUT;
 
 typedef struct MTK_VDEC_COPY_IN {
@@ -96,13 +120,17 @@ typedef struct MTK_VDEC_RESET_IN {
 
 typedef char mtk_vdec_kmd_layout[
     sizeof(MTK_VDEC_OPEN_IN) == 32 && sizeof(MTK_VDEC_SUBMIT_IN) == 24 &&
-    sizeof(MTK_VDEC_STATUS_OUT) == 80 && sizeof(MTK_VDEC_COPY_IN) == 32 &&
+    sizeof(MTK_VDEC_QUERY_OUT) == 32 && sizeof(MTK_VDEC_STATUS_OUT) == 136 && sizeof(MTK_VDEC_COPY_IN) == 32 &&
     sizeof(MTK_VDEC_COPY_OUT) == 72 && sizeof(MTK_VDEC_RESET_IN) == 8 ? 1 : -1];
 
 /* The calls a session may make, and their sizes. */
 static inline int mtk_vdec_kmd_sizes(unsigned ioctl, unsigned *in_size, unsigned *out_size)
 {
     switch (ioctl) {
+    case IOCTL_MTK_VDEC_QUERY:
+        *in_size = 0;
+        *out_size = sizeof(MTK_VDEC_QUERY_OUT);
+        return 1;
     case IOCTL_MTK_VDEC_OPEN:
         *in_size = sizeof(MTK_VDEC_OPEN_IN);
         *out_size = 0;

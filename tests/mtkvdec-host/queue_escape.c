@@ -77,6 +77,7 @@ static void check_call(const CALL_CASE *c)
 static void test_escape_gate(void)
 {
     static const CALL_CASE calls[] = {
+        { IOCTL_MTK_VDEC_QUERY,  0,                         sizeof(MTK_VDEC_QUERY_OUT) },
         { IOCTL_MTK_VDEC_OPEN,   sizeof(MTK_VDEC_OPEN_IN),   0 },
         { IOCTL_MTK_VDEC_SUBMIT, sizeof(MTK_VDEC_SUBMIT_IN), sizeof(MTK_VDEC_STATUS_OUT) },
         { IOCTL_MTK_VDEC_STATUS, 0,                         sizeof(MTK_VDEC_STATUS_OUT) },
@@ -85,12 +86,26 @@ static void test_escape_gate(void)
     };
     VDEC_KMD_CALL call = {0};
 
+    CHECK(sizeof(MTK_VDEC_QUERY_OUT) == 32);
+    CHECK(MTK_VDEC_ABI_VERSION == 2u);
+    CHECK(MTK_VDEC_CAP_H264 == (1u << 0));
+    CHECK(MTK_VDEC_CAP_HEVC == (1u << 1));
+    CHECK(MTK_VDEC_CAP_VP9 == (1u << 2));
+    CHECK(MTK_VDEC_CODEC_H264 == 1u && MTK_VDEC_CODEC_HEVC == 2u && MTK_VDEC_CODEC_VP9 == 5u);
+    CHECK(MTK_VDEC_RES_CHANGE == (1u << 0));
+    CHECK(MTK_VDEC_HW_NOT_SUPPORT == (1u << 2));
+    CHECK(MTK_VDEC_NEED_SEQ_HEADER == (1u << 3));
+    CHECK(MTK_VDEC_NEED_MORE_OUTPUT_BUF == (1u << 4));
+    CHECK(MTK_VDEC_OUTPUT_NOT_GENERATED == (1u << 6));
+    CHECK(offsetof(MTK_VDEC_QUERY_OUT, MaxWidth) == 8);
+    CHECK(offsetof(MTK_VDEC_QUERY_OUT, MaxHeight) == 20);
     CHECK(sizeof(MTK_VDEC_OPEN_IN) == 32);
     CHECK(sizeof(MTK_VDEC_SUBMIT_IN) == 24);
-    CHECK(sizeof(MTK_VDEC_STATUS_OUT) == 80);
+    CHECK(sizeof(MTK_VDEC_STATUS_OUT) == 136);
     CHECK(offsetof(MTK_VDEC_STATUS_OUT, ReplayInput) == 16);
     CHECK(offsetof(MTK_VDEC_STATUS_OUT, Reserved) == 20);
     CHECK(offsetof(MTK_VDEC_STATUS_OUT, Layout) == 24);
+    CHECK(offsetof(MTK_VDEC_STATUS_OUT, NextLayout) == 80);
     CHECK(sizeof(MTK_VDEC_COPY_IN) == 32);
     CHECK(sizeof(MTK_VDEC_COPY_OUT) == 72);
     CHECK(sizeof(MTK_VDEC_RESET_IN) == 8);

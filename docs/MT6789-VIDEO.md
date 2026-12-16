@@ -13,7 +13,7 @@ what is done.
 | mtkvcu.sys | Service IPI, shared memory, codec sessions and power, the stock DMA routes, interrupt waits and nonsecure GCE. The Windows decoder escape stages access units, follows firmware buffer ownership and copies completed planes. Tablet execution remains pending. |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The UMD still needs to dispatch the MediaTek ABI and turn its raw output into DXVA textures. |
+| DXVA decode | Mesa routes H.264 and HEVC Main to the MediaTek escape and uploads linear NV12 or converted MM21 into the DXVA texture. VP9 and 10-bit DXVA output remain pending. The Windows tablet path still requires the stock service to complete its first decode. |
 | H.264/HEVC encoder MFT | mtkvcu's encoder messages (`drivers/mtkvcu/venc_core.c`) written and tested on the host against a made-up H.264 encoder; the MFT designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | The clock-aware lease provides MAINPLL readback and gated VDEC and VENC mux selection. MtkSpm 0.1.2.5 adds the scoped GCE and timer clock hold alongside the DVFSRC vote. |
@@ -292,10 +292,21 @@ before replaying into the new layout.
 
 The display list supplies the output order. A frame stays unavailable
 for reuse until its display entries have been copied and the firmware
-has released it. COPY supplies the layout used for that frame, including
-the raw fourcc, crop and plane sizes. A UMD must use that layout to copy
-linear data or convert tiled output such as MM21 to its DXVA texture.
-The tablet is needed to verify which outputs the stock service produces.
+has released it. STATUS describes the next display entry so the UMD
+can size each plane even across a sequence change. COPY returns the
+layout used for that frame, including the raw fourcc and crop.
+
+The MT6789 adapter flag selects the MediaTek path in Mesa's D3D11 video
+DDI. A capability call checks the VCU service and codec admission.
+Each H.264 or HEVC Main decoder uses a separate KMT device and codec
+file. At EndFrame the UMD assembles the access unit, handles header
+and resolution replay, and uploads the completed coded picture
+through the existing NV12 texture path. MM21 conversion copies
+16-byte tile rows, with 32 rows per luma tile and 16 per chroma tile.
+Playback uses the coded origin so the application can apply its crop.
+The UMD advertises the synchronous NV12 profiles covered by this
+path. Surface lifetime for hidden VP9 references and 10-bit texture
+output need further work.
 
 ## 3. The shared multimedia infrastructure
 
@@ -865,6 +876,16 @@ offsets checked at compile time):
 - `AP_IPIMSG_ENC_DEINIT` closes, after the daemon's requests still being
   answered.
 
+### Stock service probe in the host model
+
+The pinned stock daemon answers QUERY_CAP and H.264 INIT/DEINIT when
+the model accepts register mappings and when it refuses them like
+the current Windows driver. The first H.264 START aborts in the
+utility library's stack protection check in both models, before
+either logs a register mapping request. The model isolates an
+earlier service or ABI issue from the remaining hardware register
+access work. Actual frame execution needs a run past that boundary.
+
 ## 9. Only the tablet can show
 
 - The daemon's register programming against the real VDEC and VENC: the
@@ -896,8 +917,9 @@ offsets checked at compile time):
 ## 10. Open questions
 
 - How to request and release a measured DVFSRC floor alongside other clients.
-- Validate the stock service's register access and raw output on the
-  tablet, including GCE and direct codec interrupts. Connect the UMD to
-  the MediaTek decoder escape.
+- Resolve the stock host's first START abort, then validate register
+  access and output on the tablet, including GCE and direct codec interrupts.
+- Validate the Windows DXVA texture path with the shipping service and
+  extend profile coverage to VP9 and 10-bit output.
 - Secure video (Widevine L1 on Windows) is out of scope: the stock
   secure path (`svp-mtee`) runs in the TEE.

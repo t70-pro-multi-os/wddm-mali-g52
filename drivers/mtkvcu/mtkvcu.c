@@ -42,6 +42,16 @@
 #include "VcodecPowerInterface.h"
 #include "../../video/mtk/mtk_vdec_kmd.h"
 #include "../../video/mtk/mtk_venc_kmd.h"
+#include "../../vcodec/include/vcu_uapi.h"
+
+C_ASSERT(MTK_VDEC_CODEC_H264 == VDEC_H264 &&
+	 MTK_VDEC_CODEC_HEVC == VDEC_H265 &&
+	 MTK_VDEC_CODEC_VP9 == VDEC_VP9);
+C_ASSERT(MTK_VDEC_RES_CHANGE == VDEC_RES_CHANGE &&
+	 MTK_VDEC_HW_NOT_SUPPORT == VDEC_HW_NOT_SUPPORT &&
+	 MTK_VDEC_NEED_SEQ_HEADER == VDEC_NEED_SEQ_HEADER &&
+	 MTK_VDEC_NEED_MORE_OUTPUT_BUF == VDEC_NEED_MORE_OUTPUT_BUF &&
+	 MTK_VDEC_OUTPUT_NOT_GENERATED == VDEC_OUTPUT_NOT_GENERATED);
 
 #define TAG 'uCtM'
 
@@ -2228,6 +2238,11 @@ static void VdecStatus(const VCU_SESSION *slot, MTK_VDEC_STATUS_OUT *out)
 	out->Changed = slot->Changed;
 	out->ReplayInput = slot->ReplayBytes != 0;
 	out->Layout = slot->Layout;
+	if (entry) {
+		ULONG frame = (ULONG)entry->vdec_fb_va - 1;
+		if (frame < DEC_MAX_FB_NUM)
+			out->NextLayout = slot->Frames[frame].Layout;
+	}
 }
 
 static BOOLEAN VdecUserRange(ULONGLONG addr, ULONG bytes)
@@ -2551,6 +2566,32 @@ done:
 
 /* A decode session's call (mtk_vdec_kmd.h), from maliwddm in kernel mode.
  * Keep the synchronous caller context for the limited CPU copies. */
+static void VdecQuery(DEVICE_CONTEXT *c, MTK_VDEC_QUERY_OUT *out)
+{
+	BOOLEAN ready;
+
+	RtlZeroMemory(out, sizeof(*out));
+	out->Version = MTK_VDEC_ABI_VERSION;
+	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
+	KeWaitForSingleObject(&c->CodecLock, Executive, KernelMode, FALSE, NULL);
+	ready = !c->DecoderBlocked && CanOpenCodec(c) && c->CodecReady &&
+		c->CodecGates[CODEC_VDEC] && c->Regs[CodecLarb(CODEC_VDEC)] &&
+		c->PowerQueried && c->PowerToken && c->ParentHeld &&
+		c->Power.Header.Version >= MTK_VCODEC_POWER_CLOCK_VERSION &&
+		VcuIrqAvailable(&c->CodecIrq[CODEC_VDEC]);
+	if (ready) {
+		out->Codecs = MTK_VDEC_CAP_H264 | MTK_VDEC_CAP_HEVC | MTK_VDEC_CAP_VP9;
+		out->MaxWidth[0] = 1920;
+		out->MaxHeight[0] = 1088;
+		out->MaxWidth[1] = 4096;
+		out->MaxHeight[1] = 2176;
+		out->MaxWidth[2] = 1920;
+		out->MaxHeight[2] = 1088;
+	}
+	KeReleaseMutex(&c->CodecLock, FALSE);
+	KeReleaseMutex(&c->SessionLock, FALSE);
+}
+
 static void VdecCall(DEVICE_CONTEXT *c, WDFREQUEST request, ULONG code, size_t inLen, size_t outLen)
 {
 	NTSTATUS s = STATUS_INVALID_DEVICE_REQUEST;
@@ -2584,7 +2625,10 @@ static void VdecCall(DEVICE_CONTEXT *c, WDFREQUEST request, ULONG code, size_t i
 		if (!NT_SUCCESS(s))
 			goto done;
 	}
-	if (code == IOCTL_MTK_VDEC_OPEN) {
+	if (code == IOCTL_MTK_VDEC_QUERY) {
+		VdecQuery(c, out);
+		s = STATUS_SUCCESS;
+	} else if (code == IOCTL_MTK_VDEC_OPEN) {
 		const MTK_VDEC_OPEN_IN *o = &in.Open;
 		LONG n = InterlockedIncrement(&c->VdecOpens);
 

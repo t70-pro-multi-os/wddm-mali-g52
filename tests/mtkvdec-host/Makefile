@@ -15,15 +15,26 @@ VP9 = $(filter-out %.av1.ivf,$(wildcard $(D)/*.ivf))
 STREAMS = $(H264) $(HEVC) $(VP9)
 
 M = ../../video/mtk
-SRC = test.c hevc.c vp9.c $(M)/h264_ps.c $(M)/hevc_ps.c $(M)/vp9_frame.c $(M)/mtk_vdec.c \
-      $(P)/h264parse.c $(P)/hevcparse.c $(P)/vp9parse.c
+MTK_ASSEMBLY = $(M)/h264_ps.c $(M)/hevc_ps.c $(M)/vp9_frame.c $(M)/mtk_vdec.c
+MTK_HEADERS = $(M)/h264_ps.h $(M)/hevc_ps.h $(M)/vp9_frame.h $(M)/mtk_vdec.h \
+              $(M)/mtk_vdec_frames.h $(M)/mtk_vdec_kmd.h
+SRC = test.c hevc.c vp9.c $(MTK_ASSEMBLY) $(P)/h264parse.c $(P)/hevcparse.c $(P)/vp9parse.c
 
 mtkvdec-host: $(SRC) common.h $(M)/h264_ps.h $(M)/hevc_ps.h $(M)/vp9_frame.h $(M)/mtk_vdec.h \
 	      $(M)/mtk_vdec_frames.h $(M)/mtk_vdec_kmd.h ../../video/vdec_kmd.h $(P)/h264parse.h \
 	      $(P)/hevcparse.h $(P)/vp9parse.h
 	$(CC) $(CFLAGS) -o $@ $(SRC)
 
-run: mtkvdec-host portable-queue
+output-host: output.c $(M)/mtk_vdec_output.c $(M)/mtk_vdec_output.h $(M)/mtk_vdec_kmd.h
+	$(CC) $(CFLAGS) -o $@ output.c $(M)/mtk_vdec_output.c
+
+CLIENT_SRC = client.c $(MTK_ASSEMBLY) $(M)/mtk_vdec_client.c $(M)/mtk_vdec_output.c
+client-host: $(CLIENT_SRC) $(MTK_HEADERS) $(M)/mtk_vdec_client.h $(M)/mtk_vdec_output.h ../../video/vdec.h
+	$(CC) $(CFLAGS) -o $@ $(CLIENT_SRC)
+
+run: mtkvdec-host portable-queue output-host client-host
+	./output-host
+	./client-host
 	@set -e; ./mtkvdec-host; for s in $(STREAMS); do ./mtkvdec-host $$s; ./mtkvdec-host $$s --perturb; done
 
 # Every picture FFmpeg decodes from the rebuilt stream is one it decodes
@@ -51,7 +62,7 @@ plans: mtkvdec-host
 	  ./mtkvdec-host $$s --plan $(PLANS)/$$(basename $$s .ivf).vp9.plan >/dev/null; done
 
 clean:
-	rm -f mtkvdec-host queue-escape-host rebuilt.264 rebuilt.hevc rebuilt.ivf a.md5 b.md5 plans/*.plan
+	rm -f mtkvdec-host queue-escape-host output-host client-host rebuilt.264 rebuilt.hevc rebuilt.ivf a.md5 b.md5 plans/*.plan
 
 # Exercise the production VSI queue and escape ABI in the host suite.
 PORTABLE_BIN ?= queue-escape-host

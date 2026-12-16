@@ -1,0 +1,357 @@
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -52,6 +52,7 @@
+ #include <string.h>
+
+ #include "video/vdec.h"
++#include "video/mtk/mtk_vdec_win.h"
+
+
+ /* ----------------------------------------------------------- settings */
+@@ -81,7 +82,8 @@
+  *   1  the D3D11.1 interface and the video DDI with no decoder profiles,
+  *      in the processes below: a player sees a video device and decodes
+  *      in software, which checks the new interface alone.
+- *   2  the same with the VDPU383's profiles.
++ *   2  the same with the adapter's decoder profiles. MediaTek clients
++ *      use this setting in desktop applications.
+  *   3  2 in every process but the compositor and the logon screen
+  *      (for players not on the list; Media Foundation decodes in the
+  *      application's process).
+@@ -96,10 +98,11 @@
+  *               (0 the specification's, 3 MPP's).
+  *   bit 20      UmdVideoZeroCopy 0: every picture copied (V3a), as
+  *               before zero copy.
+- * A UMD from before these bits sees a value above 3 and offers nothing.
++ *   bit 21      the adapter uses the MT6789 codec service.
+  */
+ #define VIDEO_CODECS_ALL 0xFu
+ #define VIDEO_NO_ZERO_COPY (1u << 20)   /* maliwddm_abi.h MW_UMD_VIDEO_NO_ZERO_COPY */
++#define VIDEO_MT6789 (1u << 21)         /* maliwddm_abi.h MW_UMD_VIDEO_MT6789 */
+ static unsigned g_video_codecs, g_video_av1_synth, g_video_vp9_mpp;
+ static bool g_video_zero_copy = true;
+
+@@ -124,14 +127,14 @@
+    };
+    unsigned level = setting & 0xFF;
+
+-   if (level == 0 || level > 3)
++   if (level == 0 || level > 3 || ProcessIs(never, ARRAYSIZE(never)))
+       return 0;
++   if (setting & VIDEO_MT6789)
++      return VIDEO_MT6789 | (setting & (VIDEO_CODECS_ALL << 8)) | MIN2(level, 2);
+    g_video_codecs = (setting >> 8) & VIDEO_CODECS_ALL;
+    g_video_av1_synth = (setting >> 16) & 1;
+    g_video_vp9_mpp = (setting >> 18) & 3;
+    g_video_zero_copy = !(setting & VIDEO_NO_ZERO_COPY);
+-   if (ProcessIs(never, ARRAYSIZE(never)))
+-      return 0;
+    if (level == 3)
+       return 2;
+    return ProcessIs(players, ARRAYSIZE(players)) ? level : 0;
+@@ -187,34 +190,47 @@
+ #define VIDEO_MAX_HEIGHT 2304
+
+ static bool
+-CodecOffered(vdec_codec codec)
+-{
+-   unsigned mask = g_video_codecs ? g_video_codecs : VIDEO_CODECS_ALL;
+-   return (mask >> codec) & 1;
+-}
+-
+-static bool
+-ProfilesOffered(const Device *pDevice)
+-{
+-   return pDevice->video >= 2 && vdec_available();
++MediaTek(const Device *pDevice)
++{
++   return (pDevice->video & VIDEO_MT6789) != 0;
++}
++
++static unsigned
++DecoderMask(const Device *pDevice, MTK_VDEC_QUERY_OUT *info = NULL)
++{
++   if ((pDevice->video & 0xFF) < 2)
++      return 0;
++   if (MediaTek(pDevice)) {
++      MTK_VDEC_QUERY_OUT caps;
++      unsigned mask = (pDevice->video >> 8) & VIDEO_CODECS_ALL;
++
++      if (mtk_vdec_win_caps(&caps))
++         return 0;
++      if (info)
++         *info = caps;
++      /* The NV12 path handles synchronous H.264 and HEVC Main output. */
++      return (mask ? mask : VIDEO_CODECS_ALL) & caps.Codecs &
++             (MTK_VDEC_CAP_H264 | MTK_VDEC_CAP_HEVC);
++   }
++   return vdec_available() ? (g_video_codecs ? g_video_codecs : VIDEO_CODECS_ALL) : 0;
+ }
+
+ /* The profile of a GUID, NULL when it is not one offered here. */
+ static const VideoProfile *
+-FindProfile(const GUID *guid)
++FindProfile(unsigned mask, const GUID *guid)
+ {
+    for (unsigned i = 0; i < ARRAYSIZE(Profiles); i++)
+       if (IsEqualGUID(*guid, *Profiles[i].guid))
+-         return CodecOffered(Profiles[i].codec) ? &Profiles[i] : NULL;
++         return (mask & (1u << Profiles[i].codec)) ? &Profiles[i] : NULL;
+    return NULL;
+ }
+
+ /* The Index-th profile offered. */
+ static const VideoProfile *
+-NthProfile(UINT index)
++NthProfile(unsigned mask, UINT index)
+ {
+    for (unsigned i = 0; i < ARRAYSIZE(Profiles); i++)
+-      if (CodecOffered(Profiles[i].codec) && index-- == 0)
++      if ((mask & (1u << Profiles[i].codec)) && index-- == 0)
+          return &Profiles[i];
+    return NULL;
+ }
+@@ -247,6 +263,7 @@
+    UINT width, height;
+    const VideoProfile *profile;
+    vdec *dec;
++   MtkVdecWin *mtk;
+    VideoOutputView *target;
+    bool have_pp, have_qm;
+    VideoPicParams pp;
+@@ -295,22 +312,20 @@
+ VideoGetVideoDecoderProfileCount(D3D10DDI_HDEVICE hDevice, UINT *pCount)
+ {
+    Device *pDevice = CastDevice(hDevice);
++   unsigned mask = DecoderMask(pDevice);
+    UINT n = 0;
+
+-   if (ProfilesOffered(pDevice))
+-      while (NthProfile(n))
+-         n++;
++   while (NthProfile(mask, n))
++      n++;
+    *pCount = n;
+-   DebugPrintf("video: %u decoder profile(s) (UmdVideo here %u, codecs 0x%x, decoder %s)\n", *pCount,
+-               pDevice->video, g_video_codecs ? g_video_codecs : VIDEO_CODECS_ALL,
+-               vdec_available() ? "available" : "absent");
++   DebugPrintf("video: %u decoder profile(s), %s codec mask 0x%x\n", n,
++               MediaTek(pDevice) ? "MT6789" : "VDPU383", mask);
+ }
+
+ static VOID APIENTRY
+ VideoGetVideoDecoderProfile(D3D10DDI_HDEVICE hDevice, UINT Index, GUID *pGuid)
+ {
+-   const VideoProfile *p = NthProfile(Index);
+-   (void)hDevice;
++   const VideoProfile *p = NthProfile(DecoderMask(CastDevice(hDevice)), Index);
+    if (p)
+       *pGuid = *p->guid;
+    else
+@@ -320,9 +335,24 @@
+ static const VideoProfile *
+ DescSupported(Device *pDevice, const GUID *guid, DXGI_FORMAT format)
+ {
+-   if (!ProfilesOffered(pDevice) || format != DXGI_FORMAT_NV12)
++   if (format != DXGI_FORMAT_NV12)
+       return NULL;
+-   return FindProfile(guid);
++   return FindProfile(DecoderMask(pDevice), guid);
++}
++
++static const VideoProfile *
++ProfileForDesc(Device *pDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc)
++{
++   MTK_VDEC_QUERY_OUT caps = {};
++   if (pDesc->OutputFormat != DXGI_FORMAT_NV12 || !pDesc->SampleWidth || !pDesc->SampleHeight)
++      return NULL;
++
++   const VideoProfile *p = FindProfile(DecoderMask(pDevice, &caps), &pDesc->Guid);
++   if (!p)
++      return NULL;
++   UINT max_w = MediaTek(pDevice) ? caps.MaxWidth[p->codec] : VIDEO_MAX_WIDTH;
++   UINT max_h = MediaTek(pDevice) ? caps.MaxHeight[p->codec] : VIDEO_MAX_HEIGHT;
++   return pDesc->SampleWidth <= max_w && pDesc->SampleHeight <= max_h ? p : NULL;
+ }
+
+ static VOID APIENTRY
+@@ -336,18 +366,17 @@
+ VideoGetVideoDecoderConfigCount(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
+                                 UINT *pCount)
+ {
+-   *pCount = DescSupported(CastDevice(hDevice), &pDesc->Guid, pDesc->OutputFormat) &&
+-             pDesc->SampleWidth <= VIDEO_MAX_WIDTH && pDesc->SampleHeight <= VIDEO_MAX_HEIGHT ? 1 : 0;
++   *pCount = ProfileForDesc(CastDevice(hDevice), pDesc) != NULL ? 1 : 0;
+ }
+
+ static VOID APIENTRY
+ VideoGetVideoDecoderConfig(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
+                            UINT Index, D3D11_1DDI_VIDEO_DECODER_CONFIG *pConfig)
+ {
+-   const VideoProfile *p = FindProfile(&pDesc->Guid);
+-   (void)hDevice;
+-   (void)Index;
++   const VideoProfile *p = ProfileForDesc(CastDevice(hDevice), pDesc);
+    memset(pConfig, 0, sizeof *pConfig);
++   if (!p || Index != 0)
++      return;
+    pConfig->guidConfigBitstreamEncryption = NoEncrypt;
+    pConfig->guidConfigMBcontrolEncryption = NoEncrypt;
+    pConfig->guidConfigResidDiffEncryption = NoEncrypt;
+@@ -355,7 +384,7 @@
+     * which is what the VDPU383 reads (and the only form Chromium accepts).
+     * HEVC 1 (DXVA_Slice_HEVC_Short, start codes too), VP9 1 (the whole
+     * frame), AV1 1 (the tiles, DXVA_Tile_AV1). */
+-   pConfig->ConfigBitstreamRaw = p ? p->bitstream_raw : 2;
++   pConfig->ConfigBitstreamRaw = p->bitstream_raw;
+ }
+
+ static const D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE BufferTypes[] = {
+@@ -424,7 +453,7 @@
+    char err[160] = "";
+
+    memset(d, 0, sizeof *d);
+-   p = DescSupported(pDevice, &pCreate->Desc.Guid, pCreate->Desc.OutputFormat);
++   p = ProfileForDesc(pDevice, &pCreate->Desc);
+    if (!p || pCreate->Config.ConfigBitstreamRaw != p->bitstream_raw) {
+       DebugPrintf("video: CreateVideoDecoder refused (profile %s, format %u or bitstream form %u)\n",
+                   p ? p->name : "not offered", (unsigned)pCreate->Desc.OutputFormat,
+@@ -434,6 +463,12 @@
+    d->profile = p;
+    d->width = pCreate->Desc.SampleWidth;
+    d->height = pCreate->Desc.SampleHeight;
++   if (MediaTek(pDevice)) {
++      d->mtk = mtk_vdec_win_create(p->codec, d->width, d->height, err, sizeof err);
++      DebugPrintf("video: MT6789 %s decoder %ux%u %s\n", p->name, d->width, d->height,
++                  d->mtk ? "created" : err);
++      return d->mtk ? S_OK : DXGI_DDI_ERR_UNSUPPORTED;
++   }
+    memset(&opt, 0, sizeof opt);
+    opt.av1_synth = g_video_av1_synth;
+    opt.vp9_options = g_video_vp9_mpp;
+@@ -454,6 +489,16 @@
+ VideoDestroyVideoDecoder(D3D10DDI_HDEVICE, D3D11_1DDI_HDECODE hDecode)
+ {
+    VideoDecoder *d = CastDecoder(hDecode);
++   if (d->mtk) {
++      DebugPrintf("video: MT6789 %s decoder destroyed after %u pictures, %u errors\n",
++                  d->profile->name, d->frames, d->errors);
++      mtk_vdec_win_destroy(d->mtk);
++      free(d->bitstream);
++      free(d->slice_tmp);
++      memset(d, 0, sizeof *d);
++      return;
++   }
++
+    vdec_stats st;
+    unsigned planes, plane_reads, plane_aliases;
+
+@@ -559,9 +604,17 @@
+       return false;
+    switch (d->profile->codec) {
+    case VDEC_CODEC_H264:
+-      /* The short form only says where each slice starts; the decoder
+-       * finds the slices from their start codes. */
+-      d->slices += got / 10;     /* sizeof(DXVA_Slice_H264_Short) */
++      n = got / 10;     /* sizeof(DXVA_Slice_H264_Short) */
++      if (d->mtk) {
++         for (i = 0; i < n; ++i) {
++            uint32_t range[2];
++            memcpy(range, tmp + i * 10, sizeof range);
++            int64_t end = base + (int64_t)range[0] + range[1];
++            if (end > 0 && end <= 0xFFFFFFFFll && (unsigned)end > d->data_end)
++               d->data_end = (unsigned)end;
++         }
++      }
++      d->slices += n;
+       return true;
+    case VDEC_CODEC_HEVC:
+    case VDEC_CODEC_VP9:
+@@ -638,7 +691,11 @@
+             return E_OUTOFMEMORY;
+          break;
+       case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM: {
++         if (b->DataSize > ~0u - d->bitstream_len)
++            return E_INVALIDARG;
+          unsigned need = d->bitstream_len + b->DataSize;
++         if (d->mtk && need > (16u << 20))
++            return E_INVALIDARG;
+          if (need > d->bitstream_cap) {
+             uint8_t *n = (uint8_t *)realloc(d->bitstream, need);
+             if (!n)
+@@ -700,7 +757,7 @@
+    const bool srv = (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) != 0;
+    static int shared_copy = -1;
+
+-   if (pDevice->video < 2)
++   if ((pDevice->video & 0xFF) < 2 || MediaTek(pDevice))
+       return false;
+    if (Usage != D3D10_DDI_USAGE_DEFAULT || MapFlags != 0) {
+       g_zc_cpu += decoder;
+@@ -848,6 +905,20 @@
+    if (!d->target || !d->have_pp || !d->bitstream_len) {
+       snprintf(err, sizeof err, "incomplete frame (view %d, parameters %d, %u bitstream bytes)",
+                d->target != NULL, d->have_pp, d->bitstream_len);
++   } else if (d->mtk) {
++      MtkVdecClient *dec = mtk_vdec_win_client(d->mtk);
++
++      if (d->profile->codec == VDEC_CODEC_HEVC)
++         rc = mtk_vdec_client_hevc(dec, &d->pp.hevc, d->have_qm ? &d->qm.hevc : NULL,
++                                   d->bitstream, DataLength(d), &pic, err, sizeof err);
++      else
++         rc = mtk_vdec_client_h264(dec, &d->pp.h264, d->have_qm ? &d->qm.h264 : NULL,
++                                   d->bitstream, DataLength(d), &pic, err, sizeof err);
++      if (rc == 0) {
++         ok = CopyToTarget(pDevice, d->target, &pic);
++         if (!ok)
++            snprintf(err, sizeof err, "the output view is not an NV12 texture");
++      }
+    } else {
+       vdec_target tgt;
+
+@@ -887,6 +958,8 @@
+    d->frames++;
+    if (!ok) {
+       d->errors++;
++      if (d->mtk)
++         SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+       /* The frame is wrong, not the device: nothing reported that would
+        * remove it (mesa-patches 0069). */
+       if (d->logged++ < 20)
+@@ -910,7 +983,7 @@
+ }
+
+ static HRESULT APIENTRY
+-VideoCreateVideoDecoderOutputView(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *p,
++VideoCreateVideoDecoderOutputView(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *p,
+                                   D3D11_1DDI_HVIDEODECODEROUTPUTVIEW hView,
+                                   D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW)
+ {
+@@ -918,7 +991,8 @@
+    Resource *r = CastResource(p->hDrvResource);
+
+    memset(v, 0, sizeof *v);
+-   if (!r || !r->nv12 || !FindProfile(&p->DecodeProfile) ||
++   if (!r || !r->resource || !r->nv12 ||
++       !DescSupported(CastDevice(hDevice), &p->DecodeProfile, DXGI_FORMAT_NV12) ||
+        p->FirstArraySlice >= r->resource->array_size)
+       return E_INVALIDARG;
+    v->resource = r;
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -39,6 +39,13 @@
+     'video/vdpu383/lib/vdpu383_vp9_probs.c',
+     'video/vdpu383/lib/vdpu383_av1.c',
+     'video/vdpu383/lib/vdpu383_av1_cdf.c',
++    'video/mtk/h264_ps.c',
++    'video/mtk/hevc_ps.c',
++    'video/mtk/vp9_frame.c',
++    'video/mtk/mtk_vdec.c',
++    'video/mtk/mtk_vdec_output.c',
++    'video/mtk/mtk_vdec_client.c',
++    'video/mtk/mtk_vdec_win.c',
+   ),
+   c_args : _c_args_d3d10umd,
+   cpp_args : _c_args_d3d10umd,
