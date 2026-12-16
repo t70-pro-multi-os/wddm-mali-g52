@@ -325,8 +325,8 @@ struct vdec_ap_ipi_cmd {
 	uint32_t reserved;
 };
 
-/* AP_IPIMSG_DEC_START: data[0] the bitstream buffer's size, [1] its bytes,
- * [2] its flags, [3..5] the fixed maximum frame size and mode. */
+/* AP_IPIMSG_DEC_START: data[0] bytes used, [1] allocation capacity,
+ * [2] bitstream flags, [3..5] the fixed maximum frame size and mode. */
 struct vdec_ap_ipi_dec_start {
 	uint32_t msg_id;
 	uint32_t ctx_id;

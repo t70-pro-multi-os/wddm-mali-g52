@@ -12,8 +12,9 @@
  *
  * OPEN negotiates a decoder instance and its VSI with the stock service.
  * It requires an active parent lease, the multimedia IOMMU and the daemon's
- * hello. The frame submission ABI and hardware completion path are pending.
- * An open session alone does not establish DXVA decoding support.
+ * hello. SUBMIT stages an access unit and optionally a frame, STATUS
+ * reports the stream layout and completed pictures, COPY consumes the
+ * oldest display entry, and RESET flushes or drains the stream.
  * Shared by the UMD, maliwddm, mtkvcu and the host tests; plain C, no C
  * library, kernel-safe. The escape's check needs video/vdec_kmd.h
  * included first; mtkvcu, which gets the calls themselves, does not.
@@ -32,31 +33,104 @@
 
 /* A decoder for this session (one at a time): in MTK_VDEC_OPEN_IN, out
  * nothing. */
-#define IOCTL_MTK_VDEC_OPEN MTK_VDEC_KMD_CTL(0x910)
+#define IOCTL_MTK_VDEC_OPEN   MTK_VDEC_KMD_CTL(0x910)
+#define IOCTL_MTK_VDEC_SUBMIT MTK_VDEC_KMD_CTL(0x911)
+#define IOCTL_MTK_VDEC_STATUS MTK_VDEC_KMD_CTL(0x912)
+#define IOCTL_MTK_VDEC_COPY   MTK_VDEC_KMD_CTL(0x913)
+#define IOCTL_MTK_VDEC_RESET  MTK_VDEC_KMD_CTL(0x914)
+
+#define MTK_VDEC_NO_FRAME 0xffffffffu
+#define MTK_VDEC_FLUSH   0u
+#define MTK_VDEC_DRAIN   1u
 
 typedef struct MTK_VDEC_OPEN_IN {
     unsigned int Codec;         /* enum mtk_codec_type (vcodec/include/vcu_uapi.h) */
-    unsigned int Planes;        /* each frame buffer's planes: 2 (NV12, P010) */
-    unsigned int Width;         /* the coded size, luma pixels */
+    unsigned int Planes;        /* each frame buffer's planes: 2 */
+    unsigned int Width;         /* maximum visible size, luma pixels */
     unsigned int Height;
     unsigned int reserved[4];   /* 0 */
 } MTK_VDEC_OPEN_IN;
 
-#ifdef VDEC_KMD_H
-typedef char mtk_vdec_kmd_fits[sizeof(MTK_VDEC_OPEN_IN) <= VDEC_KMD_DATA ? 1 : -1];
+typedef struct MTK_VDEC_LAYOUT {
+    unsigned int Width, Height;        /* coded picture size */
+    unsigned int BufferWidth, BufferHeight;
+    unsigned int PlaneBytes[2];
+    unsigned int CropLeft, CropTop, CropWidth, CropHeight;
+    unsigned int Fourcc, BitDepth, LayoutMode, Dpb;
+} MTK_VDEC_LAYOUT;
+
+typedef struct MTK_VDEC_SUBMIT_IN {
+    unsigned long long Data;           /* caller VA, or zero to replay */
+    unsigned int Bytes;                /* zero when ReplayInput is set */
+    unsigned int Frame;                /* 0..63, or NO_FRAME for headers */
+    unsigned int Reserved[2];          /* 0 */
+} MTK_VDEC_SUBMIT_IN;
+
+typedef struct MTK_VDEC_STATUS_OUT {
+    unsigned long long Held;           /* frame indices still in the DPB */
+    unsigned int NextFrame;            /* oldest display entry, or NO_FRAME */
+    unsigned int Changed;              /* stock VDEC_* sequence/status flags */
+    unsigned int ReplayInput;          /* submit this input again with a frame */
+    unsigned int Reserved;
+    MTK_VDEC_LAYOUT Layout;            /* sequence layout, zero before header */
+} MTK_VDEC_STATUS_OUT;
+
+typedef struct MTK_VDEC_COPY_IN {
+    unsigned long long Plane[2];       /* caller VAs written during this call */
+    unsigned int Capacity[2];
+    unsigned int Frame;               /* NextFrame from STATUS */
+    unsigned int Reserved;            /* 0 */
+} MTK_VDEC_COPY_IN;
+
+typedef struct MTK_VDEC_COPY_OUT {
+    unsigned long long Timestamp;     /* stock decode timestamp */
+    MTK_VDEC_LAYOUT Layout;           /* layout on submission, raw pixels */
+    unsigned int Flags;              /* stock VDEC_FB_* flags */
+    unsigned int Field;
+} MTK_VDEC_COPY_OUT;
+
+typedef struct MTK_VDEC_RESET_IN {
+    unsigned int Mode;                /* MTK_VDEC_FLUSH or MTK_VDEC_DRAIN */
+    unsigned int Reserved;            /* 0 */
+} MTK_VDEC_RESET_IN;
+
+typedef char mtk_vdec_kmd_layout[
+    sizeof(MTK_VDEC_OPEN_IN) == 32 && sizeof(MTK_VDEC_SUBMIT_IN) == 24 &&
+    sizeof(MTK_VDEC_STATUS_OUT) == 80 && sizeof(MTK_VDEC_COPY_IN) == 32 &&
+    sizeof(MTK_VDEC_COPY_OUT) == 72 && sizeof(MTK_VDEC_RESET_IN) == 8 ? 1 : -1];
 
 /* The calls a session may make, and their sizes. */
-V383_INLINE int mtk_vdec_kmd_sizes(unsigned ioctl, unsigned *in_size, unsigned *out_size)
+static inline int mtk_vdec_kmd_sizes(unsigned ioctl, unsigned *in_size, unsigned *out_size)
 {
     switch (ioctl) {
     case IOCTL_MTK_VDEC_OPEN:
         *in_size = sizeof(MTK_VDEC_OPEN_IN);
         *out_size = 0;
         return 1;
+    case IOCTL_MTK_VDEC_SUBMIT:
+        *in_size = sizeof(MTK_VDEC_SUBMIT_IN);
+        *out_size = sizeof(MTK_VDEC_STATUS_OUT);
+        return 1;
+    case IOCTL_MTK_VDEC_STATUS:
+        *in_size = 0;
+        *out_size = sizeof(MTK_VDEC_STATUS_OUT);
+        return 1;
+    case IOCTL_MTK_VDEC_COPY:
+        *in_size = sizeof(MTK_VDEC_COPY_IN);
+        *out_size = sizeof(MTK_VDEC_COPY_OUT);
+        return 1;
+    case IOCTL_MTK_VDEC_RESET:
+        *in_size = sizeof(MTK_VDEC_RESET_IN);
+        *out_size = sizeof(MTK_VDEC_STATUS_OUT);
+        return 1;
     default:
         return 0;
     }
 }
+
+#ifdef VDEC_KMD_H
+typedef char mtk_vdec_kmd_fits[
+    sizeof(MTK_VDEC_STATUS_OUT) <= VDEC_KMD_DATA && sizeof(MTK_VDEC_COPY_OUT) <= VDEC_KMD_DATA ? 1 : -1];
 
 /* The KMD's check of one escape on its own copy, as vdec_kmd_check for
  * the VDPU383: VDEC_KMD_OK or VDEC_KMD_E_*. */

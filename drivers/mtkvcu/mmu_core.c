@@ -447,21 +447,25 @@ int mmu_codec_route(struct mmu_core *m, enum mmu_codec_engine engine, int enable
 
 /* Caller serializes both domains under the same table lock. No page
  * number, address or port selection comes from the codec daemon here. */
-int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address)
+static int codec_window_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address,
+			    uint64_t base, uint32_t window_bytes)
 {
-	uint32_t i, run = 0, count = MMU_CODEC_BYTES / MMU_PAGE;
+	uint32_t i, run = 0, count;
 	uint64_t va, bytes = (uint64_t)pages * MMU_PAGE;
 	int r;
 
+	if (address)
+		*address = 0;
 	if (!m->owned || mmu_codec_faulted(m))
 		return MMU_E_STATE;
+	count = window_bytes / MMU_PAGE;
 	if (!pfn || !address || !pages || pages > count)
 		return MMU_E_RANGE;
 	for (i = 0; i < pages; ++i)
 		if (pfn[i] >= MMU_PA_LIMIT / MMU_PAGE)
 			return MMU_E_RANGE;
 	for (i = 0; i < count; ++i) {
-		volatile uint32_t *entry = pte(m, MMU_CODEC_BASE + (uint64_t)i * MMU_PAGE);
+		volatile uint32_t *entry = pte(m, base + (uint64_t)i * MMU_PAGE);
 
 		run = entry && *entry ? 0 : run + 1;
 		if (run == pages)
@@ -469,7 +473,7 @@ int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint6
 	}
 	if (i == count)
 		return MMU_E_NOMEM;
-	va = MMU_CODEC_BASE + (uint64_t)(i + 1 - pages) * MMU_PAGE;
+	va = base + (uint64_t)(i + 1 - pages) * MMU_PAGE;
 	r = attach(m, va, bytes);
 	if (r)
 		return r;
@@ -483,15 +487,16 @@ int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint6
 	return r;
 }
 
-int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages)
+static int codec_window_unmap(struct mmu_core *m, uint64_t address, uint32_t pages, uint64_t base,
+			      uint32_t window_bytes)
 {
 	uint64_t bytes = (uint64_t)pages * MMU_PAGE;
 	int r;
 
 	if (!m->owned || mmu_codec_faulted(m))
 		return MMU_E_STATE;
-	if (!pages || bytes > MMU_CODEC_BYTES || (address & (MMU_PAGE - 1)) ||
-	    address < MMU_CODEC_BASE || address - MMU_CODEC_BASE > MMU_CODEC_BYTES - bytes)
+	if (!pages || bytes > window_bytes || (address & (MMU_PAGE - 1)) || address < base ||
+	    address - base > window_bytes - bytes)
 		return MMU_E_RANGE;
 	for (uint32_t i = 0; i < pages; ++i) {
 		volatile uint32_t *entry = pte(m, address + (uint64_t)i * MMU_PAGE);
@@ -504,6 +509,26 @@ int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages)
 	if (r)
 		ASET(&m->codec_fault, 1);
 	return r;
+}
+
+int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address)
+{
+	return codec_window_map(m, pfn, pages, address, MMU_CODEC_BASE, MMU_CODEC_BYTES);
+}
+
+int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages)
+{
+	return codec_window_unmap(m, address, pages, MMU_CODEC_BASE, MMU_CODEC_BYTES);
+}
+
+int mmu_vdec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address)
+{
+	return codec_window_map(m, pfn, pages, address, MMU_VDEC_BASE, MMU_VDEC_BYTES);
+}
+
+int mmu_vdec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages)
+{
+	return codec_window_unmap(m, address, pages, MMU_VDEC_BASE, MMU_VDEC_BYTES);
 }
 
 /* ---- the display lease ---- */

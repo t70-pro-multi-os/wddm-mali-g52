@@ -51,6 +51,26 @@ static void give_frame(struct vdec_inst *in)
 	in->have_next = 0;
 }
 
+static int response_to(uint32_t command, uint32_t reply)
+{
+	switch (command) {
+	case AP_IPIMSG_DEC_INIT:
+		return reply == VCU_IPIMSG_DEC_INIT_DONE;
+	case AP_IPIMSG_DEC_START:
+		return reply == VCU_IPIMSG_DEC_START_DONE || reply == VCU_IPIMSG_DEC_DONE;
+	case AP_IPIMSG_DEC_DEINIT:
+		return reply == VCU_IPIMSG_DEC_DEINIT_DONE;
+	case AP_IPIMSG_DEC_RESET:
+		return reply == VCU_IPIMSG_DEC_RESET_DONE;
+	case AP_IPIMSG_DEC_SET_PARAM:
+		return reply == VCU_IPIMSG_DEC_SET_PARAM_DONE;
+	case AP_IPIMSG_DEC_FRAME_BUFFER:
+		return reply == VCU_IPIMSG_DEC_DONE || reply == VCU_IPIMSG_DEC_SET_PARAM_DONE;
+	default:
+		return 0;
+	}
+}
+
 /* Returns 0 to acknowledge (an answer to the AP's message), 1 for a request
  * answered in the message itself, as vcu_dec_ipi_handler. */
 static int handler(void *data, unsigned len, void *priv)
@@ -58,7 +78,7 @@ static int handler(void *data, unsigned len, void *priv)
 	struct vdec_core *d = priv;
 	struct vdec_vcu_ipi_ack *m = data;
 	struct vdec_inst *in;
-	int ret = 0, r;
+	int ack = 0, ret = 0, r;
 	unsigned hw;
 
 	if (len < sizeof(struct vdec_msg_head) || !m->h.ap_inst_addr)
@@ -67,13 +87,21 @@ static int handler(void *data, unsigned len, void *priv)
 	 * is not held across the waits for the hardware. */
 	d->ops->lock(d->ctx);
 	in = find(d, m->h.ap_inst_addr);
-	if (in)
+	if (in) {
 		in->users++;
-	else
+		ack = response_to(in->pending, m->h.msg_id);
+	} else {
 		d->orphans++;
+	}
 	d->ops->unlock(d->ctx);
 	if (!in)
 		return VCU_E_INVAL;
+	/* An unrelated response must not wake the shared IPI ACK event. */
+	if (m->h.msg_id >= VCU_IPIMSG_VDEC_ACK_BASE && m->h.msg_id < VCU_IPIMSG_VDEC_SEND_BASE && !ack) {
+		in->bad++;
+		ret = 1;
+		goto done;
+	}
 	switch (m->h.msg_id) {
 	case VCU_IPIMSG_DEC_CHECK_CODEC_ID:
 		/* The daemon names the codec it found and whether it is the
@@ -101,6 +129,10 @@ static int handler(void *data, unsigned len, void *priv)
 		case VCU_IPIMSG_DEC_INIT_DONE: {
 			const struct vdec_vcu_ipi_init_ack *a = data;
 
+			if (len < sizeof(*a)) {
+				m->h.status = VCU_E_INVAL;
+				break;
+			}
 			in->vcu_inst = a->vcu_inst_addr;
 			in->vsi = vcu_core_dm_addr(d->vcu, a->vcu_inst_addr, sizeof(struct vdec_vsi));
 			if (!in->vsi)
@@ -152,9 +184,14 @@ static int handler(void *data, unsigned len, void *priv)
 			break;
 		}
 	}
-	if (m->h.msg_id != VCU_IPIMSG_DEC_DEINIT_DONE)
-		in->failure = m->h.status;
+done:
 	d->ops->lock(d->ctx);
+	if (!ret && ack && in->pending) {
+		in->failure = m->h.status;
+		in->pending = 0;
+	} else {
+		ret = 1;
+	}
 	in->users--;
 	d->ops->unlock(d->ctx);
 	return ret;
@@ -173,13 +210,20 @@ void vdec_core_init(struct vdec_core *d, struct vcu_core *vcu, const struct vdec
 /* vcodec_vcu_send_msg: the send's own failure, else the daemon's answer. */
 static int send(struct vdec_inst *in, int ipi, const void *msg, unsigned len, int64_t timeout_ms)
 {
+	struct vdec_core *d = in->core;
 	int r;
 
+	d->ops->lock(d->ctx);
 	in->failure = 0;
-	r = vcu_core_send(in->core->vcu, ipi, msg, len, timeout_ms);
-	if (r)
-		return r;
-	return in->failure ? VDEC_E_DECODE : 0;
+	COPY(&in->pending, msg, sizeof(in->pending));
+	d->ops->unlock(d->ctx);
+	r = vcu_core_send(d->vcu, ipi, msg, len, timeout_ms);
+	d->ops->lock(d->ctx);
+	in->pending = 0;
+	if (!r && in->failure)
+		r = VDEC_E_DECODE;
+	d->ops->unlock(d->ctx);
+	return r;
 }
 
 static void drop(struct vdec_inst *in)
@@ -255,12 +299,17 @@ static int cmd(struct vdec_inst *in, uint32_t msg_id, uint32_t drain, int64_t ti
 	return send(in, IPI_VDEC_COMMON, &msg, sizeof(msg), timeout_ms);
 }
 
+void vdec_inst_forget(struct vdec_inst *in)
+{
+	drop(in);
+	in->vsi = 0;
+}
+
 int vdec_inst_close(struct vdec_inst *in, int64_t timeout_ms)
 {
 	int r = cmd(in, AP_IPIMSG_DEC_DEINIT, 0, timeout_ms);
 
-	drop(in);
-	in->vsi = 0;
+	vdec_inst_forget(in);
 	return r;
 }
 
@@ -337,7 +386,7 @@ int vdec_inst_decode(struct vdec_inst *in, const struct vdec_bs *bs, const struc
 	int r;
 
 	*changed = 0;
-	if (!v || !bs || bs->index >= DEC_MAX_BS_NUM || bs->length > bs->size ||
+	if (!v || !bs || bs->index >= DEC_MAX_BS_NUM || !bs->bytes || bs->bytes > bs->capacity ||
 	    (fb && fb->index >= DEC_MAX_FB_NUM))
 		return VCU_E_INVAL;
 	input = v->input_driven;
@@ -348,7 +397,7 @@ int vdec_inst_decode(struct vdec_inst *in, const struct vdec_bs *bs, const struc
 	}
 	v->dec.vdec_bs_va = (uint64_t)bs->index + 1;
 	v->dec.bs_dma = bs->dma;
-	if (input == NON_INPUT_DRIVEN) {
+	if (!fb || input == NON_INPUT_DRIVEN) {
 		v->dec.vdec_fb_va = 0;
 		v->dec.index = NO_INDEX;
 	}
@@ -375,13 +424,15 @@ int vdec_inst_decode(struct vdec_inst *in, const struct vdec_bs *bs, const struc
 	msg.msg_id = AP_IPIMSG_DEC_START;
 	msg.ctx_id = in->id;
 	msg.vcu_inst_addr = in->vcu_inst;
-	msg.data[0] = bs->size;
-	msg.data[1] = bs->length;
+	msg.data[0] = bs->bytes;
+	msg.data[1] = bs->capacity;
 	msg.data[2] = bs->flags;
 	r = send(in, IPI_VDEC_COMMON, &msg, sizeof(msg), timeout_ms);
 	in->have_next = 0;
 	*changed = v->dec.vdec_changed_info;
-	if (fb && (r || (*changed & (VDEC_HW_NOT_SUPPORT | VDEC_NEED_SEQ_HEADER))))
+	/* An unacknowledged request may still own the buffers. */
+	if (fb && !in->firmware_releases &&
+	    (r == VDEC_E_DECODE || (!r && (*changed & (VDEC_HW_NOT_SUPPORT | VDEC_NEED_SEQ_HEADER)))))
 		put_free(in, fb->index);
 	return r;
 }
@@ -389,12 +440,12 @@ int vdec_inst_decode(struct vdec_inst *in, const struct vdec_bs *bs, const struc
 int vdec_inst_take(struct vdec_inst *in, int disp, struct vdec_fb_entry *e)
 {
 	struct ring_fb_list *l;
-	uint32_t rd, n;
+	uint32_t rd, n, i;
 
 	if (!in->vsi)
 		return 0;
 	l = disp ? &in->vsi->list_disp : &in->vsi->list_free;
-	for (;;) {
+	for (i = 0; i < DEC_MAX_FB_NUM; ++i) {
 		rd = l->read_idx;
 		n = l->count;
 		if (!n)
@@ -414,6 +465,88 @@ int vdec_inst_take(struct vdec_inst *in, int disp, struct vdec_fb_entry *e)
 			return 1;
 		in->bad++;
 	}
+	return 0;
+}
+
+int vdec_inst_take_bs(struct vdec_inst *in, uint32_t *index)
+{
+	struct ring_bs_list *l;
+	uint32_t rd, n, i;
+	uint64_t id;
+
+	if (!in->vsi)
+		return 0;
+	l = &in->vsi->list_free_bs;
+	for (i = 0; i < DEC_MAX_BS_NUM; ++i) {
+		rd = l->read_idx;
+		n = l->count;
+		if (!n)
+			return 0;
+		if (rd >= DEC_MAX_BS_NUM || n > DEC_MAX_BS_NUM) {
+			l->read_idx = l->write_idx = 0;
+			l->count = 0;
+			in->bad++;
+			return 0;
+		}
+		id = l->vdec_bs_va_list[rd];
+		l->read_idx = (rd + 1) % DEC_MAX_BS_NUM;
+		l->count = n - 1;
+		if (id && id <= DEC_MAX_BS_NUM) {
+			*index = (uint32_t)id - 1;
+			return 1;
+		}
+		in->bad++;
+	}
+	return 0;
+}
+
+int vdec_queue_collect(struct vdec_inst *in, struct vdec_queue *q)
+{
+	struct vdec_fb_entry e;
+	uint32_t i, index, bad = in->bad;
+	uint64_t mask;
+
+	for (i = 0; i < DEC_MAX_BS_NUM && vdec_inst_take_bs(in, &index); ++i) {
+		mask = 1ull << index;
+		if (!(q->bitstreams & mask))
+			++in->bad;
+		q->bitstreams &= ~mask;
+	}
+	for (i = 0; i < DEC_MAX_FB_NUM && vdec_inst_take(in, 1, &e); ++i) {
+		if (e.flags & VDEC_FB_NO_GENERATED)
+			continue;
+		index = (uint32_t)e.vdec_fb_va - 1;
+		if (!(q->held & (1ull << index)) || q->count == DEC_MAX_FB_NUM) {
+			++in->bad;
+			continue;
+		}
+		q->display[(q->head + q->count) % DEC_MAX_FB_NUM] = e;
+		++q->count;
+		++q->ready[index];
+	}
+	for (i = 0; i < DEC_MAX_FB_NUM && vdec_inst_take(in, 0, &e); ++i) {
+		mask = 1ull << (e.vdec_fb_va - 1);
+		if (!(q->held & mask))
+			++in->bad;
+		q->held &= ~mask;
+	}
+	return in->bad != bad ? VCU_E_FAULT : 0;
+}
+
+const struct vdec_fb_entry *vdec_queue_peek(const struct vdec_queue *q)
+{
+	return q->count ? &q->display[q->head] : 0;
+}
+
+void vdec_queue_pop(struct vdec_queue *q)
+{
+	const struct vdec_fb_entry *e = vdec_queue_peek(q);
+
+	if (!e)
+		return;
+	--q->ready[e->vdec_fb_va - 1];
+	q->head = (q->head + 1) % DEC_MAX_FB_NUM;
+	--q->count;
 }
 
 int vdec_inst_pic(struct vdec_inst *in, struct vdec_pic_info *pic, struct vdec_rect *crop, uint32_t *dpb)

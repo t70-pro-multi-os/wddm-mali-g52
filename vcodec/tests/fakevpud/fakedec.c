@@ -356,11 +356,11 @@ static int take_codec(struct inst *in, const uint8_t *bs, size_t len)
 static int start(struct inst *in, const struct vdec_ap_ipi_dec_start *m)
 {
 	struct vdec_vsi *v = in->vsi;
-	size_t len = m->data[1];
+	size_t len = m->data[0];
 	uint8_t *bs;
 	int r = 0;
 
-	if (!len || len > m->data[0])
+	if (!len || len > m->data[1] || !v->dec.vdec_bs_va || v->dec.vdec_bs_va > DEC_MAX_BS_NUM)
 		return -1;
 	bs = map_iova(in->fd, v->dec.bs_dma, len, PROT_READ);
 	if (!bs) {
@@ -417,6 +417,11 @@ static int start(struct inst *in, const struct vdec_ap_ipi_dec_start *m)
 		h264_flush(in->p);
 	release(in, 0);
 	in->cur_fb = 0;
+	if (v->list_free_bs.count == DEC_MAX_BS_NUM)
+		return -1;
+	v->list_free_bs.vdec_bs_va_list[v->list_free_bs.write_idx] = v->dec.vdec_bs_va;
+	v->list_free_bs.write_idx = (v->list_free_bs.write_idx + 1) % DEC_MAX_BS_NUM;
+	++v->list_free_bs.count;
 	ask(in, VCU_IPIMSG_DEC_PUT_FRAME_BUFFER, 0, 0, 0);
 	return r;
 }

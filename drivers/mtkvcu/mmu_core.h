@@ -199,6 +199,9 @@ void mmu_disp_release(struct mmu_core *m, uint64_t token);
 #define MMU_CODEC_BANK 1u
 #define MMU_CODEC_BASE 0x120000000ull
 #define MMU_CODEC_BYTES 0x4000000u
+/* Decoder frame DMA has its own 512 MiB window, still in bank 1. */
+#define MMU_VDEC_BASE 0x130000000ull
+#define MMU_VDEC_BYTES 0x20000000u
 int mmu_codec_faulted(const struct mmu_core *m);
 int mmu_codec_routed(const struct mmu_core *m);
 /* Caller owns the IOMMU and the powered, quiesced codec larb. On a partial
@@ -206,6 +209,8 @@ int mmu_codec_routed(const struct mmu_core *m);
 int mmu_codec_route(struct mmu_core *m, enum mmu_codec_engine engine, int enable);
 int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address);
 int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages);
+int mmu_vdec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address);
+int mmu_vdec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages);
 
 /* Entry encodings, for the tests. */
 uint32_t mmu_pte_page(uint64_t pa);

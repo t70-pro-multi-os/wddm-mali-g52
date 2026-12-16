@@ -92,9 +92,9 @@ C_ASSERT(NRANGES == R_VENC_GATE + 1);
 /* The IOMMU's tables: one physically contiguous, write-combined block,
  * below 4 GiB, holding the 64 KiB first level on a
  * 64 KiB boundary, the pool of second levels and the page faulting
- * accesses go to. 256 second levels cover 256 MiB: the display's window
- * and framebuffer. */
-#define L2_POOL 256u
+ * accesses go to. The pool covers the display, its framebuffer and
+ * the two codec IOVA windows at the same time. */
+#define L2_POOL 768u
 #define TABLE_BYTES (0x10000u + MMU_L1_BYTES + L2_POOL * MMU_L2_BYTES + 0x1000u)
 
 /* The record: docs/MT6789-RECORD.md's layout, writer 'V'. */
@@ -162,7 +162,14 @@ typedef struct {
 #pragma pack(pop)
 C_ASSERT(sizeof(REC_HEADER) == 32 && sizeof(REC_ENTRY) == 32 && sizeof(RECORD) == 16384);
 
-#define VCU_BUFFERS 128
+#define VCU_SERVICE_BUFFERS 128u
+#define VCU_BUFFERS (VCU_SERVICE_BUFFERS + 128u)
+#define VDEC_MAX_WIDTH 4096u
+#define VDEC_MAX_HEIGHT 2304u
+#define VDEC_MAX_FRAME_BYTES (64u << 20)
+#define VDEC_MAX_BS_BYTES (16u << 20)
+#define VDEC_BS_ALIGN 0x10000u
+#define VDEC_COMMAND_MS 3000
 #define GCE_JOBS 8
 #define GCE_OWNER 0x80000000u
 #define GCE_JOB_MS 1000u
@@ -174,6 +181,8 @@ typedef struct {
 	ULONGLONG Iova, Pa, User;
 	PVOID Scratch, SystemVa;
 	ULONG Count, Bytes, GceUses;
+	WDFFILEOBJECT Owner;
+	BOOLEAN Native, Retired, Uncertain;
 } VCU_BUFFER;
 
 typedef enum { GceFree, GceQueued, GceRunning, GceDone } VCU_GCE_STATE;
@@ -208,8 +217,21 @@ typedef struct {
 } VCU_GCE_CONTEXT;
 
 typedef struct {
+	MTK_VDEC_LAYOUT Layout;
+	USHORT Buffer;
+} VCU_FRAME;
+
+typedef struct {
 	WDFFILEOBJECT File;
+	PEPROCESS Process;
 	struct vdec_inst Instance;
+	struct vdec_queue Queue;
+	MTK_VDEC_LAYOUT Layout;
+	VCU_FRAME Frames[DEC_MAX_FB_NUM];
+	USHORT Bitstreams[DEC_MAX_BS_NUM];
+	ULONG Width, Height, ReplayIndex, ReplayBytes;
+	uint32_t Changed;
+	BOOLEAN NeedsDrain, NeedsFlush;
 } VCU_SESSION;
 
 typedef struct {
@@ -223,6 +245,7 @@ typedef struct {
 	struct venc_core Encoder;
 	FAST_MUTEX DecoderLock, EncoderLock;
 	KMUTEX SessionLock;
+	BOOLEAN DecoderBlocked;	/* an IPI may still be in flight on this service */
 	VCU_SESSION Sessions[VDEC_CORE_INSTS];
 	VCU_ENCODER_SESSION Encoders[VENC_CORE_INSTS];
 	struct codec_power Codec;
@@ -824,6 +847,8 @@ static void GceSyncScratch(DEVICE_CONTEXT *c, VCU_GCE_JOB *job, BOOLEAN finished
 	KeReleaseMutex(&c->BufferLock, FALSE);
 }
 
+static void ReapVdecBuffers(DEVICE_CONTEXT *c);
+
 static void GceComplete(DEVICE_CONTEXT *c, VCU_GCE_JOB *job, int32_t result, BOOLEAN unpin)
 {
 	if (job->Words) {
@@ -835,6 +860,7 @@ static void GceComplete(DEVICE_CONTEXT *c, VCU_GCE_JOB *job, int32_t result, BOO
 		for (ULONG i = 0; i < VCU_BUFFERS; i++)
 			if (job->Buffers[i])
 				c->Buffers[i].GceUses--;
+		ReapVdecBuffers(c);
 		KeReleaseMutex(&c->BufferLock, FALSE);
 	}
 	job->Result = result;
@@ -1632,8 +1658,13 @@ static VOID EvtDeviceCleanup(WDFOBJECT device)
  * from a caller-provided register address. */
 static void UnlockBuffer(VCU_BUFFER *b)
 {
-	MmUnlockPages(b->Pages);
-	IoFreeMdl(b->Pages);
+	if (b->Native) {
+		MmFreePagesFromMdl(b->Pages);
+		ExFreePool(b->Pages);
+	} else {
+		MmUnlockPages(b->Pages);
+		IoFreeMdl(b->Pages);
+	}
 	RtlZeroMemory(b, sizeof(*b));
 }
 
@@ -1688,7 +1719,7 @@ static int UnpinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b)
 {
 	int r = MMU_OK;
 
-	if (c->RetainDma)
+	if (c->RetainDma || (c->Mmu.owned && (b->Uncertain || c->SurpriseRemoved)))
 		return VCU_E_PERM;
 	if (b->GceUses)
 		return VCU_GCE_BUSY;
@@ -1702,7 +1733,8 @@ static int UnpinBuffer(DEVICE_CONTEXT *c, VCU_BUFFER *b)
 		if (!c->ParentHeld || !b->Iova)
 			return VCU_E_PERM;
 		ExAcquireFastMutex(&c->MmuLock);
-		r = mmu_codec_unmap(&c->Mmu, b->Iova, b->Count);
+		r = b->Native ? mmu_vdec_unmap(&c->Mmu, b->Iova, b->Count) :
+				mmu_codec_unmap(&c->Mmu, b->Iova, b->Count);
 		ExReleaseFastMutex(&c->MmuLock);
 	}
 	if (r)
@@ -1736,6 +1768,107 @@ static int DropBuffers(DEVICE_CONTEXT *c)
 	return failure;
 }
 
+/* Called with BufferLock. Keep a retired allocation through the last GCE
+ * packet and any ambiguous codec command or IOMMU invalidation. */
+static void ReapVdecBuffers(DEVICE_CONTEXT *c)
+{
+	for (ULONG i = VCU_SERVICE_BUFFERS; i < VCU_BUFFERS; ++i) {
+		VCU_BUFFER *b = &c->Buffers[i];
+
+		if (b->Retired && !b->GceUses)
+			(void)UnpinBuffer(c, b);
+	}
+}
+
+static void RetireVdecBuffers(DEVICE_CONTEXT *c, WDFFILEOBJECT owner, BOOLEAN uncertain)
+{
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	for (ULONG i = VCU_SERVICE_BUFFERS; i < VCU_BUFFERS; ++i) {
+		VCU_BUFFER *b = &c->Buffers[i];
+
+		if (b->Owner == owner) {
+			b->Owner = NULL;
+			b->Retired = TRUE;
+			b->Uncertain |= uncertain;
+		}
+	}
+	ReapVdecBuffers(c);
+	KeReleaseMutex(&c->BufferLock, FALSE);
+}
+
+/* The session owns the index and prevents close or reuse while the caller
+ * copies data. Only the codec IOMMU sees these pages. */
+static NTSTATUS VdecBuffer(DEVICE_CONTEXT *c, WDFFILEOBJECT owner, USHORT *index, ULONG bytes, VCU_BUFFER **out)
+{
+	NTSTATUS s = STATUS_DEVICE_NOT_READY;
+	PHYSICAL_ADDRESS low = {0}, high = {0}, skip = {0};
+	VCU_BUFFER *b;
+	ULONG i;
+	int r;
+
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	if (!c->DmaReady || !c->Mmu.owned || !c->ParentHeld || c->RetainDma || c->SurpriseRemoved ||
+	    mmu_codec_faulted(&c->Mmu))
+		goto done;
+	if (*index) {
+		b = &c->Buffers[*index - 1];
+		if (b->GceUses) {
+			s = STATUS_DEVICE_BUSY;
+			goto done;
+		}
+		if (b->Bytes >= bytes)
+			goto use;
+		r = UnpinBuffer(c, b);
+		if (r) {
+			s = r == VCU_E_TIMEDOUT ? STATUS_IO_TIMEOUT : STATUS_DEVICE_NOT_READY;
+			goto done;
+		}
+		*index = 0;
+	}
+	ReapVdecBuffers(c);
+	s = STATUS_INSUFFICIENT_RESOURCES;
+	for (i = VCU_SERVICE_BUFFERS; i < VCU_BUFFERS; ++i)
+		if (!c->Buffers[i].Pages)
+			break;
+	if (i == VCU_BUFFERS)
+		goto done;
+
+	b = &c->Buffers[i];
+	high.QuadPart = MMU_PA_LIMIT - 1;
+	b->Pages = MmAllocatePagesForMdlEx(low, high, skip, bytes, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
+	if (!b->Pages)
+		goto done;
+	b->Native = TRUE;
+	b->Owner = owner;
+	b->Count = BYTES_TO_PAGES(bytes);
+	b->Bytes = bytes;
+	b->SystemVa = MmGetSystemAddressForMdlSafe(b->Pages, NormalPagePriority | MdlMappingNoExecute);
+	if (!b->SystemVa) {
+		UnlockBuffer(b);
+		goto done;
+	}
+	ExAcquireFastMutex(&c->MmuLock);
+	r = mmu_vdec_map(&c->Mmu, (const uint64_t *)MmGetMdlPfnArray(b->Pages), b->Count, &b->Iova);
+	ExReleaseFastMutex(&c->MmuLock);
+	if (r) {
+		if (r == MMU_E_TIMEOUT) {
+			b->Uncertain = b->Retired = TRUE;
+			b->Owner = NULL;
+			s = STATUS_IO_TIMEOUT;
+		} else {
+			UnlockBuffer(b);
+		}
+		goto done;
+	}
+	*index = (USHORT)(i + 1);
+use:
+	*out = b;
+	s = STATUS_SUCCESS;
+done:
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	return s;
+}
+
 static int32_t VcuBufferCall(DEVICE_CONTEXT *c, WDFFILEOBJECT service, struct mtkvcu_call *call)
 {
 	struct mem_obj m;
@@ -1756,16 +1889,19 @@ static int32_t VcuBufferCall(DEVICE_CONTEXT *c, WDFFILEOBJECT service, struct mt
 		result = VCU_E_PERM;
 		goto done;
 	}
-	for (ULONG i = 0; i < RTL_NUMBER_OF(c->Buffers); ++i) {
+	for (ULONG i = 0; i < VCU_SERVICE_BUFFERS; ++i) {
 		VCU_BUFFER *b = &c->Buffers[i];
 
 		if (alloc) {
 			if (b->Pages)
 				continue;
 			result = PinBuffer(c, b, &m, physical);
+			if (b->Pages)
+				b->Owner = service;
 			break;
 		}
-		if (!b->Pages || (!all && (b->Pa ? !m.pa || m.pa != b->Pa : !m.iova || m.iova != b->Iova)) ||
+		if (!b->Pages || b->Owner != service ||
+		    (!all && (b->Pa ? !m.pa || m.pa != b->Pa : !m.iova || m.iova != b->Iova)) ||
 		    (freeRequest && physical != (b->Pa != 0)))
 			continue;
 		if (freeRequest) {
@@ -1977,13 +2113,13 @@ static NTSTATUS OpenDecoder(DEVICE_CONTEXT *c, WDFFILEOBJECT file, const MTK_VDE
 	int r;
 
 	if ((o->Codec != VDEC_H264 && o->Codec != VDEC_H265 && o->Codec != VDEC_VP9) ||
-	    o->Planes != 2 || !o->Width || !o->Height || o->Width > 4096 || o->Height > 2304 ||
+	    o->Planes != 2 || !o->Width || !o->Height || o->Width > VDEC_MAX_WIDTH || o->Height > VDEC_MAX_HEIGHT ||
 	    o->reserved[0] || o->reserved[1] || o->reserved[2] || o->reserved[3])
 		return STATUS_INVALID_PARAMETER;
 	if (KeGetCurrentIrql() != PASSIVE_LEVEL)
 		return STATUS_INVALID_DEVICE_STATE;
 	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
-	if (!file || !CanOpenCodec(c))
+	if (!file || c->DecoderBlocked || !CanOpenCodec(c))
 		goto out;
 	for (ULONG i = 0; i < RTL_NUMBER_OF(c->Sessions); ++i) {
 		if (c->Sessions[i].File == file) {
@@ -1997,18 +2133,293 @@ static NTSTATUS OpenDecoder(DEVICE_CONTEXT *c, WDFFILEOBJECT file, const MTK_VDE
 		s = STATUS_INSUFFICIENT_RESOURCES;
 		goto out;
 	}
-	r = vdec_inst_open(&c->Decoder, &slot->Instance, o->Codec, o->Planes, 3000);
+	RtlZeroMemory(slot, sizeof(*slot));
+	r = vdec_inst_open(&c->Decoder, &slot->Instance, o->Codec, o->Planes, VDEC_COMMAND_MS);
 	if (r) {
-		if (slot->Instance.id)
+		if (slot->Instance.id) {
+			if (r != VDEC_E_DECODE)
+				c->DecoderBlocked = TRUE;
 			(void)CodecTransition(c, CodecDrop, CODEC_VDEC, slot->Instance.id, 0);
+		}
 		s = r == VCU_E_TIMEDOUT ? STATUS_IO_TIMEOUT : STATUS_DEVICE_PROTOCOL_ERROR;
 		goto out;
 	}
+	slot->Instance.firmware_releases = 1;
 	slot->File = file;
+	slot->Process = PsGetCurrentProcess();
+	ObReferenceObject(slot->Process);
+	slot->Width = o->Width;
+	slot->Height = o->Height;
 	s = STATUS_SUCCESS;
 out:
 	KeReleaseMutex(&c->SessionLock, FALSE);
 	return s;
+}
+
+/* The service describes the actual layout. Keep it with each queued
+ * picture so a sequence change cannot reinterpret an older output. */
+static NTSTATUS VdecLayout(VCU_SESSION *slot)
+{
+	struct vdec_pic_info p;
+	struct vdec_rect crop;
+	uint32_t dpb;
+	MTK_VDEC_LAYOUT *l = &slot->Layout;
+
+	if (vdec_inst_pic(&slot->Instance, &p, &crop, &dpb) || !p.pic_w || !p.pic_h ||
+	    p.pic_w > VDEC_MAX_WIDTH || p.pic_h > VDEC_MAX_HEIGHT ||
+	    p.buf_w < p.pic_w || p.buf_h < p.pic_h ||
+	    p.buf_w > VDEC_MAX_WIDTH + 512 || p.buf_h > VDEC_MAX_HEIGHT + 512 ||
+	    !p.fb_sz[0] || !p.fb_sz[1] || p.fb_sz[0] >= VDEC_MAX_FRAME_BYTES ||
+	    p.fb_sz[1] > VDEC_MAX_FRAME_BYTES - ROUND_TO_PAGES(p.fb_sz[0]) ||
+	    !p.fourcc || (p.bitdepth != 8 && p.bitdepth != 10) || dpb > DEC_MAX_FB_NUM)
+		return STATUS_DEVICE_PROTOCOL_ERROR;
+	if (!crop.left && !crop.top && !crop.width && !crop.height) {
+		crop.width = p.pic_w;
+		crop.height = p.pic_h;
+	}
+	if (crop.left < 0 || crop.top < 0 || (ULONG)crop.left >= p.pic_w || (ULONG)crop.top >= p.pic_h ||
+	    !crop.width || !crop.height || crop.width > p.pic_w - (ULONG)crop.left ||
+	    crop.height > p.pic_h - (ULONG)crop.top || crop.width > slot->Width || crop.height > slot->Height)
+		return STATUS_DEVICE_PROTOCOL_ERROR;
+
+	l->Width = p.pic_w;
+	l->Height = p.pic_h;
+	l->BufferWidth = p.buf_w;
+	l->BufferHeight = p.buf_h;
+	l->PlaneBytes[0] = p.fb_sz[0];
+	l->PlaneBytes[1] = p.fb_sz[1];
+	l->CropLeft = (ULONG)crop.left;
+	l->CropTop = (ULONG)crop.top;
+	l->CropWidth = crop.width;
+	l->CropHeight = crop.height;
+	l->Fourcc = p.fourcc;
+	l->BitDepth = p.bitdepth;
+	l->LayoutMode = p.layout_mode;
+	l->Dpb = dpb;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS VdecIpiError(DEVICE_CONTEXT *c, VCU_SESSION *slot, int r)
+{
+	/* IPI acknowledgements are shared within the service. After a
+	 * transport failure a late acknowledgement can match another send. */
+	if (r != VDEC_E_DECODE)
+		c->DecoderBlocked = TRUE;
+	slot->NeedsFlush = TRUE;
+	return r == VCU_E_TIMEDOUT ? STATUS_IO_TIMEOUT : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+static NTSTATUS VdecCollect(VCU_SESSION *slot)
+{
+	if (vdec_queue_collect(&slot->Instance, &slot->Queue)) {
+		slot->NeedsFlush = TRUE;
+		return STATUS_DEVICE_PROTOCOL_ERROR;
+	}
+	return STATUS_SUCCESS;
+}
+
+static void VdecStatus(const VCU_SESSION *slot, MTK_VDEC_STATUS_OUT *out)
+{
+	const struct vdec_fb_entry *entry = vdec_queue_peek(&slot->Queue);
+
+	RtlZeroMemory(out, sizeof(*out));
+	out->Held = slot->Queue.held;
+	out->NextFrame = entry ? (ULONG)entry->vdec_fb_va - 1 : MTK_VDEC_NO_FRAME;
+	out->Changed = slot->Changed;
+	out->ReplayInput = slot->ReplayBytes != 0;
+	out->Layout = slot->Layout;
+}
+
+static BOOLEAN VdecUserRange(ULONGLONG addr, ULONG bytes)
+{
+	return addr && bytes && addr <= (ULONG_PTR)MmHighestUserAddress &&
+	       bytes - 1 <= (ULONG_PTR)MmHighestUserAddress - addr;
+}
+
+static NTSTATUS VdecSubmit(DEVICE_CONTEXT *c, VCU_SESSION *slot, const MTK_VDEC_SUBMIT_IN *o,
+			   MTK_VDEC_STATUS_OUT *out)
+{
+	struct vdec_bs bs = {0};
+	struct vdec_frame frame = {0}, *target = NULL;
+	VCU_BUFFER *stream, *image = NULL;
+	ULONG bytes, chromaOffset;
+	BOOLEAN replay = slot->ReplayBytes != 0, haveLayout = slot->Layout.Width != 0;
+	NTSTATUS s;
+	int r;
+
+	if ((o->Frame != MTK_VDEC_NO_FRAME && o->Frame >= DEC_MAX_FB_NUM) || o->Reserved[0] || o->Reserved[1])
+		return STATUS_INVALID_PARAMETER;
+	if (slot->NeedsDrain || slot->NeedsFlush)
+		return STATUS_INVALID_DEVICE_STATE;
+	if (replay) {
+		if (o->Data || o->Bytes || o->Frame == MTK_VDEC_NO_FRAME)
+			return STATUS_INVALID_PARAMETER;
+		bs.index = slot->ReplayIndex;
+		bs.bytes = slot->ReplayBytes;
+	} else {
+		if (o->Bytes > VDEC_MAX_BS_BYTES || !VdecUserRange(o->Data, o->Bytes))
+			return STATUS_INVALID_PARAMETER;
+		for (; bs.index < DEC_MAX_BS_NUM; ++bs.index)
+			if (!(slot->Queue.bitstreams & (1ull << bs.index)))
+				break;
+		if (bs.index == DEC_MAX_BS_NUM)
+			return STATUS_DEVICE_BUSY;
+		bs.bytes = o->Bytes;
+	}
+	if (o->Frame != MTK_VDEC_NO_FRAME) {
+		const ULONG i = o->Frame;
+
+		if (!slot->Layout.Width)
+			return STATUS_INVALID_DEVICE_STATE;
+		if ((slot->Queue.held & (1ull << i)) || slot->Queue.ready[i])
+			return STATUS_DEVICE_BUSY;
+		chromaOffset = (ULONG)ROUND_TO_PAGES(slot->Layout.PlaneBytes[0]);
+		bytes = (chromaOffset + slot->Layout.PlaneBytes[1] + VDEC_BS_ALIGN - 1) & ~(VDEC_BS_ALIGN - 1);
+		s = VdecBuffer(c, slot->File, &slot->Frames[i].Buffer, bytes, &image);
+		if (!NT_SUCCESS(s))
+			return s;
+		frame.index = i;
+		frame.dma[0] = image->Iova;
+		frame.dma[1] = image->Iova + chromaOffset;
+		target = &frame;
+	}
+
+	bs.capacity = (bs.bytes + VDEC_BS_ALIGN - 1) & ~(VDEC_BS_ALIGN - 1);
+	s = VdecBuffer(c, slot->File, &slot->Bitstreams[bs.index], bs.capacity, &stream);
+	if (!NT_SUCCESS(s))
+		return s;
+	if (!replay) {
+		__try {
+			ProbeForRead((PVOID)(ULONG_PTR)o->Data, bs.bytes, 1);
+			RtlCopyMemory(stream->SystemVa, (PVOID)(ULONG_PTR)o->Data, bs.bytes);
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return GetExceptionCode();
+		}
+		RtlZeroMemory((PUCHAR)stream->SystemVa + bs.bytes, bs.capacity - bs.bytes);
+	}
+	KeFlushIoBuffers(stream->Pages, FALSE, TRUE);
+	bs.dma = stream->Iova;
+
+	if (target) {
+		RtlZeroMemory(image->SystemVa, image->Bytes);
+		KeFlushIoBuffers(image->Pages, TRUE, TRUE);
+		slot->Frames[frame.index].Layout = slot->Layout;
+		slot->Queue.held |= 1ull << frame.index;
+	}
+	slot->Queue.bitstreams |= 1ull << bs.index;
+	r = vdec_inst_decode(&slot->Instance, &bs, target, &slot->Changed, VDEC_COMMAND_MS);
+	if (r)
+		return VdecIpiError(c, slot, r);
+	s = VdecCollect(slot);
+	if (!NT_SUCCESS(s))
+		return s;
+	slot->ReplayBytes = 0;
+	if (slot->Changed & (VDEC_HW_NOT_SUPPORT | VDEC_NEED_SEQ_HEADER)) {
+		RtlZeroMemory(&slot->Layout, sizeof(slot->Layout));
+		slot->NeedsFlush = slot->Queue.held || slot->Queue.bitstreams;
+	} else {
+		if (slot->Changed & (VDEC_RES_CHANGE | VDEC_CROP_CHANGED)) {
+			s = VdecLayout(slot);
+			if (!NT_SUCCESS(s)) {
+				slot->NeedsFlush = TRUE;
+				return s;
+			}
+			slot->NeedsDrain = haveLayout && (slot->Changed & VDEC_RES_CHANGE);
+		}
+		if (slot->Changed & (VDEC_RES_CHANGE | VDEC_NEED_MORE_OUTPUT_BUF)) {
+			slot->ReplayIndex = bs.index;
+			slot->ReplayBytes = bs.bytes;
+		}
+	}
+	VdecStatus(slot, out);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS VdecCopy(DEVICE_CONTEXT *c, VCU_SESSION *slot, const MTK_VDEC_COPY_IN *o, MTK_VDEC_COPY_OUT *out)
+{
+	const struct vdec_fb_entry *entry = vdec_queue_peek(&slot->Queue);
+	const VCU_FRAME *f;
+	VCU_BUFFER *b;
+	ULONG y, uv;
+	PVOID p0, p1;
+	BOOLEAN inUse;
+
+	if (o->Reserved || o->Frame >= DEC_MAX_FB_NUM)
+		return STATUS_INVALID_PARAMETER;
+	if (slot->NeedsFlush)
+		return STATUS_INVALID_DEVICE_STATE;
+	if (!entry || (ULONG)entry->vdec_fb_va - 1 != o->Frame)
+		return STATUS_NO_MORE_ENTRIES;
+	f = &slot->Frames[o->Frame];
+	y = f->Layout.PlaneBytes[0];
+	uv = f->Layout.PlaneBytes[1];
+	if (o->Capacity[0] < y || o->Capacity[1] < uv)
+		return STATUS_BUFFER_TOO_SMALL;
+	if (!VdecUserRange(o->Plane[0], y) || !VdecUserRange(o->Plane[1], uv) ||
+	    (o->Plane[0] < o->Plane[1] + uv && o->Plane[1] < o->Plane[0] + y))
+		return STATUS_INVALID_PARAMETER;
+	b = &c->Buffers[f->Buffer - 1];
+	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
+	inUse = b->GceUses != 0;
+	KeReleaseMutex(&c->BufferLock, FALSE);
+	if (inUse)
+		return STATUS_DEVICE_BUSY;
+
+	p0 = (PVOID)(ULONG_PTR)o->Plane[0];
+	p1 = (PVOID)(ULONG_PTR)o->Plane[1];
+	KeFlushIoBuffers(b->Pages, TRUE, TRUE);
+	__try {
+		ProbeForRead(p0, y, 1);
+		ProbeForRead(p1, uv, 1);
+		RtlCopyMemory(p0, b->SystemVa, y);
+		RtlCopyMemory(p1, (PUCHAR)b->SystemVa + ROUND_TO_PAGES(y), uv);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return GetExceptionCode();
+	}
+	RtlZeroMemory(out, sizeof(*out));
+	out->Timestamp = entry->timestamp;
+	out->Layout = f->Layout;
+	out->Flags = entry->flags;
+	out->Field = entry->field;
+	vdec_queue_pop(&slot->Queue);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS VdecReset(DEVICE_CONTEXT *c, VCU_SESSION *slot, const MTK_VDEC_RESET_IN *o, MTK_VDEC_STATUS_OUT *out)
+{
+	BOOLEAN flush = o->Mode == MTK_VDEC_FLUSH;
+	NTSTATUS s;
+	int r;
+
+	if (o->Mode > MTK_VDEC_DRAIN || o->Reserved)
+		return STATUS_INVALID_PARAMETER;
+	if (slot->NeedsFlush && !flush)
+		return STATUS_INVALID_DEVICE_STATE;
+	r = vdec_inst_reset(&slot->Instance, flush ? VDEC_FLUSH : VDEC_DRAIN, VDEC_COMMAND_MS);
+	if (r)
+		return VdecIpiError(c, slot, r);
+	if (flush) {
+		RtlZeroMemory(slot->Queue.ready, sizeof(slot->Queue.ready));
+		slot->Queue.head = slot->Queue.count = 0;
+	}
+	s = VdecCollect(slot);
+	if (!NT_SUCCESS(s))
+		return s;
+	if (flush) {
+		if (slot->Queue.held || slot->Queue.bitstreams) {
+			slot->NeedsFlush = TRUE;
+			return STATUS_DEVICE_PROTOCOL_ERROR;
+		}
+		RtlZeroMemory(&slot->Queue, sizeof(slot->Queue));
+		if (slot->NeedsFlush)
+			RtlZeroMemory(&slot->Layout, sizeof(slot->Layout));
+		slot->NeedsFlush = FALSE;
+		slot->ReplayBytes = 0;
+	}
+	slot->NeedsDrain = FALSE;
+	slot->Changed = 0;
+	VdecStatus(slot, out);
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS OpenEncoder(DEVICE_CONTEXT *c, WDFFILEOBJECT file, const MTK_VENC_OPEN_IN *o)
@@ -2064,8 +2475,19 @@ static void CloseSessions(DEVICE_CONTEXT *c, WDFFILEOBJECT file)
 		VCU_SESSION *slot = &c->Sessions[i];
 
 		if (slot->File && (!file || slot->File == file)) {
-			(void)vdec_inst_close(&slot->Instance, 1000);
-			(void)CodecTransition(c, CodecDrop, CODEC_VDEC, slot->Instance.id, 0);
+			const int idle = !slot->Queue.held && !slot->Queue.bitstreams && !slot->NeedsFlush;
+			int r = VCU_E_PERM, power;
+
+			if (c->DecoderBlocked || c->Core.run_seen != 1 || c->SurpriseRemoved) {
+				vdec_inst_forget(&slot->Instance);
+			} else {
+				r = vdec_inst_close(&slot->Instance, 1000);
+				if (r && r != VDEC_E_DECODE)
+					c->DecoderBlocked = TRUE;
+			}
+			power = CodecTransition(c, CodecDrop, CODEC_VDEC, slot->Instance.id, 0);
+			RetireVdecBuffers(c, slot->File, !idle && (r || power));
+			ObDereferenceObject(slot->Process);
 			slot->File = NULL;
 		}
 	}
@@ -2081,29 +2503,100 @@ static void CloseSessions(DEVICE_CONTEXT *c, WDFFILEOBJECT file)
 	KeReleaseMutex(&c->SessionLock, FALSE);
 }
 
-/* A decode session's call (mtk_vdec_kmd.h), from maliwddm in kernel mode. */
-static void VdecCall(DEVICE_CONTEXT *c, WDFREQUEST request, ULONG code)
+typedef union {
+	MTK_VDEC_OPEN_IN Open;
+	MTK_VDEC_SUBMIT_IN Submit;
+	MTK_VDEC_COPY_IN Copy;
+	MTK_VDEC_RESET_IN Reset;
+} VCU_DECODE_INPUT;
+
+static NTSTATUS VdecSessionCall(DEVICE_CONTEXT *c, WDFFILEOBJECT file, ULONG code,
+				const VCU_DECODE_INPUT *in, PVOID out)
+{
+	NTSTATUS s = STATUS_DEVICE_NOT_READY;
+
+	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
+	if (c->DecoderBlocked || !CanOpenCodec(c))
+		goto done;
+	for (ULONG i = 0; file && i < RTL_NUMBER_OF(c->Sessions); ++i) {
+		VCU_SESSION *slot = &c->Sessions[i];
+
+		if (slot->File != file)
+			continue;
+		if (slot->Process != PsGetCurrentProcess()) {
+			s = STATUS_ACCESS_DENIED;
+			break;
+		}
+		switch (code) {
+		case IOCTL_MTK_VDEC_SUBMIT:
+			s = VdecSubmit(c, slot, &in->Submit, out);
+			break;
+		case IOCTL_MTK_VDEC_STATUS:
+			VdecStatus(slot, out);
+			s = STATUS_SUCCESS;
+			break;
+		case IOCTL_MTK_VDEC_COPY:
+			s = VdecCopy(c, slot, &in->Copy, out);
+			break;
+		case IOCTL_MTK_VDEC_RESET:
+			s = VdecReset(c, slot, &in->Reset, out);
+			break;
+		}
+		break;
+	}
+done:
+	KeReleaseMutex(&c->SessionLock, FALSE);
+	return s;
+}
+
+/* A decode session's call (mtk_vdec_kmd.h), from maliwddm in kernel mode.
+ * Keep the synchronous caller context for the limited CPU copies. */
+static void VdecCall(DEVICE_CONTEXT *c, WDFREQUEST request, ULONG code, size_t inLen, size_t outLen)
 {
 	NTSTATUS s = STATUS_INVALID_DEVICE_REQUEST;
-	PVOID in = NULL;
+	PVOID buffer, out = NULL;
+	VCU_DECODE_INPUT in;
+	unsigned inSize, outSize = 0;
+	WDFFILEOBJECT file = WdfRequestGetFileObject(request);
 
 	if (WdfRequestGetRequestorMode(request) != KernelMode) {
-		WdfRequestComplete(request, STATUS_ACCESS_DENIED);
-		return;
+		s = STATUS_ACCESS_DENIED;
+		goto done;
+	}
+	if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+		s = STATUS_INVALID_DEVICE_STATE;
+		goto done;
+	}
+	if (!mtk_vdec_kmd_sizes(code, &inSize, &outSize))
+		goto done;
+	if (inLen != inSize || outLen != outSize) {
+		s = STATUS_INVALID_PARAMETER;
+		goto done;
+	}
+	if (inSize) {
+		s = WdfRequestRetrieveInputBuffer(request, inSize, &buffer, NULL);
+		if (!NT_SUCCESS(s))
+			goto done;
+		RtlCopyMemory(&in, buffer, inSize);
+	}
+	if (outSize) {
+		s = WdfRequestRetrieveOutputBuffer(request, outSize, &out, NULL);
+		if (!NT_SUCCESS(s))
+			goto done;
 	}
 	if (code == IOCTL_MTK_VDEC_OPEN) {
-		s = WdfRequestRetrieveInputBuffer(request, sizeof(MTK_VDEC_OPEN_IN), &in, NULL);
-		if (NT_SUCCESS(s)) {
-			const MTK_VDEC_OPEN_IN *o = in;
-			LONG n = InterlockedIncrement(&c->VdecOpens);
+		const MTK_VDEC_OPEN_IN *o = &in.Open;
+		LONG n = InterlockedIncrement(&c->VdecOpens);
 
-			s = OpenDecoder(c, WdfRequestGetFileObject(request), o);
-			if (n <= 8 || n % 64 == 0)
-				RecWrite(c, VCU_DECODE, s, VDEC_EV_OPEN, o->Codec, (o->Width & 0xFFFF) | o->Height << 16,
-					 (ULONG)n);
-		}
+		s = OpenDecoder(c, file, o);
+		if (n <= 8 || n % 64 == 0)
+			RecWrite(c, VCU_DECODE, s, VDEC_EV_OPEN, o->Codec, (o->Width & 0xFFFF) | o->Height << 16,
+				 (ULONG)n);
+	} else {
+		s = VdecSessionCall(c, file, code, &in, out);
 	}
-	WdfRequestComplete(request, s);
+done:
+	WdfRequestCompleteWithInformation(request, s, NT_SUCCESS(s) ? outSize : 0);
 }
 
 static void VencCall(DEVICE_CONTEXT *c, WDFREQUEST request, ULONG code)
@@ -2138,7 +2631,8 @@ static VOID EvtIoInCallerContext(WDFDEVICE device, WDFREQUEST request)
 		return;
 	}
 	if (HasFileRef(WdfRequestGetFileObject(request), &VdecRef)) {
-		VdecCall(c, request, p.Parameters.DeviceIoControl.IoControlCode);
+		VdecCall(c, request, p.Parameters.DeviceIoControl.IoControlCode,
+			 p.Parameters.DeviceIoControl.InputBufferLength, p.Parameters.DeviceIoControl.OutputBufferLength);
 		return;
 	}
 	if (HasFileRef(WdfRequestGetFileObject(request), &VencRef)) {
@@ -2234,12 +2728,16 @@ static VOID EvtFileCreate(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJECT fi
 		return;
 	}
 	/* Reject a replacement service until the previous buffers are unmapped. */
+	KeWaitForSingleObject(&c->SessionLock, Executive, KernelMode, FALSE, NULL);
 	KeWaitForSingleObject(&c->BufferLock, Executive, KernelMode, FALSE, NULL);
 	if (c->BuffersPending)
 		s = STATUS_DEVICE_NOT_READY;
 	else if (InterlockedCompareExchangePointer((PVOID volatile *)&c->Service, file, NULL) != NULL)
 		s = STATUS_SHARING_VIOLATION;
+	else
+		c->DecoderBlocked = FALSE;
 	KeReleaseMutex(&c->BufferLock, FALSE);
+	KeReleaseMutex(&c->SessionLock, FALSE);
 	if (s == STATUS_SUCCESS)
 		RecWrite(c, VCU_SERVICE, s, HandleToULong(PsGetCurrentProcessId()), 1, 0, 0);
 	WdfRequestComplete(request, s);

@@ -10,10 +10,10 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, codec power, the stock DMA routes, direct interrupt waits and nonsecure GCE packet execution. The Windows frame-submission path and on-device GCE validation are pending. |
+| mtkvcu.sys | Service IPI, shared memory, codec sessions and power, the stock DMA routes, interrupt waits and nonsecure GCE. The Windows decoder escape stages access units, follows firmware buffer ownership and copies completed planes. Tablet execution remains pending. |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
-| DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The MediaTek frame submission, output surfaces and hardware completion path still need integration with the UMD. |
+| DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The UMD still needs to dispatch the MediaTek ABI and turn its raw output into DXVA textures. |
 | H.264/HEVC encoder MFT | mtkvcu's encoder messages (`drivers/mtkvcu/venc_core.c`) written and tested on the host against a made-up H.264 encoder; the MFT designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
 | SPM0 interface for codec power | The clock-aware lease provides MAINPLL readback and gated VDEC and VENC mux selection. MtkSpm 0.1.2.5 adds the scoped GCE and timer clock hold alongside the DVFSRC vote. |
@@ -124,9 +124,10 @@ words").
   with the MT6789's calls (`video/mtk/mtk_vdec_kmd.h`); maliwddm makes
   them in a decode session of mtkvcu, a kernel-mode open of its decode
   interface that a process cannot make. OPEN negotiates INIT and requires
-  a valid VSI. File or service cleanup ends the session and releases its
-  power references. Hardware decode requires frame submission and
-  completion calls.
+  a valid VSI. SUBMIT sends an access unit, STATUS reports the current
+  layout and oldest display entry, COPY returns its two raw planes, and
+  RESET flushes or drains. File or service cleanup ends the session and
+  releases its power references.
 - **Encoder sessions** use a kernel-mode open of the `venc` interface
   defined in `video/mtk/mtk_venc_kmd.h`. OPEN exchanges INIT and validates
   the VSI. File or service cleanup releases any core-0 power hold.
@@ -268,9 +269,12 @@ compile time):
   kept between pictures), the wait for its interrupt (one second), a
   frame buffer when it takes them by request, and the frames it put on
   the display and free lists;
-- a frame buffer is the decoder's until it is on the free list; one the
-  decoder refused (`VDEC_HW_NOT_SUPPORT`, `VDEC_NEED_SEQ_HEADER`) or
-  failed on goes there at once, as on Android;
+- the first START word is the bytes used and the second word is the
+  allocation capacity, as in MediaTek's `vdec_common_if.c`. When the
+  reply requires replay, reuse the same bitstream index and DMA backing.
+- free-bitstream and free-frame lists return ownership. An ambiguous IPI
+  stops admission on that service and DMA backing can remain pinned
+  until the IOMMU table is detached.
 - `AP_IPIMSG_DEC_RESET` flushes (both queues) or drains, and
   `AP_IPIMSG_DEC_DEINIT` closes; closing waits for the daemon's requests
   still being answered, and the instance table is never held across a
@@ -278,14 +282,20 @@ compile time):
 
 ### Surfaces
 
-Decode surfaces are NV12 (8 bit) and P010 (10 bit) allocations of
-maliwddm, shared with the render side as the VDPU383 path does
-([VIDEO-DECODE.md](VIDEO-DECODE.md) section 8): the decoder writes straight into the
-texture through the IOVA mtkvcu maps for the allocation's pages on larb4.
-The stock decoder lists NV12 output; if on the tablet it only writes its
-block layout (MM21) to the output buffer, the backend decodes into an
-MM21 surface of its own and a GPU pass writes NV12; that is a tablet
-question.
+For the decoder escape, mtkvcu allocates and maps its own bitstream and
+frame pages. Caller addresses are used for CPU copies in the process
+that opened the session. SUBMIT first takes an access unit with
+`MTK_VDEC_NO_FRAME` to read the sequence header. A reply with
+`ReplayInput` asks the caller to submit again with a frame ID and zero
+data address and length. A later resolution change uses RESET(DRAIN)
+before replaying into the new layout.
+
+The display list supplies the output order. A frame stays unavailable
+for reuse until its display entries have been copied and the firmware
+has released it. COPY supplies the layout used for that frame, including
+the raw fourcc, crop and plane sizes. A UMD must use that layout to copy
+linear data or convert tiled output such as MM21 to its DXVA texture.
+The tablet is needed to verify which outputs the stock service produces.
 
 ## 3. The shared multimedia infrastructure
 
@@ -337,7 +347,7 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
   addresses: a 64 KiB first level and 1 KiB second levels;
 - the tables occupy one physically contiguous, write-combined block
   below 4 GiB, matching the stock MT6789 table configuration. It holds
-  the first level, 256 second levels and the fault protection page.
+  the first level, 768 second levels and the fault protection page.
   Leaf entries can resolve physical DMA pages up to 35 bits.
   A barrier makes table writes visible to the walker.
 - bank 0 only (0x14016000, the IOMMU's own page; the stock tree's
@@ -390,8 +400,9 @@ its domain. The codec must never cycle DISP under a live screen.
 
 The service allocates a private buffer, and the kernel pins it and chooses
 a bank 1 IO address in a 64 MiB window. Only owned buffers can be resolved
-by the service's mapping callback. A failed invalidation retains the pinned
-pages until the IOMMU detaches its table.
+by the service's mapping callback. A separate 512 MiB window holds the
+decoder escape's kernel-owned buffers. A failed invalidation retains the
+pinned pages until the IOMMU detaches its table.
 
 The effective MT6789 DT puts VDEC and VDEC_FMT on larb4 ports 0 through
 13 and VENC on larb7 ports 0 through 12. After power and bus acknowledgments,
@@ -745,8 +756,8 @@ The final D0 exit detaches the multimedia IOMMU table while DISP is held.
 ReleaseHardware unmaps MMIO. If detachment could not be verified, it
 retains the backing pages until restart. Firmware-owned running islands
 are rejected. Host fixtures cover the power and DMA routing sequences
-with software registers and an IOMMU page walker. The user-mode video's
-frame submission and real hardware validation remain pending.
+with software registers and an IOMMU page walker. The MediaTek UMD
+dispatch and real hardware validation remain pending.
 
 ### Native codec interrupts
 
@@ -885,7 +896,8 @@ offsets checked at compile time):
 ## 10. Open questions
 
 - How to request and release a measured DVFSRC floor alongside other clients.
-- Complete frame submission with the stock libraries and exercise GCE
-  and direct codec interrupts on the tablet.
+- Validate the stock service's register access and raw output on the
+  tablet, including GCE and direct codec interrupts. Connect the UMD to
+  the MediaTek decoder escape.
 - Secure video (Widevine L1 on Windows) is out of scope: the stock
   secure path (`svp-mtee`) runs in the TEE.

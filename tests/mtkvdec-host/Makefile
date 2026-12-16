@@ -23,7 +23,7 @@ mtkvdec-host: $(SRC) common.h $(M)/h264_ps.h $(M)/hevc_ps.h $(M)/vp9_frame.h $(M
 	      $(P)/hevcparse.h $(P)/vp9parse.h
 	$(CC) $(CFLAGS) -o $@ $(SRC)
 
-run: mtkvdec-host
+run: mtkvdec-host portable-queue
 	@set -e; ./mtkvdec-host; for s in $(STREAMS); do ./mtkvdec-host $$s; ./mtkvdec-host $$s --perturb; done
 
 # Every picture FFmpeg decodes from the rebuilt stream is one it decodes
@@ -51,4 +51,18 @@ plans: mtkvdec-host
 	  ./mtkvdec-host $$s --plan $(PLANS)/$$(basename $$s .ivf).vp9.plan >/dev/null; done
 
 clean:
-	rm -f mtkvdec-host rebuilt.264 rebuilt.hevc rebuilt.ivf a.md5 b.md5 plans/*.plan
+	rm -f mtkvdec-host queue-escape-host rebuilt.264 rebuilt.hevc rebuilt.ivf a.md5 b.md5 plans/*.plan
+
+# Exercise the production VSI queue and escape ABI in the host suite.
+PORTABLE_BIN ?= queue-escape-host
+PORTABLE_SRC = queue_escape.c ../../drivers/mtkvcu/vdec_core.c ../../drivers/mtkvcu/vcu_core.c
+PORTABLE_HEADERS = ../../drivers/mtkvcu/vdec_core.h ../../drivers/mtkvcu/vcu_core.h \
+                   ../../vcodec/include/vcu_uapi.h ../../video/vdec_kmd.h \
+                   ../../video/mtk/mtk_vdec_kmd.h
+
+.PHONY: portable-queue
+$(PORTABLE_BIN): $(PORTABLE_SRC) $(PORTABLE_HEADERS)
+	$(CC) $(CFLAGS) -I../../vcodec/include -o $@ $(PORTABLE_SRC)
+
+portable-queue: $(PORTABLE_BIN)
+	"$(abspath $(PORTABLE_BIN))"

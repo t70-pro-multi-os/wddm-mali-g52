@@ -438,30 +438,58 @@ static void test_invalidate_timeout(void)
 static void test_codec_window(void)
 {
 	uint64_t pfn[259], first = 0, second = 0, retry = 0;
+	uint64_t vdec_first = 0, vdec_second = 0, vdec_retry = 0;
 
 	acquire();
 	for (unsigned i = 0; i < 259; ++i)
 		pfn[i] = (0x400000000ull >> 12) + 3 * i;
 	CHECK(mmu_disp_map(&M, token, wbase, pfn, 1) == MMU_OK);
-	CHECK(mmu_codec_map(&M, pfn, 0, &first) == MMU_E_RANGE);
-	CHECK(mmu_codec_map(&M, pfn, MMU_CODEC_BYTES / MMU_PAGE + 1, &first) == MMU_E_RANGE);
+	first = 0xdeadbeefull;
+	CHECK(mmu_codec_map(&M, pfn, 0, &first) == MMU_E_RANGE && !first);
+	first = 0xdeadbeefull;
+	CHECK(mmu_codec_map(&M, pfn, MMU_CODEC_BYTES / MMU_PAGE + 1, &first) == MMU_E_RANGE && !first);
 	pfn[258] = MMU_PA_LIMIT / MMU_PAGE;
+	first = 0xdeadbeefull;
 	CHECK(mmu_codec_map(&M, pfn, 259, &first) == MMU_E_RANGE && !first);
+	vdec_first = 0xdeadbeefull;
+	CHECK(mmu_vdec_map(&M, pfn, 0, &vdec_first) == MMU_E_RANGE && !vdec_first);
+	vdec_first = 0xdeadbeefull;
+	CHECK(mmu_vdec_map(&M, pfn, MMU_VDEC_BYTES / MMU_PAGE + 1, &vdec_first) == MMU_E_RANGE && !vdec_first);
+	CHECK(MMU_CODEC_BASE + MMU_CODEC_BYTES <= MMU_VDEC_BASE);
+	CHECK((MMU_VDEC_BASE >> 32) == MMU_CODEC_BANK);
+	CHECK(MMU_VDEC_BASE + MMU_VDEC_BYTES < ((uint64_t)MMU_CODEC_BANK + 1) << 32);
 	CHECK(walk(MMU_CODEC_BASE) == ~0ull);
 	pfn[258]--;
 	CHECK(mmu_codec_map(&M, pfn, 259, &first) == MMU_OK && first == MMU_CODEC_BASE);
 	for (unsigned i = 0; i < 259; ++i)
 		CHECK(xlate(first + i * MMU_PAGE + 7) == pfn[i] * MMU_PAGE + 7);
 	CHECK(mmu_codec_map(&M, pfn + 1, 4, &second) == MMU_OK && second == first + 259 * MMU_PAGE);
+	CHECK(mmu_vdec_map(&M, pfn, 259, &vdec_first) == MMU_OK && vdec_first == MMU_VDEC_BASE);
+	CHECK(vdec_first >= MMU_CODEC_BASE + MMU_CODEC_BYTES);
+	for (unsigned i = 0; i < 259; ++i)
+		CHECK(xlate(vdec_first + i * MMU_PAGE + 7) == pfn[i] * MMU_PAGE + 7);
+	CHECK(mmu_vdec_map(&M, pfn + 1, 4, &vdec_second) == MMU_OK &&
+	      vdec_second == vdec_first + 259 * MMU_PAGE);
 	CHECK(mmu_codec_unmap(&M, wbase, 1) == MMU_E_RANGE);
 	CHECK(mmu_codec_unmap(&M, first + 1, 1) == MMU_E_RANGE);
 	CHECK(mmu_codec_unmap(&M, second, 5) == MMU_E_RANGE);
+	CHECK(mmu_codec_unmap(&M, vdec_first, 1) == MMU_E_RANGE);
+	CHECK(mmu_vdec_unmap(&M, first, 1) == MMU_E_RANGE);
+	CHECK(mmu_vdec_unmap(&M, vdec_first, 0) == MMU_E_RANGE);
+	CHECK(mmu_vdec_unmap(&M, MMU_VDEC_BASE + MMU_VDEC_BYTES - MMU_PAGE, 2) == MMU_E_RANGE);
+	CHECK(mmu_vdec_unmap(&M, vdec_second, 5) == MMU_E_RANGE);
 	CHECK(walk(second) == pfn[1] * MMU_PAGE);
+	CHECK(walk(vdec_second + 3 * MMU_PAGE) == pfn[4] * MMU_PAGE);
 	CHECK(mmu_codec_unmap(&M, first, 259) == MMU_OK);
 	CHECK(mmu_codec_unmap(&M, first, 259) == MMU_E_RANGE);
 	CHECK(walk(first) == ~0ull && walk(second) == pfn[1] * MMU_PAGE);
+	CHECK(mmu_vdec_unmap(&M, vdec_first, 259) == MMU_OK);
+	CHECK(mmu_vdec_unmap(&M, vdec_first, 259) == MMU_E_RANGE);
+	CHECK(walk(vdec_first) == ~0ull && walk(vdec_second) == pfn[1] * MMU_PAGE);
 	CHECK(mmu_codec_map(&M, pfn + 2, 3, &retry) == MMU_OK && retry == first);
 	CHECK(xlate(first) == pfn[2] * MMU_PAGE);
+	CHECK(mmu_vdec_map(&M, pfn + 3, 2, &vdec_retry) == MMU_OK && vdec_retry == vdec_first);
+	CHECK(xlate(vdec_retry) == pfn[3] * MMU_PAGE);
 	stall_polls = MMU_INV_POLLS + 1;
 	CHECK(mmu_codec_unmap(&M, second, 4) == MMU_E_TIMEOUT && M.codec_fault);
 	CHECK(mmu_codec_map(&M, pfn, 1, &retry) == MMU_E_STATE);
@@ -470,6 +498,22 @@ static void test_codec_window(void)
 	mmu_disp_release(&M, token);
 	mmu_drop(&M);
 	CHECK(mmu_codec_map(&M, pfn, 1, &retry) == MMU_E_STATE);
+}
+
+static void test_vdec_map_timeout(void)
+{
+	uint64_t pfn = 0x40000, address = 0xdeadbeefull;
+
+	acquire();
+	stall_polls = MMU_INV_POLLS + 1;
+	CHECK(mmu_vdec_map(&M, &pfn, 1, &address) == MMU_E_TIMEOUT && !address);
+	CHECK(mmu_codec_faulted(&M) && walk(MMU_VDEC_BASE) == pfn * MMU_PAGE);
+	CHECK(mmu_vdec_unmap(&M, MMU_VDEC_BASE, 1) == MMU_E_STATE);
+	address = 0xdeadbeefull;
+	CHECK(mmu_vdec_map(&M, &pfn, 1, &address) == MMU_E_STATE && !address);
+	stall_polls = 0;
+	mmu_disp_release(&M, token);
+	mmu_drop(&M);
 }
 
 /* A codec issues a 32-bit address. The larb adds the routed high bits
@@ -976,6 +1020,7 @@ int main(void)
 	test_map();
 	test_invalidate_timeout();
 	test_codec_window();
+	test_vdec_map_timeout();
 	test_codec_routes();
 	test_codec_route_failures();
 	test_ports();

@@ -214,6 +214,9 @@ static void collect(struct run *r, uint32_t i, int flush)
 	struct vdec_fb_entry e;
 	uint32_t s;
 
+	while (vdec_inst_take_bs(&r->in, &s))
+		if (s != r->b.index)
+			fail(r, "the decoder released another bitstream", i, s, r->b.index);
 	while (vdec_inst_take(&r->in, 1, &e)) {
 		s = (uint32_t)e.vdec_fb_va - 1;
 		if (flush || s != r->cur)
@@ -283,7 +286,7 @@ static int frame_for(struct run *r, uint32_t s)
 static void load(struct run *r, uint32_t i)
 {
 	memcpy(r->bs, r->pic[i].au, r->pic[i].len);
-	r->b.length = r->pic[i].len;
+	r->b.bytes = r->pic[i].len;
 }
 
 static int header(struct run *r)
@@ -343,8 +346,8 @@ int vdec_drive(const char *plan, uint32_t codec, int64_t timeout_ms)
 			codec, e, locks, D.irq_waits);
 		return e || locks || D.irq_waits;
 	}
-	r->b.size = (max_len + 0xFFFFu) & ~0xFFFFu;
-	r->bs = vcu_fake_alloc(r->b.size, &iova);
+	r->b.capacity = (max_len + 0xFFFFu) & ~0xFFFFu;
+	r->bs = vcu_fake_alloc(r->b.capacity, &iova);
 	if (!r->bs)
 		return 1;
 	r->b.index = 0;

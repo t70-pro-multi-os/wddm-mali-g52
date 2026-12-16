@@ -43,13 +43,13 @@ struct vdec_core_ops {
 	void (*pause)(void *ctx);
 };
 
-/* A bitstream buffer: its index (below DEC_MAX_BS_NUM), IO address, size,
- * the bytes in it and their flags. */
+/* A bitstream buffer: its index (below DEC_MAX_BS_NUM), IO address,
+ * allocation capacity, bytes used and flags. */
 struct vdec_bs {
 	uint32_t index;
 	uint64_t dma;
-	uint32_t size;
-	uint32_t length;
+	uint32_t capacity;
+	uint32_t bytes;
 	uint32_t flags;
 };
 
@@ -70,10 +70,12 @@ struct vdec_inst {
 	uint64_t vcu_inst;	/* the daemon's instance (INIT_DONE) */
 	struct vdec_vsi *vsi;	/* in the shared memory; NULL until INIT_DONE */
 	int32_t failure;	/* the status of the daemon's last answer */
+	uint32_t pending;	/* AP message awaiting acknowledgement */
 	uint64_t decodes;	/* the VSI's timestamp of the next decode */
 	/* The frame the next GET_FRAME_BUFFER takes (INPUT_DRIVEN_CB_FRM). */
 	struct vdec_frame next;
 	int have_next;
+	int firmware_releases;	/* use only the VSI's hardware releases */
 	/* Counters: PUT_FRAME_BUFFER, codec checks the AP refused, list
 	 * entries and requests it could not use. */
 	uint32_t puts, codec_refused, bad;
@@ -99,6 +101,8 @@ void vdec_core_init(struct vdec_core *d, struct vcu_core *vcu, const struct vdec
 int vdec_inst_open(struct vdec_core *d, struct vdec_inst *in, uint32_t codec, uint32_t planes, int64_t timeout_ms);
 /* AP_IPIMSG_DEC_DEINIT; the instance is gone after it whatever the answer. */
 int vdec_inst_close(struct vdec_inst *in, int64_t timeout_ms);
+/* Close the AP instance without another IPI after loss of the channel. */
+void vdec_inst_forget(struct vdec_inst *in);
 
 /* AP_IPIMSG_DEC_START: bs into fb, or with fb NULL only the sequence
  * header, as the stock driver's first decode does (VDEC_RES_CHANGE and the
@@ -116,6 +120,21 @@ int vdec_inst_set_param(struct vdec_inst *in, uint32_t id, const uint32_t *data,
  * and *e, or 0 when there is none. Entries that name no frame buffer are
  * skipped and counted. */
 int vdec_inst_take(struct vdec_inst *in, int disp, struct vdec_fb_entry *e);
+int vdec_inst_take_bs(struct vdec_inst *in, uint32_t *index);
+
+/* The caller marks each buffer held before sending it. Release and display
+ * are separate events: a displayed buffer can still be a reference, and
+ * a released buffer cannot be reused until its pending display is copied. */
+struct vdec_queue {
+	uint64_t bitstreams, held;
+	struct vdec_fb_entry display[DEC_MAX_FB_NUM];
+	uint8_t ready[DEC_MAX_FB_NUM];
+	uint32_t head, count;
+};
+
+int vdec_queue_collect(struct vdec_inst *in, struct vdec_queue *q);
+const struct vdec_fb_entry *vdec_queue_peek(const struct vdec_queue *q);
+void vdec_queue_pop(struct vdec_queue *q);
 /* The sequence: the VSI's picture, crop and DPB size. */
 int vdec_inst_pic(struct vdec_inst *in, struct vdec_pic_info *pic, struct vdec_rect *crop, uint32_t *dpb);
 

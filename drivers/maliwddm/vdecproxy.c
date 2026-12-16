@@ -349,8 +349,12 @@ NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
     SessionCall(s, c);
     ExReleaseRundownProtection(&s->Rundown);
     InterlockedIncrement((volatile LONG *)&A->VdecKmdCalls);
+#if defined(MALI_SOC_MT6789)
+    if (c->Ioctl == IOCTL_MTK_VDEC_COPY && NT_SUCCESS(c->Status) && c->Returned == sizeof(MTK_VDEC_COPY_OUT))
+#else
     if (c->Ioctl == IOCTL_VDPU383_RUN && NT_SUCCESS(c->Status) &&
         ((const VDPU383_RUN_OUT *)(const void *)c->Data)->result == VDPU383_RUN_OK)
+#endif
         InterlockedIncrement((volatile LONG *)&A->VdecKmdRuns);
 
     out->Status = c->Status;
