@@ -119,7 +119,7 @@ static int handler(void *data, unsigned len, void *priv)
 		case VCU_IPIMSG_DEC_LOCK_CORE:
 			hw = m->h.msg_id == VCU_IPIMSG_DEC_LOCK_LAT ? MTK_VDEC_LAT : MTK_VDEC_CORE;
 			r = d->ops->hw_lock && d->ops->hw_unlock ?
-				d->ops->hw_lock(d->ctx, hw, hw == MTK_VDEC_CORE && m->payload) : VCU_E_PERM;
+				d->ops->hw_lock(d->ctx, in->id, hw, hw == MTK_VDEC_CORE && m->payload) : VCU_E_PERM;
 			if (r) {
 				m->h.status = r;
 				d->lock_refused++;
@@ -129,10 +129,8 @@ static int handler(void *data, unsigned len, void *priv)
 		case VCU_IPIMSG_DEC_UNLOCK_LAT:
 		case VCU_IPIMSG_DEC_UNLOCK_CORE:
 			hw = m->h.msg_id == VCU_IPIMSG_DEC_UNLOCK_LAT ? MTK_VDEC_LAT : MTK_VDEC_CORE;
-			if (d->ops->hw_lock && d->ops->hw_unlock)
-				d->ops->hw_unlock(d->ctx, hw, hw == MTK_VDEC_CORE && m->payload);
-			else
-				m->h.status = VCU_E_PERM;
+			m->h.status = d->ops->hw_unlock ?
+				d->ops->hw_unlock(d->ctx, in->id, hw, hw == MTK_VDEC_CORE && m->payload) : VCU_E_PERM;
 			ret = 1;
 			break;
 		case VCU_IPIMSG_DEC_GET_FRAME_BUFFER:

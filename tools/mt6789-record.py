@@ -946,8 +946,9 @@ VCU_START = 0xE0
 VCU_STOP = 0xEF
 # VCU_START's V[0]: a bit each for the _CRS ranges, in section 6's order.
 VCU_RANGES = [(1 << i, n) for i, n in enumerate(
-    ["VDEC", "VDEC_FMT", "larb7", "VENC_SYS", "VENC", "SMI", "IOMMU", "GCE", "larb0", "larb1"])]
+    ["VDEC", "VDEC_FMT", "larb7", "VENC_SYS", "VENC", "SMI", "IOMMU", "GCE", "larb0", "larb1", "VENC_CLK"])]
 VCU_DOMAIN = {1: "VDEC", 2: "VENC"}
+VCU_CODEC_ACTION = {0: "get", 1: "put", 2: "drop instance", 3: "drain"}
 # VCU_DEVINFO's V[0] (drivers/mtkvcu/vcu_devinfo.h).
 VCU_DECODE_EVENT = {1: "a decoder asked for"}
 VCU_CODEC = {1: "H.264", 2: "HEVC", 3: "HEIF", 4: "VP8", 5: "VP9", 6: "MPEG-4", 7: "H.263", 8: "MPEG-1/2"}
@@ -1036,8 +1037,12 @@ STEPS.update({
                                         "count %d" % v[2], "word 3 " + h(v[3])]),
     0xEC: ("VCU_DECODE", lambda w, v: ["%d (%s)" % (v[0], VCU_DECODE_EVENT.get(v[0], "?")),
                                        "codec %d (%s)" % (v[1], VCU_CODEC.get(v[1], "?")),
-                                       "%dx%d" % (v[2] & 0xFFFF, v[2] >> 16), "refusals %d" % v[3]]),
-    VCU_STOP: ("VCU_STOP", lambda w, v: ["messages sent %d" % v[0], "timeouts %d" % v[1], "hellos %d" % v[2]]),
+                                       "%dx%d" % (v[2] & 0xFFFF, v[2] >> 16), "requests %d" % v[3]]),
+    0xED: ("VCU_CODEC_POWER", lambda w, v: [VCU_CODEC_ACTION.get(v[0], "?"),
+                                             "both engines" if v[0] == 3 else VCU_DOMAIN.get(v[1] + 1, "?"),
+                                             "instance %d" % v[2], "Vcore vote %d µV" % v[3]]),
+    VCU_STOP: ("VCU_STOP", lambda w, v: ["messages sent %d" % v[0], "timeouts %d" % v[1], "hellos %d" % v[2]] +
+               (["buffer cleanup " + h(v[3])] if v[3] else [])),
 })
 
 

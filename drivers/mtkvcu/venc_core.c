@@ -189,18 +189,17 @@ static int handler(void *data, unsigned len, void *priv)
 			break;
 		}
 		if (m->h.msg_id == VCU_IPIMSG_ENC_POWER_ON) {
-			r = e->ops->hw_lock(e->ctx, core);
+			r = e->ops->hw_lock(e->ctx, in->id, core);
 			if (r)
 				e->lock_refused++;
 			m->h.status = r ? r : VENC_IPI_MSG_STATUS_OK;
 		} else if (m->h.msg_id == VCU_IPIMSG_ENC_POWER_OFF) {
-			e->ops->hw_unlock(e->ctx, core);
-			m->h.status = VENC_IPI_MSG_STATUS_OK;
+			m->h.status = e->ops->hw_unlock(e->ctx, in->id, core);
 		} else {
 			struct venc_vcu_ipi_msg_waitisr *w = data;
 
 			e->irq_waits++;
-			r = e->ops->wait_irq(e->ctx, core, VENC_IRQ_TIMEOUT_MS, &irq);
+			r = e->ops->wait_irq ? e->ops->wait_irq(e->ctx, core, VENC_IRQ_TIMEOUT_MS, &irq) : -1;
 			if (r)
 				e->irq_timeouts++;
 			w->irq_status = irq;

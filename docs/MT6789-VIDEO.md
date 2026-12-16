@@ -10,13 +10,13 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys | Service IPI, shared memory, pinned working buffers and decoder session control. Register mappings and GCE execution remain unavailable. |
+| mtkvcu.sys | Service IPI, shared memory, pinned working buffers, decoder and encoder session control, and codec power transitions. Frame submission, command queues and codec IRQ completion remain to be implemented. |
 | The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
 | The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
 | DXVA decode | H.264, HEVC and VP9 access unit assembly and decoder messaging. The MediaTek frame submission, output surfaces and hardware completion path still need integration with the UMD. |
 | H.264/HEVC encoder MFT | mtkvcu's encoder messages (`drivers/mtkvcu/venc_core.c`) written and tested on the host against a made-up H.264 encoder; the MFT designed below, not written |
 | ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
-| SPM0 interface for codec power | V1 supplies the DISP parent check and limited register operations. A nonzero DVFSRC vote is unsupported. |
+| SPM0 interface for codec power | The clock-aware lease adds MAINPLL readback and gated VDEC and VENC mux selection. MtkSpm 0.1.2.4 votes through the DVFSRC provider initialized by firmware. |
 
 ## 1. What the hardware needs
 
@@ -112,9 +112,8 @@ words").
   SYSTEM service. In place of `/dev/vcu` it opens mtkvcu's device, which
   only SYSTEM may open and only one service at a time; each ioctl of the contract
   (`vcodec/include/vcu_uapi.h`) becomes a DeviceIoControl with the same
-  structure, and each mapping of the register windows or shared memory
-  becomes a mapping the driver makes into the service's process. The
-  register windows are exactly the three ranges of `vcu@16000000`.
+  structure. The driver shares the service's working memory and maps
+  approved DMA buffers. The kernel owns the codec clock-gate pages.
 - **Decode requests** come from the UMD as escapes to maliwddm, which
   passes them to mtkvcu through a kernel interface (the C2 path of
   [CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md)), so no player process opens a
@@ -125,8 +124,13 @@ words").
   with the MT6789's calls (`video/mtk/mtk_vdec_kmd.h`); maliwddm makes
   them in a decode session of mtkvcu, a kernel-mode open of its decode
   interface that a process cannot make. OPEN negotiates INIT and requires
-  a valid VSI. Each file owns a session until DEINIT or service cleanup.
-  Hardware decode requires additional frame submission and completion calls.
+  a valid VSI. File or service cleanup ends the session and releases its
+  power references. Hardware decode requires frame submission and
+  completion calls.
+- **Encoder sessions** use a kernel-mode open of the `venc` interface
+  defined in `video/mtk/mtk_venc_kmd.h`. OPEN exchanges INIT and validates
+  the VSI. File or service cleanup releases any core-0 power hold.
+  An encoder MFT and frame submission are still needed.
 - **The stock files** are never in this repository; the install kit runs
   `tools/stock-vcodec/stock-vcodec.py` on the official package and
   installs its output with the service.
@@ -287,10 +291,9 @@ question.
 
 The multimedia IOMMU (`iommu@14016000`), SMI common, the larbs and GCE
 are used by the codecs and by the display. mtkvcu owns them and leases
-the display what it needs. This part of mtkvcu does not depend on the
-codec power lease or the codec service: the IOMMU, SMI common and larbs
-0 and 1 are in the DISP power domain, which is on whenever the panel
-is.
+the display what it needs. SPM0 confirms and holds the DISP parent for
+the IOMMU, SMI common and larbs 0 and 1. The display lease can operate
+before the codec service starts.
 
 ### The IOMMU when Windows starts
 
@@ -495,8 +498,9 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xE9 | VCU_MAP | mmap offset, low | length | | |
 | 0xEA | VCU_LEASE | 1 display lease acquired, 2 released | acquired: window base; released: maps, unmaps << 16 | acquired: framebuffer address, low; released: invalidations, timeouts << 16 | acquired: framebuffer bytes; released: faults, port switches << 16 |
 | 0xEB | VCU_DEVINFO | 0 none (no `DVIN`, or an empty buffer), 1 served, 2 `DVIN` failed or not LK's devinfo; the status is the evaluation's | bytes served | the count (word 0) | word 3, the codec's eFuse word |
-| 0xEC | VCU_DECODE | 1 a decoder asked for (refused without the codec lease); the first 8 refusals, then every 64th | codec (`enum mtk_codec_type`) | width, height << 16 | refusals so far |
-| 0xEF | VCU_STOP | messages sent | timeouts | hellos | |
+| 0xEC | VCU_DECODE | 1 for OPEN, recorded for the first 8 requests and every 64th thereafter | codec (`enum mtk_codec_type`) | width, height << 16 | OPEN requests so far |
+| 0xED | VCU_CODEC_POWER | failed action (0 get, 1 put, 2 drop instance, 3 drain) | 0 VDEC, 1 VENC (both on drain) | instance ID | retained Vcore request in µV |
+| 0xEF | VCU_STOP | messages sent | timeouts | hellos | buffer cleanup result |
 
 `VCU_IOMMU`'s events (V[0] bits 7 to 0) and their V[1] to V[3]:
 
@@ -548,6 +552,7 @@ bits. As built in Silicium-ACPI:
                 Memory32Fixed (ReadWrite, 0x10228000, 0x4000)  // GCE
                 Memory32Fixed (ReadWrite, 0x14003000, 0x1000)  // larb0 (OVL0's ports)
                 Memory32Fixed (ReadWrite, 0x14004000, 0x1000)  // larb1 (OVL0_2L's ports)
+                Memory32Fixed (ReadWrite, 0x17000000, 0x1000)  // VENC clock gates
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 490 } // VDEC
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 374 } // VENC
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 267 } // GCE
@@ -704,14 +709,31 @@ bootloader, so it is not done.
 
 ## 7. SPM0 codec lease
 
-The shared contract is in the two copies of VcodecPowerInterface.h under
-drivers/common and Mu-Silicium/Windows/MtkSpm. The V1 token spans hardware
-operations. Enter takes the common SPM gate and Leave releases it on the
-same thread. The parent hold prevents the supplier from suspending during
-an active operation. VDEC and VENC use control words 0x340 and 0x348 and
-only bus protection bits 24 through 27. Clock control is limited to the
-two gate bits and update strobes. The mux parents remain untouched.
-A nonzero SetVcoreFloor fails until an owner for DVFSRC can grant the vote.
+The VCU device acquires one SPM0 token. Enter and Leave hold the
+provider's mutex for each hardware transition on the same PASSIVE_LEVEL
+thread. The DISP hold covers both the IOMMU and the codec power islands.
+The driver can query V1 for the display lease when the clock-aware V2
+interface is unavailable. Codec power requires V2 and an initialized
+DVFSRC owner. VENC also requires the clock-gate page in VCU0's resources.
+
+VDEC selects the stock MAINPLL / 10 path and VENC the MAINPLL / 6 path.
+The driver reads the PLL's current rate and votes for the lowest stock
+OPP voltage covering the selected rate. The higher request wins if
+both engines are powered. The provider permits a selector change while
+its gate is closed. MAINPLL itself is shared and read-only.
+
+After the Vcore request succeeds, the driver selects the top clock,
+powers the island, opens its local gates, releases SRAM and clears the
+two bus protections. Shutdown restores protection first and verifies
+both power status words before lowering the vote. If shutdown cannot
+be confirmed, the provider retains the vote and quarantines the token.
+
+Codec IPI lock and power messages hold the corresponding instance's
+references. File and daemon cleanup release those references. D0 exit
+closes admissions and drains codec power before releasing DISP.
+Firmware-owned running islands are rejected. The host fixture covers
+the power sequence with software registers. Frame DMA, GCE and codec
+interrupts still require integration.
 
 The Windows transport is selected with --driver. It requires a SYSTEM
 caller, opens a single active mtkvcu interface and uses a distinct overlapped

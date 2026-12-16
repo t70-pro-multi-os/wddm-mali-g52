@@ -92,17 +92,18 @@ struct run {
 static rt_lock table_lock;
 static uint32_t power_ons, power_offs;
 
-static int hw_lock(void *ctx, unsigned core)
+static int hw_lock(void *ctx, uint32_t instance, unsigned core)
 {
-	(void)ctx, (void)core;
+	(void)ctx, (void)instance, (void)core;
 	__atomic_add_fetch(&power_ons, 1, __ATOMIC_RELAXED);
 	return 0;
 }
 
-static void hw_unlock(void *ctx, unsigned core)
+static int hw_unlock(void *ctx, uint32_t instance, unsigned core)
 {
-	(void)ctx, (void)core;
+	(void)ctx, (void)instance, (void)core;
 	__atomic_add_fetch(&power_offs, 1, __ATOMIC_RELAXED);
+	return 0;
 }
 
 /* No encoder here: its interrupt is taken to have come. */

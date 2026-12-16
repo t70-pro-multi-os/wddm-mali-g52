@@ -63,6 +63,7 @@
     <ClCompile Include="mtkvcu.c" />
     <ClCompile Include="vcu_core.c" />
     <ClCompile Include="mmu_core.c" />
+    <ClCompile Include="codec_power.c" />
     <ClCompile Include="vdec_core.c" />
     <ClCompile Include="venc_core.c" />
   </ItemGroup>

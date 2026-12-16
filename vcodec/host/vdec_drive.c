@@ -49,17 +49,18 @@ struct pic {
 static rt_lock table_lock;
 static uint32_t locks, unlocks;
 
-static int hw_lock(void *ctx, unsigned hw, int power_only)
+static int hw_lock(void *ctx, uint32_t instance, unsigned hw, int power_only)
 {
-	(void)ctx, (void)hw, (void)power_only;
+	(void)ctx, (void)instance, (void)hw, (void)power_only;
 	__atomic_add_fetch(&locks, 1, __ATOMIC_RELAXED);
 	return 0;
 }
 
-static void hw_unlock(void *ctx, unsigned hw, int power_only)
+static int hw_unlock(void *ctx, uint32_t instance, unsigned hw, int power_only)
 {
-	(void)ctx, (void)hw, (void)power_only;
+	(void)ctx, (void)instance, (void)hw, (void)power_only;
 	__atomic_add_fetch(&unlocks, 1, __ATOMIC_RELAXED);
+	return 0;
 }
 
 /* No decoder here: its interrupt is taken to have come. */

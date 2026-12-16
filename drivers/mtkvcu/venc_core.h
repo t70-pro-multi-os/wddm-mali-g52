@@ -37,8 +37,8 @@
 struct venc_core_ops {
 	/* The encoder core (MTK_VENC_CORE_0, _1) on for a frame, and off
 	 * after it. 0, or a negative errno, which the daemon is given. */
-	int (*hw_lock)(void *ctx, unsigned core);
-	void (*hw_unlock)(void *ctx, unsigned core);
+	int (*hw_lock)(void *ctx, uint32_t instance, unsigned core);
+	int (*hw_unlock)(void *ctx, uint32_t instance, unsigned core);
 	/* core's done interrupt: 0 and its status, or -1 when it did not
 	 * come in timeout_ms. */
 	int (*wait_irq)(void *ctx, unsigned core, unsigned timeout_ms, uint32_t *irq_status);

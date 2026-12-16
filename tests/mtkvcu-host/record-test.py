@@ -80,7 +80,7 @@ def ring(steps, io, lease, kinds, dec):
     # A start that takes the IOMMU (case A), leases the display a window
     # and stops.
     w.open()
-    w.write(steps["VCU_START"], STATUS_SUCCESS, 0x3FF, 10, 3, 0)
+    w.write(steps["VCU_START"], STATUS_SUCCESS, 0x7FF, 11, 4, 0)
     w.write(steps["VCU_SPM_LEASE"], STATUS_NOT_FOUND)
     w.write(steps["VCU_DEVINFO"], STATUS_SUCCESS, kinds["VCU_DEVINFO_SERVED"], 884, 220, 0xC0)
     disp = 0x100
@@ -92,6 +92,7 @@ def ring(steps, io, lease, kinds, dec):
     w.write(steps["VCU_MAP"], STATUS_SUCCESS, 0x1000000, 0x400000)
     w.write(steps["VCU_HELLO"], STATUS_SUCCESS, struct.unpack("<I", b"V3.1")[0], 0x1F, 0x3, 1)
     w.write(steps["VCU_DECODE"], STATUS_DEVICE_NOT_READY, dec["VDEC_EV_OPEN"], 1, 1920 | 1088 << 16, 1)
+    w.write(steps["VCU_CODEC_POWER"], STATUS_DEVICE_NOT_READY, 3, 0, 0, 600000)
     w.write(steps["VCU_SERVICE"], STATUS_SUCCESS, 4321, 0, 52, 1)
     w.write(steps["VCU_LEASE"], STATUS_SUCCESS, lease["LEASE_RELEASE"], 3 | 2 << 16, 5 | 0 << 16, 0 | 2 << 16)
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_STOP"] | disp, 1, 0x40000, 0x10200000)
@@ -201,7 +202,7 @@ def main():
     data = ring(steps, io, lease, kinds, dec)
     r = rec.Ring(data)
     runs = r.starts()
-    check(r.next == 21 and r.session == 2 and len(runs) == 2, "Next %d, Session %d, %d starts" % (
+    check(r.next == 22 and r.session == 2 and len(runs) == 2, "Next %d, Session %d, %d starts" % (
         r.next, r.session, len(runs)))
 
     tmp = tempfile.mkdtemp(prefix="vcu-record-")
@@ -210,13 +211,17 @@ def main():
         open(raw, "wb").write(data)
         code, out = run(raw)
         check(code == 0, "exit %d on the raw value" % code)
-        for want in ("21 entries written since the ring was made (Next), 2 starts (Session); 21 kept",
-                     "start (session byte 1), mtkvcu: 15 entries",
+        for want in ("22 entries written since the ring was made (Next), 2 starts (Session); 22 kept",
+                     "start (session byte 1), mtkvcu: 16 entries",
                      "failed: seq 11 VCU_DECODE STATUS_DEVICE_NOT_READY",
-                     "1 (a decoder asked for); codec 1 (H.264); 1920x1088; refusals 1",
+                     "1 (a decoder asked for); codec 1 (H.264); 1920x1088; requests 1",
+                     "failed: seq 12 VCU_CODEC_POWER STATUS_DEVICE_NOT_READY",
+                     "drain; both engines; instance 0; Vcore vote 600000 µV",
+                     "ranges 0x000007FF (VDEC VDEC_FMT larb7 VENC_SYS VENC SMI IOMMU GCE larb0 larb1 VENC_CLK); "
+                     "memory ranges 11; interrupts 4; at no known address 0",
                      "  ends at VCU_STOP",
                      "start (session byte 2), mtkvcu: 6 entries",
-                     "failed: seq 18 VCU_DEVINFO STATUS_OBJECT_NAME_NOT_FOUND",
+                     "failed: seq 19 VCU_DEVINFO STATUS_OBJECT_NAME_NOT_FOUND",
                      "1 (served); bytes 884; count 220; word 3 0x000000C0",
                      "0 (none: no DVIN or an empty buffer, no file); bytes 0",
                      "failed: seq 2 VCU_SPM_LEASE STATUS_NOT_FOUND",

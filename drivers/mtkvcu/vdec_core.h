@@ -31,8 +31,8 @@ struct vdec_core_ops {
 	 * picture, and off after it; power_only: the daemon's request to keep
 	 * the core powered between pictures (LOCK_CORE with a payload). 0, or
 	 * a negative errno, which the daemon is given in the message. */
-	int (*hw_lock)(void *ctx, unsigned hw, int power_only);
-	void (*hw_unlock)(void *ctx, unsigned hw, int power_only);
+	int (*hw_lock)(void *ctx, uint32_t instance, unsigned hw, int power_only);
+	int (*hw_unlock)(void *ctx, uint32_t instance, unsigned hw, int power_only);
 	/* hw's done interrupt: 0, or -1 when it did not come in timeout_ms. */
 	int (*wait_irq)(void *ctx, unsigned hw, unsigned timeout_ms);
 	/* The instance table: held to find an instance, never across a wait. */
