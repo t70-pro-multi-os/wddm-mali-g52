@@ -452,13 +452,41 @@ library for AArch64 Linux and Windows ARM64:
 - `/proc/device-tree/chosen/atag,devinfo` is LK's devinfo as VCU0's
   `DVIN` gave it (section 6), and is not there when there is none.
 
+### Automatic startup in Windows
+
+Build the ARM64 host and stage the app for the existing Windows Setup app
+path. The staging tool checks the pinned stock files before assembling
+`MtkVcodec/MtkVcodec.exe` and its `stock/vendor` tree.
+
+```sh
+make -C vcodec/host vcuhost.exe
+python3 tools/stock-vcodec/make-vcodec-app.py \
+  --host vcodec/host/vcuhost.exe --stock /path/to/extracted-stock --out /path/to/Apps
+```
+
+Pass this `Apps` directory to Mu-Silicium's `Windows/Setup/make-kit.py
+--apps` option with the matching VCU and display drivers. Setup copies
+the app into Program Files and invokes `MtkVcodec.exe /register /quiet`
+as SYSTEM. Registration configures the automatic LocalSystem service.
+For an installed copy of the app, the same command can be run from an
+elevated console.
+
+The SCM entry is `MtkVcodec.exe --service --driver --root <stock-root>`.
+Its running state means the host accepts service controls. It waits for
+the PnP VCU interface and writes `mtkvcu transport attached` when it has
+opened the driver. The decoder's own capability query still depends on
+the driver and the real boot data. A stop interrupts the host wait, then
+process exit releases the VCU file so mtkvcu runs its cleanup callback.
+The direct `--driver` console path is also available for diagnostics
+under LocalSystem when the service is stopped.
+
 ### Tests
 
 | Test | Where | What it shows |
 |---|---|---|
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
 | `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264, HEVC and VP9 decoder (the repository's parsers) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode but hidden VP9 frames, the frames the decoder holds are exactly the next picture's DXVA references (VP9's reference slots; for HEVC they hold those and are among the current picture's and itself), HEVC pictures into a surface the decoder still has go into spare frame buffers and are copied into their surfaces during the same decode, a flush gives every frame back; references the decoder does not hold, a surface it holds (for HEVC, one of the picture's own references), an instance of another codec (also HEVC and VP9 plans on an H.264 instance) and broken plans fail; mtkvcu's encoder messages (`venc_core.c`, driven by `vcuhost --encode`) drive a made-up H.264 encoder (key frames of PCM macroblocks, skipped P frames, an SEI with what it read), synchronous and asynchronous: every frame comes back once and in order, encoded from its own pixels with the configuration it was sent with through forced key frames and changes of bitrate, frame rate, period and QP, an asynchronous encoder's key frames come back in two bitstream buffers, one of them asked for, and both give the same stream; free list entries for buffers mtkvcu did not give are not taken; an unknown profile, a codec the encoder refuses and a bitstream buffer too small fail; on Linux FFmpeg decodes each stream to the pictures sent and reads its profile, level, size and colour description |
-| `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in the WinPE of the official Windows 11 ARM64 ISO under QEMU: TPIDR_EL0 kept, every import provided, constructors run, hello and QUERY_CAP answered |
+| `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in WinPE from the Windows 11 ARM64 ISO under QEMU. It checks TPIDR_EL0, strict loading, constructors, capability queries and codec instance handshakes. The optional SCM controller starts and stops the service twice while the guest has no VCU device. |
 | `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; vcuhost's `IOCTL_MTKVCU_DEVINFO` client (`vcodec/host/vcu_driver.c`) against mtkvcu's keeping of `DVIN`'s answer and its answer to the ioctl, through `METHOD_BUFFERED`'s copies: LK's bytes and the most mtkvcu keeps arrive whole, none and bad answers give none, a handle that is not the service's and a buffer too small for the bytes are refused; the record's names in the decoder (section 5) |
 
 The parameter sets of section 2 are tested on the host

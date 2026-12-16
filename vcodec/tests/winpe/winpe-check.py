@@ -9,6 +9,7 @@ instead of Setup. The script runs the host's checks, writes their logs to
 the same disk and powers the VM off.
 
   winpe-check.py build   --iso WIN.iso --exe vcuhost.exe --stock DIR --work W
+                         [--scm-controller scm-check.exe]
   winpe-check.py run     --work W [--accel hvf|kvm|tcg] [--timeout S]
   winpe-check.py results --work W
 
@@ -19,7 +20,9 @@ AArch64 Linux machine), also on a share without file locks. The disk holds the s
 work directory and is not to be shared. The build verifies the stock
 files against the checked-in pins and records input hashes in inputs.json.
 
-"results" exits 0 only if every check passed.
+"results" exits 0 only if every check passed. To test the MtkVcodec service
+against an absent driver, build scm-check.exe with the Makefile here and
+pass it as --scm-controller. Use a disposable --work directory.
 """
 import argparse
 import hashlib
@@ -61,6 +64,11 @@ wpeutil.exe shutdown
 
 WINPESHL = '[LaunchApps]\n%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\VcuTest.cmd\n'
 CHECKS = ('tpidr', 'load', 'query-cap')
+SCM_EXE = 'scm-check.exe'
+SCM_PASS = 'RESULT SCM lifecycle passed'
+SCM_CMD = r'''"%T%\scm-check.exe" > "%OUT%\scm.log" 2>&1
+echo scm !errorlevel! >> "%OUT%\rc.txt"
+'''
 SESSIONS = {"h264": 1, "hevc": 2, "vp9": 5}
 
 
@@ -96,7 +104,7 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def verify_inputs(stock, exe):
+def verify_inputs(stock, exe, scm_controller=None):
     files = {}
     try:
         pinned = json.loads(PINNED.read_text(encoding='utf-8'))
@@ -108,7 +116,10 @@ def verify_inputs(stock, exe):
             if actual != expected:
                 sys.exit(f'{path}: SHA-256 mismatch (expected {expected}, got {actual})')
             files[name] = actual
-        return {'stock': files, 'vcuhost_sha256': sha256_file(exe)}
+        inputs = {'stock': files, 'vcuhost_sha256': sha256_file(exe)}
+        if scm_controller is not None:
+            inputs['scm_controller_sha256'] = sha256_file(scm_controller)
+        return inputs
     except (OSError, json.JSONDecodeError) as e:
         sys.exit(f'input preflight failed: {e}')
 
@@ -116,7 +127,9 @@ def verify_inputs(stock, exe):
 def build(a):
     stock = Path(a.stock)
     exe = Path(a.exe)
-    inputs = verify_inputs(stock, exe)
+    scm = getattr(a, 'scm_controller', None)
+    scm = Path(scm) if scm is not None else None
+    inputs = verify_inputs(stock, exe, scm)
 
     work = Path(a.work)
     if work.exists():
@@ -140,6 +153,8 @@ def build(a):
     cmd = RUN_CMD
     if a.sessions:
         cmd = cmd.replace("echo end >>", session_commands() + "echo end >>")
+    if scm is not None:
+        cmd = cmd.replace("echo end >>", SCM_CMD + "echo end >>")
     (work / 'VcuTest.cmd').write_bytes(crlf(cmd))
     cmds = (f'add "{work / "winpeshl.ini"}" /Windows/System32/winpeshl.ini\n'
             f'add "{work / "VcuTest.cmd"}" /Windows/System32/VcuTest.cmd\n')
@@ -147,6 +162,8 @@ def build(a):
 
     total = sum(f.stat().st_size for f in iso_dir.rglob('*') if f.is_file())
     total += wim.stat().st_size + exe.stat().st_size
+    if scm is not None:
+        total += scm.stat().st_size
     total += sum(f.stat().st_size for f in stock.rglob('*') if f.is_file())
     size_mib = max(512, (total >> 20) + 256)
 
@@ -166,6 +183,8 @@ def build(a):
     (work / TAG).write_bytes(b'vcuhost check\r\n')
     run('mcopy', '-Q', '-i', dst, work / TAG, '::/', env=env)
     run('mcopy', '-Q', '-i', dst, exe, '::/VCUTEST/vcuhost.exe', env=env)
+    if scm is not None:
+        run('mcopy', '-Q', '-i', dst, scm, f'::/VCUTEST/{SCM_EXE}', env=env)
     run('mcopy', '-s', '-Q', '-i', dst, stock / 'vendor', '::/VCUTEST/stock/', env=env)
     shutil.rmtree(iso_dir)
     wim.unlink()
@@ -229,15 +248,18 @@ def results(a):
     if r.returncode or not (out / 'rc.txt').is_file():
         sys.exit('the VM wrote no results')
     rc = {}
-    for line in (out / 'rc.txt').read_text(errors='replace').splitlines():
+    rc_lines = (out / 'rc.txt').read_text(errors='replace').splitlines()
+    for line in rc_lines:
         parts = line.split()
         if len(parts) == 2:
             rc[parts[0]] = parts[1]
     ver = (out / 'ver.txt').read_text(errors='replace').strip() if (out / 'ver.txt').is_file() else '?'
     print(f'Windows: {ver}')
     ok = True
-    sessions = "--check-session" in (work / "VcuTest.cmd").read_text()
-    for c in (*CHECKS, *(SESSIONS if sessions else ())):
+    script = (work / 'VcuTest.cmd').read_text()
+    sessions = '--check-session' in script
+    scm = SCM_EXE in script
+    for c in (*CHECKS, *(SESSIONS if sessions else ()), *(('scm',) if scm else ())):
         log = out / f'{c}.log'
         lines = log.read_text(errors='replace').splitlines() if log.is_file() else []
         print(f'--- {c}: exit {rc.get(c, "missing")}')
@@ -248,6 +270,8 @@ def results(a):
         if c in SESSIONS:
             marker = f"RESULT codec {SESSIONS[c]} INIT acknowledged, DEINIT 0, locks 0, IRQ waits 0"
             ok &= any(marker in line for line in lines)
+        if c == 'scm':
+            ok &= SCM_PASS in lines and any(line.strip() == 'end' for line in rc_lines)
     print('PASS' if ok else 'FAIL')
     return 0 if ok else 1
 
@@ -259,6 +283,8 @@ def main():
     b.add_argument('--iso', required=True)
     b.add_argument('--exe', required=True)
     b.add_argument('--sessions', action='store_true', help='also require H.264, HEVC and VP9 session handshakes')
+    b.add_argument('--scm-controller', metavar='EXE',
+                   help='stage the ARM64 SCM lifecycle probe (make -C vcodec/tests/winpe)')
     b.add_argument('--stock', required=True)
     b.add_argument('--work', required=True)
     r = sub.add_parser('run')

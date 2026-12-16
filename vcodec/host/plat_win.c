@@ -398,7 +398,8 @@ int plat_close(intptr_t h)
 static int vcu_errno(DWORD e)
 {
 	switch (e) {
-	case 2: case 3: return -19;	/* no device: ENODEV */
+	case 2: case 3: case 55: case 433: case 1167:
+		return -19;		/* device missing or removed: ENODEV */
 	case 5: return -13;		/* STATUS_ACCESS_DENIED: EACCES */
 	case 32: case 170: return -16;	/* STATUS_SHARING_VIOLATION: EBUSY */
 	case 21: return -11;		/* STATUS_DEVICE_NOT_READY: EAGAIN */
@@ -416,6 +417,7 @@ intptr_t plat_vcu_open(void)
 	HANDLE h;
 
 	/* CM_GET_DEVICE_INTERFACE_LIST_PRESENT (0): started devices only. */
+	list[0] = 0;
 	if (CM_Get_Device_Interface_List_SizeW(&n, &g, 0, 0) || n > sizeof(list) / sizeof(list[0]) ||
 	    CM_Get_Device_Interface_ListW(&g, 0, list, sizeof(list) / sizeof(list[0]), 0) || !list[0])
 		return -19;
@@ -511,23 +513,30 @@ void plat_set_crash_handler(plat_crash_fn fn)
 }
 
 /* Process entry. */
-int host_main(int argc, char **argv, char **envp);
-
 void mainCRTStartup(void)
 {
 	int argc = 0, i;
 	WCHAR **wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
-	char **argv = plat_map((size_t)(argc + 1) * sizeof(char *) + 65536, PLAT_R | PLAT_W);
-	char *buf = (char *)(argv + argc + 1), *end = buf + 65536;
+	char **argv;
+	char *buf, *end;
 	static char *envp[1];
 
+	if (!wargv || argc < 1)
+		ExitProcess(2);
+	argv = plat_map((size_t)(argc + 1) * sizeof(char *) + 65536, PLAT_R | PLAT_W);
+	if (!argv)
+		ExitProcess(2);
+	buf = (char *)(argv + argc + 1);
+	end = buf + 65536;
 	for (i = 0; i < argc; i++) {
 		int n = WideCharToMultiByte(65001, 0, wargv[i], -1, buf, (int)(end - buf), 0, 0);
 
+		if (n <= 0)
+			ExitProcess(2);
 		argv[i] = buf;
-		buf += n > 0 ? n : 1;
+		buf += n;
 	}
 	argv[argc] = 0;
 	LocalFree(wargv);
-	ExitProcess((unsigned)host_main(argc, argv, envp));
+	ExitProcess((unsigned)plat_windows_main(argc, argv, envp));
 }

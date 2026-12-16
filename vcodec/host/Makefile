@@ -29,8 +29,9 @@ LINUX_CFLAGS = $(COMMON) --target=aarch64-linux-gnu -fno-pie -mno-outline-atomic
 LINUX_LDFLAGS = --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld
 
 WIN_CFLAGS = $(COMMON) --target=aarch64-pc-windows-msvc -D_WIN32_WINNT=0x0A00
-WIN_OBJ = $(patsubst %.c,win-obj/%.obj,$(notdir $(SRC)) plat_win.c)
-WIN_LIBS = win-obj/kernel32.lib win-obj/synch.lib win-obj/shell32.lib win-obj/cfgmgr32.lib
+WIN_OBJ = $(patsubst %.c,win-obj/%.obj,$(notdir $(SRC)) plat_win.c service_win.c provision_win.c)
+WIN_LIBS = win-obj/kernel32.lib win-obj/synch.lib win-obj/shell32.lib win-obj/cfgmgr32.lib win-obj/advapi32.lib \
+           win-obj/provision_advapi32.lib win-obj/provision_kernel32.lib win-obj/provision_ole32.lib win-obj/provision_shell32.lib
 
 all: vcuhost
 

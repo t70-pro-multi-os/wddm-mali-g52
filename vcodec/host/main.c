@@ -6,6 +6,7 @@
  *
  *   vcuhost --root DIR [options]
  *
+ *   --service        start under Windows SCM (first argument, with --driver)
  *   --root DIR        where tools/stock-vcodec put vendor/bin and vendor/lib64
  *   --driver          use the Windows VCU device and its own boot devinfo
  *   --fake            serve /dev/vcu from this process (no hardware)
@@ -404,6 +405,43 @@ static int parse_int(const char *s)
 	return v;
 }
 
+static int driver_transport_start(int managed)
+{
+	static uint8_t buf[MTKVCU_DEVINFO_MAX];
+	int waiting = 0;
+
+	for (;;) {
+		intptr_t file = plat_vcu_open();
+		int32_t n = file < 0 ? (int32_t)file : vcu_driver_devinfo(plat_vcu_ioctl, file, buf);
+
+		if (file >= 0) {
+			if (n >= 0) {
+				if (vcu_service_start(file) < 0) {
+					plat_close(file);
+					rt_logf("cannot initialize mtkvcu transport");
+					return -E_IO;
+				}
+				if (managed)
+					rt_logf("mtkvcu transport attached");
+				serve_devinfo(buf, (uint32_t)n, "mtkvcu");
+				return 0;
+			}
+			plat_close(file);
+		}
+		if (!managed || (n != -E_NODEV && n != -E_BUSY && n != -E_AGAIN)) {
+			rt_logf(file < 0 ? "cannot open mtkvcu (%d)" : "cannot read mtkvcu boot data (%d)", (int)n);
+			return n;
+		}
+		if (!waiting) {
+			rt_logf("waiting for mtkvcu (%d)", (int)n);
+			waiting = 1;
+		}
+		n = plat_service_wait(1000);
+		if (n)
+			return n > 0 ? -E_INTR : -E_IO;
+	}
+}
+
 int host_main(int argc, char **argv, char **envp)
 {
 	const char *root = 0, *log = 0, *devinfo_path = 0, *plan = 0, *enc = 0;
@@ -412,6 +450,7 @@ int host_main(int argc, char **argv, char **envp)
 	uint32_t codec = VDEC_H264;
 	struct elfobj *exe;
 	struct vthread *d;
+	int managed = plat_service_active();
 
 	(void)envp;
 	rt_thread_init_main();
@@ -456,6 +495,10 @@ int host_main(int argc, char **argv, char **envp)
 			return 2;
 		}
 	}
+	if (managed && (!driver || tp_test)) {
+		rt_logf("MtkVcodec requires --driver");
+		return 2;
+	}
 	if (tp_test)
 		return tpidr_test();
 	if (!root) {
@@ -477,25 +520,25 @@ int host_main(int argc, char **argv, char **envp)
 	}
 	if ((devinfo_path && devinfo_file(devinfo_path)) || (from_driver && devinfo_driver()))
 		return 2;
+	if (managed) {
+		elf_strict = 1;
+		if (plat_service_ready())
+			return 1;
+	}
 	if (fake) {
 		vcu_fake_init();
 		vcu_fake_add_devices();
 	} else {
-		static uint8_t buf[MTKVCU_DEVINFO_MAX];
-		intptr_t file = plat_vcu_open();
-		int32_t n;
+		int r = driver_transport_start(managed);
 
-		if (file < 0) {
-			rt_logf("cannot open mtkvcu (%d)", (int)file);
-			return 1;
-		}
-		n = vcu_driver_devinfo(plat_vcu_ioctl, file, buf);
-		if (n < 0 || vcu_service_start(file) < 0) {
-			plat_close(file);
-			rt_logf("cannot initialize mtkvcu transport");
-			return 1;
-		}
-		serve_devinfo(buf, (uint32_t)n, "mtkvcu");
+		if (r)
+			return r == -E_INTR ? 0 : 1;
+	}
+	if (managed) {
+		int stopped = plat_service_wait(0);
+
+		if (stopped)
+			return stopped < 0 ? 1 : 0;
 	}
 
 	exe = elf_load("/vendor/bin/v3avpud-64b", 1);
@@ -529,6 +572,8 @@ int host_main(int argc, char **argv, char **envp)
 		plat_exit(vdec_drive(plan, codec, timeout_ms));
 	if (enc)
 		plat_exit(venc_drive(enc, timeout_ms));
+	if (managed)
+		return plat_service_wait(UINT32_MAX) > 0 ? 0 : 1;
 	for (;;)
 		plat_sleep_ns(1000000000);
 }

@@ -59,6 +59,19 @@ void plat_log(const char *s, size_t n);		/* standard error */
 void plat_random(void *buf, size_t n);
 int plat_cpu_count(void);
 
+/* SCM is optional. A service wait returns 1 on stop, 0 on timeout or -1
+ * on failure. UINT32_MAX waits indefinitely. */
+#ifdef _WIN32
+int plat_windows_main(int argc, char **argv, char **envp);
+int plat_service_active(void);
+int plat_service_ready(void);
+int plat_service_wait(uint32_t ms);
+#else
+static inline int plat_service_active(void) { return 0; }
+static inline int plat_service_ready(void) { return -1; }
+static inline int plat_service_wait(uint32_t ms) { (void)ms; return -1; }
+#endif
+
 /* Host files, by host path (UTF-8). Results are -errno on failure. */
 #define PLAT_O_RDONLY 0
 #define PLAT_O_WRONLY 1

@@ -28,6 +28,7 @@ QueryPerformanceCounter
 QueryPerformanceFrequency
 ReadFile
 SetFilePointerEx
+SetEvent
 SetThreadDescription
 SetWaitableTimer
 Sleep

@@ -1,0 +1,6 @@
+; The SCM functions used by service_win.c.
+LIBRARY advapi32.dll
+EXPORTS
+RegisterServiceCtrlHandlerExW
+SetServiceStatus
+StartServiceCtrlDispatcherW

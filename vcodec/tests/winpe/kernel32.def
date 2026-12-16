@@ -1,0 +1,18 @@
+LIBRARY kernel32.dll
+EXPORTS
+CloseHandle
+CreateFileW
+DeleteFileW
+ExitProcess
+GetExitCodeProcess
+GetFileAttributesW
+GetLastError
+GetModuleFileNameW
+GetStdHandle
+GetTickCount64
+MoveFileExW
+OpenProcess
+ReadFile
+Sleep
+WaitForSingleObject
+WriteFile
