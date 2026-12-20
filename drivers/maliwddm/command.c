@@ -58,6 +58,10 @@ void MwCommandSettings(MW_ADAPTER *A)
         return;
     v = MwSetting(A, L"TimeSlice", 0);
     A->Slice = v > MW_SLICE_MAX_MS ? MW_SLICE_MAX_MS : v;
+    /* A CSF Mali has no soft-stop of ours yet (suspending a CSG is M5):
+     * a DMA buffer always runs to its end. */
+    if (MwSocHas(A, MK_SOC_CAP_CSF))
+        A->Slice = 0;
     /* PollMs: how often the timer looks at the job status while work is in
      * flight. It finds chains whose interrupt never came, times them out
      * and takes a preemption's soft-stop. With interrupts working it only
@@ -71,6 +75,9 @@ void MwCommandSettings(MW_ADAPTER *A)
     /* VsyncTimer (default 1): the emulated vsync at the mode's own rate on
      * a high-resolution timer. 0: the 16 ms KTIMER it always was. */
     A->VsyncMode = MwSetting(A, L"VsyncTimer", 1) != 0 ? 1 : 0;
+    /* PresentGpuFlush (default 0): on a CSF Mali, clean the GPU's caches
+     * before every flip copy (ShowPrimary; docs/G610-M4.md). */
+    A->PresentGpuFlush = MwSetting(A, L"PresentGpuFlush", 0) != 0;
     A->SliceRead = TRUE;
 }
 
@@ -147,6 +154,10 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
 
 NTSTATUS APIENTRY MwDestroyDevice(IN_CONST_HANDLE hDevice)
 {
+    MW_DEVICE *dev = (MW_DEVICE *)hDevice;
+
+    /* its tiler heaps go (CSF: they were made through its escapes) */
+    MwCsfOwnerGone(dev->Adapter->Csf, dev);
     /* its video decoder session ends: buffers and imports (vdecproxy.c) */
     MwVdecKmdDeviceGone((MW_DEVICE *)hDevice);
     ExFreePoolWithTag(hDevice, MW_TAG);
@@ -216,15 +227,35 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         return STATUS_INVALID_PARAMETER;
 
     /* pCommand is the UMD's buffer, mapped in the caller's process. */
-    __try {
-        for (ULONG i = 0; i < count; i++) {
-            MW_COMMAND c = ((const MW_COMMAND *)Arg->pCommand)[i];
-            if ((c.Type & ~(mw_u32)MW_CMD_CYCLE_COUNT) != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
-                return STATUS_INVALID_PARAMETER;
-            priv->Commands[i] = c;
+    if (MwSocHas(ctx->Device->Adapter, MK_SOC_CAP_CSF)) {
+        /* MW_CSF_COMMANDs, two MW_COMMAND slots each, kept as they are:
+         * Count counts the slots. */
+        MW_CSF_COMMAND *out = (MW_CSF_COMMAND *)priv->Commands;
+        if (count % 2 != 0)
+            return STATUS_INVALID_PARAMETER;
+        __try {
+            for (ULONG i = 0; i < count / 2; i++) {
+                MW_CSF_COMMAND c = ((const MW_CSF_COMMAND *)Arg->pCommand)[i];
+                if (c.Type != MW_CMD_CSF || c.Queue != 0 || c.StreamAddr == 0 || (c.StreamAddr & 63) != 0 ||
+                    c.StreamSize == 0 || (c.StreamSize & 7) != 0)
+                    return STATUS_INVALID_PARAMETER;
+                c.Reserved = 0;         /* Gen is kept: csf_wddm_submit compares it */
+                out[i] = c;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return STATUS_INVALID_USER_BUFFER;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return STATUS_INVALID_USER_BUFFER;
+    } else {
+        __try {
+            for (ULONG i = 0; i < count; i++) {
+                MW_COMMAND c = ((const MW_COMMAND *)Arg->pCommand)[i];
+                if ((c.Type & ~(mw_u32)MW_CMD_CYCLE_COUNT) != MW_CMD_JOB || c.Slot > 1 || c.Jc == 0)
+                    return STATUS_INVALID_PARAMETER;
+                priv->Commands[i] = c;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return STATUS_INVALID_USER_BUFFER;
+        }
     }
     priv->Count = count;
     priv->Reserved = MW_DMA_MAGIC;
@@ -473,6 +504,262 @@ static void ClipRect(RECT *R, LONG W, LONG H)
     if (R->bottom > H) R->bottom = H;
 }
 
+/* ---- the present trace (Pt*, docs/G610-M4.md) ----
+ * What a CPU copy into the firmware framebuffer carried: where from and to,
+ * how many bytes, PT_SAMPLES source pixels across the copy's middle row
+ * (all zero is a black frame), and the middle pixel in the source and in
+ * the destination before and after. Any IRQL: no registry here (MwPtPublish
+ * writes it, at PASSIVE_LEVEL). */
+#define PT_SAMPLES 64
+
+static ULONG PtMs(const MW_ADAPTER *A)
+{
+    return (ULONG)(KeQueryInterruptTime() / 10000) - A->Pt.StartMs;
+}
+
+static ULONG64 PtPa(const MW_ALLOCATION *Alloc, PMDL Mdl)
+{
+    if (Alloc == NULL || Mdl == NULL)
+        return 0;
+    return (ULONG64)MmGetMdlPfnArray(Mdl)[Alloc->MdlPage] << PAGE_SHIFT;
+}
+
+/* Non-zero pixels of PT_SAMPLES across row y of the source, x0 to x1. */
+static ULONG PtNonZero(const UCHAR *Src, LONG Pitch, LONG X0, LONG X1, LONG Y)
+{
+    const ULONG *row = (const ULONG *)(Src + (SIZE_T)Y * Pitch);
+    ULONG n = 0;
+    LONG w = X1 - X0;
+
+    if (w <= 0)
+        return 0;
+    for (ULONG i = 0; i < PT_SAMPLES; i++)
+        if (row[X0 + (LONG)(((ULONG64)w * i) / PT_SAMPLES)] & 0x00FFFFFFu)
+            n++;
+    return n;
+}
+
+/* Before the copy of rectangle R (destination coordinates; the source is
+ * at R + (Dx, Dy)). Returns the sample count of lit pixels. */
+static ULONG PtBefore(MW_ADAPTER *A, ULONG Kind, const MW_ALLOCATION *SrcAlloc, PMDL SrcMdl,
+                      const UCHAR *Src, LONG SrcPitch, const UCHAR *Dst, LONG DstPitch,
+                      ULONG64 DstPa, const RECT *R, LONG Dx, LONG Dy)
+{
+    LONG mx = (R->left + R->right) / 2, my = (R->top + R->bottom) / 2;
+    ULONG nz = PtNonZero(Src, SrcPitch, R->left + Dx, R->right + Dx, my + Dy);
+    ULONG ms = PtMs(A);
+
+    if (A->Pt.Seq == 0)
+        A->Pt.FirstMs = ms;
+    if (Kind == 1)
+        A->Pt.BltFb++;
+    else if (Kind == 2)
+        A->Pt.BltAlloc++;
+    else
+        A->Pt.Flip++;
+    if (nz == 0) {
+        if (A->Pt.BlackSrc++ == 0)
+            A->Pt.FirstBlackMs = ms;
+        A->Pt.LastBlackMs = ms;
+    } else {
+        if (A->Pt.LitSrc++ == 0)
+            A->Pt.FirstLitMs = ms;
+        A->Pt.LastLitMs = ms;
+    }
+    A->Pt.LastKind = Kind;
+    A->Pt.LastSrcPa = PtPa(SrcAlloc, SrcMdl);
+    A->Pt.LastDstPa = DstPa;
+    A->Pt.LastSrcGpuVa = SrcAlloc != NULL ? SrcAlloc->GpuVa : 0;
+    A->Pt.LastBytes = (ULONG)((R->right - R->left) * (R->bottom - R->top) * 4);
+    A->Pt.LastSrcW = SrcAlloc != NULL ? SrcAlloc->Width : 0;
+    A->Pt.LastSrcH = SrcAlloc != NULL ? SrcAlloc->Height : 0;
+    A->Pt.LastSrcPitch = (ULONG)SrcPitch;
+    A->Pt.LastSrcFormat = SrcAlloc != NULL ? (ULONG)SrcAlloc->Format : 0;
+    A->Pt.LastSrcFlags = SrcAlloc != NULL ? SrcAlloc->Flags : 0;
+    A->Pt.LastNonZero = nz;
+    A->Pt.SrcPix = *((const ULONG *)(Src + (SIZE_T)(my + Dy) * SrcPitch) + mx + Dx);
+    A->Pt.DstBefore = *((const volatile ULONG *)(Dst + (SIZE_T)my * DstPitch) + mx);
+    A->Pt.FenceDone = A->LastCompletedFence;
+    A->Pt.FenceSubmitted = A->LastSubmittedFence;
+    InterlockedIncrement(&A->Pt.Seq);
+    return nz;
+}
+
+static void PtAfter(MW_ADAPTER *A, const UCHAR *Dst, LONG DstPitch, const RECT *R)
+{
+    LONG mx = (R->left + R->right) / 2, my = (R->top + R->bottom) / 2;
+
+    KeMemoryBarrier();
+    A->Pt.DstAfter = *((const volatile ULONG *)(Dst + (SIZE_T)my * DstPitch) + mx);
+}
+
+void MwPtPublish(MW_ADAPTER *A)
+{
+    MwVopPeek(A);
+    if ((ULONG)A->Pt.Seq == A->Pt.Published)
+        return;
+    A->Pt.Published = (ULONG)A->Pt.Seq;
+    MwLog(A, L"PtCopies", A->Pt.Published);
+    MwLog(A, L"PtBltFb", A->Pt.BltFb);
+    MwLog(A, L"PtBltAlloc", A->Pt.BltAlloc);
+    MwLog(A, L"PtFlip", A->Pt.Flip);
+    MwLog(A, L"PtBlackSrc", A->Pt.BlackSrc);
+    MwLog(A, L"PtLitSrc", A->Pt.LitSrc);
+    MwLog(A, L"PtFirstMs", A->Pt.FirstMs);
+    MwLog(A, L"PtFirstBlackMs", A->Pt.FirstBlackMs);
+    MwLog(A, L"PtFirstLitMs", A->Pt.FirstLitMs);
+    MwLog(A, L"PtLastBlackMs", A->Pt.LastBlackMs);
+    MwLog(A, L"PtLastLitMs", A->Pt.LastLitMs);
+    MwLog(A, L"PtLastKind", A->Pt.LastKind);
+    MwLog(A, L"PtLastSrcPaLow", (ULONG)A->Pt.LastSrcPa);
+    MwLog(A, L"PtLastSrcPaHigh", (ULONG)(A->Pt.LastSrcPa >> 32));
+    MwLog(A, L"PtLastDstPaLow", (ULONG)A->Pt.LastDstPa);
+    MwLog(A, L"PtLastDstPaHigh", (ULONG)(A->Pt.LastDstPa >> 32));
+    MwLog(A, L"PtLastSrcGpuVaLow", (ULONG)A->Pt.LastSrcGpuVa);
+    MwLog(A, L"PtLastBytes", A->Pt.LastBytes);
+    MwLog(A, L"PtLastSrcW", A->Pt.LastSrcW);
+    MwLog(A, L"PtLastSrcH", A->Pt.LastSrcH);
+    MwLog(A, L"PtLastSrcPitch", A->Pt.LastSrcPitch);
+    MwLog(A, L"PtLastSrcFormat", A->Pt.LastSrcFormat);
+    MwLog(A, L"PtLastSrcFlags", A->Pt.LastSrcFlags);
+    MwLog(A, L"PtLastNonZero", A->Pt.LastNonZero);
+    MwLog(A, L"PtSrcPix", A->Pt.SrcPix);
+    MwLog(A, L"PtDstBefore", A->Pt.DstBefore);
+    MwLog(A, L"PtDstAfter", A->Pt.DstAfter);
+    MwLog(A, L"PtFenceDone", A->Pt.FenceDone);
+    MwLog(A, L"PtFenceSubmitted", A->Pt.FenceSubmitted);
+    MwLog(A, L"PtFlushTried", A->Pt.FlushTried);
+    MwLog(A, L"PtFlushLit", A->Pt.FlushLit);
+    MwLog(A, L"PtFlushFailed", A->Pt.FlushFailed);
+    MwLog(A, L"PtPresents", A->Presents);
+    MwLog(A, L"PtPresentFlips", A->PresentFlips);
+    MwLog(A, L"PtPresentBlts", A->PresentBlts);
+    MwLog(A, L"PtPresentFills", A->PresentFills);
+    MwLog(A, L"PtPresentSkips", A->PresentSkips);
+    MwLog(A, L"PtPresentGone", A->PresentGone);
+    MwLog(A, L"PtFlips", A->Flips);
+    MwLog(A, L"PtFlipCopies", A->FlipCopies);
+    MwLog(A, L"PtFlipCopySkips", A->FlipCopySkips);
+    MwLog(A, L"PtLastPath", A->LastPath);
+    /* The RK3588's thermal monitor (adapter.c ThermMonDpc), with the
+     * rest of the 5 s trace. */
+    if (A->ThermMonOn) {
+        MwLog(A, L"GpuTempMilliC", (ULONG)A->ThermMonMilliC);
+        MwLog(A, L"GpuTempMaxMilliC", (ULONG)A->ThermMonMaxMilliC);
+        MwLog(A, L"GpuTempHot", (ULONG)A->ThermMonHot);
+        MwLog(A, L"GpuTempHotEvents", (ULONG)A->ThermMonHotEvents);
+        MwLog(A, L"GpuTempInvalid", (ULONG)A->ThermMonInvalid);
+        MwLog(A, L"GpuClkR88HighNow", (ULONG)A->R88High);
+        MwLog(A, L"GpuClkR88HotDrops", (ULONG)A->R88HotDrops);
+        MwLog(A, L"PerfAnswers25", (ULONG)A->PerfAnswers[1]);
+    }
+    /* What a flip copy costs (ShowPrimary, the CPU copy into the
+     * firmware's framebuffer) and how many flips a second there were
+     * since the last publish. */
+    if (A->PerfHz != 0) {
+        ULONG64 now = MwTick();
+        MwLog(A, L"PtFlipCopyUsAvg",
+              A->FlipCopies ? (ULONG)(A->FlipCopyTicks / A->FlipCopies * 1000000ull / A->PerfHz) : 0);
+        MwLog(A, L"PtFlipCopyUsMax", (ULONG)(A->FlipCopyMaxTicks * 1000000ull / A->PerfHz));
+        if (A->Pt.RateTick != 0 && now > A->Pt.RateTick)
+            MwLog(A, L"PtFlipsPerSecX10",
+                  (ULONG)((ULONG64)(A->Flips - A->Pt.RateFlips) * 10ull * A->PerfHz / (now - A->Pt.RateTick)));
+        A->Pt.RateTick = now;
+        A->Pt.RateFlips = A->Flips;
+    }
+}
+
+/* MW_CSF_OP_PROBE (docs/G610-M4.md): does the GPU write the primary where
+ * the copies read it? The primary last flipped to, or else the newest
+ * resident one, pinned for the test; its middle pixel. PASSIVE_LEVEL. */
+NTSTATUS MwCsfProbePrimary(MW_ADAPTER *A, MW_CSF_PROBE_DATA *D)
+{
+    static volatile LONG serial;
+    MW_ALLOCATION *p = NULL, *shown = A->ShownAlloc;
+    MW_CSF_PROBE_OUT o;
+    KIRQL irql;
+    PMDL mdl = NULL;
+    volatile ULONG *cpu;
+    PUCHAR va;
+    ULONG pitch;
+    SIZE_T off;
+
+    RtlZeroMemory(D, sizeof(*D));
+    if (A->Csf == NULL)
+        return STATUS_NOT_SUPPORTED;
+    KeAcquireSpinLock(&A->LiveLock, &irql);
+    for (LIST_ENTRY *e = A->LiveAllocs.Flink; e != &A->LiveAllocs; e = e->Flink) {
+        MW_ALLOCATION *x = CONTAINING_RECORD(e, MW_ALLOCATION, Live);
+
+        if (!(x->Flags & MW_ALLOC_PRIMARY) || x->Mdl == NULL || !x->Mapped)
+            continue;
+        if (x == shown) {
+            p = x;
+            D->Found = 1;
+            break;
+        }
+        if (p == NULL || x->Serial > p->Serial) {
+            p = x;
+            D->Found = 2;
+        }
+    }
+    if (p != NULL) {
+        InterlockedIncrement(&p->Pins);
+        mdl = p->Mdl;
+    }
+    KeReleaseSpinLock(&A->LiveLock, irql);
+    if (p == NULL)
+        return STATUS_SUCCESS;
+    pitch = p->Pitch ? p->Pitch : p->Width * 4;
+    D->AllocW = p->Width;
+    D->AllocH = p->Height;
+    D->AllocPitch = pitch;
+    D->AllocFlags = p->Flags;
+    off = (SIZE_T)(p->Height / 2) * pitch + (SIZE_T)(p->Width / 2) * 4;
+    va = off + 4 > (SIZE_T)p->MdlPages * PAGE_SIZE ? NULL :
+         (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+    if (va == NULL) {
+        Unpin(p);
+        D->ProbeResult = -14;      /* EFAULT */
+        return STATUS_SUCCESS;
+    }
+    cpu = (volatile ULONG *)(va + (SIZE_T)p->MdlPage * PAGE_SIZE + off);
+    D->GpuVa = p->GpuVa + off;
+    D->CpuPa = ((ULONG64)MmGetMdlPfnArray(mdl)[p->MdlPage + (off >> PAGE_SHIFT)] << PAGE_SHIFT) +
+               (off & (PAGE_SIZE - 1));
+    D->Value = 0x5A000000u | ((ULONG)InterlockedIncrement(&serial) & 0xFFFFFFu);
+    D->CpuBefore = *cpu;
+    MwCsfProbe(A->Csf, D->GpuVa, D->Value, &o);
+    KeMemoryBarrier();
+    D->CpuAfter = *cpu;
+    Unpin(p);
+    D->Pte = o.Pte;
+    D->RecPa = o.RecPa;
+    D->Control = o.Control;
+    D->Done = o.Done;
+    D->ProbeResult = o.Result;
+    MwLog(A, L"ProbeFound", D->Found);
+    MwLog(A, L"ProbeGpuVaLow", (ULONG)D->GpuVa);
+    MwLog(A, L"ProbePteLow", (ULONG)D->Pte);
+    MwLog(A, L"ProbePteHigh", (ULONG)(D->Pte >> 32));
+    MwLog(A, L"ProbeRecPaLow", (ULONG)D->RecPa);
+    MwLog(A, L"ProbeRecPaHigh", (ULONG)(D->RecPa >> 32));
+    MwLog(A, L"ProbeCpuPaLow", (ULONG)D->CpuPa);
+    MwLog(A, L"ProbeCpuPaHigh", (ULONG)(D->CpuPa >> 32));
+    MwLog(A, L"ProbeValue", D->Value);
+    MwLog(A, L"ProbeCpuBefore", D->CpuBefore);
+    MwLog(A, L"ProbeCpuAfter", D->CpuAfter);
+    MwLog(A, L"ProbeControl", D->Control);
+    MwLog(A, L"ProbeDone", D->Done);
+    MwLog(A, L"ProbeResult", (ULONG)D->ProbeResult);
+    return STATUS_SUCCESS;
+}
+
+void MwPtPublishHook(void *Owner)
+{
+    MwPtPublish((MW_ADAPTER *)Owner);
+}
+
 /* Carry out a present on the CPU. 32-bit pixels only. Both allocations
  * are pinned (DoPresent). */
 static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl, PMDL DstMdl)
@@ -536,7 +823,8 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         srcPitch = (LONG)(Op->Src->Pitch ? Op->Src->Pitch : Op->Src->Width * 4);
         /* A cached source the GPU drew into: the CPU's caches hold the
          * frame before it (cache.asm). The rows this present reads. */
-        if ((Op->Src->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED && srcW > 0 && srcH > 0) {
+        if (((Op->Src->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED ||
+             (A->Csf != NULL && !(Op->Src->Flags & MW_ALLOC_CPU))) && srcW > 0 && srcH > 0) {
             LONG top = Op->SrcRect.top < 0 ? 0 : Op->SrcRect.top;
             LONG bottom = Op->SrcRect.bottom > srcH ? srcH : Op->SrcRect.bottom;
             if (bottom > top)
@@ -577,6 +865,10 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             }
             continue;
         }
+        if (i == 0 && Op->Kind == MW_PRESENT_BLT)
+            (void)PtBefore(A, dst == A->FbVa ? 1 : 2, Op->Src, SrcMdl, src, srcPitch, dst, dstPitch,
+                           dst == A->FbVa ? (ULONG64)A->Fb.PhysicAddress.QuadPart : PtPa(Op->Dst, DstMdl),
+                           &r, dx, dy);
         for (LONG y = r.top; y < r.bottom; y++) {
             ULONG *d = (ULONG *)(dst + (SIZE_T)y * dstPitch) + r.left;
             if (Op->Kind == MW_PRESENT_BLT) {
@@ -588,6 +880,8 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
                     d[x] = Op->Color;
             }
         }
+        if (i == 0 && Op->Kind == MW_PRESENT_BLT)
+            PtAfter(A, dst, dstPitch, &r);
     }
     if (Op->Kind == MW_PRESENT_BLT)
         A->PresentBlts++;
@@ -1156,6 +1450,20 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
         return;
     }
     src += (SIZE_T)P->MdlPage << PAGE_SHIFT;
+    /* The kernel's view of the primary is a cached mapping
+     * (MmGetSystemAddressForMdlSafe), and the GPU writes memory behind the
+     * CPU's caches (no coherency on the RK3588 or RK3576). Lines the last
+     * copy left in the caches would be read again instead of this frame:
+     * stale 64-byte blocks where the picture changes (the Start menu on
+     * the 4M, 2026-12-16). Out of the caches first, as the blt present
+     * does for a cached source. A primary only the CPU writes has nothing
+     * to lose. */
+    if (A->Csf != NULL && !(P->Flags & MW_ALLOC_CPU) && P->Size != 0) {
+        SIZE_T len = P->Size;
+        if (P->MdlPages != 0 && len > ((SIZE_T)P->MdlPages << PAGE_SHIFT))
+            len = (SIZE_T)P->MdlPages << PAGE_SHIFT;
+        MwDcCleanInvalidate(src, len);
+    }
     {
         UINT deg = MwFlipDegrees(A, P);
         if (deg != 0) {
@@ -1182,8 +1490,29 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     w = min(P->Width ? P->Width : sw, sw);
     h = min(P->Height ? P->Height : sh, sh);
     pitch = P->Pitch ? P->Pitch : w * 4;
-    for (ULONG y = 0; y < h; y++)
-        RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+    {
+        RECT r = {0, 0, (LONG)w, (LONG)h};
+        ULONG nz;
+
+        /* On a CSF Mali (docs/G610-M4.md): PresentGpuFlush 1 cleans the
+         * GPU's caches before every flip copy. Without it, a black source
+         * is cleaned and sampled again (PtFlushTried, PtFlushLit), the
+         * first 16 times: lit after it means the frame sat in the GPU's L2. */
+        if (A->Csf != NULL && A->PresentGpuFlush && !NT_SUCCESS(MwCsfFlushCaches(A->Csf)))
+            A->Pt.FlushFailed++;
+        nz = PtBefore(A, 3, P, P->Mdl, src, (LONG)pitch, A->FbVa, (LONG)A->Fb.Pitch,
+                      (ULONG64)A->Fb.PhysicAddress.QuadPart, &r, 0, 0);
+        if (nz == 0 && A->Csf != NULL && A->Pt.FlushTried < 16) {
+            A->Pt.FlushTried++;
+            if (!NT_SUCCESS(MwCsfFlushCaches(A->Csf)))
+                A->Pt.FlushFailed++;
+            else if (PtNonZero(src, (LONG)pitch, 0, (LONG)w, (LONG)h / 2) != 0)
+                A->Pt.FlushLit++;
+        }
+        for (ULONG y = 0; y < h; y++)
+            RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+        PtAfter(A, A->FbVa, (LONG)A->Fb.Pitch, &r);
+    }
     A->FlipCopies++;
     A->LastPath = 2;
     MwTickAdd(&A->FlipCopyTicks, &A->FlipCopyMaxTicks, t0);
@@ -1728,6 +2057,108 @@ void MwCommandStop(MW_ADAPTER *A)
     }
 }
 
+/* ---- the CSF backend (docs/G610-M4.md) ----
+ * The queue above is the job manager's. On a CSF Mali the DMA buffers go to
+ * csfgpu.c's worker instead; the fences, the preemption answer and the
+ * submission log stay here, at the device's interrupt level as before. */
+
+static BOOLEAN SyncCsfSubmitted(PVOID Context)
+{
+    MW_SYNC *s = (MW_SYNC *)Context;
+    MW_ADAPTER *a = s->A;
+    MW_SUB_REC *r = &a->SubLog[a->SubLogNext++ % MW_SUB_LOG];
+
+    a->Submissions++;
+    a->LastSubmitTick = MwTick();
+    a->LastSubmittedFence = s->New->FenceId;
+    r->Fence = s->New->FenceId;
+    r->Info = s->New->Info;
+    r->SubmitTick = a->LastSubmitTick;
+    r->DoneTick = 0;
+    return TRUE;
+}
+
+static NTSTATUS CsfSubmit(MW_ADAPTER *A, const MW_SUBMISSION *Sub)
+{
+    MW_SYNC sync;
+    NTSTATUS st = MwCsfSubmit(A->Csf, Sub->FenceId, Sub->Commands, Sub->Count / 2);
+
+    if (NT_SUCCESS(st)) {
+        sync.A = A;
+        sync.New = Sub;
+        sync.Status = STATUS_SUCCESS;
+        (void)Synchronize(A, SyncCsfSubmitted, &sync);
+    }
+    A->Submits++;
+    return st;
+}
+
+static BOOLEAN SyncCsfCompleted(PVOID Context)
+{
+    MW_SYNC *s = (MW_SYNC *)Context;
+    MW_ADAPTER *a = s->A;
+
+    if (FenceBefore(a->LastCompletedFence, s->New->FenceId) || a->Node0Notifies == 0) {
+        a->JobsDone++;
+        NotifyCompleted(a, s->New->FenceId);
+    }
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/* The worker, at PASSIVE_LEVEL: every submission up to Fence is done. */
+static void CsfCompleted(void *Owner, ULONG Fence)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Owner;
+    MW_SUBMISSION one;
+    MW_SYNC sync;
+
+    one.FenceId = Fence;
+    sync.A = a;
+    sync.New = &one;
+    sync.Status = STATUS_SUCCESS;
+    (void)Synchronize(a, SyncCsfCompleted, &sync);
+}
+
+static BOOLEAN SyncCsfIdle(PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+
+    /* Nothing of ours on the GPU: the request waiting is answered with
+     * nothing handed back (the G52's TimeSlice 0 answer). */
+    if (a->PreemptPending && a->Csf != NULL && MwCsfBusy(a->Csf) == 0)
+        FinishPreempt(a);
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+static void CsfIdle(void *Owner)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Owner;
+
+    if (a->PreemptPending)
+        (void)Synchronize(a, SyncCsfIdle, a);
+}
+
+void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
+{
+    RtlZeroMemory(H, sizeof(*H));
+    H->Owner = A;
+    H->Log = MwLogHook;
+    H->Completed = CsfCompleted;
+    H->Idle = CsfIdle;
+    H->Publish = MwPtPublishHook;
+    /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
+    H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
+    H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
+}
+
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
@@ -1777,6 +2208,11 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
         sub.Info |= MW_SUB_NOPRIV;
     else if (!Arg->Flags.Paging && priv->Present.Kind != MW_PRESENT_NONE)
         sub.Info |= MW_SUB_PRESENT | ((ULONG)priv->Present.Kind & 0xFF) << 16;
+    /* A CSF Mali: the worker puts the jobs on the group's queue
+     * (csfgpu.c); its fence comes back through CsfCompleted. With the
+     * GPU off, the G52 queue below completes everything at once. */
+    if (a->Csf != NULL)
+        return CsfSubmit(a, &sub);
 
     sync.A = a;
     sync.New = &sub;
@@ -1822,6 +2258,29 @@ static BOOLEAN SyncPreempt(PVOID Context)
     return TRUE;
 }
 
+static BOOLEAN SyncCsfPreempt(PVOID Context)
+{
+    MW_PREEMPT *p = (MW_PREEMPT *)Context;
+    MW_ADAPTER *a = p->A;
+
+    a->PreemptRequests++;
+    if (a->PreemptPending)
+        a->PreemptOverlap++;
+    else
+        a->PreemptTick = MwTick();
+    a->PreemptPending = TRUE;
+    a->PreemptFence = p->Fence;
+    if (MwCsfBusy(a->Csf) == 0) {
+        a->PreemptIdle++;
+        FinishPreempt(a);
+    }
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
 NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEMPTCOMMAND *Arg)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
@@ -1852,6 +2311,11 @@ NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEM
         return STATUS_SUCCESS;
     p.A = a;
     p.Fence = Arg->PreemptionFenceId;
+    if (a->Csf != NULL) {
+        /* Answered when the worker finds nothing left (CsfIdle), or now. */
+        (void)Synchronize(a, SyncCsfPreempt, &p);
+        return STATUS_SUCCESS;
+    }
     (void)Synchronize(a, SyncPreempt, &p);
     /* The poll timer takes the stop once the slice is up. */
     if (!a->Stopping && a->PreemptPending && InterlockedExchange(&a->PollArmed, 1) == 0)
@@ -1891,7 +2355,7 @@ static void TdrSnap(MW_ADAPTER *a)
     t->Running = a->Running;
     t->Slot = a->RunningSlot;
     t->RunMs = a->Running ? (ULONG)((it - a->JobStart) / 10000) : 0;
-    if (a->Gpu.Regs != NULL && a->GpuUp && a->Gpu.Ready) {
+    if (a->Gpu.Regs != NULL && a->GpuUp && a->Gpu.Ready && a->Csf == NULL) {
         t->JsStatus = MkJobSlotStatus(&a->Gpu, a->RunningSlot);
         t->JsHeadLo = (ULONG)MkJobHead(&a->Gpu, a->RunningSlot);
         t->JsTailLo = (ULONG)MkJobTail(&a->Gpu, a->RunningSlot);
@@ -1919,6 +2383,12 @@ static void TdrSnap(MW_ADAPTER *a)
     t->StopMs = a->StopAsked ? (ULONG)((it - a->StopAskedAt) / 10000) : 0;
     t->GpuClk = a->GpuClk;
     t->MilliC = (ULONG)a->Therm.LastMilliC;
+    if (!a->ThermOn) {
+        /* No guard timer (the RK3588): the TSADC now, if it is mapped. */
+        long mc = 0;
+        if (MwGpuTempMilliC(a, &mc))
+            t->MilliC = (ULONG)mc;
+    }
     t->JobsDone = a->JobsDone;
     t->ClkPending = a->ClkPending;
     t->SinceDpcMs = MsSince(a, (ULONG64)a->LastDpcTick, now);
@@ -2008,10 +2478,37 @@ static BOOLEAN SyncReset(PVOID Context)
     return TRUE;
 }
 
+/* A CSF Mali's TDR (docs/G610-M4.md): the snapshot and the queue's state
+ * at interrupt level, then, at PASSIVE_LEVEL, the group is ended and made
+ * again, or the MCU rebooted (csf_wddm.c). Everything dxgkrnl submitted
+ * after LastCompletedFence is gone. */
+static BOOLEAN SyncCsfReset(PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+
+    TdrSnap(a);
+    a->NeedDpc = FALSE;
+    a->PreemptPending = FALSE;
+    a->ResetGen++;
+    return TRUE;
+}
+
+static void CsfReset(MW_ADAPTER *A)
+{
+    (void)Synchronize(A, SyncCsfReset, A);
+    A->Gpu.Resets++;
+    (void)MwCsfReset(A->Csf);
+}
+
 NTSTATUS APIENTRY MwResetFromTimeout(IN_CONST_HANDLE hAdapter)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     a->TdrNode = 0xFFFFFFFFu;
+    if (a->Csf != NULL) {
+        CsfReset(a);
+        MwTdrLogQueue(a);
+        return STATUS_SUCCESS;
+    }
 #ifdef MALI_SOC_MT6789
     if (!MwFsRecoveryBegin(a))
         return STATUS_SUCCESS;
@@ -2035,6 +2532,10 @@ NTSTATUS APIENTRY MwCollectDbgInfo(IN_CONST_HANDLE hAdapter, const DXGKARG_COLLE
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
 
+    if (a->Csf != NULL && Arg->pBuffer != NULL && Arg->BufferSize > 0) {
+        MwCsfDescribe(a->Csf, (PCHAR)Arg->pBuffer, Arg->BufferSize);
+        return STATUS_SUCCESS;
+    }
     if (Arg->pBuffer != NULL && Arg->BufferSize > 0)
         (void)RtlStringCbPrintfA((NTSTRSAFE_PSTR)Arg->pBuffer, Arg->BufferSize,
                                  "maliwddm: submitted %u completed %u running %u queued %u "
@@ -2050,7 +2551,8 @@ NTSTATUS APIENTRY MwCollectDbgInfo(IN_CONST_HANDLE hAdapter, const DXGKARG_COLLE
 NTSTATUS APIENTRY MwGetNodeMetadata(IN_CONST_HANDLE hAdapter, UINT NodeOrdinal,
                                     DXGKARG_GETNODEMETADATA *Arg)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    BOOLEAN csf = MwSocHas((MW_ADAPTER *)hAdapter, MK_SOC_CAP_CSF);
+
     RtlZeroMemory(Arg, sizeof(*Arg));
     /* WddmProbe: the ordinal carries the physical adapter in its top 16
      * bits, and node 1 is the copy (paging) node (wddm2x.c). */
@@ -2061,12 +2563,14 @@ NTSTATUS APIENTRY MwGetNodeMetadata(IN_CONST_HANDLE hAdapter, UINT NodeOrdinal,
         Arg->GpuMmuSupported = MwGpuMmu();     /* the same bit as DRIVERCAPS and PHYSICALADAPTERCAPS */
         if (MwPlan.Engine[node] == MW2_ENGINE_COPY) {
             Arg->EngineType = DXGK_ENGINE_TYPE_COPY;
-            (void)RtlStringCbCopyW(Arg->FriendlyName, sizeof(Arg->FriendlyName), MALI_GPU_NAME L" paging");
+            (void)RtlStringCbCopyW(Arg->FriendlyName, sizeof(Arg->FriendlyName),
+                                   csf ? L"Mali-G610 paging" : MALI_GPU_NAME L" paging");
             return STATUS_SUCCESS;
         }
     }
     Arg->EngineType = DXGK_ENGINE_TYPE_3D;
-    (void)RtlStringCbCopyW(Arg->FriendlyName, sizeof(Arg->FriendlyName), MALI_GPU_NAME L" job manager");
+    (void)RtlStringCbCopyW(Arg->FriendlyName, sizeof(Arg->FriendlyName),
+                           csf ? L"Mali-G610 command stream" : MALI_GPU_NAME L" job manager");
     return STATUS_SUCCESS;
 }
 
@@ -2085,17 +2589,21 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
         return STATUS_SUCCESS;
     }
     a->TdrNode = Arg->NodeOrdinal;
+    if (a->Csf != NULL) {
+        CsfReset(a);
+    } else {
 #ifdef MALI_SOC_MT6789
-    if (!MwFsRecoveryBegin(a)) {
-        Arg->LastAbortedFenceId = a->LastCompletedFence;
-        return STATUS_SUCCESS;
+        if (!MwFsRecoveryBegin(a)) {
+            Arg->LastAbortedFenceId = a->LastCompletedFence;
+            return STATUS_SUCCESS;
+        }
+#endif
+        (void)Synchronize(a, SyncReset, a);
+#ifdef MALI_SOC_MT6789
+        MwCommandGpuRecover(a);
+        MwFsRecoveryEnd(a);
+#endif
     }
-#endif
-    (void)Synchronize(a, SyncReset, a);
-#ifdef MALI_SOC_MT6789
-    MwCommandGpuRecover(a);
-    MwFsRecoveryEnd(a);
-#endif
     Arg->LastAbortedFenceId = a->LastCompletedFence;
     MwTdrLogQueue(a);
     return STATUS_SUCCESS;

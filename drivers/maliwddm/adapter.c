@@ -45,13 +45,71 @@ void MwSetSetting(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
 
 /* ---- trace ---- */
 
+/* KdPrint (Device Parameters, default 0): every trace value also as a
+ * DbgPrint. With a kernel debugger on a serial line each one is a
+ * synchronous packet exchange, at whatever IRQL the value is logged; a TDR
+ * or a slow-job report is dozens of them, and on the TaishanPi 4M with KD
+ * on (2026-12-16) the system crawled while they went out. Off, the
+ * registry trace is the same. */
+volatile LONG MwKdPrintOn;
+
+/* The values of the previous start that describe a run, not the device:
+ * the CSF core's counters and reports (Csf*), the present trace (Pt*), the
+ * write probe (Probe*), TDR snapshots (Tdr*, T_*) and the VOP peek (Vop*).
+ * Left in place they read as this run's (a CsfSlow* report of an earlier
+ * boot, 2026-12-16). Deleted at StartDevice, before the first value of this
+ * start; nothing reads them back. */
+static void TraceClearStale(MW_ADAPTER *A)
+{
+    static const PCWSTR prefixes[] = { L"Csf", L"Pt", L"Probe", L"Tdr", L"T_", L"Vop" };
+    UNICODE_STRING subName = RTL_CONSTANT_STRING(L"maliwddm");
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key, sub;
+    union {
+        KEY_VALUE_BASIC_INFORMATION Info;
+        UCHAR Buf[sizeof(KEY_VALUE_BASIC_INFORMATION) + 128 * sizeof(WCHAR)];
+    } u;
+    ULONG i = 0, len, deleted = 0;
+
+    if (A == NULL || A->Pdo == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_READ, &key)))
+        return;
+    InitializeObjectAttributes(&oa, &subName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, key, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&sub, KEY_READ | KEY_SET_VALUE, &oa))) {
+        while (deleted < 4096 &&
+               NT_SUCCESS(ZwEnumerateValueKey(sub, i, KeyValueBasicInformation, &u, sizeof(u) - sizeof(WCHAR), &len))) {
+            UNICODE_STRING name;
+            BOOLEAN stale = FALSE;
+
+            name.Buffer = u.Info.Name;
+            name.Length = name.MaximumLength = (USHORT)u.Info.NameLength;
+            for (ULONG k = 0; k < RTL_NUMBER_OF(prefixes) && !stale; k++) {
+                UNICODE_STRING pfx;
+                RtlInitUnicodeString(&pfx, prefixes[k]);
+                stale = RtlPrefixUnicodeString(&pfx, &name, FALSE);
+            }
+            /* A deleted value moves the next one to this index. */
+            if (stale && NT_SUCCESS(ZwDeleteValueKey(sub, &name)))
+                deleted++;
+            else
+                i++;
+        }
+        ZwClose(sub);
+    }
+    ZwClose(key);
+    /* A run with no TDR says so: TdrCount is written at each TDR only. */
+    MwLog(A, L"TdrCount", 0);
+}
+
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
 {
     HANDLE key, sub;
     UNICODE_STRING name, subName = RTL_CONSTANT_STRING(L"maliwddm");
     OBJECT_ATTRIBUTES oa;
 
-    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "maliwddm: %ws = 0x%08x\n", Name, Value);
+    if (MwKdPrintOn)
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "maliwddm: %ws = 0x%08x\n", Name, Value);
     if (A == NULL || A->Pdo == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     /* The GPU's runtime power after its first transitions (fstate_mt6789.c):
@@ -146,7 +204,7 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
     MwLog(a, L"Soc", a->Gpu.Soc != NULL ? a->Gpu.Soc->Id : 0);
     if (a->Gpu.Soc == NULL) {
         MkSocLogRefusal(a->Pdo, STATUS_NOT_SUPPORTED,
-                        L"maliwddm: GPU0's hardware ID is not RKCP7402 (RK3576) or RKCP6402 (RK3566); refused");
+                        L"maliwddm: GPU0's hardware ID is not RKCP7402 (RK3576), RKCP6402 (RK3566) or RKCP7410 (RK3588); refused");
         ExFreePoolWithTag(a, MW_TAG);
         return STATUS_NOT_SUPPORTED;
     }
@@ -301,24 +359,42 @@ static GUID MwGpuRailGuid = { 0x7701c75f, 0xf454, 0x4aab, { 0x94, 0x45, 0x11, 0x
 #define MW_CRU_SOFTRST13     0xA34u
 #define MW_TSADC_CRU_BITS    0x300u
 
+/* The RK3588's (TaishanPi 4M): TSADC at 0xFEC00000, the same DATA(n)
+ * layout and mainline's rk3588_code_table (MwTsadcToMilliC); the GPU is
+ * channel 5. Its CRU bits are PCLK_TSADC and CLK_TSADC, CLKGATE_CON(12)
+ * bits 0 and 1 and SOFTRST_CON(12) bits 0 and 1 (mainline clk-rk3588.c,
+ * rst-rk3588.c; edk2-rk3588 RK3588Dxe/Tsadc.c, which starts the sampling
+ * in auto mode for the ACPI thermal zones). Only read here, never written:
+ * the CRU and the TSADC are the firmware's. */
+#define MW_TSADC_PA_RK3588      0xFEC00000u
+#define MW_CRU_PA_RK3588        0xFD7C0000u
+#define MW_CRU_GATE12_RK3588    0x830u
+#define MW_CRU_SOFTRST12_RK3588 0xA30u
+#define MW_TSADC_CRU_BITS_RK3588 0x3u
+#define MW_TSADC_CH_GPU_RK3588  5u
+
 static PUCHAR TsadcMapIfRunning(MW_ADAPTER *A)
 {
     PHYSICAL_ADDRESS pa;
     PUCHAR cru, ts;
     ULONG gate, rst, autocon;
+    const BOOLEAN rk3588 = A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588;
+    const ULONG bits = rk3588 ? MW_TSADC_CRU_BITS_RK3588 : MW_TSADC_CRU_BITS;
 
-    pa.QuadPart = MW_CRU_PA;
+    pa.QuadPart = rk3588 ? MW_CRU_PA_RK3588 : MW_CRU_PA;
     cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (cru == NULL)
         return NULL;
-    gate = READ_REGISTER_ULONG((PULONG)(cru + MW_CRU_GATE13));
-    rst = READ_REGISTER_ULONG((PULONG)(cru + MW_CRU_SOFTRST13));
+    gate = READ_REGISTER_ULONG((PULONG)(cru + (rk3588 ? MW_CRU_GATE12_RK3588 : MW_CRU_GATE13)));
+    rst = READ_REGISTER_ULONG((PULONG)(cru + (rk3588 ? MW_CRU_SOFTRST12_RK3588 : MW_CRU_SOFTRST13)));
     MmUnmapIoSpace(cru, PAGE_SIZE);
-    if ((gate & MW_TSADC_CRU_BITS) != 0 || (rst & MW_TSADC_CRU_BITS) != 0) {
+    if ((gate & bits) != 0 || (rst & bits) != 0) {
         MwLog(A, L"TsadcNotRunningGate", gate);
+        MwLog(A, L"TsadcNotRunningRst", rst);
         return NULL;
     }
-    pa.QuadPart = MW_TSADC_PA;
+    A->TsadcGpuOnly = rk3588;
+    pa.QuadPart = rk3588 ? MW_TSADC_PA_RK3588 : MW_TSADC_PA;
     ts = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (ts == NULL)
         return NULL;
@@ -349,6 +425,11 @@ static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
     MwLog(a, L"GpuClkFaultLocked", a->Therm.FaultLocked ? 1 : 0);
     MwLog(a, L"GpuClkSwitches", a->ClkSwitches);
     MwLog(a, L"GpuClkDeferred", a->ClkDeferred);
+    if (a->ThermMonOn) {
+        MwLog(a, L"GpuTempMilliC", (ULONG)a->ThermMonMilliC);
+        MwLog(a, L"GpuTempHot", (ULONG)a->ThermMonHot);
+        MwLog(a, L"GpuTempHotEvents", (ULONG)a->ThermMonHotEvents);
+    }
     TdrLogNew(a);
     InterlockedExchange(&a->ClkLogQueued, 0);
 }
@@ -402,6 +483,58 @@ static VOID ThermDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         changed = TRUE;
     }
     KeReleaseSpinLock(&a->ClkLock, old);
+    if (changed)
+        ClkLogQueue(a);
+}
+
+/*
+ * The RK3588's GPU temperature, once a second (thermal monitoring without
+ * control). The 4M's firmware sets the GPU clock through SCMI to 300 MHz,
+ * the lowest entry of rk3588's gpu_opp_table, and this driver has no way to
+ * change it (no CRU writes, no SCMI channel of its own): there is nothing
+ * to step down. What it keeps is the state a passive trip would act on,
+ * 85 C up and 75 C down (mainline's gpu-alert; TSHUT at 110 C and ACPI
+ * _CRT at 105 C are the firmware's), for the trace and Task Manager.
+ */
+#define MW_THERMMON_HOT_MC      85000
+#define MW_THERMMON_COOL_MC     75000
+
+#define R88_HOT_CLKSEL158   0x578u   /* CRU CLKSEL_CON(158), R88_CLKSEL158 below */
+
+static VOID ThermMonDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    long mc = 0;
+    BOOLEAN changed = FALSE;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+
+    if (!a->ThermMonOn || a->TsadcVa == NULL)
+        return;
+    if (!MwGpuTempMilliC(a, &mc)) {
+        InterlockedIncrement(&a->ThermMonInvalid);
+        return;
+    }
+    InterlockedExchange(&a->ThermMonMilliC, (LONG)mc);
+    if ((LONG)mc > a->ThermMonMaxMilliC)
+        InterlockedExchange(&a->ThermMonMaxMilliC, (LONG)mc);
+    /* Above 600 MHz on CPLL (the 750 MHz trial): back to GPLL at 85 C,
+     * mux and divider in one write; it stays there until the next start. */
+    if (mc >= MW_THERMMON_HOT_MC && a->R88High && a->R88Cru != NULL) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)(a->R88Cru + R88_HOT_CLKSEL158), (0xFFu << 16) | a->R88HotSel);
+        InterlockedExchange(&a->R88High, 0);
+        InterlockedIncrement(&a->R88HotDrops);
+        changed = TRUE;
+    }
+    if (!a->ThermMonHot && mc >= MW_THERMMON_HOT_MC) {
+        InterlockedExchange(&a->ThermMonHot, 1);
+        InterlockedIncrement(&a->ThermMonHotEvents);
+        changed = TRUE;
+    } else if (a->ThermMonHot && mc < MW_THERMMON_COOL_MC) {
+        InterlockedExchange(&a->ThermMonHot, 0);
+        changed = TRUE;
+    }
     if (changed)
         ClkLogQueue(a);
 }
@@ -501,8 +634,13 @@ common:
         if (A->ClkLogItem != NULL)
             IoInitializeWorkItem(MwDriverObject, A->ClkLogItem);
     }
-    if (A->TsadcVa == NULL && MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
+    /* The RK3588 has no clock of this driver's and so no guard, but its
+     * temperature still goes to Task Manager (QAI 25, MwGpuTempMilliC). */
+    if (A->TsadcVa == NULL && (MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK) ||
+                               (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588))) {
         A->TsadcVa = TsadcMapIfRunning(A);
+        MwLog(A, L"TsadcMapped", A->TsadcVa != NULL ? 1 : 0);
+    }
     if (A->GpuClkHigh != 0 && A->TsadcVa != NULL) {
         LARGE_INTEGER due;
         KeInitializeTimer(&A->ThermTimer);
@@ -512,6 +650,18 @@ common:
         A->ThermOn = TRUE;
     }
     MwLog(A, L"GpuClkThermalGuard", A->ThermOn ? 1 : 0);
+    A->ThermMonOn = FALSE;
+    A->ThermMonHot = 0;
+    A->ThermMonMaxMilliC = 0;
+    if (!A->ThermOn && A->TsadcVa != NULL && A->TsadcGpuOnly) {
+        LARGE_INTEGER due;
+        KeInitializeTimer(&A->ThermTimer);
+        KeInitializeDpc(&A->ThermDpc, ThermMonDpc, A);
+        due.QuadPart = -10000LL * 1000;
+        A->ThermMonOn = TRUE;
+        KeSetTimerEx(&A->ThermTimer, due, 1000, &A->ThermDpc);
+    }
+    MwLog(A, L"GpuThermalMonitor", A->ThermMonOn ? 1 : 0);
 }
 
 /* The supply the rate needs, by the table GpuClkHigh picks; 0 when no
@@ -859,10 +1009,12 @@ static void PublishIdentity(MW_ADAPTER *A)
     static const WCHAR bios[] = L"UEFI (Mu-Silicium, Teclast T70 Pro)";
 #else
     static const WCHAR chip[] = L"Arm Mali-G52 (Bifrost)";
+    static const WCHAR chipCsf[] = L"Arm Mali-G610 (Valhall CSF)";
     static const WCHAR dac[] = L"Rockchip VOP2, HDMI";
     static const WCHAR dsi[] = L"Rockchip VOP2, MIPI DSI";   /* an internal panel, backlight.c */
-    static const WCHAR fwfb[] = L"Firmware framebuffer";
-    static const WCHAR r68dsi[] = L"Rockchip VOP2, MIPI DSI and HDMI";
+    static const WCHAR fwfb[] = L"Firmware framebuffer";      /* no display hardware of ours (docs/RK3566.md) */
+    static const WCHAR vopfb[] = L"Rockchip VOP2 (firmware framebuffer)";   /* RK3588: the VOP2 the firmware set up */
+    static const WCHAR r68dsi[] = L"Rockchip VOP2, MIPI DSI and HDMI";   /* RK3566, rk356x.c */
     static const WCHAR r68hdmi[] = L"Rockchip VOP2, HDMI";
     const MK_SOC *soc = A->Gpu.Soc;
     PCWSTR name = soc->AdapterString;
@@ -878,9 +1030,16 @@ static void PublishIdentity(MW_ADAPTER *A)
     UNICODE_STRING n;
 
 #ifdef MALI_SOC_RK3576
+    if (MwSocHas(A, MK_SOC_CAP_CSF)) {
+        v[0].Text = chipCsf;
+        v[0].Bytes = sizeof(chipCsf);
+    }
     if (A->Hdmi.R68) {
         v[2].Text = A->Hdmi.R68Dsi ? r68dsi : r68hdmi;
         v[2].Bytes = A->Hdmi.R68Dsi ? sizeof(r68dsi) : sizeof(r68hdmi);
+    } else if (soc != NULL && soc->Id == MK_SOC_RK3588) {
+        v[2].Text = vopfb;
+        v[2].Bytes = sizeof(vopfb);
     } else if (!MwSocHas(A, MK_SOC_CAP_RK3576_DISPLAY)) {
         v[2].Text = fwfb;
         v[2].Bytes = sizeof(fwfb);
@@ -938,6 +1097,211 @@ static NTSTATUS MapGpu(MW_ADAPTER *A)
 }
 #endif
 
+/* The Mali-G610 (docs/G610-M4.md): PD_GPU first (a GPU access with its bus
+ * idle is an SError), then GPU_ID (arch 10 or above: CSF), then the malicsf
+ * core boots the MCU and makes the one group (csfgpu.c). The setting CsfGpu
+ * 0 keeps the GPU off: the adapter still shows the desktop by copying
+ * into the firmware framebuffer, but nothing renders. */
+static BOOLEAN SyncNothing(PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
+
+/* The CSF backend away: its interrupts masked while the ISR still claims
+ * them, then no ISR or DPC can still be using it, then it stops. */
+static void CsfDetach(MW_ADAPTER *A)
+{
+    MW_CSF *c = A->Csf;
+    BOOLEAN ret = FALSE;
+
+    if (c == NULL)
+        return;
+    MwCsfQuiesce(c);
+    A->Csf = NULL;
+    A->GpuUp = FALSE;
+    KeMemoryBarrier();
+    if (A->Dxgk.DxgkCbSynchronizeExecution != NULL)
+        (void)A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncNothing, A, 0, &ret);
+    KeFlushQueuedDpcs();
+    MwCsfStop(c);
+}
+
+/* The MT6789 build has no CSF Mali to start (its G57 is a job manager GPU)
+ * and no malisoc.c: the RK3588 clock and StartCsf are the Rockchip build's. */
+#ifndef MALI_SOC_MT6789
+/* ---- the RK3588's GPU clock ----
+ *
+ * The firmware (TF-A's SCMI GPU clock, rk3588_clk.c) leaves the GPU on its
+ * PVTPLL at 300 MHz: CRU_CLKSEL_CON158 (0xFD7C0578) bit 14 selects the
+ * PVTPLL, whose rate GPUGRF's PVTPLL_STATUS (0xFD5A0018, [13:0] in MHz)
+ * shows. Bit 14 clear selects the normal path: mux in [7:5] (0 GPLL, 1
+ * CPLL, 2 AUPLL, 3 NPLL, 4 SPLL), divider minus one in [4:0], write masks
+ * in [31:16] (mainline clk-rk3588.c CLK_GPU_SRC). TF-A's own switch to it
+ * writes the divider, then the GPLL mux, then clears bit 14; this does
+ * the same. TF-A touches the clock again only for an SCMI request (none
+ * from Windows) and before a reset.
+ *
+ * Mainline's OPP table (rk3588-opp.dtsi) runs 300 to 600 MHz at 675 mV;
+ * the 4M's firmware sets vdd_gpu (RK806 BUCK1) to 750 mV and nothing
+ * changes it, so up to 600 MHz needs no supply change. The setting
+ * GpuClkR88 (MHz, default 750, 0 leaves the firmware's clock) picks GPLL
+ * divided down to at most it up to 600; above 600 (at most 750) it takes
+ * CPLL divided down instead (1500 / 2), inside
+ * mainline's 800 MHz point at 750 mV, and the thermal monitor drops it
+ * back to GPLL at 85 C. It is written here, before
+ * the MCU boots, so no job runs across the switch. Trace: GpuClkR88Fw*,
+ * GpuClkR88Hz. */
+#define R88_CRU_PA          0xFD7C0000u
+#define R88_GPUGRF_PA       0xFD5A0000u
+#define R88_PVTPLL_STATUS   0x18u
+#define R88_CLKSEL158       0x578u
+#define R88_CLKSEL159       0x57Cu
+#define R88_MODE_CON0       0x280u
+#define R88_PVTPLL_SEL      (1u << 14)
+#define R88_GPU_MAX_MHZ     600u     /* GPLL, mainline's 600 MHz point */
+#define R88_GPU_TRIAL_MHZ   750u     /* CPLL/2, inside mainline's 800 MHz at 750 mV */
+
+static ULONG R88PllHz(PUCHAR Cru, ULONG Off)
+{
+    ULONG c0 = READ_REGISTER_ULONG((volatile ULONG *)(Cru + Off));
+    ULONG c1 = READ_REGISTER_ULONG((volatile ULONG *)(Cru + Off + 4));
+    ULONG c2 = READ_REGISTER_ULONG((volatile ULONG *)(Cru + Off + 8));
+    ULONG m = c0 & 0x3FFu, p = c1 & 0x3Fu, sh = (c1 >> 6) & 7u;
+    LONG k = (LONG)(SHORT)(c2 & 0xFFFFu);
+    LONG64 hz;
+
+    if (p == 0 || (c1 & (1u << 13)))
+        return 0;                       /* powered down */
+    hz = 24000000LL * m / p + (24000000LL * k) / ((LONG64)p * 65536);
+    return (ULONG)(hz >> sh);
+}
+
+/* The GPU clock now: the PVTPLL's measured rate, or the normal path's. */
+static ULONG R88GpuHz(PUCHAR Grf, ULONG Sel, const unsigned long Pll[8])
+{
+    if (Sel & R88_PVTPLL_SEL)
+        return Grf != NULL ? (READ_REGISTER_ULONG((volatile ULONG *)(Grf + R88_PVTPLL_STATUS)) & 0x3FFFu) * 1000000u
+                           : 0;
+    return (ULONG)MwClkRate(Sel & 0xFFu, Pll);
+}
+
+static void R88GpuClock(MW_ADAPTER *A)
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR cru, grf;
+    unsigned long pll[8] = {0};
+    ULONG cur, mode, want, div, after;
+
+    pa.QuadPart = R88_CRU_PA;
+    cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (cru == NULL)
+        return;
+    pa.QuadPart = R88_GPUGRF_PA;
+    grf = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    cur = READ_REGISTER_ULONG((volatile ULONG *)(cru + R88_CLKSEL158));
+    mode = READ_REGISTER_ULONG((volatile ULONG *)(cru + R88_MODE_CON0));
+    pll[0] = R88PllHz(cru, 0x1C0);      /* GPLL, PLL_CON(112) */
+    pll[1] = R88PllHz(cru, 0x1A0);      /* CPLL, PLL_CON(104) */
+    pll[2] = R88PllHz(cru, 0x180);      /* AUPLL, PLL_CON(96) */
+    pll[3] = R88PllHz(cru, 0x1E0);      /* NPLL, PLL_CON(120) */
+    /* SPLL belongs to the secure side: unknown here. */
+    MwLog(A, L"GpuClkR88FwSel", cur);
+    MwLog(A, L"GpuClkR88FwStacks", READ_REGISTER_ULONG((volatile ULONG *)(cru + R88_CLKSEL159)));
+    MwLog(A, L"GpuClkR88ModeCon", mode);
+    MwLog(A, L"GpuClkR88GpllHz", (ULONG)pll[0]);
+    MwLog(A, L"GpuClkR88CpllHz", (ULONG)pll[1]);
+    MwLog(A, L"GpuClkR88FwHz", R88GpuHz(grf, cur, pll));
+    want = MwSetting(A, L"GpuClkR88", 750);
+    if (want > R88_GPU_TRIAL_MHZ)
+        want = R88_GPU_TRIAL_MHZ;
+    /* GPLL in normal mode ([3:2] of MODE_CON0 is 1) and at a sane rate. */
+    if (want != 0 && ((mode >> 2) & 3u) == 1 && pll[0] >= 800000000ul && pll[0] <= 1600000000ul) {
+        ULONG mux = 0, low = want > R88_GPU_MAX_MHZ ? R88_GPU_MAX_MHZ : want;
+
+        div = (ULONG)((pll[0] + low * 1000000ul - 1) / (low * 1000000ul));
+        /* Above 600 MHz (the trial setting only): CPLL divided down, if it
+         * runs at a sane rate and gives more than GPLL does. */
+        if (want > R88_GPU_MAX_MHZ && pll[1] >= 800000000ul && pll[1] <= 1600000000ul) {
+            ULONG dc = (ULONG)((pll[1] + want * 1000000ul - 1) / (want * 1000000ul));
+            if (dc >= 1 && dc <= 32 && pll[1] / dc > pll[0] / div) {
+                A->R88HotSel = MwClkVal(0, div);
+                A->R88HotHz = (ULONG)(pll[0] / div);
+                mux = 1;
+                div = dc;
+            }
+        }
+        if (div >= 1 && div <= 32) {
+            /* TF-A's order: divider, mux, then off the PVTPLL. On the
+             * normal path already, MwClkSteps' order instead. */
+            if (cur & R88_PVTPLL_SEL) {
+                WRITE_REGISTER_ULONG((volatile ULONG *)(cru + R88_CLKSEL158), (0x1Fu << 16) | (div - 1));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(cru + R88_CLKSEL158), (0xE0u << 16) | (mux << 5));
+                KeStallExecutionProcessor(10);
+                WRITE_REGISTER_ULONG((volatile ULONG *)(cru + R88_CLKSEL158), R88_PVTPLL_SEL << 16);
+            } else {
+                unsigned long steps[2];
+                ULONG n = MwClkSteps(cur & 0xFFu, MwClkVal(mux, div), pll, steps);
+                for (ULONG i = 0; i < n; i++)
+                    WRITE_REGISTER_ULONG((volatile ULONG *)(cru + R88_CLKSEL158), steps[i]);
+            }
+            KeStallExecutionProcessor(10);
+            MwLog(A, L"GpuClkR88Left", 0);
+            if (mux == 1) {
+                /* Kept mapped: the thermal monitor drops the clock. */
+                A->R88Cru = cru;
+                InterlockedExchange(&A->R88High, 1);
+            }
+        }
+    } else {
+        MwLog(A, L"GpuClkR88Left", want == 0 ? 1 : 2);
+    }
+    after = READ_REGISTER_ULONG((volatile ULONG *)(cru + R88_CLKSEL158));
+    A->R88Hz = R88GpuHz(grf, after, pll);
+    MwLog(A, L"GpuClkR88Sel", after);
+    MwLog(A, L"GpuClkR88Hz", A->R88Hz);
+    MwLog(A, L"GpuClkR88High", (ULONG)A->R88High);
+    if (grf != NULL)
+        MmUnmapIoSpace(grf, PAGE_SIZE);
+    if (A->R88Cru != cru)
+        MmUnmapIoSpace(cru, PAGE_SIZE);
+}
+
+static NTSTATUS StartCsf(MW_ADAPTER *A)
+{
+    MW_CSF_HOOKS h;
+    MW_CSF *c;
+    ULONG id;
+    NTSTATUS st;
+
+    if (MwSetting(A, L"CsfGpu", 1) == 0) {
+        MwLog(A, L"CsfGpuOff", 1);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (!MkSocGpuPowered(A->Gpu.Soc) && MwSetting(A, L"IgnorePmu", 0) == 0) {
+        MwLog(A, L"CsfPdGpuOff", 1);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    id = MK_RD(&A->Gpu, GPU_ID);
+    MwLog(A, L"CsfGpuId", id);
+    if (!MkSocGpuIdOk(A->Gpu.Soc, id) || MW_GPU_ARCH_MAJOR(id >> 16) < MW_GPU_ARCH_CSF)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* Before the MCU boots: nothing runs on the GPU yet. */
+    R88GpuClock(A);
+    MwCsfHooks(A, &h);
+    st = MwCsfCreate(A->Gpu.Regs, A->Gpu.RegsLength, &h, &c);
+    if (!NT_SUCCESS(st))
+        return st;
+    /* Published first: the ISR claims the GPU's lines while the MCU boots. */
+    A->Csf = c;
+    st = MwCsfBoot(c);
+    MwLog(A, L"CsfStart", (ULONG)st);
+    if (!NT_SUCCESS(st))
+        CsfDetach(A);
+    return st;
+}
+#endif
+
 static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_INFO StartInfo,
                                        IN_PDXGKRNL_INTERFACE Dxgk, OUT_PULONG Sources, OUT_PULONG Children)
 {
@@ -966,6 +1330,8 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     /* The LUID the "GPU Engine" counters name this adapter by (luid_0x...). */
     MwLog(a, L"AdapterLuidLow", StartInfo->AdapterLuid.LowPart);
     MwLog(a, L"AdapterLuidHigh", (ULONG)StartInfo->AdapterLuid.HighPart);
+    MwKdPrintOn = MwSetting(a, L"KdPrint", 0) != 0;
+    TraceClearStale(a);
     MwCommandSettings(a);
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
@@ -1002,7 +1368,8 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 #endif
 
     /* The GPU is optional to starting: without it the adapter still
-     * displays, and submissions complete without running. */
+     * displays, and submissions complete without running. On a CSF Mali
+     * MkMmuInit is for the VA allocator alone (memory.c). */
     st = MapGpu(a);
     if (NT_SUCCESS(st))
         st = MkMmuInit(&a->Gpu);
@@ -1017,7 +1384,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
         MwMt6789GpuOff(a);
 #else
     if (NT_SUCCESS(st))
-        st = MkGpuInit(&a->Gpu);
+        st = MwSocHas(a, MK_SOC_CAP_CSF) ? StartCsf(a) : MkGpuInit(&a->Gpu);
 #endif
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
@@ -1088,6 +1455,8 @@ static void StopGpu(MW_ADAPTER *A)
     MwCommandGpuStop(A);
     MwMt6789GpuOff(A);
 #else
+    /* Before the registers are unmapped: the worker and the MCU stop. */
+    CsfDetach(A);
     MkGpuStop(&A->Gpu);
 #endif
     MkMmuFree(&A->Gpu);
@@ -1096,8 +1465,9 @@ static void StopGpu(MW_ADAPTER *A)
         A->Gpu.Regs = NULL;
     }
     A->GpuUp = FALSE;
-    if (A->ThermOn) {
+    if (A->ThermOn || A->ThermMonOn) {
         A->ThermOn = FALSE;
+        A->ThermMonOn = FALSE;
         KeMemoryBarrier();
         KeCancelTimer(&A->ThermTimer);
         KeFlushQueuedDpcs();
@@ -1117,6 +1487,11 @@ static void StopGpu(MW_ADAPTER *A)
     if (A->TsadcVa != NULL) {
         MmUnmapIoSpace(A->TsadcVa, PAGE_SIZE);
         A->TsadcVa = NULL;
+    }
+    if (A->R88Cru != NULL) {
+        InterlockedExchange(&A->R88High, 0);
+        MmUnmapIoSpace(A->R88Cru, PAGE_SIZE);
+        A->R88Cru = NULL;
     }
     A->GpuClkWanted = 0;
 #ifdef MALI_SOC_RK3576
@@ -1203,6 +1578,7 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
 #ifdef MALI_SOC_MT6789
         MwFsStop(a);
 #endif
+        CsfDetach(a);
         MwCommandStop(a);
         MwHpdStop(a);
         MwBacklightStop(a);
@@ -1311,7 +1687,14 @@ static BOOLEAN APIENTRY MwInterruptRoutine(IN_CONST_PVOID Context, IN_ULONG Mess
     BOOLEAN mine = FALSE;
     UNREFERENCED_PARAMETER(MessageNumber);
     MwDdiEnter(&S_Interrupt);
-    if (a->GpuUp && MkIsr(&a->Gpu)) {
+    if (a->Csf != NULL) {
+        /* The CSF backend's worker does the rest, woken from the DPC. */
+        if (MwCsfIsr(a->Csf)) {
+            a->LastIsrTick = t0;
+            a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+            mine = TRUE;
+        }
+    } else if (a->GpuUp && MkIsr(&a->Gpu)) {
         a->LastIsrTick = t0;
         (void)MwJobInterrupt(a);
         mine = TRUE;
@@ -1335,6 +1718,7 @@ static VOID APIENTRY MwDpcRoutine(IN_CONST_PVOID Context)
 
     MwDdiEnter(&S_Dpc);
     MwRing(MW_RING_DPC, 0, 0);
+    MwCsfDpc(a->Csf);
     /* How long a completion waited for this DPC to tell dxgkrnl. One DPC
      * of a device runs at a time, so the sums need no interlocks. */
     if (noticed != 0 && t0 >= (ULONG64)noticed) {
@@ -1476,6 +1860,20 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
     const GPU_FEATURES *f = &A->Gpu.F;
     mw_u64 v[MW_GPU_PARAMS] = {0};
 
+    /* A CSF Mali: GPU_PROD_ID, which tells the UMD to speak Panthor
+     * (MW_GPU_ARCH_CSF), revision and cores; the rest comes from the
+     * firmware's interface through MW_ESCAPE_CSF (DEV_QUERY). */
+    if (MwSocHas(A, MK_SOC_CAP_CSF)) {
+        ULONG id = MwCsfGpuId(A->Csf);
+        RtlZeroMemory(D->Value, sizeof(D->Value));
+        D->Value[0] = id >> 16;
+        D->Value[1] = id & 0xFFFF;
+        D->Value[2] = MwCsfShaderPresent(A->Csf);
+        D->Count = MW_GPU_PARAMS;
+        D->Valid = A->GpuUp && A->Csf != NULL ? 0x7 : 0;
+        return;
+    }
+
     /* Indices are DRM_PANFROST_PARAM_*, as malikm's GET_PARAM. */
     v[0] = f->Id; v[1] = f->Revision; v[2] = f->ShaderPresent; v[3] = f->TilerPresent;
     v[4] = f->L2Present; v[5] = f->StackPresent; v[6] = f->AsPresent; v[7] = f->JsPresent;
@@ -1607,6 +2005,8 @@ int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC)
     *MilliC = 0;
     if (ts == NULL)
         return 0;
+    if (A->TsadcGpuOnly)
+        return MwTsadcToMilliC(READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_DATA(MW_TSADC_CH_GPU_RK3588))), MilliC);
     return MwThermalHotter(READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_DATA(MW_THERMAL_CH_A))),
                            READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_DATA(MW_THERMAL_CH_B))), MilliC);
 }
@@ -1618,6 +2018,11 @@ ULONG MwGpuClkHzNow(MW_ADAPTER *A)
     PUCHAR reg = A->CruClkVa;
     ULONG v;
 
+    /* The RK3588: the rate R88GpuClock set (read back from the CRU then),
+     * or GPLL's after the thermal monitor dropped it; nothing else changes
+     * the GPU clock while Windows runs. */
+    if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588)
+        return A->R88HotDrops != 0 && A->R88HotHz != 0 ? A->R88HotHz : A->R88Hz;
     if (!MwSocHas(A, MK_SOC_CAP_RK3576_GPUCLK))
         return 0;
     if (reg == NULL) {
@@ -1727,7 +2132,8 @@ static NTSTATUS MwQueryPerfData(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *I
 
         RtlZeroMemory(&d, sizeof(d));
         (void)RtlStringCbCopyW(d.BiosVersion, sizeof(d.BiosVersion), L"none (SoC GPU)");
-        (void)RtlStringCbCopyW(d.GpuArchitecture, sizeof(d.GpuArchitecture), MALI_GPU_ARCH);
+        (void)RtlStringCbCopyW(d.GpuArchitecture, sizeof(d.GpuArchitecture),
+                               MwSocHas(A, MK_SOC_CAP_CSF) ? L"Mali-G610 MP4 (Valhall)" : MALI_GPU_ARCH);
         return PerfOut(Info, &d, sizeof(d), MW_PD_GPUVERSION_SIZE);
     }
     }
@@ -1842,6 +2248,15 @@ static NTSTATUS APIENTRY MwQueryAdapterInfo(IN_CONST_HANDLE hAdapter, const DXGK
         RtlZeroMemory(Info->pOutputData, Info->OutputDataSize);
         st = STATUS_SUCCESS;
         break;
+    case 20: /* DXGKQAITYPE_DISPLAYID_DESCRIPTOR */
+        /* Asked from WDDM 2.3 on, for each monitor as it is created
+         * (dxgkrnl's DpiQueryDisplayIDDescriptor, which returns our status
+         * as its own). STATUS_NOT_SUPPORTED failed the whole adapter start
+         * at 2.4 on the RK3588 (event 549, StartAdapter_DpiFdoCreate-
+         * RelatedObjectsFailed); "no descriptor" is what dxgkrnl itself
+         * answers below 2.3, and the monitor then comes from the EDID. */
+        st = STATUS_MONITOR_NO_DESCRIPTOR;
+        break;
     default:
         st = STATUS_NOT_SUPPORTED;
         break;
@@ -1949,7 +2364,7 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
     D->Submits = A->Submits;
     D->LastSubmittedFence = A->LastSubmittedFence;
     D->LastCompletedFence = A->LastCompletedFence;
-    D->Queued = A->QCount;
+    D->Queued = A->Csf != NULL ? MwCsfBusy(A->Csf) : A->QCount;
     D->Running = A->Running;
     D->JobsDone = A->JobsDone;
     D->JobsFailed = A->JobsFailed;
@@ -2187,6 +2602,29 @@ static NTSTATUS APIENTRY MwEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE
         return MwEscapeVdecExport(a, Esc, (MW_ESCAPE_VDEC_EXPORT_DATA *)Esc->pPrivateDriverData);
     case MW_ESCAPE_VDEC_CALL:
         return MwEscapeVdecCall(a, Esc);
+    case MW_ESCAPE_CSF:
+        /* The Panthor uAPI's other calls (docs/G610-M4.md); a job-manager
+         * GPU refuses the code, as a KMD that does not know it would. */
+        if (a->Csf == NULL)
+            return STATUS_NOT_SUPPORTED;
+        if (Esc->PrivateDriverDataSize >= sizeof(MW_ESCAPE_CSF_DATA) &&
+            ((const MW_ESCAPE_CSF_DATA *)Esc->pPrivateDriverData)->Op == MW_CSF_OP_HANG &&
+            MwSetting(a, L"CsfHangTest", 0) != 1)
+            return STATUS_ACCESS_DENIED;
+        if (Esc->PrivateDriverDataSize >= sizeof(MW_ESCAPE_CSF_DATA) + sizeof(MW_CSF_PROBE_DATA) &&
+            ((const MW_ESCAPE_CSF_DATA *)Esc->pPrivateDriverData)->Op == MW_CSF_OP_PROBE) {
+            MW_ESCAPE_CSF_DATA *d = (MW_ESCAPE_CSF_DATA *)Esc->pPrivateDriverData;
+            NTSTATUS pst;
+
+            /* The header's state first, as for every op. */
+            d->Op = MW_CSF_OP_INFO;
+            (void)MwCsfEscape(a->Csf, Esc->hDevice, d, sizeof(*d));
+            d->Op = MW_CSF_OP_PROBE;
+            pst = MwCsfProbePrimary(a, (MW_CSF_PROBE_DATA *)(d + 1));
+            d->Result = ((MW_CSF_PROBE_DATA *)(d + 1))->ProbeResult;
+            return pst;
+        }
+        return MwCsfEscape(a->Csf, Esc->hDevice, Esc->pPrivateDriverData, Esc->PrivateDriverDataSize);
     case MW_ESCAPE_GPU_INFO:
         if (Esc->PrivateDriverDataSize < sizeof(MW_ESCAPE_GPU_INFO_DATA))
             return STATUS_INVALID_PARAMETER;

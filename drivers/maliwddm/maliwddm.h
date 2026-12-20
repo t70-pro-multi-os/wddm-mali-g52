@@ -15,6 +15,7 @@
 #include <ntstrsafe.h>
 #include "../common/maligpu.h"
 #include "maliwddm_abi.h"
+#include "csfgpu.h"
 #include "rotate.h"
 #include "hdmi_calc.h"
 #include "thermal_calc.h"
@@ -24,6 +25,7 @@
 #include "dual_calc.h"
 #include "dp_calc.h"
 #include "rk3568_calc.h"
+#include "rk3588_hdmi_calc.h"
 
 /* The adapter's own power and ACPI target (video.h; dispmprt.h has it in newer WDKs). */
 #ifndef DISPLAY_ADAPTER_HW_ID
@@ -399,6 +401,25 @@ typedef struct _MW_HDMI {
 #define MW_R68_WINS 6
     ULONG R68WinPa[MW_R68_WINS], R68WinBytes[MW_R68_WINS];
     ULONG R68Wins;
+
+    /* RK3588 (hdmi.c, rk3588_hdmi_calc.h, docs/HDMI-HPD.md): only with
+     * HdmiHpd set to 1 or more; with it unset or 0 nothing of this runs
+     * and nothing is mapped. R88 says this path runs. The firmware drives
+     * one output on VP2 (R88FwKind, MW_R88_FW_*); HDMI is driven on VP2
+     * through the firmware's window (R88Win, Esmart0..3). R88Port is the
+     * HDMI port in use (0 HDMI0, 1 HDMI1), R88Fixed when Rk3588HdmiPort
+     * pins it. H->Ctl, Phy and PhyGrf point at R88Port's blocks. R88Snap:
+     * what the firmware left on VP2, written back for the panel. */
+    BOOLEAN R88, R88Dsi, R88Fixed;
+    ULONG R88FwKind, R88FwPort, R88Port, R88Win, R88Switches;
+    ULONG R88IfEn, R88IfCtrl;   /* what DSP_IF_EN and DSP_IF_CTRL hold now */
+    PUCHAR R88Ctl[2], R88Phy[2], R88PhyGrf[2], R88VopGrf;
+    struct {
+        ULONG DspCtrl, MipiCtrl, ColorBar, ClkCtrl, PreScan, PostHAct, PostVAct, PostScl, PostSclCtrl;
+        ULONG HTotalHsEnd, HActStEnd, VTotalVsEnd, VActStEnd, LineFlag;
+        ULONG IfEn, IfCtrl, Clksel112;
+        ULONG WinCtrl, WinVir, WinAct, WinDsp, WinSt;
+    } R88Snap;
 } MW_HDMI;
 
 typedef struct _MW_DEVICE {
@@ -576,6 +597,8 @@ struct _MW_ADAPTER {
      * cycles of the PWM clock; BlLevel is Windows' level in percent (the
      * firmware's until Windows sets one). BlLock guards the rest. */
     PUCHAR BlVa;
+    ULONG BlMapSize;            /* what MmMapIoSpaceEx mapped at BlVa */
+    BOOLEAN BlPwmV2;            /* RK3588: Rockchip PWM v2 channel, not PWM v4 */
     ULONG BlPeriod, BlDuty, BlTarget, BlFrom, BlTick;
     UCHAR BlLevel;
     BOOLEAN BlSmooth, BlOff;
@@ -596,6 +619,10 @@ struct _MW_ADAPTER {
     volatile LONG GpuRecover;    /* fault/TDR reset requested; consumed at PASSIVE_LEVEL */
     ULONG HeldResets;
     PKTHREAD LogQuiet;          /* MwLog writes nothing from this thread */
+    /* The Mali-G610 (CSF, MK_SOC_CAP_CSF; docs/G610-M4.md): the malicsf core
+     * behind csfgpu.h runs the GPU, not Gpu above (whose VA allocator alone
+     * is used). NULL on a job-manager Mali, and while the GPU is off. */
+    MW_CSF *Csf;
 
     /* Submissions, shared with the ISR (DxgkCbSynchronizeExecution). */
     MW_SUBMISSION Queue[MW_QUEUE_DEPTH];
@@ -665,6 +692,8 @@ struct _MW_ADAPTER {
      * Esmart0 on VP0 always, unless HdmiExtend has the panel on VP2 and
      * source 0 is the panel's (Esmart1). */
     ULONG Win0Mst, Win0Cfg;
+    ULONG Win0Vir;              /* the window's VIR register (Esmart0's but on the RK3588) */
+    BOOLEAN ScanR88;            /* RK3588: the VOP2 at 0xFDD90000, the firmware's window (scanout.c) */
     BOOLEAN ScanReady, ScanPaging;
     volatile BOOLEAN ScanShowing;
     volatile LONG ScanOn;
@@ -729,6 +758,18 @@ struct _MW_ADAPTER {
     KSPIN_LOCK ClkLock;
     ULONG GpuClkWanted;
     PUCHAR TsadcVa;             /* mapped only once the CRU says the TSADC runs */
+    BOOLEAN TsadcGpuOnly;       /* RK3588: the GPU is channel 5 alone (adapter.c) */
+    /* RK3588 above 600 MHz (R88GpuClock, CPLL): the CRU stays mapped so the
+     * thermal monitor can drop the clock to GPLL/2 at 85 C. */
+    PUCHAR R88Cru;
+    ULONG R88HotSel;            /* CLKSEL158 low byte to drop to */
+    volatile LONG R88High;      /* 1 while above 600 MHz */
+    volatile LONG R88HotDrops;
+    ULONG R88Hz, R88HotHz;      /* the rate set at start; after an 85 C drop */
+    /* RK3588 thermal monitor (ThermMonDpc): no clock to step, only state. */
+    volatile BOOLEAN ThermMonOn;
+    volatile LONG ThermMonMilliC, ThermMonMaxMilliC;
+    volatile LONG ThermMonHot, ThermMonHotEvents, ThermMonInvalid;
     volatile BOOLEAN ThermOn;   /* the timer runs */
     KTIMER ThermTimer;
     KDPC ThermDpc;
@@ -774,6 +815,33 @@ struct _MW_ADAPTER {
     LIST_ENTRY LiveAllocs;
     ULONG64 LiveSerial;
     ULONG PresentGone;          /* presents dropped: an allocation was destroyed first */
+    /* The present trace (command.c MwPtSample, published as Pt* by
+     * MwPtPublish): what the CPU copies into the firmware framebuffer
+     * carried. Written by the copy thread and by SubmitCommand. */
+    struct {
+        volatile LONG Seq;      /* copies traced */
+        ULONG Published;        /* Seq at the last publish */
+        ULONG BltFb, BltAlloc, Flip;    /* copies by kind */
+        ULONG BlackSrc, LitSrc; /* sampled source all zero, or not */
+        ULONG FirstMs, FirstBlackMs, FirstLitMs, LastBlackMs, LastLitMs;   /* since StartMs */
+        ULONG StartMs;          /* interrupt time at MwDisplayStart, in ms */
+        ULONG LastKind;         /* 1 blt into the framebuffer, 2 blt into an allocation, 3 flip copy */
+        ULONG64 LastSrcPa, LastDstPa, LastSrcGpuVa;
+        ULONG LastBytes;
+        ULONG LastSrcW, LastSrcH, LastSrcPitch, LastSrcFormat, LastSrcFlags;
+        ULONG LastNonZero;      /* of PT_SAMPLES source pixels across the middle row */
+        ULONG SrcPix, DstBefore, DstAfter;      /* the pixel at the middle of the copy */
+        ULONG FenceDone, FenceSubmitted;        /* at the copy */
+        ULONG FlushTried, FlushLit;     /* black flip sources: GPU caches cleaned, sampled again */
+        ULONG FlushFailed;
+        ULONG64 RateTick;       /* MwTick at the last publish, for PtFlipsPerSecX10 */
+        ULONG RateFlips;
+    } Pt;
+    BOOLEAN PresentGpuFlush;    /* setting PresentGpuFlush */
+    /* display.c MwVopPeek: the RK3588 VOP2's windows, read only. */
+    PUCHAR VopPeekVa;
+    ULONG VopPeekLast[8][3], VopPeekMmu[2];
+    BOOLEAN VopPeekSeen;
     volatile LONG CopyBusy;
     volatile BOOLEAN CopyStop;
     /* Kick handed the copy thread a present (MW_PS_HANDED); the DPC wakes
@@ -966,6 +1034,11 @@ static __inline void MwTickAdd(ULONG64 *Sum, ULONG64 *Max, ULONG64 Since)
 /* ---- trace: Seen_<ddi>, Fail_<ddi> in the device's registry key ---- */
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value);
 void MwLogHook(void *Owner, PCWSTR Name, ULONG Value);
+void MwPtPublish(MW_ADAPTER *A);
+void MwVopPeek(MW_ADAPTER *A);
+void MwVopPeekStart(MW_ADAPTER *A);
+void MwPtPublishHook(void *Owner);
+NTSTATUS MwCsfProbePrimary(MW_ADAPTER *A, MW_CSF_PROBE_DATA *D);
 NTSTATUS MwRet(MW_ADAPTER *A, PCWSTR Name, NTSTATUS St);
 void MwEnter(MW_ADAPTER *A, PCWSTR Name);
 
@@ -1101,6 +1174,8 @@ void MwPresentWake(MW_ADAPTER *A);
 /* The copy thread carries out blt presents in queue order (present_calc.h);
  * the UMD then need not wait for the GPU before one. */
 BOOLEAN MwPresentInOrder(const MW_ADAPTER *A);
+/* The CSF backend's hooks into the command path (command.c). */
+void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H);
 void MwCopyForget(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Freed);
 void MwAllocLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocDead(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
@@ -1235,6 +1310,14 @@ ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
 /* rk356x.c: the RK3566/RK3568 display hardware (hdmi.c's functions when
  * A->Hdmi.R68). MwR68Settings decides R68 (from MwHpdSettings). */
 BOOLEAN MwR68Settings(MW_ADAPTER *A);
+/* RK3588 (hdmi.c): MwR88Settings decides A->Hdmi.R88 from MwHpdSettings
+ * (HdmiHpd 1 or more only); MwR88PortWanted and MwR88UsePort let the
+ * poll thread move to the other HDMI port while nothing is connected;
+ * MwR88PanelTiming is the panel's timing as VP2 ran it at start. */
+BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level);
+ULONG MwR88PortWanted(MW_ADAPTER *A);
+void MwR88UsePort(MW_ADAPTER *A, ULONG Port);
+BOOLEAN MwR88PanelTiming(MW_ADAPTER *A, MW_TIMING *T);
 NTSTATUS MwR68Map(MW_ADAPTER *A);
 void MwR68Unmap(MW_ADAPTER *A);
 BOOLEAN MwR68Powered(MW_ADAPTER *A);

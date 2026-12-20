@@ -1,0 +1,131 @@
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -934,6 +934,22 @@ panfrost_emit_blend_valhall(struct panfrost_batch *batch)
+    return T.gpu;
+ }
+ 
++/* The vertex buffers that only per-instance attributes read. */
++static uint32_t
++pan_instance_only_buffers(struct panfrost_context *ctx)
++{
++   struct panfrost_vertex_state *vtx = ctx->vertex;
++   uint32_t inst = 0, vert = 0;
++
++   for (unsigned i = 0; i < vtx->num_elements; ++i) {
++      if (vtx->pipe[i].instance_divisor)
++         inst |= BITFIELD_BIT(vtx->pipe[i].vertex_buffer_index);
++      else
++         vert |= BITFIELD_BIT(vtx->pipe[i].vertex_buffer_index);
++   }
++   return inst & ~vert;
++}
++
+ /**
+  * Emit Valhall buffer descriptors for bound vertex buffers at draw-time.
+  */
+@@ -960,25 +976,76 @@ panfrost_emit_vertex_buffers(struct panfrost_batch *batch)
+ 
+       panfrost_batch_read_rsrc(batch, rsrc, MESA_SHADER_VERTEX);
+ 
++      /* A buffer only per-instance attributes read starts at the base
++       * instance (panfrost_emit_vertex_data). */
++      uint64_t skip = 0;
++      if (ctx->base_instance && (pan_instance_only_buffers(ctx) & BITFIELD_BIT(i)))
++         skip = (uint64_t)ctx->base_instance * ctx->vertex->strides[i];
++
+       pan_pack(buffers + i, BUFFER, cfg) {
+-         cfg.address = rsrc->plane.base + vb.buffer_offset;
++         cfg.address = rsrc->plane.base + vb.buffer_offset + skip;
+ 
+-         cfg.size = prsrc->width0 - vb.buffer_offset;
++         cfg.size = prsrc->width0 - vb.buffer_offset > skip
++                       ? prsrc->width0 - vb.buffer_offset - skip
++                       : 0;
+       }
+    }
+ 
+    return T.gpu;
+ }
+ 
++static void panfrost_pack_attribute(struct panfrost_device *dev,
++                                    const struct pipe_vertex_element el,
++                                    struct mali_attribute_packed *out);
++
++/* Valhall has no base instance for attribute fetch here (the screen does
++ * not report start_instance), but Direct3D's StartInstanceLocation always
++ * reaches the driver (d3d10umd's DrawInstanced and DrawIndexedInstanced).
++ * Direct2D draws large glyphs and other geometry as instances whose data
++ * follow earlier draws' in one vertex buffer, with a nonzero start
++ * instance; read from instance 0 they were someone else's, and the glyphs
++ * came out missing or misplaced (the lock screen clock, the logon
++ * picture's icon on the G610). A buffer that only per-instance attributes
++ * read is started at the base instance (panfrost_emit_vertex_buffers):
++ * an attribute offset past 64 KiB drew nothing on the G610 (d3d11diff
++ * start_instance_*_past_64k), and Direct2D's ring of instances goes
++ * past that. Per-instance attributes of a buffer per-vertex ones read too
++ * get the offset in the attribute instead. As in Direct3D and GL, the
++ * divisor applies to the instance ID only. */
+ static uint64_t
+ panfrost_emit_vertex_data(struct panfrost_batch *batch)
+ {
+    struct panfrost_context *ctx = batch->ctx;
+    struct panfrost_vertex_state *vtx = ctx->vertex;
+ 
+-   return pan_pool_upload_aligned(&batch->pool.base, vtx->attributes,
+-                                  vtx->num_elements * pan_size(ATTRIBUTE),
+-                                  pan_alignment(ATTRIBUTE));
++   ctx->attribs_base_instance = ctx->base_instance;
++   if (!ctx->base_instance)
++      return pan_pool_upload_aligned(&batch->pool.base, vtx->attributes,
++                                     vtx->num_elements * pan_size(ATTRIBUTE),
++                                     pan_alignment(ATTRIBUTE));
++
++   struct pan_ptr T =
++      pan_pool_alloc_desc_array(&batch->pool.base, vtx->num_elements, ATTRIBUTE);
++   if (!T.cpu)
++      return 0;
++
++   struct mali_attribute_packed *out = T.cpu;
++   struct panfrost_device *dev = pan_device(ctx->base.screen);
++
++   uint32_t inst_only = pan_instance_only_buffers(ctx);
++
++   for (unsigned i = 0; i < vtx->num_elements; ++i) {
++      struct pipe_vertex_element el = vtx->pipe[i];
++
++      if (el.instance_divisor && !(inst_only & BITFIELD_BIT(el.vertex_buffer_index))) {
++         el.src_offset += ctx->base_instance * el.src_stride;
++         panfrost_pack_attribute(dev, el, &out[i]);
++      } else {
++         memcpy(&out[i], &vtx->attributes[i], sizeof(out[i]));
++      }
++   }
++
++   return T.gpu;
+ }
+ 
+ static void panfrost_update_sampler_view(struct panfrost_sampler_view *view,
+@@ -3271,7 +3338,8 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
+    if (dirty & PAN_DIRTY_BLEND)
+       batch->blend = panfrost_emit_blend_valhall(batch);
+ 
+-   if (dirty & PAN_DIRTY_VERTEX) {
++   if ((dirty & PAN_DIRTY_VERTEX) ||
++       ctx->base_instance != ctx->attribs_base_instance) {
+       batch->attribs[MESA_SHADER_VERTEX] = panfrost_emit_vertex_data(batch);
+ 
+       batch->attrib_bufs[MESA_SHADER_VERTEX] =
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -167,6 +167,9 @@ struct panfrost_context {
+    unsigned offset_start;
+    unsigned base_vertex;
+    unsigned base_instance;
++   /* Valhall: the base instance the vertex attributes were last emitted
++    * for (per-instance attributes carry it in their offsets). */
++   unsigned attribs_base_instance;
+    enum mesa_prim active_prim;
+ 
+    /* If instancing is enabled, vertex count padded for instance; if

@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        driver: [m1probe, malikm, malidod, maliwddm, mtkvcu]
+        driver: [m1probe, g610probe, malicsf, malikm, malidod, maliwddm, mtkvcu]
     env:
       DRV: ${{ matrix.driver }}
     steps:
@@ -218,8 +218,19 @@ jobs:
         run: make -C tests/dp-host run
       - name: maliwddm's RK3566 display path (rk3568_calc.h)
         run: make -C tests/rk3568-host run
+      - name: maliwddm's RK3588 HDMI hot-plug (rk3588_hdmi_calc.h)
+        run: make -C tests/rk3588-host run
       - name: the UMD's video backend and the VDPU383 register builders, fake decoder, against vdpu383test's registers (video/vdec.c)
         run: make -C tests/vdec-host run
+      - name: g610probe's core and malicsf (the M3 kernel driver) against the real arch10.8 mali_csffw.bin and a simulated Mali-G610
+        run: |
+          # Fetched, never committed: the blob is Arm's (LICENCE.mali-csffw-vpu).
+          rev=930ef9046e3848df688d98b7d5e68154b031dc66
+          fw="$RUNNER_TEMP/mali_csffw.bin"
+          curl -fsSL -o "$fw" "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/arm/mali/arch10.8/mali_csffw.bin?id=$rev" ||
+            curl -fsSL -o "$fw" "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$rev/arm/mali/arch10.8/mali_csffw.bin"
+          echo "a27847ea11f8efb3136340c3ba8aab413ae25145eeb4a7f64ff5edd829a2405b  $fw" | sha256sum -c
+          make -C tests/g610-host run FW="$fw"
 
   record-hive:
     # tools/mt6789-record.py on a hive as Windows writes one: the ring the
@@ -664,8 +675,8 @@ jobs:
             & $iv /v "$drv\maliwddm.inf"
             if ($LASTEXITCODE) { throw "infverif failed: $LASTEXITCODE" }
           } else { Write-Host 'infverif.exe not found in the WDK' }
-          # The OS list of maliwddm.vcxproj; 24H2 (10_GE) cannot run on RK3576.
-          & $i2c /driver:"$((Resolve-Path $drv).Path)" /os:10_RS3_ARM64,10_RS4_ARM64,10_RS5_ARM64,10_19H1_ARM64,10_VB_ARM64,10_CO_ARM64,10_NI_ARM64
+          # The OS list of maliwddm.vcxproj: 10_GE (24H2 and later) for the RK3588's Windows 11 26H2.
+          & $i2c /driver:"$((Resolve-Path $drv).Path)" /os:10_RS3_ARM64,10_RS4_ARM64,10_RS5_ARM64,10_19H1_ARM64,10_VB_ARM64,10_CO_ARM64,10_NI_ARM64,10_GE_ARM64
           if ($LASTEXITCODE) { throw "inf2cat failed: $LASTEXITCODE" }
           & $st sign /fd sha256 /f C:\t.pfx /p $pw @cats
           if ($LASTEXITCODE) { throw "signtool failed: $LASTEXITCODE" }

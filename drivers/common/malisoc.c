@@ -11,10 +11,22 @@ static const MK_SOC_OPP Rk3576Opp[] = {
     { 700, 725000 }, { 800, 775000 }, { 900, 825000 }, { 950, 850000 },
 };
 
-/* rk3566.dtsi gpu_opp_table: opp-microvolt <min target max>, the lowest. */
+/* rk3566.dtsi gpu_opp_table: opp-microvolt <min target max>, the lowest.
+ * Not used for scaling: the firmware sets the clock through SCMI, at most
+ * 600 MHz, and the driver never changes it. Only the top (800 MHz) is
+ * used, as the reported maximum (MkSocMaxHz). Points above 600 MHz are
+ * not used yet (docs/RK3566.md). */
 static const MK_SOC_OPP Rk3566Opp[] = {
     { 200, 850000 }, { 300, 850000 }, { 400, 850000 },
     { 600, 900000 }, { 700, 950000 }, { 800, 1000000 },
+};
+
+/* rk3588-opp.dtsi gpu_opp_table, the lowest of opp-microvolt. Not used for
+ * scaling (M5): the firmware sets the clock through SCMI and the driver
+ * never changes it; only the top is used, as the reported maximum. */
+static const MK_SOC_OPP Rk3588Opp[] = {
+    { 300, 675000 }, { 400, 675000 }, { 500, 675000 }, { 600, 675000 },
+    { 700, 700000 }, { 800, 750000 }, { 900, 800000 }, { 1000, 850000 },
 };
 
 const MK_SOC MkSocTable[] = {
@@ -41,12 +53,29 @@ const MK_SOC MkSocTable[] = {
         0xFDD90000ULL, 0x98, 1u << 0, { 0x60, 0x68 }, { 1u << 1, 1u << 1 },
         /* Panfrost matches a G52 as (GPU_ID >> 16) & 0xf00f == 0x7002
          * (panfrost_gpu.c, GPU_MODEL(g52, 0x7002)): 0x7402 is Mesa's
-         * "G52 r1", 0x7212 its "G52". The RK3566's own value has not
-         * been read on a board yet. */
+         * "G52 r1", 0x7212 its "G52". The RK3566 reads 0x7402 r1p0
+         * (Panfrost under Linux on the TaishanPi 1M, 2026-12-13). */
         0xF00F, 0x7002,
         MK_SOC_CAP_RK3568_DISPLAY,
         0xFE660000ULL,                  /* UART2, the debug console */
         Rk3566Opp, (ULONG)ARRAYSIZE(Rk3566Opp),
+    },
+    {
+        MK_SOC_RK3588, L"RKCP7410", L"RK3588",
+        L"Rockchip RK3588 Mali-G610", L"UEFI (edk2-rk3588)",
+        /* rk3588-base.dtsi gpu@fb000000 (2 MiB with the doorbells and the
+         * LATEST_FLUSH_ID page), GIC_SPI 92 job, 93 mmu, 94 gpu */
+        0xFB000000ULL, 0x200000, { 124, 125, 126 },
+        /* PMU 0xFD8D8000 (pm-domains.c rk3588_pmu, RK3588_PD_GPU): bus idle
+         * status 0x120 bit 0 and idle ack 0x118 bit 0 clear when the bus is
+         * up. malicsf also wants REPAIR_STATUS 0x290 bit 1 set, which this
+         * row cannot say; the idle bits are what an access needs. */
+        0xFD8D8000ULL, 0x120, 1u << 0, { 0x118, 0 }, { 1u << 0, 0 },
+        /* GPU_ID 0xa867xxxx: arch 10.8, the G610 */
+        0xFFFF, 0xa867,
+        MK_SOC_CAP_CSF,
+        0xFEB50000ULL,                  /* UART2, the debug console */
+        Rk3588Opp, (ULONG)ARRAYSIZE(Rk3588Opp),
     },
 };
 
@@ -123,7 +152,10 @@ const MK_SOC *MkSocById(ULONG Id)
 
 BOOLEAN MkSocGpuRegsOk(const MK_SOC *Soc, ULONG64 Pa, ULONG64 Length)
 {
-    /* The job slots and AS0 end below 0x4000 on every G52. */
+    /* The job slots and AS0 end below 0x4000 on every G52; a CSF GPU needs
+     * the whole block (doorbells, the LATEST_FLUSH_ID page). */
+    if (MkSocHas(Soc, MK_SOC_CAP_CSF))
+        return Pa == Soc->GpuPa && Length == Soc->GpuSize;
     return Soc != NULL && Pa == Soc->GpuPa && Length >= 0x4000 && Length <= Soc->GpuSize;
 }
 

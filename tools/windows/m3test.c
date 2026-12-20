@@ -130,7 +130,9 @@ int main(void)
            param(0), param(1), param(2), param(4));
     printf("MMU_FEATURES 0x%llx  THREAD_FEATURES 0x%llx  MAX_THREADS %llu  JS_PRESENT 0x%llx\n",
            param(12), param(13), param(14), param(7));
-    /* The T70 Pro G57 and Panfrost's G52 model, including the RK3566. */
+    /* The T70 Pro's G57 (0x9093), or any G52 as Panfrost and
+     * ../../drivers/common/malisoc.c match it: 0x7402 on the RK3576 and on
+     * the RK3566 (TaishanPi 1M, 2026-12-13). */
     if (param(0) != 0x9093 && (param(0) & 0xf00f) != 0x7002) {
         printf("FAIL: not a supported Mali-G52 or G57\n");
         return 1;

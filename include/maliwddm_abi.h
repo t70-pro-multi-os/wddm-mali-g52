@@ -68,6 +68,43 @@ typedef struct _MW_COMMAND {
 /* At most this many commands per render; also the DMA buffer private data. */
 #define MW_MAX_COMMANDS         32
 
+/*
+ * The Mali-G610 (CSF, the RK3588's; docs/G610-M4.md): a render's command
+ * buffer is a sequence of MW_CSF_COMMAND instead, each the size of two
+ * MW_COMMANDs, so at most MW_MAX_COMMANDS / 2 per render. One command is one
+ * of Panthor's queue submissions: the UMD's command stream, which the KMD
+ * CALLs from its own ring. LatestFlush is the UMD's LATEST_FLUSH_ID; the KMD
+ * reads the register itself at submission and uses that.
+ *
+ * Gen is the KMD's reset generation (MW_ESCAPE_CSF_DATA.ResetGen) plus one
+ * when the UMD context that built the stream was made, 0 if not known. A
+ * render reaches the KMD later than it was built: dxgkrnl holds DMA buffers
+ * in its own queue, and gives them to the KMD after a TDR. One made before
+ * the KMD's last reset belongs to a context whose tiler heap may be gone
+ * (the UMD starts every context again after a reset): it is not run, and its
+ * fence completes with the one before it.
+ */
+#define MW_CMD_CSF              2
+
+typedef struct _MW_CSF_COMMAND {
+    mw_u32 Type;                        /* MW_CMD_CSF */
+    mw_u32 Queue;                       /* 0: the one queue of the KMD's group */
+    mw_u64 StreamAddr;                  /* GPU address, 64-byte aligned */
+    mw_u32 StreamSize;                  /* bytes, a multiple of 8, not 0 */
+    mw_u32 LatestFlush;
+    mw_u32 Gen;                         /* ResetGen + 1 when the context was made; 0: any */
+    mw_u32 Reserved;
+} MW_CSF_COMMAND;
+
+#define MW_MAX_CSF_COMMANDS     (MW_MAX_COMMANDS / 2)
+typedef char mw_csf_command_size[(sizeof(MW_CSF_COMMAND) == 2 * sizeof(MW_COMMAND)) ? 1 : -1];
+
+/* GPU_ID >> 16 (GET_PARAM 0, GPU_PROD_ID, in MW_ESCAPE_GPU_INFO): bits 15:12
+ * are the architecture's major number. 10 and above is CSF, and the UMD
+ * then speaks the Panthor uAPI to the KMD (win32-compat/malikm_panthor.c). */
+#define MW_GPU_ARCH_MAJOR(prod) (((prod) >> 12) & 0xFu)
+#define MW_GPU_ARCH_CSF         10u
+
 /* Escapes (D3DKMTEscape, private driver data starts with the code). */
 #define MW_ESCAPE_ALLOC_INFO    1
 #define MW_ESCAPE_GPU_INFO      2
@@ -76,8 +113,67 @@ typedef struct _MW_COMMAND {
 #define MW_ESCAPE_WDDM          8
 #define MW_ESCAPE_VDEC_EXPORT   9
 #define MW_ESCAPE_VDEC_CALL     10      /* the decoder's calls through maliwddm: video/vdec_kmd.h */
-#define MW_ESCAPE_SYNC_BO       11      /* cache maintenance on cached allocations, below */
-#define MW_ESCAPE_GPU_TIMESTAMP 12      /* the GPU's timestamp now, below */
+#define MW_ESCAPE_CSF           11      /* the Mali-G610 (CSF) backend, below */
+/* The t70pro branch's own escapes, numbered apart from upstream's, which
+ * count up from 11. A KMD without one refuses it and the shim does without
+ * (win32-compat/malikm_drm.c). They were 11 and 12 until upstream gave 11
+ * to MW_ESCAPE_CSF; the KMD and the UMD ship together. */
+#define MW_ESCAPE_SYNC_BO       0x30    /* cache maintenance on cached allocations, below */
+#define MW_ESCAPE_GPU_TIMESTAMP 0x31    /* the GPU's timestamp now, below */
+
+/*
+ * MW_ESCAPE_CSF: what the Panthor uAPI needs of the KMD besides allocations
+ * and renders (docs/G610-M4.md). Refused by a KMD on a job-manager GPU.
+ *
+ * MW_CSF_OP_INFO: the reset generation and state, for GROUP_GET_STATE (a
+ * group the UMD made before a TDR is lost) and VM_GET_STATE.
+ * MW_CSF_OP_DRM: one Panthor ioctl, carried as IOCTL_MALIKM_DRM carries it
+ * (the Linux struct, its arrays appended, pointers as offsets from the
+ * struct; include/malikm_ioctl.h), Size bytes of it after this header.
+ * DEV_QUERY, TILER_HEAP_CREATE and TILER_HEAP_DESTROY only; a heap belongs
+ * to the device that made it and goes with it.
+ */
+#define MW_CSF_OP_INFO          0
+#define MW_CSF_OP_DRM           1
+#define MW_CSF_OP_HANG          2       /* test: a job that never finishes, so the next fences need a TDR;
+                                         * refused unless the setting CsfHangTest is 1 (m5test csf hang) */
+#define MW_CSF_OP_PROBE         3       /* test: where the GPU writes the shown primary (m5test csf probe);
+                                         * an MW_CSF_PROBE_DATA follows the header, Size = its size */
+
+/* MW_CSF_OP_PROBE: the primary last flipped to (else the newest resident
+ * one) at its middle pixel. The KMD reads the GPU page table entry for that
+ * VA and the pages it gave the core, has a GPU job store Value there, waits
+ * for it, cleans the GPU's caches and reads the word back through the CPU
+ * page that flips and presents copy from. CpuAfter == Value: the GPU writes
+ * where the KMD reads. Control == ~Value: the job ran. */
+typedef struct _MW_CSF_PROBE_DATA {
+    mw_u64 GpuVa;                       /* out */
+    mw_u64 Pte;                         /* out: the GPU's level 3 entry for GpuVa (0: none) */
+    mw_u64 RecPa;                       /* out: the page the KMD gave the core for GpuVa */
+    mw_u64 CpuPa;                       /* out: the page the KMD copies from (the allocation's MDL) */
+    mw_u32 Value;                       /* out: the word the GPU stored */
+    mw_u32 CpuBefore, CpuAfter;         /* out: the word at CpuPa before the job and after it */
+    mw_u32 Control;                     /* out: ~Value once the job ran */
+    mw_u32 Done;                        /* out: the job completed within 500 ms */
+    mw_u32 Found;                       /* out: 1 the primary last flipped to, 2 another resident primary, 0 none */
+    mw_u32 AllocW, AllocH, AllocPitch, AllocFlags;  /* out */
+    mw_s32 ProbeResult;                 /* out: 0 or the core's negative errno */
+    mw_u32 Reserved;
+} MW_CSF_PROBE_DATA;
+
+#define MW_CSF_STATE_UP         0x1u    /* the MCU runs and the KMD's group exists */
+#define MW_CSF_STATE_HUNG       0x2u    /* the group was ended (fault or timeout); a TDR will reset it */
+
+typedef struct _MW_ESCAPE_CSF_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_CSF */
+    mw_u32 Op;                          /* MW_CSF_OP_* */
+    mw_u32 Nr;                          /* OP_DRM: MALIKM_NR_PANTHOR_* */
+    mw_s32 Result;                      /* out: 0 or a negative Linux errno */
+    mw_u32 Size;                        /* OP_DRM: bytes that follow */
+    mw_u32 ResetGen;                    /* out: TDRs so far */
+    mw_u32 State;                       /* out: MW_CSF_STATE_* */
+    mw_u32 GpuId;                       /* out */
+} MW_ESCAPE_CSF_DATA;
 
 /* The WDDM version the KMD reported at this start (DXGK_DRIVERCAPS), and
  * what that asks of the UMD. A KMD that does not know the code refuses it:

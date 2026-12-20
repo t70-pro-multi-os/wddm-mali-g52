@@ -34,7 +34,8 @@ Where it has run
   edk2-rk3576 firmware (which powers the GPU and describes it in ACPI as
   ACPI\RKCP7402). Without that firmware there is no device for the INF to
   bind. The INF also binds ACPI\RKCP6402, the RK3566 of the TaishanPi 1M
-  with edk2-rockchip in ACPI mode; not board-tested (docs/RK3566.md).
+  with edk2-rockchip in ACPI mode, board-tested under Windows 11 22631
+  (docs/RK3566.md).
 
 Requirements
 
@@ -167,6 +168,19 @@ Screen brightness (TaishanPi 3M with its MIPI DSI screen)
   Device Parameters\maliwddm records Backlight (1 found, 0 none),
   BacklightFirmwareLevel and BacklightInterface (1 or 2: Windows asked for
   it); m5test perf adds T_BacklightLevel, T_BacklightDuty and the counts.
+
+Screen brightness (TaishanPi 4M with its MIPI DSI screen)
+
+  The same, with edk2-rk3588 firmware that describes the backlight (GPU0,
+  RKCP7410, gets the backlight PWM channel as its second memory resource
+  when the DSI screen on DSI0 or DSI1 is the screen the firmware shows).
+  The RK3588's PWM is the older Rockchip one; the driver picks it by the
+  SoC. The firmware lights the backlight at 80%. Device Parameters\maliwddm
+  (under ACPI\RKCP7410\0) also records BacklightVersion 2, BacklightAddress
+  (0xFEBF0030 on DSI1, 0xFEBD0030 on DSI0), BacklightEnable (the channel's
+  CTRL), BacklightPeriod (600 at 24 MHz) and BacklightDuty;
+  Fail_Backlight 3 means the channel was not running as the firmware leaves
+  it, and nothing was written.
 
 Scan-out: flips without a CPU copy
 

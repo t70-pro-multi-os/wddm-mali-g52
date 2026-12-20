@@ -75,8 +75,12 @@ setlocal enableextensions
 set HERE=%~dp0
 set PARAMS=HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters
 set JOURNAL=HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Probe
-set DEVKEY="HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E\0\Device Parameters\maliwddm"
-set DEV=ACPI\HANA678E\0
+rem The GPU's device: MT6789 (HANA678E, the T70 Pro), RK3576 (RKCP7402),
+rem RK3588 (RKCP7410) or RK3566 (RKCP6402).
+set HID=RKCP7402
+for %%h in (HANA678E RKCP7410 RKCP6402) do reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\%%h\0" >nul 2>&1 && set HID=%%h
+set DEVKEY="HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\%HID%\0\Device Parameters\maliwddm"
+set DEV=ACPI\%HID%\0
 set SESSION=wddm-mali-g52-dxgkrnl
 set AUTO=HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\%SESSION%
 set DIR=C:\mali\probe

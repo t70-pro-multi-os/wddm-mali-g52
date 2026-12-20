@@ -7,7 +7,7 @@ there means the default. Other docs link here instead of repeating this.
 
 | Key | Path | Read |
 |---|---|---|
-| Device Parameters | `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters` | at adapter start, unless the table says otherwise |
+| Device Parameters | `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters` (`RKCP6402` on the RK3566, `RKCP7410` on the RK3588) | at adapter start, unless the table says otherwise |
 | Parameters | `HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters` | once, in DriverEntry: a change needs a full reboot |
 
 The subkey `Device Parameters\maliwddm` holds the driver's trace values
@@ -79,8 +79,9 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `ScanIommu` | 1 | MT6789, 2a and 2b: OVL reads primaries in place through the display IOMMU when its owner leases it. 0: never; only primaries physically contiguous below 4 GB are read in place ([MT6789-DISPLAY.md](MT6789-DISPLAY.md)). |
 | `ScaledModes` | 1 | Below `HdmiHpd` 3: smaller source modes, upscaled by the VOP2. 0: the firmware's size only. |
 | `RotateFlips` | 0 | At 180 degrees, the driver also rotates flips of the screen's own size. |
-| `HdmiHpd` | 3 on an HDMI boot, 0 on a DSI panel boot | 0: nothing. 1: poll HPD and read the EDID, trace only. 2: report plug, unplug and the EDID to Windows, no mode set. 3: the driver's own HDMI mode set and HDMI audio. A value set by hand wins over the boot default. |
-| `HdmiHpdSource` | 0 | HPD bit. 0: `IOC_HDMI_HPD_STATUS` bit 3. 1: bit 6. 2: the GPIO4_PC1 pad. |
+| `HdmiHpd` | 3 on an HDMI boot, 0 on a DSI panel boot (RK3588: 3 on both) | 0: nothing. 1: poll HPD and read the EDID, trace only. 2: report plug, unplug and the EDID to Windows, no mode set. 3: the driver's own HDMI mode set and HDMI audio. A value set by hand wins over the boot default. |
+| `HdmiHpdSource` | 0 | HPD bit. 0: `IOC_HDMI_HPD_STATUS` bit 3. 1: bit 6. 2: the GPIO4_PC1 pad. RK3588: 0 LEVEL_INT, 1 HPD_PORT_LEVEL, 2 IHPD_PORT (SOC_STATUS1). |
+| `Rk3588HdmiPort` | unset | RK3588 with `HdmiHpd` 1 to 3: 0 HDMI0 only, 1 HDMI1 only. Unset: the firmware's port, then whichever has a monitor. |
 | `HdmiHpdPollMs` | 200 | HPD poll period, 50 to 2000. |
 | `HdmiHpdDebounceMs` | 1000 | A level counts after holding this long, 300 to 10000. |
 | `HdmiAudio` | 1 | 0: no audio setup after a mode set. |
@@ -113,6 +114,16 @@ Read at adapter start. Details in [PERF.md](PERF.md) and
 | `PreemptAnswer` | 1 | 0: ignore node-0 preemption requests at `TimeSlice` 0. For A/B tests only; it causes TDRs. |
 | `RuntimePower` | 1 | MT6789: the GPU off whenever it is idle (WDDM runtime power management). 0: off only outside D0. [MT6789-RUNTIME-POWER.md](MT6789-RUNTIME-POWER.md). |
 | `RuntimePowerTrace` | 0 | MT6789: 1 records every runtime power transition in full. |
+
+### Mali-G610 (RK3588, `ACPI\RKCP7410`)
+
+Read at adapter start. Details in [G610-M4.md](G610-M4.md).
+
+| Name | Default | Meaning |
+|---|---|---|
+| `CsfGpu` | 1 | 0: the GPU stays off. The desktop is still copied to the screen; nothing renders. |
+| `CsfHangTest` | 0 | 1: allows `m5test csf hang`, the TDR test. Read at each request. |
+| `IgnorePmu` | 0 | 1: start the GPU even when the PMU says PD_GPU is off. |
 
 ## Parameters (service key)
 

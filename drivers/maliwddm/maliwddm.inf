@@ -236,7 +236,7 @@ ServiceBinary  = %13%\maliwddm.sys
 LoadOrderGroup = Video
 
 [Strings]
-ProviderName  = "wddm-mali-g52"
+ProviderName  = "wddm-mali"
 DiskName      = "MT6789 Mali-G57 WDDM driver"
 MW.DeviceDesc = "MediaTek MT6789 Mali-G57 MC2 + Display Controller (WDDM)"
 MW.SvcDesc    = "MT6789 Mali-G57 WDDM driver"
