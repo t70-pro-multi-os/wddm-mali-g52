@@ -612,8 +612,12 @@ static NTSTATUS SpmConnect(DEVICE_CONTEXT *c)
 	return s;
 }
 
-C_ASSERT((int)CODEC_SPM == (int)MtkVcodecPowerSpm && (int)CODEC_INFRA == (int)MtkVcodecPowerInfra &&
-	 (int)CODEC_TOP == (int)MtkVcodecPowerTopckgen && (int)CODEC_PLL == (int)MtkVcodecPowerApmixed);
+/* CodecRead and CodecWrite pass a codec_region on as the broker's region.
+ * Each enum is checked against the numbers on its own: MSVC's C5287 fires
+ * on a comparison of the two enum types even through (int) casts. */
+C_ASSERT(CODEC_SPM == 0 && CODEC_INFRA == 1 && CODEC_TOP == 2 && CODEC_PLL == 3);
+C_ASSERT(MtkVcodecPowerSpm == 0 && MtkVcodecPowerInfra == 1 &&
+	 MtkVcodecPowerTopckgen == 2 && MtkVcodecPowerApmixed == 3);
 
 static int CodecRead(void *ctx, enum codec_region region, uint32_t offset, uint32_t *value)
 {
