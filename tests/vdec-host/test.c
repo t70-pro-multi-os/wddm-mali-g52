@@ -78,6 +78,8 @@ static size_t tex_layer;
 static uint64_t tex_token = 0x5a5a0001ull;
 static unsigned import_fail, refresh_calls;
 static unsigned tex_rows_align, revoke_at, revoked;
+/* --async: pictures queued to the backend's worker (D3D10UMD_VDEC_ASYNC) */
+static int async_mode;
 /* --kmd: the decoding process, and another one */
 static int kmd;
 static fk_process proc_a = { 100, 1 }, proc_b = { 200, 1 };
@@ -184,6 +186,14 @@ static void check_output(int slot, unsigned w, unsigned h)
         printf("output of slot %d, never decoded\n", slot);
         failures++;
         return;
+    }
+    /* what the frontend does before reading a decoded texture */
+    vdec_sync();
+    if (async_mode && kmd) {
+        fk_counters k;
+        fk_get(&k);
+        /* every picture handed to the backend so far has run */
+        CHECK(k.runs >= pictures - (revoke_at ? 0u : 0u));
     }
     p = &last_pic[slot];
     for (y = 0; y < h; y++)
@@ -486,7 +496,7 @@ static uint8_t *read_file(const char *path, size_t *len)
 int main(int argc, char **argv)
 {
     const char *path = NULL, *want_md5 = NULL, *log = "vdec-host-reglog.txt";
-    unsigned want_frames = 0, codec;
+    unsigned want_frames = 0, codec, ip = 383;
     uint8_t *data, *logdata;
     size_t n, loglen;
     vdec_stats st;
@@ -503,6 +513,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--tex-rows-align") && i + 1 < argc) tex_rows_align = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--kmd")) kmd = 1;
         else if (!strcmp(argv[i], "--revoke-at") && i + 1 < argc) revoke_at = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ip") && i + 1 < argc) ip = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--async")) async_mode = 1;
         else if (!path) path = argv[i];
         else {
             printf("unknown argument %s\n", argv[i]);
@@ -519,6 +531,15 @@ int main(int argc, char **argv)
     av1_slots_check();
     remove(log);
     setenv("D3D10UMD_VDEC_FAKE", "1", 1);
+    if (async_mode) {
+        setenv("D3D10UMD_VDEC_ASYNC", "1", 1);
+        fk_set_run_delay_us(300);       /* so that pictures do queue up */
+    }
+    /* --ip 381: the RK3588's VDPU381, from the fake (without --kmd) or the
+     * fake driver's VDPU383_INFO.ip (with it) */
+    if (ip == 381)
+        setenv("D3D10UMD_VDEC_FAKE_IP", "381", 1);
+    fk_set_ip(ip);
     if (import_fail) {
         char v[16];
         snprintf(v, sizeof v, "%u", import_fail);
@@ -580,6 +601,19 @@ int main(int argc, char **argv)
     CHECK(st.fake == 1);
     CHECK(st.pictures == pictures && st.errors == 0);
     CHECK(st.path == (kmd ? VDEC_PATH_KMD : VDEC_PATH_MEM));
+    /* --async: every zero copy H.264 picture was queued */
+    if (async_mode)
+        printf("async: %u pictures queued\n", st.async);
+    CHECK(st.async == (async_mode && codec == VDEC_CODEC_H264 ? zc_in : 0u));
+    /* the decoder the backend found, and on the VDPU381 no codec but H.264 */
+    CHECK(st.ip == ip);
+    if (ip == 381) {
+        char e[160];
+        vdec *x = vdec_create(VDEC_CODEC_HEVC, 176, 144, NULL, e, sizeof(e));
+        CHECK(x == NULL);
+        printf("VDPU381: HEVC decoder refused (%s)\n", e);
+        vdec_destroy(x);
+    }
     if (kmd) {
         fk_counters k;
         fk_get(&k);

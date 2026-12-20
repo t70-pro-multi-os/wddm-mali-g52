@@ -26,6 +26,7 @@
 #include "dp_calc.h"
 #include "rk3568_calc.h"
 #include "rk3588_hdmi_calc.h"
+#include "rk3588_dp_calc.h"
 
 /* The adapter's own power and ACPI target (video.h; dispmprt.h has it in newer WDKs). */
 #ifndef DISPLAY_ADAPTER_HW_ID
@@ -237,7 +238,19 @@ typedef struct _MW_DP {
     BOOLEAN Connected;          /* what Windows was last told */
     BOOLEAN Live;               /* VP1 and the link are running */
     PUCHAR Ctl, Pma, Grf;
-    mwh_u8 Pad[2];              /* the PHY pads of DP lanes 0 and 1 */
+    mwh_u8 Pad[4];              /* the PHY pads of DP lanes 0..3 (the RK3576 uses 0 and 1) */
+    ULONG Child;                /* the DP child and VidPN target: MW_DPX_DP, on the RK3588 after the others */
+    ULONG Lanes;                /* lanes trained: MW_DP_LANES on the RK3576; RK3588 2 or 4 (rk3588_dp_calc.h) */
+    /* RK3588 (rk3588_dp_calc.h): this path, the firmware's lanes, GPLL and
+     * CPLL as read at start, the overlay with Esmart1 on VP1, the dclk. */
+    BOOLEAN R88;
+    ULONG FwLanes, GpllKhz, CpllKhz, R88PortSel, R88LayerSel;
+    ULONG DclkKhz;
+    ULONG Starts, RbPending;    /* MwDpStart calls (RK3588); poll-thread readbacks left (DpRb2) */
+    ULONG AuxResets, GoneMisses; /* RK3588: AUX block resets while the sink was gone, polls without it */
+    ULONG AuxLast;              /* AUX_STATUS of the last transfer; bit 31: no reply event (GENERAL_INTERRUPT) */
+    ULONG PollNt, PollPow;      /* the presence poll's AUX status, MwDpPowerBits */
+    ULONG LastGoneAux, LastGoneNt, LastGonePow, LastGoneGrf, LastGoneHpd;
     UCHAR Dpcd[16];
     MW_DP_CAPS Caps;
     MW_DP_TRAIN Train;
@@ -380,8 +393,12 @@ typedef struct _MW_HDMI {
      * in use. With Extend off none of this is used. */
     BOOLEAN ExtendSetting, Extend;
     ULONG PanelVp;
-    ULONG DualCommits, DualFails, LastDualSup;
+    ULONG DualCommits, DualFails, LastDualSup, LastDualSup3;
     MW_SRC2 S2;
+    /* RK3588 UsbcDp next to HdmiExtend (a DSI boot): source 2, DP's. With
+     * Sources3 FALSE it is never used. */
+    MW_SRC2 S3;
+    BOOLEAN Sources3;
 
     MW_DP Dp;
 
@@ -413,6 +430,13 @@ typedef struct _MW_HDMI {
     BOOLEAN R88, R88Dsi, R88Fixed;
     ULONG R88FwKind, R88FwPort, R88Port, R88Win, R88Switches;
     ULONG R88IfEn, R88IfCtrl;   /* what DSP_IF_EN and DSP_IF_CTRL hold now */
+    /* HdmiExtend (DSI boot): HDMI on R88HdmiVp (VP2 without it, VP0 with
+     * it) through R88ExtWin; R88MixPortSel/LayerSel the overlay that puts
+     * R88ExtWin on VP0 (MwR88DualMix), R88MixOn once it is written,
+     * R88DualWhy MW_R88_DUAL_* (0xFF: not a DSI boot). */
+    ULONG R88HdmiVp, R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
+    BOOLEAN R88MixOn;
+    BOOLEAN R88PanelD3;         /* Windows has the panel's child powered down (MwHpdChildPower) */
     PUCHAR R88Ctl[2], R88Phy[2], R88PhyGrf[2], R88VopGrf;
     struct {
         ULONG DspCtrl, MipiCtrl, ColorBar, ClkCtrl, PreScan, PostHAct, PostVAct, PostScl, PostSclCtrl;
@@ -1109,7 +1133,8 @@ DXGKDDI_CONTROLINTERRUPT MwControlInterrupt;
 DXGKDDI_GETSCANLINE MwGetScanLine;
 BOOLEAN MwJobInterrupt(MW_ADAPTER *A);    /* from the ISR, at DIRQL */
 ULONG MwSetting(MW_ADAPTER *A, PCWSTR Name, ULONG Default);
-ULONG MwUmdVideo(MW_ADAPTER *A);     /* adapter.c: UmdVideo, 0 without the VDPU383 */
+ULONG MwUmdVideo(MW_ADAPTER *A);     /* adapter.c: UmdVideo, 0 without a decoder */
+ULONG MwUmdVideoZeroCopy(MW_ADAPTER *A);  /* adapter.c: UmdVideoZeroCopy, per SoC default */
 /* adapter.c: the GPU's temperature (hotter TSADC channel, 0 = no reading)
  * and clock (Hz, 0 = not known) now; pcw.c: the "RK3576 GPU" counters. */
 int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC);
@@ -1152,17 +1177,23 @@ BOOLEAN MwScanUsable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 #define MW_SCAN_WHY_ROTATED     3   /* the driver has to turn it */
 #define MW_SCAN_WHY_SIZE        4   /* HdmiHpd 3: entered, but not the size VP0 shows now */
 void MwHpdBlackEvent(MW_ADAPTER *A, LONG Why);
+void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
 BOOLEAN MwHpdFbEnter(MW_ADAPTER *A);
 void MwHpdFbLeave(MW_ADAPTER *A);
 ULONG MwScanWhy(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanCheck(MW_ADAPTER *A);
 void MwScanPower(MW_ADAPTER *A, BOOLEAN On);
 ULONG MwScanMmuStatus(MW_ADAPTER *A, ULONG Which, ULONG *FaultAddr);
+ULONG MwScanDiag(MW_ADAPTER *A, ULONG Iova, ULONG *Dte0, ULONG *Dte1);
 BOOLEAN MwScanFlip(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 /* scanout.c, HdmiExtend's source 1 */
 ULONG MwScan2Why(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 BOOLEAN MwScan2Flip(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScan2ToFb(MW_ADAPTER *A);
+/* The same for a given extra source (S2 or S3); MwScan2ToFb does both. */
+ULONG MwScanXWhy(MW_ADAPTER *A, const MW_SRC2 *S, struct _MW_ALLOCATION *P);
+BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, struct _MW_ALLOCATION *P);
+void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S);
 void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa);
 UINT MwFlipDegrees(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages);
@@ -1305,6 +1336,11 @@ BOOLEAN MwDpSinkThere(MW_ADAPTER *A);
 NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitch);
 void MwDpPark(MW_ADAPTER *A);
 void MwDpUnmap(MW_ADAPTER *A);
+void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix);
+void MwDpAuxRecover(MW_ADAPTER *A);
+ULONG MwDpPowerBits(MW_ADAPTER *A);
+ULONG MwDpGoneState(MW_ADAPTER *A, ULONG *Hpd);
+BOOLEAN MwDpRefreshCaps(MW_ADAPTER *A);
 ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
 
 /* rk356x.c: the RK3566/RK3568 display hardware (hdmi.c's functions when
@@ -1318,6 +1354,11 @@ BOOLEAN MwR88Settings(MW_ADAPTER *A, ULONG Level);
 ULONG MwR88PortWanted(MW_ADAPTER *A);
 void MwR88UsePort(MW_ADAPTER *A, ULONG Port);
 BOOLEAN MwR88PanelTiming(MW_ADAPTER *A, MW_TIMING *T);
+/* HdmiExtend on the RK3588 (hdmi.c): the panel's window on VP2 on or
+ * off, and a target's window (MwR88DualWin). */
+void MwR88PanelWindow(MW_ADAPTER *A, BOOLEAN On);
+int MwR88Win(MW_ADAPTER *A, ULONG Target, MW_DUAL_WIN *W);
+void MwR88Readback(MW_ADAPTER *A, PCWSTR Prefix);
 NTSTATUS MwR68Map(MW_ADAPTER *A);
 void MwR68Unmap(MW_ADAPTER *A);
 BOOLEAN MwR68Powered(MW_ADAPTER *A);
@@ -1347,12 +1388,18 @@ NTSTATUS MwHpdCommitVidPn(MW_ADAPTER *A, const DXGKARG_COMMITVIDPN *Arg);
 NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITORMODES *Arg);
 /* hpd.c, HdmiExtend's source 1 (display.c, command.c, memory.c) */
 NTSTATUS MwDualSetAddress(MW_ADAPTER *A, const DXGKARG_SETVIDPNSOURCEADDRESS *Arg);
-NTSTATUS MwDualVisibility(MW_ADAPTER *A, BOOLEAN Visible);
+NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible);
+MW_SRC2 *MwDualSrc(MW_ADAPTER *A, ULONG Src);
 ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const struct _MW_ALLOCATION *P);
 void MwDualCopy(MW_ADAPTER *A);
 static __inline BOOLEAN MwDualOn(const MW_ADAPTER *A)
 {
     return A->Hdmi.Extend;
+}
+/* An extra source's id is one this adapter reported (1, or 2 with Sources3). */
+static __inline BOOLEAN MwDualSrcOk(const MW_ADAPTER *A, ULONG Src)
+{
+    return A->Hdmi.Extend && (Src == 1 || (Src == 2 && A->Hdmi.Sources3));
 }
 /* display.c's, for hpd.c */
 UINT MwPathDegrees(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R);

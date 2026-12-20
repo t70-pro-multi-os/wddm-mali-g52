@@ -774,15 +774,16 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
     UINT sw = MwScrW(A), sh = MwScrH(A);
 
     if (MwDualOn(A) && Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) &&
-        MwDualSourceOfAlloc(A, Op->Dst) == 1) {
-        /* HdmiExtend: a primary of source 1's goes to source 1's
-         * framebuffer, unrotated (rotation is source 0's). */
-        MW_SRC2 *s2 = &A->Hdmi.S2;
+        MwDualSourceOfAlloc(A, Op->Dst) != 0) {
+        /* HdmiExtend: a primary of source 1's (or 2's, RK3588 UsbcDp)
+         * goes to that source's framebuffer, unrotated (rotation is
+         * source 0's). */
+        MW_SRC2 *s2 = MwDualSrc(A, MwDualSourceOfAlloc(A, Op->Dst));
         if (s2->FbVa == NULL) {
             A->PresentSkips++;
             return;
         }
-        MwScan2ToFb(A);
+        MwScanXToFb(A, s2);
         dst = s2->FbVa;
         dstW = (LONG)s2->FbW;
         dstH = (LONG)s2->FbH;
@@ -1398,6 +1399,15 @@ static BOOLEAN SyncVsync(PVOID Context)
         MwRing(MW_RING_VSYNC, n2.CrtcVsync.VidPnTargetId, (ULONG64)n2.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n2);
     }
+    /* RK3588 UsbcDp next to HdmiExtend: source 2's target too. */
+    if (MwDualOn(a) && a->Hdmi.Sources3 && a->Hdmi.S3.Active) {
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA n3 = {0};
+        n3.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        n3.CrtcVsync.VidPnTargetId = a->Hdmi.S3.Target;
+        n3.CrtcVsync.PhysicalAddress = a->Hdmi.S3.ShownAddr;
+        MwRing(MW_RING_VSYNC, n3.CrtcVsync.VidPnTargetId, (ULONG64)n3.CrtcVsync.PhysicalAddress.QuadPart);
+        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n3);
+    }
     return TRUE;
 }
 
@@ -1598,9 +1608,11 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
      * the copy thread; without a primary, or invisible, it is done as it is.
      * Without the copy thread it is shown as it stands (a copy takes
      * CopyLock, which a DPC cannot). */
-    if (MwDualOn(a) && a->Hdmi.S2.Active) {
-        MW_SRC2 *s2 = &a->Hdmi.S2;
+    for (ULONG x = 1; MwDualOn(a) && x <= (a->Hdmi.Sources3 ? 2u : 1u); x++) {
+        MW_SRC2 *s2 = x == 1 ? &a->Hdmi.S2 : &a->Hdmi.S3;
         LONG seq = s2->FlipSeq;
+        if (!s2->Active)
+            continue;
         if (seq != s2->ShownSeq) {
             if (s2->ScanAlloc != NULL && s2->Visible && a->CopyThread != NULL) {
                 if (InterlockedCompareExchange(&s2->CopyBusy, 1, 0) == 0)
@@ -1815,7 +1827,7 @@ static VOID CopyThread(PVOID Context)
     /* The Cortex-A72 cores are 4 to 7 on the RK3576. */
     KAFFINITY big = (KAFFINITY)0xF0 & KeQueryActiveProcessors();
 #endif
-    BOOLEAN own, copy0, copy1;
+    BOOLEAN own, copy0, copy1, copy2;
 
     if (big != 0)
         KeSetSystemAffinityThreadEx(big);
@@ -1830,6 +1842,7 @@ static VOID CopyThread(PVOID Context)
          * requests seen here so a later DPC retains its own wake. */
         copy0 = a->CopyBusy != 0;
         copy1 = MwDualOn(a) && a->Hdmi.S2.CopyBusy;
+        copy2 = MwDualOn(a) && a->Hdmi.Sources3 && a->Hdmi.S3.CopyBusy;
         own = FALSE;
 #ifdef MALI_SOC_MT6789
         /* Scan modes 2a and 2b copy into their own back buffers
@@ -1861,13 +1874,15 @@ static VOID CopyThread(PVOID Context)
             if (flipped != 0)
                 MwTickAdd(&a->FlipWaitTicks, &a->FlipWaitMaxTicks, flipped);
         }
-        if (copy1)
+        if (copy1 || copy2)
             MwDualCopy(a);
         ExReleaseFastMutex(&a->CopyLock);
         if (copy0)
             InterlockedExchange(&a->CopyBusy, 0);
         if (copy1)
             InterlockedExchange(&a->Hdmi.S2.CopyBusy, 0);
+        if (copy2)
+            InterlockedExchange(&a->Hdmi.S3.CopyBusy, 0);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1883,6 +1898,7 @@ void MwCopyForget(MW_ADAPTER *A, MW_ALLOCATION *Alloc, BOOLEAN Freed)
             A->ShownAlloc = NULL;
         /* HdmiExtend's source 1; NULL without it. */
         InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.S2.ScanAlloc, NULL, Alloc);
+        InterlockedCompareExchangePointer((PVOID volatile *)&A->Hdmi.S3.ScanAlloc, NULL, Alloc);
     } else {
         /* Mdl = NULL, once the presents copying from it are done; under
          * CopyLock still, for the copy thread. */

@@ -1434,7 +1434,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     /* Render-only: no sources and no children, and the firmware framebuffer
      * stays with Basic Display, which keeps the desktop up. */
     /* Two with HdmiExtend on a DSI boot (hpd.c MwHpdStart decides). */
-    *Sources = MW_RENDER_ONLY ? 0 : (a->Hdmi.Extend ? 2 : 1);
+    *Sources = MW_RENDER_ONLY ? 0 : (a->Hdmi.Extend ? (a->Hdmi.Sources3 ? 3 : 2) : 1);
     *Children = MW_RENDER_ONLY ? 0 : a->Hdmi.Children;
     MwPcwAttach(a);
     /* zero-copy decode: the callback vdpu383.sys calls (vdecexport.c) */
@@ -1618,6 +1618,10 @@ static NTSTATUS APIENTRY MwSetPowerState(IN_CONST_PVOID Context, IN_ULONG Uid,
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 #ifndef MALI_SOC_MT6789
     UNREFERENCED_PARAMETER(Action);
+    if (Uid != DISPLAY_ADAPTER_HW_ID && a != NULL && a->Hdmi.R88 && a->Hdmi.Extend) {
+        MwHpdChildPower(a, Uid, State == PowerDeviceD0);    /* RK3588 HdmiExtend: the panel's child only */
+        return STATUS_SUCCESS;
+    }
 #endif
     if (Uid != DISPLAY_ADAPTER_HW_ID) {
         MwBacklightPower(a, State == PowerDeviceD0);
@@ -1901,14 +1905,47 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
         D->Valid = 0;
 }
 
-/* MT6789 has its own VCU path. Rockchip offers video only with VDPU383. */
+/* UmdVideo (default 2), always 0 on a SoC without a decoder vdpu383.sys
+ * runs (malisoc.h): the UMD then offers no decoder, and vdecexport.c and
+ * vdecproxy.c stay off. On the RK3588 (VDPU381, H.264 only so far) the
+ * default is 2 as on the RK3576. 3 crashed explorer.exe, ShellHost.exe
+ * and TabTip.exe inside the UMD on the TaishanPi 4M (2026-12-20). The
+ * MT6789 has its own VCU path (mtkvcu.sys). */
 ULONG MwUmdVideo(MW_ADAPTER *A)
 {
-#ifdef MALI_SOC_RK3576
-    if (!MwSocHas(A, MK_SOC_CAP_VDPU383))
-        return 0;
-#endif
+#ifdef MALI_SOC_MT6789
     return MwSetting(A, L"UmdVideo", 2);
+#else
+    if (MwSocHas(A, MK_SOC_CAP_VDPU383))
+        return MwSetting(A, L"UmdVideo", 2);
+    if (MwSocHas(A, MK_SOC_CAP_VDPU381))
+        return MwSetting(A, L"UmdVideo", 2);
+    return 0;
+#endif
+}
+
+/* UmdVideoCodecs as the UMD gets it (MW_UMD_VIDEO_CODECS, 0 = all four):
+ * on the VDPU381 only H.264 has a register builder, whatever is set. */
+static ULONG UmdVideoCodecs(MW_ADAPTER *A)
+{
+    ULONG c = MwSetting(A, L"UmdVideoCodecs", 0) & 0xFF;
+
+    if (MwSocHas(A, MK_SOC_CAP_VDPU381))
+        c = 1;                          /* bit 0, H.264 */
+    return c;
+}
+
+/* UmdVideoZeroCopy (default 1): decoding straight into the application's
+ * texture (vdecexport.c), board-tested on both the VDPU383 and the
+ * RK3588's VDPU381. The MT6789's VCU path keeps the default 1 it had. */
+ULONG MwUmdVideoZeroCopy(MW_ADAPTER *A)
+{
+#ifdef MALI_SOC_MT6789
+    return MwSetting(A, L"UmdVideoZeroCopy", 1);
+#else
+    return MwSetting(A, L"UmdVideoZeroCopy",
+                     MwSocHas(A, MK_SOC_CAP_VDPU383) || MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0);
+#endif
 }
 
 /* KMTQAITYPE_UMDRIVERPRIVATE: what the UMD may offer (MW_UMD_ADAPTER_INFO,
@@ -1932,10 +1969,11 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
     /* The decoder's own switches ride above UmdVideo (MW_UMD_VIDEO_*),
      * only when it is on: with UmdVideo 0 the UMD gets 0, as before. */
     if (u.Video)
-        u.Video |= (MwSetting(A, L"UmdVideoCodecs", 0) & 0xFF) << 8 |
+        u.Video |= UmdVideoCodecs(A) << 8 |
                    (MwSetting(A, L"UmdAv1Synth", 0) & 1) << 16 |
                    (MwSetting(A, L"UmdVp9Mpp", 0) & 3) << 18 |
-                   (MwSetting(A, L"UmdVideoZeroCopy", 1) ? 0 : MW_UMD_VIDEO_NO_ZERO_COPY);
+                   (MwUmdVideoZeroCopy(A) ? 0 : MW_UMD_VIDEO_NO_ZERO_COPY) |
+                   (MwSetting(A, L"UmdVideoAsync", 0) == 1 ? MW_UMD_VIDEO_ASYNC : 0);
 #ifdef MALI_SOC_MT6789
     if (u.Video)
         u.Video |= MW_UMD_VIDEO_MT6789;
@@ -1964,7 +2002,8 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
 #ifdef MALI_SOC_MT6789
     u.ReportFl11 = MwSetting(A, L"UmdReportFL11", 1) == 1 ? 1 : 0;
 #else
-    u.ReportFl11 = MwSetting(A, L"UmdReportFL11", MwSocHas(A, MK_SOC_CAP_VDPU383) ? 1 : 0) == 1 ? 1 : 0;
+    u.ReportFl11 = MwSetting(A, L"UmdReportFL11",
+                             MwSocHas(A, MK_SOC_CAP_VDPU383) || MwSocHas(A, MK_SOC_CAP_VDPU381) ? 1 : 0) == 1 ? 1 : 0;
 #endif
     /* The switches MW_ESCAPE_UMD hands out, for the UMD's first frames,
      * before its first report. */

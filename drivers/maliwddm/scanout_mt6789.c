@@ -1546,6 +1546,40 @@ void MwScan2ToFb(MW_ADAPTER *A)
     UNREFERENCED_PARAMETER(A);
 }
 
+/* The same for any extra source (scanout.c: HdmiExtend's and the RK3588
+ * UsbcDp's): none on the MT6789. */
+ULONG MwScanXWhy(MW_ADAPTER *A, const MW_SRC2 *S, MW_ALLOCATION *P)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(S);
+    UNREFERENCED_PARAMETER(P);
+    return MW_SCAN_WHY_OFF;
+}
+
+BOOLEAN MwScanXFlip(MW_ADAPTER *A, MW_SRC2 *S, MW_ALLOCATION *P)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(S);
+    UNREFERENCED_PARAMETER(P);
+    return FALSE;
+}
+
+void MwScanXToFb(MW_ADAPTER *A, MW_SRC2 *S)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(S);
+}
+
+/* For the RK3588's readback trace (hdmi.c MwR88Readback): no VOP2 IOMMU
+ * here. */
+ULONG MwScanDiag(MW_ADAPTER *A, ULONG Iova, ULONG *Dte0, ULONG *Dte1)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Iova);
+    *Dte0 = *Dte1 = 0;
+    return 0;
+}
+
 void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa)
 {
     UNREFERENCED_PARAMETER(A);

@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include "fakekmd.h"
 
@@ -97,6 +99,22 @@ static void release_import(fk_buf *b)
         x->import_handle = 0;
 }
 
+/* A decode takes this long (--async tests): the worker thread queues up. */
+static unsigned fk_delay_us;
+
+void fk_set_run_delay_us(unsigned us)
+{
+    fk_delay_us = us;
+}
+
+/* The decoder the fake driver says it runs (VDPU383_INFO.ip): 383 or 381. */
+static unsigned fk_ip = 383;
+
+void fk_set_ip(unsigned ip)
+{
+    fk_ip = ip == 381 ? 381 : 383;
+}
+
 /* One call of a vdpu383.sys session (driver.c) for process pid. */
 static long session_call(unsigned pid, VDEC_KMD_CALL *c)
 {
@@ -110,6 +128,7 @@ static long session_call(unsigned pid, VDEC_KMD_CALL *c)
         memset(o, 0, sizeof(*o));
         o->interface_version = VDPU383_INTERFACE_VERSION;
         o->iommu = 1;
+        o->ip = fk_ip;
         o->runs = cnt.runs;
         o->session_runs = cnt.runs;
         o->sessions = cnt.sessions;
@@ -202,13 +221,21 @@ static long session_call(unsigned pid, VDEC_KMD_CALL *c)
         memcpy(in, d, sizeof(*in));
         /* driver.c V383RunGated: the session's rules again, the check */
         v383_session_sanitize_run(in);
-        r = v383_check_addrs(in->regs, in->write_mask, lookup, NULL, &bad);
+        if (fk_delay_us)
+            usleep(fk_delay_us);
+        r = v38x_check_addrs(fk_ip, in->regs, in->write_mask, lookup, NULL, &bad);
         free(in);
         memset(o, 0, sizeof(*o));
         o->result = r;
         o->bad_reg = bad;
-        o->status = r == VDPU383_RUN_OK ? V383_STA_FRAME_RDY : 0;
+        o->status = r == VDPU383_RUN_OK ? (fk_ip == 381 ? 0x0004u : V383_STA_FRAME_RDY) : 0;
         o->elapsed_us = r == VDPU383_RUN_OK ? 2200 : 0;
+        /* interface 6: the driver's timing words */
+        o->regs[VDPU383_TIMING_SETUP_US] = 20;
+        o->regs[VDPU383_TIMING_HW_US] = r == VDPU383_RUN_OK ? 2150 : 0;
+        o->regs[VDPU383_TIMING_WAKE_US] = r == VDPU383_RUN_OK ? 30 : 0;
+        o->regs[VDPU383_TIMING_DRIVER_US] = r == VDPU383_RUN_OK ? 2210 : 20;
+        o->regs[VDPU383_TIMING_MAGIC] = VDPU383_TIMING_MAGIC_VALUE;
         cnt.last_result = r;
         cnt.last_bad_reg = bad;
         if (r == VDPU383_RUN_OK)
@@ -226,7 +253,23 @@ static long session_call(unsigned pid, VDEC_KMD_CALL *c)
 }
 
 /* maliwddm MwEscapeVdecCall */
+static long fk_escape_locked(void *ctx, int with_device, void *data, unsigned size);
+
+/* The backend's worker thread escapes too (--async): one at a time, as
+ * the driver's sequential queue takes them. */
+static pthread_mutex_t fk_lock = PTHREAD_MUTEX_INITIALIZER;
+
 long fk_escape(void *ctx, int with_device, void *data, unsigned size)
+{
+    long st;
+
+    pthread_mutex_lock(&fk_lock);
+    st = fk_escape_locked(ctx, with_device, data, size);
+    pthread_mutex_unlock(&fk_lock);
+    return st;
+}
+
+static long fk_escape_locked(void *ctx, int with_device, void *data, unsigned size)
 {
     const fk_process *p = (const fk_process *)ctx;
     VDEC_KMD_CALL *c, *out = (VDEC_KMD_CALL *)data;

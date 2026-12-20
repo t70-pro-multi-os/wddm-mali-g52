@@ -53,9 +53,10 @@ A change needs a full restart. Details in
 | Name | Default | Meaning |
 |---|---|---|
 | `UmdVideo` | 2 | 0: off. 1: D3D11.1 interface and a video device with no profiles in mpv, ffmpeg, ffplay, ffprobe, vlc, vdectest, d3dprobe. 2: as 1, with the decoder's profiles when `\\.\VDPU383` opens. 3: as 2 in every process except dwm, logonui, consent. Above 3 counts as 0. |
-| `UmdVideoCodecs` | 0 | Profiles offered, bit 0 H.264, 1 HEVC Main, 2 VP9 profile 0, 3 AV1 Main. 0: all four. 1: H.264 only. Read only with `UmdVideo` set. |
+| `UmdVideoCodecs` | 0 | Profiles offered, bit 0 H.264, 1 HEVC Main, 2 VP9 profile 0, 3 AV1 Main. 0: all four. 1: H.264 only. Read only with `UmdVideo` set. Always 1 on the RK3588. |
 | `UmdAv1Synth` | 0 | AV1 tile wrapping. 0: one OBU_TILE_GROUP. 1: an OBU_FRAME with a 16-byte zero frame header. |
 | `UmdVp9Mpp` | 0 | VP9 frame contexts. 0: as the spec says. 1: reset all four on intra frames (as MPP). 2: write the adapted context (as MPP). 3: both. |
+| `UmdVideoAsync` | 0 | 1: H.264 pictures decoded into the application's texture are queued to a worker thread instead of waited for one at a time (UMD `D3D10UMD_VDEC_ASYNC=1` does the same). |
 | `UmdVideoZeroCopy` | 1 | The decoder writes into the application's texture. 0: copy every picture. |
 | `UmdVideoKmd` | 1 | The decoder's calls go through maliwddm ([CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md), C2): no process opens `\\.\VDPU383`. 0: the UMD opens it itself, which needs vdpu383.sys's `UserAccess`. |
 
@@ -88,10 +89,10 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `HdmiDiag` | 0 | 1: VP0 colour bars after the mode set. 2: eight bars and a white frame in the driver's framebuffer. |
 | `HdmiExclusive` | 1 | Level 3 on a DSI boot: the panel is reported gone while HDMI is connected. 0: report both (HDMI stays black with one source). Ignored with `HdmiExtend` 1. |
 | `HdmiDefault60` | 1 | Level 3: the preferred mode is the largest size at the rate nearest 60 Hz. 0: the monitor's preferred timing. |
-| `HdmiExtend` | 0 | 1, on a DSI boot with `HdmiHpd` 3 set by hand: panel and HDMI as an extended desktop. Not run on a board. |
+| `HdmiExtend` | 0 (RK3588: 1) | 1, on a DSI boot with `HdmiHpd` 3: panel and HDMI as an extended desktop. RK3588: HDMI on VP0 next to the panel, board-tested ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). 0: exclusive. |
 | `HdmiMaxPixels` | 8294400 (3840x2160) | Size of the level 3 framebuffer; larger modes are not offered. 1280x720 to 4096x2304. When that much contiguous memory is not there at start, 2560x1600 (`Hpd_ReserveFellBack`). |
 | `HdmiScrambling` | 1 | Level 3: modes above 340 MHz TMDS (up to 600) with HDMI 2.0 scrambling, for a sink whose EDID has SCDC. 0: nothing above 340 MHz. |
-| `UsbcDp` | 0 | 1, on an HDMI boot with `HdmiHpd` 3: a monitor on USB-C (DisplayPort Alt Mode) as a second display. Needs the firmware option "USB-C DisplayPort (experimental)" too. Not run on a board. [USBC-DP.md](USBC-DP.md). |
+| `UsbcDp` | 0 | 1, on an HDMI boot with `HdmiHpd` 3: a monitor on USB-C (DisplayPort Alt Mode) as a second display. Needs the firmware option "USB-C DisplayPort (experimental)" too. RK3588: also as a third display next to the panel and HDMI (HdmiExtend). Not run on a board. [USBC-DP.md](USBC-DP.md). |
 
 ### GPU clock, temperature, scheduling
 

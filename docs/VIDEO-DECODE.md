@@ -63,6 +63,26 @@ consent), `UmdVideoCodecs`, `UmdAv1Synth`, `UmdVp9Mpp`,
 vdpu383.sys (`ACPI\RKCP0383\0\Device Parameters`): `UserAccess` 0, 1 or
 2 as above; 0 with the maliwddm path.
 
+### RK3588 (TaishanPi 4M, VDPU381)
+
+Firmware: enable "Video decoder (experimental)" (`ACPI\RKCP0381`, driven
+by vdpu383.sys, which reports `VDPU383_INFO.ip` 381). H.264 only: the
+KMD always passes `UmdVideoCodecs` 1 there. Defaults on the RK3588:
+`UmdVideo` 2, `UmdReportFL11` 1, `UmdVideoZeroCopy` 1. With
+`UmdReportFL11` 1, `UmdVideo` 2 reaches the Chromium GPU process (Mesa
+patch 0105; before it Edge needed 3 on the RK3588). `UmdVideo` 3
+crashed explorer, ShellHost and TabTip before patch 0104 (minimum
+precision shaders through the D3D11.1 interface).
+
+Board, 2026-12-20 (TaishanPi 4M, Windows 11 26H2, maliwddm 4.24.38.591,
+vdpu383 2.30.53.426): FFmpeg `-hwaccel d3d11va` MD5 equals software
+decode for two 1080p30 H.264 clips, copy path and zero copy. `-f null`
+with frames left on the GPU: 142 and 94 fps copying, 241 and 289 fps
+zero copy (software 278 to 428 fps). Edge with `UmdVideo` 3 (before 0105),
+`UmdReportFL11` 1 and `--disable-direct-composition`:
+D3D11VideoDecoder, 1080p30 real time, 0 to 2 dropped frames per 20 s,
+colours right, on both paths.
+
 UMD environment variables, for tests:
 
 | Variable | Effect |
@@ -71,6 +91,9 @@ UMD environment variables, for tests:
 | `D3D10UMD_VDEC_REGLOG=<file>` | log every register file built |
 | `D3D10UMD_VDEC_ZEROCOPY=0` | force the copy path |
 | `D3D10UMD_UMDVIDEO=<n>` | `UmdVideo` when no KMD answers (CI) |
+| `D3D10UMD_VDEC_FAKE_IP=381` | with the fake: build the RK3588 VDPU381's register file (CI) |
+| `D3D10UMD_VDEC_ASYNC=1` | queue H.264 zero copy pictures to a worker thread (`UmdVideoAsync` 1) |
+| `D3D10UMD_VDEC_PROFILE=<file>` | per decoder, append the mean time per picture: application, backend, call, and the driver's split (decoder, interrupt to thread) from vdpu383.sys interface 6 |
 
 ## 3. Codec status
 
