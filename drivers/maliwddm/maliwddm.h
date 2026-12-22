@@ -621,6 +621,7 @@ typedef struct _MW_SUBMISSION {
     ULONG64 ResumeTail;
     ULONG64 SubmitTick;
     BOOLEAN Started, BehindOther;
+    BOOLEAN AfterReset;         /* a chain of it failed: its fence waits for the GPU's reset (FailHead) */
     ULONG Info;                 /* MW_SUB_*, for the TDR snapshot */
     /* A blt or fill present carried out in queue order (present_calc.h):
      * where it is (MW_PS_*), and what it is. */
@@ -789,10 +790,11 @@ struct _MW_ADAPTER {
     /* GPU. MmuLock serialises the address allocator and the page tables. */
     MK_GPU Gpu;
     FAST_MUTEX MmuLock;
-    BOOLEAN GpuUp;
-    /* The GPU off between uses, or on its way off or on (fstate_calc.h):
-     * work waits for the power-on (GpuWake asks the DPC for it), and a
-     * reset does not bring the GPU up. Changed inside the interrupt's lock. */
+    BOOLEAN GpuUp;              /* started with a GPU: what the power and a reset work on */
+    /* The GPU off between uses, or on its way off or on (fstate_calc.h), or
+     * stopped for its reset (GpuRecover): work waits for the power-on
+     * (GpuWake asks the DPC for it), and a reset does not bring the GPU up.
+     * Changed inside the interrupt's lock. */
     BOOLEAN GpuHeld;
     volatile LONG GpuWake;
     volatile LONG GpuRecover;    /* fault/TDR reset requested; consumed at PASSIVE_LEVEL */
@@ -820,6 +822,8 @@ struct _MW_ADAPTER {
     ULONG RunningSlot;
     ULONG64 JobStart;           /* interrupt time the running chain started */
     ULONG LastSubmittedFence, LastCompletedFence;
+    ULONG SubmitsDropped;       /* submissions that found the queue full */
+    volatile LONG CopyFence, CopySubmits, CopyPreempts;     /* node 1 (wddm2x.c) */
     ULONG JobsDone, JobsFailed, JobsTimedOut, ChainFlag;
     ULONG LastJsStatus, LastFaultStatus;
     ULONG64 LastFaultAddress;
@@ -1055,6 +1059,7 @@ struct _MW_ADAPTER {
     ULONG64 LastMapVa, LastAllocVa;
     ULONG Patches, PatchAllocations, PatchPatchLocations, PatchSegment0;
     ULONG PresentBlts, PresentFills, PresentSkips;
+    ULONG PresentsShown;            /* those of the two into the framebuffer */
     ULONG64 PatchAddress0;
 
     /* Where the time goes (MW_ESCAPE_STATS_DATA has the meanings): sums in
@@ -1384,7 +1389,12 @@ UINT MwFlipDegrees(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages);
 void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D);
-void MwCommandInit(MW_ADAPTER *A);
+void MwCommandInit(MW_ADAPTER *A);     /* AddDevice: the locks and timers */
+void MwCommandStart(MW_ADAPTER *A);    /* StartDevice, first: an empty queue and the copy thread */
+/* Routine at the device's interrupt level, under the interrupt's lock;
+ * directly for a caller already there, and while no interrupt is connected
+ * (StartDevice, after the stop). Any IRQL. */
+BOOLEAN MwSynchronize(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context);
 /* From the DPC: wake the copy thread for a present Kick handed it. */
 void MwPresentWake(MW_ADAPTER *A);
 /* The copy thread carries out blt presents in queue order (present_calc.h);
@@ -1410,7 +1420,8 @@ void MwCommandGpuStop(MW_ADAPTER *A);  /* PASSIVE: MkGpuStop against the ISR and
  * while a chain runs or anything is queued. Release: held no longer. */
 BOOLEAN MwCommandGpuQuiesce(MW_ADAPTER *A, BOOLEAN Force, PULONG Running, PULONG Queued);
 void MwCommandGpuRelease(MW_ADAPTER *A);
-void MwCommandGpuRecover(MW_ADAPTER *A); /* PASSIVE_LEVEL, runtime-power mutex held */
+void MwCommandGpuRecover(MW_ADAPTER *A); /* PASSIVE, between MwFsRecoveryBegin and MwFsRecoveryEnd */
+void MwCommandGpuReset(MW_ADAPTER *A);   /* PASSIVE, no lock held: after MkMmuStuck */
 NTSTATUS MwEscapeGpuTimestamp(MW_ADAPTER *A, MW_ESCAPE_GPU_TIMESTAMP_DATA *D);   /* PASSIVE */
 
 /* The start's look at the GPU's timestamp against the generic timer

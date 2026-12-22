@@ -164,6 +164,15 @@ def mv(sel):
     return "%.2f mV" % (500 + 6.25 * (sel & 0x7F))
 
 
+def take_over(w, v):
+    fw = "vgpu %.2f mV, vsram_gpu %.2f mV" % (v[1] / 1000, v[2] / 1000) if v[1] or v[2] else "nothing"
+    return ["the PMIC's answer " + status_name(v[0]), "the firmware's word " + fw, "MFGPLL_CON1 " + pll_con1(v[3])]
+
+
+def acp(v):
+    return "%s (the GPU's coherency port %s)" % (h(v), "off" if v & 0x200 else "on")
+
+
 def rail_en_sta(v):
     return "enable %s, status %s" % ("on" if v & 1 else "off", "on" if (v >> 16) & 1 else "off")
 
@@ -279,7 +288,8 @@ def scan_flip(w, v):
                 "refusals %d" % (v[0] >> 16), "format %d (%s)" % (v[1], D3D_FORMATS.get(v[1], "?")),
                 "%dx%d, pitch %d" % (v[2] & 0xFFFF, v[2] >> 16, v[3])]
     if e == 2:
-        return ["at the stop: flips not shown %d" % v[1]]
+        return ["so far: flips not shown %d" % v[1], "looks that found an underrun: OVL %d" % v[2],
+                "RDMA0 %d, DSI0 %d" % (v[3] & 0xFFFF, v[3] >> 16)]
     return ["event %d" % e]
 
 
@@ -520,7 +530,7 @@ def start(w, v):
 
 def start_done(w, v):
     if w == ord("W"):
-        return ["GPU up %d" % v[0], "interrupt sources %d" % v[1], "child devices %d" % v[2],
+        return ["GPU up %d" % v[0], "display sources %d" % v[1], "child devices %d" % v[2],
                 "GPU powered %d" % v[3]]
     return ["GPU ready %d" % v[0], "interrupts connected %d" % v[1], "GPU powered %d" % v[2]]
 
@@ -538,6 +548,7 @@ GUARD_VERDICT = {
     3: "refused: the override could not be deleted",
     4: "go: nothing hung, an override left set is deleted",
     5: "refused by the probation: its starts are used up, or the count could not be written",
+    6: "go: a step hung in another build's start",
 }
 
 
@@ -548,15 +559,19 @@ def who(v):
     return "%s, session byte %d" % (WRITERS.get(w, "writer 0x%02X" % w), v >> 8 & 0xFF)
 
 
+def build(v):
+    return ", build %d" % v if v else ""
+
+
 def guard(w, v):
-    hung = v[3] in (1, 2, 3)
+    hung = v[3] in (1, 2, 3, GUARD_OTHER)
     return ["verdict %d (%s)" % (v[3], GUARD_VERDICT.get(v[3], "?")),
             ("hung at " if hung else "last came back from ") + named_step(v[0]) if v[0] else "no step of the sequences",
-            "its seq %d" % v[1], "by " + who(v[2])]
+            "its seq %d" % v[1], "by " + who(v[2]) + build(v[2] >> 16)]
 
 
 def probation(w, v):
-    return ["start %d of %d" % (v[0], v[1])]
+    return ["start %d of %d%s" % (v[0], v[1], build(v[2]))]
 
 
 def signed32(v):
@@ -578,13 +593,19 @@ def gpu_time_base(w, v):
             "the gap %d CNTVCT ticks" % v[3]]
 
 
+# What the lease is entered for (mt6789_host.c Run and DvfsDo).
+SPM_OP = {0: "power off", 1: "power on", 2: "a change of the operating point", 3: "power off, the rails kept"}
+
+
+def spm_op(v):
+    return SPM_OP.get(v, "operation %d" % v)
+
+
 def spm_enter(w, v, status=0):
-    if v[0] == 2:
-        return ["for a change of the operating point", "refused %d times in a row" % v[1],
-                "lease held %d" % v[2], "lease poisoned %d" % v[3]]
-    if status == 0xC00000A3:
-        return ["lease held %d" % v[0], "lease poisoned %d" % v[1]]
-    return ["power %s" % ("on" if v[0] else "off")]
+    f = [spm_op(v[0])]
+    if failed(status):
+        f += (["refused %d times in a row" % v[1]] if v[1] else []) + ["lease held %d" % v[2], "lease poisoned %d" % v[3]]
+    return f
 
 
 def which_core(names):
@@ -641,7 +662,7 @@ def panel_summary(w, v):
 
 
 # The GPU's runtime power (drivers/maliwddm/fstate_calc.h, docs/MT6789-RUNTIME-POWER.md).
-RPM_WHY = {1: "F1, the hold-off over", 2: "D3", 3: "F0", 4: "D0", 5: "a submission"}
+RPM_WHY = {1: "F1, the hold-off over", 2: "D3", 3: "F0", 4: "D0", 5: "a submission", 6: "a reset without the GPU back"}
 RPM_FAILED = {0: "", 1: ", the power-on failed", 2: ", MkGpuInit failed"}
 RPM_CONTROL = {0xCBA549D4: "PREPARE_TO_START", 0x6C929C1D: "STARTED", 0x0A9D9621: "STOPPED"}
 
@@ -656,8 +677,10 @@ def rpm_f(w, v):
 
 
 def rpm_on(w, v):
-    return [rpm_why(v[0]) + RPM_FAILED.get(v[0] >> 8, ", failed step %d" % (v[0] >> 8)), "on number %d" % v[1],
-            "%d us" % v[2], "%d us since asked" % v[3]]
+    step = v[0] >> 8 & 0xFF
+    return [rpm_why(v[0]) + RPM_FAILED.get(step, ", failed step %d" % step) +
+            (", what waited let go" if v[0] & 0x10000 else ""), "on number %d" % v[1], "%d us" % v[2],
+            "%d us since asked" % v[3]]
 
 
 STEPS = {
@@ -669,7 +692,7 @@ STEPS = {
     0x05: ("SPM_ACQUIRE", lambda w, v: []),
     0x06: ("SPM_ENTER", spm_enter),
     0x07: ("SPM_LEAVE", lambda w, v: ["left poisoned %d" % v[0], "failed step " + named_step(v[1]),
-                                      "GPU clock " + hz(v[2]), "power %s" % ("on" if v[3] else "off")]),
+                                      "GPU clock " + hz(v[2]), spm_op(v[3])]),
     0x08: ("SPM_RELEASE", lambda w, v: ["not given back, lease poisoned" if v[0] else "given back"]),
     0x09: ("MFGTOP_MAP", lambda w, v: ["MFG_TOP 0x%X" % (v[1] << 32 | v[0])]),
     0x0A: ("POST_DISPLAY", lambda w, v: ["width %d" % v[0], "height %d" % v[1], "pitch %d" % v[2],
@@ -730,6 +753,8 @@ STEPS = {
                                       "status " + onoff(v[2])]),
     0x3B: ("VGPU_OFF", lambda w, v: ["enable before " + onoff(v[0]), "after " + onoff(v[1]),
                                      "status " + onoff(v[2])]),
+    0x3C: ("ACP_OFF", lambda w, v: ["INFRACFG_AO +0x290 before " + acp(v[0]), "after " + acp(v[1])]),
+    0x3D: ("TAKE_OVER", take_over),
     0x3F: ("OFF_DONE", lambda w, v: ["PWR_STATUS %s (%s)" % (h(v[0]), mfg_domains(v[0])),
                                      "CLK_CFG_4 " + clk_cfg4(v[1]), "MFGPLL_CON0 " + pll_con0(v[2]),
                                      "first failed step " + named_step(v[3])]),
@@ -749,10 +774,14 @@ STEPS = {
                                       "did not come up " + which_core({1: "L2", 2: "shader", 3: "tiler"})(v[3])]),
     0x55: ("GPU_AS", lambda w, v: ["TRANSTAB " + h(v[0]), "TRANSCFG %s (mode %d)" % (h(v[1]), v[1] & 0xF),
                                    "MEMATTR 0x%08X%08X" % (v[3], v[2])]),
+    0x56: ("GPU_CONFIG", lambda w, v: ["after the reset SHADER_CONFIG " + h(v[0]), "TILER_CONFIG " + h(v[1]),
+                                       "L2_MMU_CONFIG " + h(v[2]), "JM_CONFIG " + h(v[3])]),
     0x57: ("GPU_READY", lambda w, v: []),
     0x58: ("GPU_OFF", lambda w, v: ["SHADER_READY " + h(v[0]), "TILER_READY " + h(v[1]), "L2_READY " + h(v[2]),
-                                    "did not go " + which_core({1: "shader", 2: "tiler", 3: "L2"})(v[3])]),
+                                    "failed at " + which_core({1: "the shader cores", 3: "an L2 clean"})(v[3])]),
     0x59: ("GPU_AGAIN", lambda w, v: ["GPU resets %d" % v[0]]),
+    0x5A: ("GPU_FAULT", lambda w, v: ["GPU_FAULT_STATUS " + exception(v[0]), "address 0x%X" % (v[2] << 32 | v[1]),
+                                      "GPU_INT_STAT %s (%s)" % (h(v[3]), bits(v[3], RAWSTAT))]),
     0x60: ("FIRST_JOB", lambda w, v: ["slot %d" % v[0],
                                       "bits %s (%s)" % (h(v[1]), bits(v[1], [(1 << v[0], "done"),
                                                                              (1 << (16 + v[0]), "error")])),
@@ -881,14 +910,18 @@ STEPS.update({
 })
 
 
+START = 0x01
 GUARD = 0x72
 PROBATION = 0x73
+GUARD_OVERRIDE = 2
 GUARD_PROBATION = 5
+GUARD_OTHER = 6
 
 
 def in_sequence(step):
-    """A step of the power sequences or of the GPU's start and stop: MtStepInSequence."""
-    return 0x20 <= step <= 0x41 or 0x50 <= step <= 0x60
+    """MtStepInSequence: the power sequences and the lease around them, the GPU's start and stop, its
+    runtime power, the display's first reads."""
+    return 0x20 <= step <= 0x41 or 0x50 <= step <= 0x60 or step in (0x06, 0x07, 0x81, 0x82, 0xA4, 0xC2, 0xC3)
 
 
 # The start guard is malikm's and maliwddm's; mtkvcu (writer V) has none.
@@ -904,7 +937,7 @@ def guarded(r):
 def guard_lines(r):
     if not guarded(r):
         return []
-    hung, step, seq, w, by = r.guard()
+    hung, step, seq, w, by, bld = r.guard()
     if not hung:
         if step == 0:
             return ["start guard: the next start goes on (no step of the sequences in the ring)"]
@@ -915,6 +948,8 @@ def guard_lines(r):
     if by is not None:
         out.append("  carried by the GUARD entry seq %d%s" % (
             by["seq"], "; the BEGIN itself is no longer in the ring" if seq < r.next - CAPACITY + 1 else ""))
+    if bld:
+        out.append("  it hung maliwddm build %d: a start of another build goes on" % bld)
     out.append("  to try once anyway: Mt6789GuardOverride = 1 (REG_DWORD) under the driver's service Parameters key")
     return out
 
@@ -928,6 +963,8 @@ def fields(e):
         # A BEGIN entry carries what the step knew before it ran.
         if s == 0x50:
             return ["expected 0x%04X" % e["v"][1]]
+        if s == 0x06:
+            return [spm_op(e["v"][0])]
         if s == 0x40:
             return ["failed step " + named_step(e["v"][0])]
         if s in (0xC2, 0xC3):
@@ -1087,11 +1124,23 @@ class Ring:
     def guard(self):
         """What the next start's guard finds: MtGuardScan in drivers/common/mt6789_calc.c.
 
-        (hung, step, seq, who, by_guard): the newest entry of the sequences, or the
-        newest GUARD entry that refused for a hang, which carries the step it
-        refused on. A refusal of the probation carries nothing: nothing hung."""
+        (hung, step, seq, who, by_guard, build): the newest entry of the sequences,
+        or the newest GUARD entry that refused for a hang, which carries the step it
+        refused on. A refusal of the probation carries nothing: nothing hung. build:
+        the maliwddm that wrote it, 0 not known."""
         slots = {e["slot"]: e for e in self.entries}
         oldest = self.next - CAPACITY + 1 if self.next > CAPACITY else 1
+
+        def start_build(seq, w):
+            # StartBuild: V[0] of the session's START, at or before the entry.
+            if w & 0xFF != ord("W") or seq > self.next:
+                return 0
+            for s in range(seq, oldest - 1, -1):
+                e = slots.get((s - 1) % CAPACITY)
+                if e and e["seq"] == s and e["step"] == START and e["writer"] | e["session"] << 8 == w:
+                    return e["v"][0] & 0xFFFF
+            return 0
+
         for seq in range(self.next, oldest - 1, -1):
             e = slots.get((seq - 1) % CAPACITY)
             if e is None or e["seq"] != seq:
@@ -1102,11 +1151,13 @@ class Ring:
                     continue
                 if e["v"][3] == GUARD_PROBATION:
                     continue
-                return True, e["v"][0], e["v"][1], e["v"][2], e
+                w = e["v"][2] & 0xFFFF
+                return True, e["v"][0], e["v"][1], w, e, e["v"][2] >> 16 or start_build(e["v"][1], w)
             if not in_sequence(step):
                 continue
-            return bool(e["step"] & BEGIN), step, seq, e["writer"] | e["session"] << 8, None
-        return False, 0, 0, 0, None
+            w = e["writer"] | e["session"] << 8
+            return bool(e["step"] & BEGIN), step, seq, w, None, start_build(seq, w)
+        return False, 0, 0, 0, None, 0
 
     def starts(self):
         """The entries in runs of one Session byte, in Seq order."""
@@ -1142,8 +1193,8 @@ def summary(run, is_last):
             out.append("  failed: seq %d %s %s" % (e["seq"], step_name(e["step"]), status_name(e["status"])))
         if e["step"] == PROBATION:
             count = e
-            out.append("  on probation: start %d of %d%s" % (
-                e["v"][0], e["v"][1], "" if not failed(e["status"]) else ", the count NOT written (%s)" %
+            out.append("  on probation: start %d of %d%s%s" % (
+                e["v"][0], e["v"][1], build(e["v"][2]), "" if not failed(e["status"]) else ", the count NOT written (%s)" %
                 status_name(e["status"])))
         if e["step"] == GUARD and failed(e["status"]) and e["v"][3] == GUARD_PROBATION:
             out.append("  REFUSED BY THE PROBATION: %s; nothing hung, the GPU was not powered" % (
@@ -1151,8 +1202,11 @@ def summary(run, is_last):
         elif e["step"] == GUARD and failed(e["status"]):
             out.append("  REFUSED BY THE START GUARD: %s at seq %d did not come back; the GPU was not powered" % (
                 step_name(e["v"][0]), e["v"][1]))
-        elif e["step"] == GUARD and e["v"][3] == 2:
+        elif e["step"] == GUARD and e["v"][3] == GUARD_OVERRIDE:
             out.append("  started on the override: the guard had %s at seq %d" % (step_name(e["v"][0]), e["v"][1]))
+        elif e["step"] == GUARD and e["v"][3] == GUARD_OTHER:
+            out.append("  started after another build's hang: %s at seq %d%s" % (
+                step_name(e["v"][0]), e["v"][1], build(e["v"][2] >> 16)))
     if last["step"] & BEGIN:
         out.append("  ENDS AT A BEGIN: seq %d %s did not come back%s" % (
             last["seq"], step_name(last["step"]),
@@ -1257,7 +1311,7 @@ def hive_header(path):
     return seq1, seq2
 
 
-SERVICE_VALUES = ("Mt6789GuardOverride", "Mt6789Probation", "Mt6789ProbationBoots")
+SERVICE_VALUES = ("Mt6789GuardOverride", "Mt6789Probation", "Mt6789ProbationBoots", "Mt6789ProbationBuild")
 
 
 def hive_value(hive, path, name):
@@ -1281,11 +1335,13 @@ def guard_values(hive, cs, inst):
         if "Mt6789GuardOverride" in vals:
             parts.append("%s Mt6789GuardOverride %s still set" % (drv, vals["Mt6789GuardOverride"]))
         limit, boots = vals.get("Mt6789Probation"), vals.get("Mt6789ProbationBoots")
+        bld = vals.get("Mt6789ProbationBuild")
         if isinstance(limit, int) and limit:
             boots = boots if isinstance(boots, int) else 0
             nxt = min(boots + 1, 0xFFFFFFFF)
-            parts.append("%s probation %d of %d starts counted; %s" % (
-                drv, boots, limit, "the next start, %d of %d, is refused" % (nxt, limit) if nxt >= limit else
+            parts.append("%s probation %d of %d starts counted%s; %s" % (
+                drv, boots, limit, " for build %d" % bld if isinstance(bld, int) and bld else "",
+                "the next start, %d of %d, is refused" % (nxt, limit) if nxt >= limit else
                 "the next start is %d of %d" % (nxt, limit)))
     return parts
 

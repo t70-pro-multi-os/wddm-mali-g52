@@ -2,31 +2,27 @@
 # SPDX-License-Identifier: GPL-2.0
 """Exercise display handoff directly in a linked ARM64 maliwddm.sys.
 
-Use the output of tools/build-mt6789-arm64.py and a T70 Pro firmware DSDT.
-Requires pefile, unicorn, ACPICA and the LLVM toolchain used by the build.
-Dxgk, kernel services and the hardware-facing subsystems are modelled here.
+    verify-post.py --wdk OUT --mu MU --image OUT/maliwddm/maliwddm.sys --report REPORT
+
+OUT is the output of tools/build-mt6789-arm64.py and MU a Mu-Silicium checkout, whose DSDT
+source is compiled here; --dsdt takes a compiled one. Requires pefile, unicorn, ACPICA and
+the LLVM toolchain used by the build. Dxgk, kernel services and the hardware-facing
+subsystems are modelled here.
 """
-import argparse
-import hashlib
-import json
 from pathlib import Path
-import re
 import struct
-import subprocess
+import sys
 import tempfile
 
-import pefile
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_PC, UC_ARM64_REG_LR, UC_ARM64_REG_SP
 
-ROOT = Path(__file__).resolve().parents[2]
-FIXTURES = "Platforms/Teclast/t70proPkg"
+sys.dont_write_bytecode = True
+import emu_image
 
 
 def offsets(wdk, tmp):
-    """Read offsets from COFF data so the mock sees the WDK's exact adapter layout."""
-    overlay = wdk / "wdk.json"
-    inc = [entry["name"] for entry in json.loads(overlay.read_bytes())["roots"]]
+    """The adapter's layout as the build compiled it."""
     fields = ("Dxgk.DxgkCbAcquirePostDisplayOwnership", "Dxgk.DxgkCbEvalAcpiMethod", "Dxgk.DeviceHandle",
               "Fb", "Fb.Width", "Fb.Height", "Fb.Pitch", "Fb.ColorFormat", "Fb.PhysicAddress",
               "Fb.TargetId", "FbVa", "FbSize", "Edid", "EdidSize", "Stopped", "SourceVisible", "ModeCount")
@@ -35,49 +31,11 @@ def offsets(wdk, tmp):
                   signature="ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE", buffer="ACPI_METHOD_ARGUMENT_BUFFER",
                   base="FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument)",
                   fmtx="D3DDDIFMT_X8R8G8B8", fmta="D3DDDIFMT_A8R8G8B8", fmt3="D3DDDIFMT_R8G8B8")
-    src = tmp / "layout.c"
-    obj = tmp / "layout.obj"
-    src.write_text('#include "maliwddm.h"\n#pragma section(".layout", read)\n'
-                   '__declspec(allocate(".layout")) const unsigned int offsets[] = {'
-                   + ", ".join(values.values()) + "};\n")
-    subprocess.run(["clang-cl", "--target=arm64-pc-windows-msvc", "/nologo", "/kernel", "/c", "/Zl",
-                    "/D_ARM64_", "/DWIN64", "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00",
-                    "/DMALI_SOC_MT6789=1", "/clang:-Wno-invalid-token-paste",
-                    "/clang:-Wno-nonportable-include-path", "/clang:-Wno-ignored-attributes",
-                    "/clang:-ivfsoverlay", "/clang:" + str(overlay), *["/imsvc" + d for d in inc],
-                    "/Iinclude", "/Idrivers/common", "/Idrivers/maliwddm", str(src), "/Fo" + str(obj)],
-                   cwd=ROOT, check=True)
-    data = obj.read_bytes()
-    count = struct.unpack_from("<H", data, 2)[0]
-    sect, = [i for i in range(20, 20 + 40 * count, 40) if data[i:i+8] == b".layout\0"]
-    size, start = struct.unpack_from("<II", data, sect + 16)
-    result = dict(zip(values, struct.unpack("<" + "I" * len(values), data[start:start+size])))
+    result = emu_image.constants(wdk, tmp, values)
     assert [result["Fb." + k] - result["Fb"] for k in (
         "Width", "Height", "Pitch", "ColorFormat", "PhysicAddress", "TargetId")] == [0, 4, 8, 12, 16, 24]
     assert result["info"] == 32 and result["base"] == 12 and result["size"] <= 0x20000
     return result
-
-
-def frames(mu, dsdt, tmp):
-    pkg = mu / FIXTURES
-    prefix = tmp / "display"
-    subprocess.run(["iasl", "-p", str(prefix), str(pkg / "Tests/DisplayAcpiTest.asl")],
-                   capture_output=True, check=True)
-    edid = bytes.fromhex(subprocess.check_output(
-        ["python3", "-I", "-B", str(pkg / "Tools/panel-edid.py")], text=True))
-    for width, height in [(1400, 2240), (2240, 1400)]:
-        methods = ["DINI", f"DSET 6 {width}", f"DSET 7 {height}", f"DSET 8 {width * 4}",
-                   "DISP.DFBI", "GPU0.DFBI", "GPU0.EDID"]
-        command = ";".join(r"evaluate \_SB." + name for name in methods)
-        text = subprocess.check_output(["acpiexec", "-b", command, str(dsdt), str(prefix.with_suffix(".aml"))],
-                                       stderr=subprocess.STDOUT, text=True)
-        assert not re.search(r"\bAE_[A-Z_]+\b", text), text
-        display, gpu, panel = [bytes.fromhex("".join(re.findall(
-            r"(?m)^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)", group)))
-            for group in re.split(r"\[Buffer\] Length [0-9A-F]+ =", text)[1:]]
-        assert display == gpu and panel == edid and len(panel) == 128
-        assert struct.unpack_from("<III", gpu, 24) == (width, height, width * 4)
-        yield gpu, panel
 
 
 def exercise(pe, symbols, layout, frame, fmt, case):
@@ -86,16 +44,20 @@ def exercise(pe, symbols, layout, frame, fmt, case):
     assert (ready, rev, pixel, reserved) == (1, 1, 1, 0) and height * pitch <= region
     if case == "different-post":
         pa += 0x2000000
-    info = struct.pack("<IIIIQII", width, height, pitch, fmt, pa, 7, 0)
+    # After a boot dxgkrnl names no target; the stop returns the one it is asked for.
+    info, back = (struct.pack("<IIIIQII", width, height, pitch, fmt, pa, target, 0) for target in (0xFFFFFFFF, 7))
     u = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     base = pe.OPTIONAL_HEADER.ImageBase
     u.mem_map(base, (pe.OPTIONAL_HEADER.SizeOfImage + 4095) & ~4095)
     u.mem_write(base, pe.get_memory_mapped_image())
-    adapter, mem, stack, end = 0x41000000, 0x42000000, 0x43000000, 0x44000000
-    result = mem + 0x8000
+    adapter, mem, stack, end, fb = 0x41000000, 0x42000000, 0x43000000, 0x44000000, 0x50000000
+    result, screen = mem + 0x8000, height * pitch
     for loc in (adapter, mem, stack, end):
         u.mem_map(loc, 0x20000)
-    u.mem_map(0xFFFFF78000000000, 0x1000)   # KUSER_SHARED_DATA, where KeQueryInterruptTime reads
+    u.mem_map(fb, (screen + 4095) & ~4095)
+    u.mem_write(fb, b"\x5A" * screen)
+    u.mem_map(0xFFFFF78000000000, 0x1000)   # KUSER_SHARED_DATA: KeQueryInterruptTime reads InterruptTime
+    u.mem_write(0xFFFFF78000000008, struct.pack("<Q", 123456 * 10000))
     mock, seen, acpi, records, live = {}, [], [], {}, set()
 
     def put(key, number):
@@ -116,10 +78,10 @@ def exercise(pe, symbols, layout, frame, fmt, case):
     for name in ("DxgkCbAcquirePostDisplayOwnership", "DxgkCbEvalAcpiMethod"):
         put("Dxgk." + name, stub(name))
     # The display path owns Fb. No GPU, IOMMU, HDMI or worker is active.
-    subsystems = ("MwLog MwBc MtRecPut MwSetting MwHpdSettings MwScanStart MwScanStop MwVdecStop "
+    subsystems = ("MwLogPut MwBc MtRecPut MwSetting MwHpdSettings MwScanStart MwScanStop MwVdecStop "
                   "MwPcwDetach MwFsStop MwCommandStop MwCommandGpuStop MwMt6789GpuOff MkMmuFree "
                   "MwHpdStop MwBacklightStop MwPanelStop MwMt6789Close").split()
-    for name in subsystems:
+    for name in (*subsystems, "memset"):
         mock[symbols[name]] = name
 
     def hook(uc, pc, size, context):
@@ -154,19 +116,22 @@ def exercise(pe, symbols, layout, frame, fmt, case):
         elif name == "ExFreePoolWithTag":
             live.remove(x[0])
         elif name == "MmMapIoSpaceEx":
-            assert x[0] == pa and x[1] == height * pitch
-            ret = 0 if case == "map-failed" else 0x50000000
+            assert x[0] == pa and x[1] == screen
+            ret = 0 if case == "map-failed" else fb
         elif name == "MmUnmapIoSpace":
-            assert x[0] == 0x50000000 and x[1] == height * pitch
+            assert x[0] == fb and x[1] == screen
+        elif name == "memset":
+            u.mem_write(x[0], bytes([x[1] & 0xFF]) * x[2])
+            ret = x[0]
         elif name == "RtlCompareMemory":
             left, right = (bytes(u.mem_read(p, x[2])) for p in x[:2])
             ret = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), len(left))
         elif name == "MwSetting":
             ret = x[2]
-        elif name == "MwLog":
-            label = bytes(u.mem_read(x[1], 192)).decode("utf-16le", errors="replace").partition("\0")[0]
-            records[label] = x[2] & 0xFFFFFFFF
-        elif name not in subsystems:
+        elif name == "MwLogPut":
+            label = bytes(u.mem_read(x[0], 192)).decode("utf-16le", errors="replace").partition("\0")[0]
+            records[label] = x[1] & 0xFFFFFFFF
+        elif name not in (*subsystems, "KeGetCurrentIrql"):         # PASSIVE_LEVEL
             raise AssertionError("unexpected kernel import " + name)
         uc.reg_write(UC_ARM64_REG_X0, ret)
         uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
@@ -189,18 +154,21 @@ def exercise(pe, symbols, layout, frame, fmt, case):
         assert val("FbVa", 8) == 0 and "MwScanStart" not in seen
         assert seen.count("MmMapIoSpaceEx") == (1 if case == "map-failed" else 0)
     else:
-        assert start == 0 and seen.count("MwScanStart") == 1 and val("FbVa", 8) == 0x50000000
+        assert start == 0 and seen.count("MwScanStart") == 1 and val("FbVa", 8) == fb
         assert val("Fb.ColorFormat") == (layout["fmtx"] if fmt == layout["fmt3"] else fmt)
-        assert val("FbSize", 8) == height * pitch and val("SourceVisible", 1) and val("ModeCount") >= 1
+        assert val("FbSize", 8) == screen and val("ModeCount") >= 1
+        # Black and invisible until dxgkrnl has a frame, and black for the next owner ("Plug and Play (PnP) in WDDM 1.2 and later").
+        assert not val("SourceVisible", 1) and not any(u.mem_read(fb, screen))
         assert val("EdidSize") == len(edid) and bytes(u.mem_read(adapter + layout["Edid"], len(edid))) == edid
         assert acpi == ["DFBI", "EDID"]
         if case == "no-dfbi":
             assert records["Dfbi"] != 0 and "DfbiDiff" not in records
         else:
             assert records["Dfbi"] == 0 and bool(records["DfbiDiff"]) == (case == "different-post")
+        u.mem_write(fb, b"\x5A" * screen)
         for _ in range(2):
             assert call("MwStopDeviceAndReleasePostDisplayOwnership", adapter, 7, result) == 0
-            assert bytes(u.mem_read(result, len(info))) == info
+            assert bytes(u.mem_read(result, len(back))) == back and not any(u.mem_read(fb, screen))
             assert val("Stopped", 1) and val("FbVa", 8) == 0 and seen.count("MmUnmapIoSpace") == 1
             assert seen.count("MwScanStop") == 1 and seen.index("MwScanStop") < seen.index("MmUnmapIoSpace")
     return dict(size=[width, height], format=fmt, case=case, start=hex(start), acpi=acpi,
@@ -209,30 +177,19 @@ def exercise(pe, symbols, layout, frame, fmt, case):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("wdk", "mu", "image", "dsdt", "report"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    args = parser.parse_args()
-    wdk = args.wdk.resolve()
-    assert args.image.read_bytes() == (wdk / "maliwddm/maliwddm.sys").read_bytes()
-    pe = pefile.PE(str(args.image))
-    assert pe.FILE_HEADER.Machine == 0xAA64
-    symbols = {name: int(va, 16) for name, va in re.findall(
-        r"(?m)^ [a-fA-F0-9]{4}:\w+\s+(\w+)\s+([a-fA-F0-9]{16})\s",
-        (wdk / "maliwddm/maliwddm.map").read_text())}
+    args = emu_image.arguments(__doc__)
+    pe, symbols = emu_image.load(args.wdk)
     cases = []
     with tempfile.TemporaryDirectory() as temp:
-        layout = offsets(wdk, Path(temp))
-        for frame in frames(args.mu, args.dsdt, Path(temp)):
+        layout = offsets(args.wdk, Path(temp))
+        dsdt = args.dsdt or emu_image.aml(args.mu / emu_image.DSDT, Path(temp))
+        for frame in emu_image.boot_frames(args.mu, dsdt, Path(temp)):
             for fmt, case in [("fmt3", "normal"), ("fmta", "normal"), ("fmtx", "normal"),
                               ("fmt3", "post-failed"), ("fmtx", "map-failed"),
                               ("fmt3", "different-post"), ("fmtx", "no-dfbi")]:
                 cases.append(exercise(pe, symbols, layout, frame, layout[fmt], case))
-    assert len(cases) == 14
-    report = dict(status="pass", cases=cases, scope=__doc__,
-                  sha256=hashlib.sha256(args.image.read_bytes()).hexdigest(),
-                  dsdt_sha256=hashlib.sha256(args.dsdt.read_bytes()).hexdigest())
-    args.report.write_text(json.dumps(report, indent=2) + "\n")
+        assert len(cases) == 14
+        emu_image.report(args, dsdt, __doc__, "pass", cases)
     print(f"{len(cases)} ARM64 display handoff cases passed")
 
 

@@ -9,6 +9,7 @@
  */
 #include "plat.h"
 
+#define SYS_renameat 38
 #define SYS_openat 56
 #define SYS_close 57
 #define SYS_lseek 62
@@ -358,6 +359,11 @@ int64_t plat_seek(intptr_t h, int64_t off, int whence)
 int plat_close(intptr_t h)
 {
 	return (int)sys1(SYS_close, h);
+}
+
+int plat_rename(const char *from, const char *to)
+{
+	return (int)sys4(SYS_renameat, -100 /* AT_FDCWD */, from, -100, to);
 }
 
 /* mtkvcu.sys is Windows's. */

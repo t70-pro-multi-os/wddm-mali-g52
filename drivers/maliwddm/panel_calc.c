@@ -720,37 +720,43 @@ out:
 }
 
 /* Child changes while the adapter is away update intent only. The panel
- * stays as it is during adapter-only idle. A system transition still
- * prepares the panel for sleep and rechecks it on D0. */
+ * stays as it is during adapter-only idle, and for a hibernation, whose
+ * progress the power manager shows after the adapter was told ("it should
+ * not power down the display adapter", DxgkDdiSetPowerState). Any other
+ * system transition prepares it for sleep. After either it is rechecked in
+ * D0, and left alone until DISP_PWM0 can be read. */
 NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action)
 {
     NTSTATUS st = STATUS_SUCCESS;
     ULONG was = P->State;
-    BOOLEAN wasOff = P->AdapterOff;
+    BOOLEAN away = P->AdapterOff || P->AdapterResume;
     ULONG request = (Adapter ? 1u : 0u) | (On ? 2u : 0u);
 
     if (Adapter) {
         P->AdapterOff = !On;
-        if (!On) {
-            if (Action == PowerActionNone)
-                goto out;
+        if (!On && Action != PNL_ACTION_NONE)
             P->AdapterResume = TRUE;
-        }
+        if (!On && (Action == PNL_ACTION_NONE || Action == PNL_ACTION_HIBERNATE))
+            goto out;
     } else {
         P->ChildOff = !On;
     }
-    if (wasOff && P->AdapterOff)
+    if (away && P->AdapterOff)
         goto out;
 
-    if (Adapter && On && P->AdapterResume) {
+    if (P->AdapterResume && !P->AdapterOff) {
         ULONG mode = 0, start = 0;
+        if (!P->Io.PwmBack(P->Io.Ctx)) {
+            st = STATUS_DEVICE_NOT_READY;
+            goto out;
+        }
         P->AdapterResume = FALSE;
         if (P->Io.Dsi.Rd != NULL) {
             mode = DsiRd(P, PNL_DSI_MODE_CTRL);
             start = DsiRd(P, PNL_DSI_START);
         }
-        /* The owner invalidated its PWM cache. Even a newly lit firmware
-         * display must remain dark until the child and adapter agree. */
+        /* Even a newly lit firmware display must remain dark until the
+         * child and adapter agree. */
         P->Io.Backlight(P->Io.Ctx, FALSE);
         if (P->State == PNL_LIT ||
             (P->State == PNL_OFF && DsiStreaming(P)))
@@ -774,4 +780,14 @@ out:
     Rec(P, MT_STEP_PANEL_POWER, st, request, Action, (P->AdapterOff ? 1u : 0u) | (P->ChildOff ? 2u : 0u),
         was | (P->State << 8));
     return st;
+}
+
+/* The pins and the link need what a stopped system has not: the GPIO
+ * driver, and time. */
+BOOLEAN PnlBugcheck(const PNL *P, BOOLEAN Dark, const PNL_REGS *R, PNL_PWM *Pwm, ULONG High)
+{
+    if (P->State == PNL_LIT && !Dark)
+        return TRUE;
+    return P->State == PNL_DARK && P->DarkDepth == PNL_DEPTH_PWM && !P->AdapterOff && !P->AdapterResume &&
+           R->Rd != NULL && PNL_HIGH(PnlPwmWrite(R, Pwm, High)) == High;
 }

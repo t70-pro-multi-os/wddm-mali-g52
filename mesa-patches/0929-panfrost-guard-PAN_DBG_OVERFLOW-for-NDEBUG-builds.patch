@@ -1,0 +1,29 @@
+From: lexia lim <limlexia@gmail.com>
+Subject: [PATCH] panfrost: guard PAN_DBG_OVERFLOW in panfrost_bo_unreference for NDEBUG builds
+
+pan_util.h defines PAN_DBG_OVERFLOW without NDEBUG only, so 0915 did not
+compile in a release build.
+
+(cherry picked from commit 3b3025c1e925c10a921ce1b0e128a8ae2b78a4f0
+ of https://github.com/t70-pro-multi-os/mesa)
+---
+ src/gallium/drivers/panfrost/pan_bo.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 58fab60..1f1d7f4 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -568,7 +568,11 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+        * space is too small to hold the mappings of unused BOs, and when
+        * overflow checking has changed the protection of pool BO pages.
+        */
+-      if (sizeof(void *) < 8 || (dev->debug & PAN_DBG_OVERFLOW))
++      bool drop_map = sizeof(void *) < 8;
++#ifdef PAN_DBG_OVERFLOW
++      drop_map |= (dev->debug & PAN_DBG_OVERFLOW) != 0;
++#endif
++      if (drop_map)
+          panfrost_bo_munmap(bo);
+ 
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))

@@ -14,7 +14,7 @@
  *                      (chromeprobe.cpp); exit 0 when all of it is there, 4 otherwise
  *   --mf               Media Foundation's H.264 decoder on this device (mfprobe.cpp):
  *                      the device manager, 1080p H.264 in, NV12 out; exit 0 or 4
- *   --fl11             ask for feature level 11_0 first (with UmdReportFL11, as msedge.exe
+ *   --fl11             ask for feature level 11_0 first (with UmdReportFL11 and
  *                      --type=gpu-process: what ANGLE gets in the Chromium GPU process)
  *   --type=...         ignored (the argument Chromium's child processes have)
  *   --vp               the video processor and NV12 plane view tests (vptest.cpp); with
@@ -330,7 +330,7 @@ kmd_report(void)
 }
 
 /* --fl11: ask for 11_0 first, as ANGLE does (UmdReportFL11 gives it to
- * Chromium's GPU process only: run as msedge.exe with --type=gpu-process). */
+ * Chromium's GPU process only: run with --type=gpu-process). */
 static int g_fl11;
 
 static HRESULT

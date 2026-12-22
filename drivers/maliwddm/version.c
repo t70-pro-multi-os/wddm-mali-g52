@@ -27,12 +27,20 @@
  *     flushes it and reads it back. If it does not read back, the probe is
  *     not used this boot (WddmProbeArmFailed, WDDM 1.3): an unarmed 2.x
  *     boot that hangs would hang every boot after it.
- *   - The probe's watchdog thread (probe.c) writes WddmProbeStage as the
- *     boot gets further (2 started, 3 presented, 15 TDR storm), and clears
- *     WddmProbeArmed and writes WddmProbeConfirmed once the boot is good by
- *     Mw2Confirm (wddm2plan.h): 60 renders, 10 presents, 20 s up, no DDI
- *     stuck, fewer than three TDRs. (Until 2026-11-24: 300 renders and
- *     120 s, and a power cut in those two minutes counted as a hang.)
+ *   - A StartDevice that fails clears WddmProbeArmed: the driver has said
+ *     no (a resource missing, the MT6789's start guard, a GPU that does not
+ *     come up), nothing of the version was tried, and Windows goes on
+ *     without it. A later start of the same load arms again. (Until
+ *     2026-12-22 the watchdog wrote stage 2 at its first second, 1 s to
+ *     minutes before StartDevice on the T70 Pro, and two starts refused
+ *     there for a missing resource sent the driver to 1.3.)
+ *   - From a StartDevice that succeeded on, the probe's watchdog thread
+ *     (probe.c) writes WddmProbeStage as the boot gets further (2 started,
+ *     3 presented, 15 TDR storm), and clears WddmProbeArmed and writes
+ *     WddmProbeConfirmed once the boot is good by Mw2Confirm (wddm2plan.h):
+ *     60 renders, a job done by the GPU, 10 frames on the screen, 20 s up,
+ *     no DDI stuck, fewer than three TDRs. (Until 2026-11-24: 300 renders
+ *     and 120 s, and a power cut in those two minutes counted as a hang.)
  *   - If DriverEntry finds WddmProbeArmed equal to WddmProbe, the last boot
  *     with this value never confirmed. An explicit WddmProbe then falls back
  *     at once: it deletes WddmProbe, writes WddmProbeFellBack = the refused
@@ -54,10 +62,16 @@
  *     (MW_PROBE_STAYED_BACK) without arming: no alternating 2.0 and 1.3
  *     boots. A new package tries 2.0 once more; wddm-probe set/default
  *     clear it.
+ *   - On the MT6789 a boot at 1.3 is armed and counted as well: its one
+ *     screen is dark when this driver fails, and below 1.3 there is only
+ *     Basic Display. At the same limits it writes WddmProbeRefusedBuild =
+ *     MW_BUILD, and that build's starts are refused (MW_PROBE_REFUSED,
+ *     adapter.c) before anything of the hardware is touched.
  *
- * So a refused probe costs one boot, a refused default two or three. WddmProbeKeep = 1 turns the arming
- * off (for repeating a probe that is known to start; never for a first
- * test). The decisions are wddm2plan.h's, checked by tests/wddm2-host.
+ * So a refused probe costs one boot, a refused default two or three.
+ * WddmProbeKeep = 1 turns the arming off (for repeating a probe that is
+ * known to start; never for a first test). The decisions are wddm2plan.h's,
+ * checked by tests/wddm2-host.
  *
  * Everything written here is in the service's Parameters key, not in the
  * device's Device Parameters: DriverEntry runs before there is a device.
@@ -114,8 +128,25 @@ ULONG MwWddm2PowerDdis = 1;
 ULONG MwWddm2RotOffset = 1;
 ULONG MwWddm2AcquireHandle = 1;
 
-static volatile LONG ProbeRenders;
-static volatile LONG ProbeConfirmed;
+/* The version on trial, which WddmProbeArmed holds while a start is
+ * unproven (never with ArmKeep, WddmProbeKeep), and how far this one is.
+ * DriverEntry arms the first. */
+static ULONG ArmLevel, ArmKeep, ArmStage;
+static volatile LONG Trial;
+#define TRIAL_NONE          0   /* no version is */
+#define TRIAL_ARMED         1   /* before StartDevice, or in it */
+#define TRIAL_FAILED        2   /* it failed: disarmed until the next one */
+#define TRIAL_STARTED       3   /* it succeeded: the watchdog judges what follows */
+#define TRIAL_CONFIRMED     4
+
+/* The counters a start is judged by, from where they stood when it
+ * succeeded, at Since (interrupt time). */
+typedef struct {
+    ULONG Renders, Jobs, Presents, Tdrs;
+    ULONG64 Since;
+} MW_TRIAL_COUNTS;
+
+static MW_TRIAL_COUNTS TrialFrom;
 
 /* "<service key>\Parameters", kept from DriverEntry for the confirm. */
 static WCHAR ParamsBuf[512];
@@ -205,6 +236,16 @@ static const MW_WDDM_LEVEL *FindLevel(ULONG Caps)
     return NULL;
 }
 
+static void Arm(void)
+{
+    ArmStage = MW2_STAGE_ARMED;
+    if (!ArmKeep) {
+        ParamWrite(L"WddmProbeStage", ArmStage);
+        ParamWrite(L"WddmProbeArmed", ArmLevel);
+    }
+    InterlockedExchange(&Trial, TRIAL_ARMED);
+}
+
 void MwVersionInit(PUNICODE_STRING RegistryPath)
 {
     UNICODE_STRING suffix = RTL_CONSTANT_STRING(L"\\Parameters");
@@ -249,6 +290,12 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     in.Stage = ParamRead(L"WddmProbeStage", 0);
     in.HardMisses = ParamRead(L"WddmProbeHardMisses", 0);
     in.SoftMisses = ParamRead(L"WddmProbeSoftMisses", 0);
+#ifdef MALI_SOC_MT6789
+    in.CountLast = 1;
+#else
+    in.CountLast = 0;
+#endif
+    in.RefusedBuild = ParamRead(L"WddmProbeRefusedBuild", 0xFFFFFFFF);
     Mw2BootDecide(&in, &out);
     /* How the last armed boot ended, when it never confirmed, and the
      * misses in a row (wddm2plan.h): kept whatever is decided. */
@@ -279,12 +326,20 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
         ParamWrite(L"WddmProbeFellBackReason", out.Reason);
         MwWddmFallbackReason = out.Reason;
     }
-    if (out.Arm) {
-        ParamWrite(L"WddmProbeStage", MW2_STAGE_ARMED);
-        ParamWrite(L"WddmProbeArmed", out.Wanted);
-        out.Result = Mw2BootArmed(out.Result, out.Arm, ParamRead(L"WddmProbeArmed", 0), out.Wanted);
-        if (out.Result == MW_PROBE_ARM_FAILED)
+    if (out.Refuse) {
+        ParamWrite(L"WddmProbeArmed", 0);
+        ParamWrite(L"WddmProbeRefusedBuild", (ULONG)MW_BUILD);
+        MwWddmFallbackReason = out.Reason;
+    }
+    if (out.Arm != 0) {
+        ArmLevel = out.Arm;
+        ArmKeep = in.Keep;
+        Arm();
+        out.Result = Mw2BootArmed(out.Result, in.Keep, ParamRead(L"WddmProbeArmed", 0), out.Arm);
+        if (out.Result == MW_PROBE_ARM_FAILED) {
             ParamWrite(L"WddmProbeArmFailed", out.Wanted);
+            Trial = TRIAL_NONE;
+        }
     }
     MwWddmProbeResult = out.Result;
     if (out.Result != MW_PROBE_ACTIVE)
@@ -330,46 +385,89 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
          MwPlan.RotationOffset0, Mw2PathIndependentRotation(MwDdiInterface), MwPlan.AcquireHandleData);
 }
 
-/* From MwRender. Counting only: the confirm is the watchdog's (below),
- * which runs at PASSIVE_LEVEL. Before, the 300th render wrote it, and a
- * 300th render at raised IRQL meant no confirm ever, on a good boot. */
-void MwVersionRendered(void)
+static void Counts(const MW_ADAPTER *A, MW_TRIAL_COUNTS *C)
 {
-    if (MwWddmProbe != 0)
-        InterlockedIncrement(&ProbeRenders);
+    C->Renders = A->Renders;
+    /* Without a GPU (an RK35xx board whose GPU did not come up)
+     * submissions complete without running. */
+    C->Jobs = A->GpuUp ? A->JobsDone : A->Submits;
+    /* Those the screen got: not a flip while it is to stay blank, nor one
+     * the scan-out cannot show or whose pixels are gone. */
+    C->Presents = A->Flips - A->WhyInvisible - A->FlipCopySkips + A->PresentsShown;
+    C->Tdrs = (ULONG)A->TdrCount;
+    C->Since = KeQueryInterruptTime();
+}
+
+/* StartDevice, first. DriverEntry armed the first start of this load, and
+ * one that failed is over: the next is armed like it. After a stop the
+ * watchdog waits for this one's success. PASSIVE_LEVEL. */
+void MwVersionStarting(void)
+{
+    if (Trial == TRIAL_FAILED)
+        Arm();
+    else
+        (void)InterlockedCompareExchange(&Trial, TRIAL_ARMED, TRIAL_STARTED);
+}
+
+/* StartDevice's end, PASSIVE_LEVEL. One that failed is no miss, and waits
+ * for the disk to say so; one that succeeded is the watchdog's to judge. */
+void MwVersionStarted(const MW_ADAPTER *A, NTSTATUS Status)
+{
+    if (Trial != TRIAL_ARMED)
+        return;
+    if (NT_SUCCESS(Status)) {
+        Counts(A, &TrialFrom);
+        InterlockedExchange(&Trial, TRIAL_STARTED);
+    } else {
+        InterlockedExchange(&Trial, TRIAL_FAILED);
+        ParamWrite(L"WddmProbeArmed", 0);
+        MwBc("StartDevice failed: 0x%08x; WddmProbeArmed cleared, no miss", (ULONG)Status);
+    }
+}
+
+/* A start is armed and not confirmed yet. Any IRQL. */
+BOOLEAN MwVersionPending(void)
+{
+    return Trial == TRIAL_ARMED || Trial == TRIAL_STARTED;
 }
 
 /* From the probe's watchdog thread, once a second, at PASSIVE_LEVEL. How
- * far an armed boot has got goes into WddmProbeStage, flushed, at each
- * step: what the next DriverEntry judges a boot that never confirmed by
- * (wddm2plan.h). A boot is good when Mw2Confirm says so: renders,
- * presents, 20 s up, nothing stuck, no TDR storm. Until then
- * WddmProbeArmed stays set. */
-void MwVersionConfirmCheck(ULONG Renders, ULONG Presents, ULONG Seconds, BOOLEAN Stuck, ULONG Tdrs)
+ * far an armed boot has got since StartDevice succeeded goes into
+ * WddmProbeStage, flushed, at each step: what the next DriverEntry judges a
+ * boot that never confirmed by (wddm2plan.h). A boot is good when
+ * Mw2Confirm says so: renders, a job done, frames on the screen, 20 s up,
+ * nothing stuck, no TDR storm. Until then WddmProbeArmed stays set. */
+void MwVersionConfirmCheck(const MW_ADAPTER *A, BOOLEAN Stuck)
 {
-    static ULONG stage = MW2_STAGE_ARMED;
-    ULONG next;
+    MW_TRIAL_COUNTS c;
+    ULONG next, s;
 
-    UNREFERENCED_PARAMETER(Renders);
-    if (MwWddmProbe == 0 || ProbeConfirmed || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (Trial != TRIAL_STARTED)
         return;
-    next = Mw2StageNow(stage, Presents, Tdrs);
+    Counts(A, &c);
+    c.Renders -= TrialFrom.Renders;
+    c.Jobs -= TrialFrom.Jobs;
+    c.Presents -= TrialFrom.Presents;
+    if ((LONG)c.Presents < 0)
+        c.Presents = 0;         /* a flip shown again can be dropped again */
+    c.Tdrs -= TrialFrom.Tdrs;
+    s = (ULONG)((c.Since - TrialFrom.Since) / 10000000);
+    next = Mw2StageNow(ArmStage, c.Presents, c.Tdrs);
     if (next != 0) {
-        stage = next;
-        ParamWrite(L"WddmProbeStage", stage);
-        MwBc("stage %u at %u s: %u renders, %u presents, %u TDRs", stage, Seconds, (ULONG)ProbeRenders,
-             Presents, Tdrs);
+        ArmStage = next;
+        ParamWrite(L"WddmProbeStage", ArmStage);
+        MwBc("stage %u at %u s: %u renders, %u jobs, %u presents, %u TDRs", ArmStage, s, c.Renders, c.Jobs,
+             c.Presents, c.Tdrs);
     }
-    if (!Mw2Confirm((unsigned)ProbeRenders, Presents, (unsigned)Seconds, Stuck ? 1u : 0u, Tdrs))
-        return;
-    if (InterlockedExchange(&ProbeConfirmed, 1) != 0)
+    if (!Mw2Confirm(c.Renders, c.Jobs, c.Presents, s, Stuck ? 1u : 0u, c.Tdrs) ||
+        InterlockedCompareExchange(&Trial, TRIAL_CONFIRMED, TRIAL_STARTED) != TRIAL_STARTED)
         return;
     ParamWrite(L"WddmProbeArmed", 0);
-    ParamWrite(L"WddmProbeConfirmed", MwWddmProbe);
+    ParamWrite(L"WddmProbeConfirmed", ArmLevel);
     ParamWrite(L"WddmProbeHardMisses", 0);
     ParamWrite(L"WddmProbeSoftMisses", 0);
-    MwBc("confirmed: %u renders, %u presents, %u s up; WddmProbeArmed cleared%hs", (ULONG)ProbeRenders,
-         Presents, Seconds, MwWddmDefault ? "; the journal ends here (the default)" : "");
+    MwBc("confirmed: %u renders, %u jobs, %u presents, %u s up; WddmProbeArmed cleared%hs", c.Renders, c.Jobs,
+         c.Presents, s, MwWddmDefault ? "; the journal ends here (the default)" : "");
     /* A daily-driver boot: nothing more into the registry journal. */
     if (MwWddmDefault)
         MwBcEnd();

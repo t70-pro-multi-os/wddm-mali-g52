@@ -9,9 +9,10 @@
  * internal panel (display.c): levels 0 to 100 in percent, mapped through
  * the stock curve to DISP_PWM0's high width, ramped over about 120 ms
  * unless Windows turns smoothing off. DISP_PWM0 is GPU0's memory range at
- * 0x1100E000, taken by its address; its divider and period stay as the
- * firmware left them (panel_calc.h PnlPwmIdentify). Upstream's RK3576
- * backlight (backlight.c) finds nothing here.
+ * 0x1100E000, taken by its address and touched only once GPU0's BLRD says
+ * that its clock runs; its divider and period stay as the firmware left them
+ * (panel_calc.h PnlPwmIdentify). Upstream's RK3576 backlight (backlight.c)
+ * finds nothing here.
  *
  * The cap. GUID_THERMAL_COOLING_INTERFACE, answered for the adapter
  * (DeviceUid DISPLAY_ADAPTER_HW_ID): the ACPI thermal zone that lists GPU0
@@ -45,6 +46,7 @@
 
 #ifdef MALI_SOC_MT6789
 
+#include "mtdisp.h"
 #define RESHUB_USE_HELPER_ROUTINES
 #include <reshub.h>
 #include <gpio.h>
@@ -60,6 +62,8 @@
 #define PN_BRIDGE_VERSION       0x3Eu
 #define PN_BRIDGE_TRIES         5u              /* it6151_i2c_read_bytes: 5, 2 ms apart */
 #define PN_IO_MS                50u             /* a GPIO write or an I2C sequence, then cancelled */
+
+C_ASSERT(PNL_ACTION_NONE == PowerActionNone && PNL_ACTION_HIBERNATE == PowerActionHibernate);
 
 /* GUID_DEVINTERFACE_BRIGHTNESS and _2 (dispmprt.h), GUID_THERMAL_COOLING_
  * INTERFACE (poclass.h), kept here as backlight.c keeps its copies. */
@@ -89,30 +93,39 @@ static void PwmWr(void *Ctx, ULONG Off, ULONG V)
     WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Pn((MW_ADAPTER *)Ctx)->PwmVa + Off), V);
 }
 
+/* DSI0 without its clock reads as nothing there, which panel_calc.c takes
+ * for a link it cannot use, and takes no write. */
 static ULONG DsiRd(void *Ctx, ULONG Off)
 {
+    if (!MtdDsiClocked((MW_ADAPTER *)Ctx))
+        return ~0u;
     return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Pn((MW_ADAPTER *)Ctx)->DsiVa + Off));
 }
 
 static void DsiWr(void *Ctx, ULONG Off, ULONG V)
 {
-    WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Pn((MW_ADAPTER *)Ctx)->DsiVa + Off), V);
+    if (MtdDsiClocked((MW_ADAPTER *)Ctx))
+        WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)Pn((MW_ADAPTER *)Ctx)->DsiVa + Off), V);
 }
 
 /* ---- the backlight: DISP_PWM0, under Lock ---- */
+
+/* Rd NULL: GPU0 has no DISP_PWM0, or its clock did not run at the start. */
+static PNL_REGS PwmRegs(MW_ADAPTER *A)
+{
+    PNL_REGS r = { A, Pn(A)->PwmVa != NULL ? PwmRd : NULL, PwmWr };
+    return r;
+}
 
 /* High written, committed, read back; the first read-back that differs is
  * kept for PwmCheck. Any IRQL up to DISPATCH_LEVEL, Lock held. */
 static void PwmSetLocked(MW_ADAPTER *A, ULONG High)
 {
     MW_PANEL *p = Pn(A);
-    PNL_REGS r;
+    PNL_REGS r = PwmRegs(A);
     ULONG con1;
 
-    r.Ctx = A;
-    r.Rd = PwmRd;
-    r.Wr = PwmWr;
-    if (p->PwmVa == NULL || (High == p->High && p->PwmLive))
+    if (r.Rd == NULL || (High == p->High && p->PwmLive))
         return;
     con1 = PnlPwmWrite(&r, &p->Pwm, High);
     p->High = High;
@@ -550,53 +563,100 @@ NTSTATUS MwPanelQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi)
     return STATUS_NOT_SUPPORTED;
 }
 
-/* ---- start and stop ---- */
+/* ---- GPU0's methods (PASSIVE_LEVEL) ---- */
+
+#define PN_ACPI_HEAD    ((ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) + \
+                         (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data))
+#define PN_ACPI_BYTES   64u
+
+typedef union _PN_ACPI_OUT {
+    ACPI_EVAL_OUTPUT_BUFFER Out;
+    UCHAR Bytes[PN_ACPI_HEAD + PN_ACPI_BYTES];
+} PN_ACPI_OUT;
 
 /* As mt6789.c evaluates DFBI. */
-static NTSTATUS EvalPnlg(MW_ADAPTER *A, ULONG Signature, ACPI_EVAL_OUTPUT_BUFFER *Out, ULONG OutSize)
+static NTSTATUS EvalAs(MW_ADAPTER *A, ULONG Name, ULONG Signature, PN_ACPI_OUT *O)
 {
     ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
 
     RtlZeroMemory(&in, sizeof(in));
     in.Signature = Signature;
-    in.MethodNameAsUlong = (ULONG)'GLNP';       /* "PNLG" */
-    RtlZeroMemory(Out, OutSize);
-    return A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID, &in, sizeof(in), Out,
-                                        OutSize);
+    in.MethodNameAsUlong = Name;
+    RtlZeroMemory(O, sizeof(*O));
+    return A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID, &in, sizeof(in), &O->Out,
+                                        sizeof(*O));
 }
 
-/* GPU0's PNLG: one byte per GpioIo resource, its pin number. */
-static NTSTATUS ReadPnlg(MW_ADAPTER *A, UCHAR *Pins, ULONG Max, ULONG *Count)
+/* The method Name, which takes nothing and returns one value of Type, Min to
+ * Max bytes long. */
+static NTSTATUS Eval(MW_ADAPTER *A, ULONG Name, USHORT Type, ULONG Min, ULONG Max, PN_ACPI_OUT *O)
 {
-    const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
-                       (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
-    const ULONG outSize = head + 64;
-    ACPI_EVAL_OUTPUT_BUFFER *out;
+    const ACPI_METHOD_ARGUMENT *v = &O->Out.Argument[0];
     NTSTATUS st;
 
-    *Count = 0;
-    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
-    if (out == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
 #ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
-    st = EvalPnlg(A, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, out, outSize);
+    st = EvalAs(A, Name, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, O);
     if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND)
 #endif
-        st = EvalPnlg(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
-    if (NT_SUCCESS(st)) {
-        if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
-            !MtAcpiBufferBounds(out->Length, out->Count, out->Argument[0].Type,
-                                out->Argument[0].DataLength, outSize, head, ACPI_METHOD_ARGUMENT_BUFFER,
-                                PNL_ROLES, PNL_ROLES) || out->Argument[0].DataLength > Max)
-            st = STATUS_INVALID_PARAMETER;
-        else {
-            *Count = out->Argument[0].DataLength;
-            RtlCopyMemory(Pins, out->Argument[0].Data, *Count);
-        }
-    }
-    ExFreePoolWithTag(out, MW_TAG);
+        st = EvalAs(A, Name, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, O);
+    if (NT_SUCCESS(st) && (O->Out.Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+        !MtAcpiBufferBounds(O->Out.Length, O->Out.Count, v->Type, v->DataLength, sizeof(*O), PN_ACPI_HEAD, Type,
+                            Min, Max)))
+        st = STATUS_INVALID_PARAMETER;
     return st;
 }
+
+/* PNLG: one byte per GpioIo resource, its pin number. */
+static NTSTATUS ReadPnlg(MW_ADAPTER *A, UCHAR *Pins, ULONG Max, ULONG *Count)
+{
+    PN_ACPI_OUT o;
+    NTSTATUS st = Eval(A, (ULONG)'GLNP', ACPI_METHOD_ARGUMENT_BUFFER, PNL_ROLES, min(Max, PN_ACPI_BYTES), &o);
+
+    *Count = NT_SUCCESS(st) ? o.Out.Argument[0].DataLength : 0;
+    RtlCopyMemory(Pins, o.Out.Argument[0].Data, *Count);
+    return st;
+}
+
+/* BLRD: 1 while the firmware's display is valid and DISP_PWM0's mux and
+ * gates pass a clock. Without one the block does not answer. */
+static NTSTATUS PwmClocked(MW_ADAPTER *A)
+{
+    PN_ACPI_OUT o;
+    NTSTATUS st = Eval(A, (ULONG)'DRLB', ACPI_METHOD_ARGUMENT_INTEGER, sizeof(ULONG), sizeof(ULONG64), &o);
+
+    return !NT_SUCCESS(st) ? st : o.Out.Argument[0].Argument == 1 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+
+/* PNL_IO PwmBack. */
+static BOOLEAN IoPwmBack(void *Ctx)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Ctx;
+    MW_PANEL *p = Pn(a);
+    ULONG en = 0, con0 = 0, con1 = 0;
+    NTSTATUS st;
+    KIRQL irql;
+
+    if (p->PwmVa == NULL)
+        return TRUE;
+    st = PwmClocked(a);
+    if (NT_SUCCESS(st)) {
+        Rec(a, MT_STEP_BEGIN | MT_STEP_PANEL_PWM, STATUS_PENDING, 0, 0, 0, 0);
+        KeAcquireSpinLock(&p->Lock, &irql);
+        en = PwmRd(a, PNL_PWM_EN);
+        con0 = PwmRd(a, PNL_PWM_CON0);
+        con1 = PwmRd(a, PNL_PWM_CON1);
+        p->PwmLive = FALSE;
+        if (PnlPwmResume(&p->Pwm, en, con0, con1))
+            p->High = (en & 1u) ? PNL_HIGH(con1) : 0;
+        else
+            st = STATUS_DEVICE_NOT_READY;
+        KeReleaseSpinLock(&p->Lock, irql);
+    }
+    Rec(a, MT_STEP_PANEL_PWM, st, en, con0, con1, NT_SUCCESS(st) ? p->Pwm.Source | p->Pwm.Period << 16 : 0);
+    return (BOOLEAN)NT_SUCCESS(st);
+}
+
+/* ---- start and stop ---- */
 
 /* Check the ACPI route before MwDisplayStart takes the firmware framebuffer.
  * Do not open GPIO pins here: GpioClx may change their levels on connect.
@@ -739,10 +799,13 @@ void MwPanelStart(MW_ADAPTER *A)
                         (npins > 6 ? (ULONG)pins[6] << 16 : 0) | (npins > 7 ? (ULONG)pins[7] << 24 : 0)
                   : 0);
 
-    /* DISP_PWM0 as the firmware left it. A BEGIN first: if the block's
-     * clock were gated, the read is where it would stop. */
-    if (pwm)
+    /* DISP_PWM0 as the firmware left it. A BEGIN first: if the block did
+     * not answer after all, the read is where it would stop. */
+    st = pwm ? PwmClocked(A) : STATUS_NOT_FOUND;
+    if (NT_SUCCESS(st)) {
         p->PwmVa = MapBlock(MT_PWM_PA);
+        st = STATUS_INSUFFICIENT_RESOURCES;
+    }
     if (p->PwmVa != NULL) {
         ULONG en, con0, con1;
         Rec(A, MT_STEP_BEGIN | MT_STEP_PANEL_PWM, STATUS_PENDING, 0, 0, 0, 0);
@@ -759,12 +822,13 @@ void MwPanelStart(MW_ADAPTER *A)
         Rec(A, MT_STEP_PANEL_PWM, STATUS_SUCCESS, en, con0, con1,
             p->Pwm.Source | p->FwLevel << 8 | p->Pwm.Period << 16);
     } else {
-        Rec(A, MT_STEP_PANEL_PWM, pwm ? STATUS_INSUFFICIENT_RESOURCES : STATUS_NOT_FOUND, 0, 0, 0, 0);
+        Rec(A, MT_STEP_PANEL_PWM, st, 0, 0, 0, 0);
     }
 
     /* The PNL_IO functions. */
     p->Pnl.Io.Ctx = A;
     p->Pnl.Io.Backlight = IoBacklight;
+    p->Pnl.Io.PwmBack = IoPwmBack;
     p->Pnl.Io.GpioOpen = IoGpioOpen;
     p->Pnl.Io.GpioWr = IoGpioWr;
     p->Pnl.Io.SleepMs = IoSleepMs;
@@ -804,10 +868,45 @@ void MwPanelStart(MW_ADAPTER *A)
     BridgeCheck(A, 0);
 }
 
+/* One of SetPowerState's calls, Seq held. DISP_PWM0 is written by Windows'
+ * calls and the ramp again once the adapter is in D0 and PwmBack was not
+ * left waiting. */
+static void Power(MW_ADAPTER *A, BOOLEAN Adapter, BOOLEAN On, ULONG Action)
+{
+    MW_PANEL *p = Pn(A);
+    ULONG ons = p->Pnl.Ons;
+    NTSTATUS st;
+    KIRQL irql;
+
+    if (Adapter && !On) {
+        KeAcquireSpinLock(&p->Lock, &irql);
+        p->PwmPaused = TRUE;
+        p->Tick = PN_RAMP_TICKS;
+        KeCancelTimer(&p->Timer);
+        KeReleaseSpinLock(&p->Lock, irql);
+    }
+    st = PnlPower(&p->Pnl, Adapter, On, Action);
+    if (!p->Pnl.AdapterOff && !p->Pnl.AdapterResume) {
+        KeAcquireSpinLock(&p->Lock, &irql);
+        if (p->PwmPaused) {
+            p->PwmPaused = FALSE;
+            if (!p->Dark)
+                GoLocked(A, TargetHigh(p), p->Smooth);
+        }
+        KeReleaseSpinLock(&p->Lock, irql);
+        PwmCheck(A);
+    }
+    if (p->Pnl.State == PNL_LIT && p->Pnl.Ons != ons)
+        BridgeCheck(A, 1);
+    MwLog(A, L"PanelState", p->Pnl.State);
+    if (!NT_SUCCESS(st))
+        MwLog(A, L"Fail_Panel", (ULONG)st);
+}
+
 /* PASSIVE_LEVEL, from the adapter's stop and from RemoveDevice; safe to
  * repeat. The panel lit again for whoever has the screen next (Basic
- * Display, the next start), then everything let go: a pin keeps its
- * level (IoRestrictionNoneAndPreserve). */
+ * Display, the next start), also when the stop comes out of D0, then
+ * everything let go: a pin keeps its level (IoRestrictionNoneAndPreserve). */
 void MwPanelStop(MW_ADAPTER *A)
 {
     MW_PANEL *p = Pn(A);
@@ -816,8 +915,10 @@ void MwPanelStop(MW_ADAPTER *A)
     if (!p->Started)
         return;
     KeWaitForSingleObject(&p->Seq, Executive, KernelMode, FALSE, NULL);
-    if (!p->Pnl.AdapterOff && p->Pnl.State != PNL_LIT)
-        (void)PnlOn(&p->Pnl);
+    if (p->Pnl.State != PNL_LIT) {
+        p->Pnl.ChildOff = FALSE;
+        Power(A, p->Pnl.AdapterOff, TRUE, PNL_ACTION_NONE);
+    }
     KeAcquireSpinLock(&p->Lock, &irql);
     p->Tick = PN_RAMP_TICKS;
     p->Started = FALSE;
@@ -845,63 +946,12 @@ void MwPanelStop(MW_ADAPTER *A)
 static void PanelPower(MW_ADAPTER *A, BOOLEAN Adapter, DEVICE_POWER_STATE State, POWER_ACTION Action)
 {
     MW_PANEL *p = Pn(A);
-    BOOLEAN on = State == PowerDeviceD0;
-    NTSTATUS st;
-    ULONG ons;
 
     if (!p->Started)
         return;
     KeWaitForSingleObject(&p->Seq, Executive, KernelMode, FALSE, NULL);
-    if (!p->Started) {
-        KeReleaseMutex(&p->Seq, FALSE);
-        return;
-    }
-    if (Adapter && !on) {
-        KIRQL irql;
-        KeAcquireSpinLock(&p->Lock, &irql);
-        p->PwmPaused = TRUE;
-        p->Tick = PN_RAMP_TICKS;
-        KeCancelTimer(&p->Timer);
-        KeReleaseSpinLock(&p->Lock, irql);
-    }
-    ons = p->Pnl.Ons;
-    if (Adapter && on && p->Pnl.AdapterResume && p->PwmVa != NULL) {
-        ULONG en, con0, con1, source;
-        KIRQL irql;
-        Rec(A, MT_STEP_BEGIN | MT_STEP_PANEL_PWM, STATUS_PENDING, 0, 0, 0, 0);
-        KeAcquireSpinLock(&p->Lock, &irql);
-        en = PwmRd(A, PNL_PWM_EN);
-        con0 = PwmRd(A, PNL_PWM_CON0);
-        con1 = PwmRd(A, PNL_PWM_CON1);
-        p->PwmLive = FALSE;
-        if (!PnlPwmResume(&p->Pwm, en, con0, con1)) {
-            KeReleaseSpinLock(&p->Lock, irql);
-            Rec(A, MT_STEP_PANEL_PWM, STATUS_DEVICE_NOT_READY, en, con0, con1, 0);
-            KeReleaseMutex(&p->Seq, FALSE);
-            return;
-        }
-        p->High = (en & 1u) ? PNL_HIGH(con1) : 0;
-        source = p->Pwm.Source | p->Pwm.Period << 16;
-        KeReleaseSpinLock(&p->Lock, irql);
-        Rec(A, MT_STEP_PANEL_PWM, STATUS_SUCCESS, en, con0, con1, source);
-    }
-    st = PnlPower(&p->Pnl, Adapter, on, (ULONG)Action);
-    if (Adapter && on) {
-        KIRQL irql;
-        KeAcquireSpinLock(&p->Lock, &irql);
-        if (p->PwmPaused) {
-            p->PwmPaused = FALSE;
-            if (!p->Dark)
-                GoLocked(A, TargetHigh(p), p->Smooth);
-        }
-        KeReleaseSpinLock(&p->Lock, irql);
-        PwmCheck(A);
-    }
-    if (p->Pnl.State == PNL_LIT && p->Pnl.Ons != ons)
-        BridgeCheck(A, 1);
-    MwLog(A, L"PanelState", p->Pnl.State);
-    if (!NT_SUCCESS(st))
-        MwLog(A, L"Fail_Panel", (ULONG)st);
+    if (p->Started)
+        Power(A, Adapter, State == PowerDeviceD0, (ULONG)Action);
     KeReleaseMutex(&p->Seq, FALSE);
 }
 
@@ -913,6 +963,16 @@ void MwPanelPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action)
 void MwPanelAdapterPower(MW_ADAPTER *A, DEVICE_POWER_STATE State, POWER_ACTION Action)
 {
     PanelPower(A, TRUE, State, Action);
+}
+
+/* DxgkDdiSystemDisplayEnable (display.c), any IRQL: no other processor runs,
+ * so no lock. Without a panel started it is as the firmware left it. */
+BOOLEAN MwPanelBugcheck(MW_ADAPTER *A)
+{
+    MW_PANEL *p = Pn(A);
+    PNL_REGS r = PwmRegs(A);
+
+    return !p->Started || PnlBugcheck(&p->Pnl, p->Dark, &r, &p->Pwm, TargetHigh(p));
 }
 
 #endif /* MALI_SOC_MT6789 */

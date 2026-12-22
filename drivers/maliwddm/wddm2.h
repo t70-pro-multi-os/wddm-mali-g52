@@ -27,6 +27,7 @@ extern ULONG MwWddmProbeResult;
 #define MW_PROBE_NO_KEY     MW2_RESULT_NO_KEY
 #define MW_PROBE_ARM_FAILED MW2_RESULT_ARM_FAILED
 #define MW_PROBE_STAYED_BACK MW2_RESULT_STAYED_BACK
+#define MW_PROBE_REFUSED    MW2_RESULT_REFUSED
 
 /* What the 2.x driver says about itself (wddm2plan.h), set in DriverEntry. */
 extern MW2_PLAN MwPlan;
@@ -34,8 +35,10 @@ extern ULONG MwWddm2Budget;     /* Wddm2Budget: segment budget flags at 2.x (def
 extern ULONG MwWddm2LocalBudget; /* Wddm2LocalBudget: the local budget group, not non-local (default 1) */
 
 void MwVersionInit(PUNICODE_STRING RegistryPath);
-void MwVersionRendered(void);
-void MwVersionConfirmCheck(ULONG Renders, ULONG Presents, ULONG Seconds, BOOLEAN Stuck, ULONG Tdrs);
+void MwVersionStarting(void);
+void MwVersionStarted(const MW_ADAPTER *A, NTSTATUS Status);
+BOOLEAN MwVersionPending(void);
+void MwVersionConfirmCheck(const MW_ADAPTER *A, BOOLEAN Stuck);
 extern ULONG MwWddmFallbackReason;
 DXGKDDI_COLLECTDIAGNOSTICINFO MwCollectDiagnosticInfo;
 NTSTATUS MwQueryPhysicalAdapterCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info);
@@ -58,14 +61,15 @@ typedef struct _MW_DDI_SLOT {
 void MwDdiEnter(MW_DDI_SLOT *S);
 NTSTATUS MwDdiExit(MW_DDI_SLOT *S, NTSTATUS St);
 void MwProbePagingOp(ULONG Op, BOOLEAN Refused);
-void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value);
+void MwProbeInit(void);
+void MwLogPut(PCWSTR Name, ULONG Value);    /* MwLog's: written by the watchdog's thread */
 void MwProbeStart(MW_ADAPTER *A);
 void MwProbeStop(MW_ADAPTER *A);
 
 /* probe.c: the boot journal, Services\maliwddm\Probe\Boot<n>. One REG_SZ
- * per event, each flushed to disk before the DDI it names runs, from
- * DriverEntry on and only while a probe is in effect. PASSIVE_LEVEL only;
- * elsewhere a call does nothing (the watchdog's counters cover it). */
+ * per event, from DriverEntry on and only while a probe is in effect,
+ * written by the watchdog's thread as MwLog's values are. PASSIVE_LEVEL
+ * only; elsewhere a call does nothing (the watchdog's counters cover it). */
 void MwBcInit(PUNICODE_STRING RegistryPath, ULONG BootNumber, ULONG Max);
 void MwBc(PCSTR Fmt, ...);
 BOOLEAN MwBcOn(void);
@@ -100,7 +104,7 @@ extern ULONG MwWddm2PowerDdis;          /* Wddm2PowerDdis: CalibrateGpuClock, Se
 ULONG MwNodeCount(void);
 BOOLEAN MwGpuMmu(void);
 NTSTATUS MwCopyNodeSubmit(MW_ADAPTER *A, ULONG Fence);
-ULONG MwCopyNodeFence(void);
+ULONG MwCopyNodeFence(const MW_ADAPTER *A);
 NTSTATUS MwCopyNodePreempt(MW_ADAPTER *A, ULONG PreemptionFence);
 void Mw2xDriverCaps(MW_ADAPTER *A, DXGK_DRIVERCAPS *Caps, UINT Size);
 NTSTATUS MwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Info);
@@ -115,7 +119,7 @@ DXGKDDI_CALIBRATEGPUCLOCK MwCalibrateGpuClock;
 DXGKDDI_SETSTABLEPOWERSTATE MwSetStablePowerState;
 BOOLEAN Mw2xPagingOp(MW_ADAPTER *A, DXGKARG_BUILDPAGINGBUFFER *Arg);
 NTSTATUS Mw2xPagingFill(DXGKARG_BUILDPAGINGBUFFER *Arg);
-void Mw2xCounters(ULONG *Out, ULONG Count);
+void Mw2xCounters(const MW_ADAPTER *A, ULONG *Out, ULONG Count);
 void Mw2xRotationSupport(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *R);
 void Mw2xBcQai(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info, NTSTATUS St);
 

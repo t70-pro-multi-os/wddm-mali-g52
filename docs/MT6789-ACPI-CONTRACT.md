@@ -1,10 +1,22 @@
 # T70 Pro GPU ACPI contract
 
-`GPU0` (`ACPI\HANA678E`) is the sole WDDM display adapter. Its `_CRS`
-contains Mali, MFG_TOP, MMSYS, OVL, RDMA, colour, DSI and PWM ranges, the
+`GPU0` (`ACPI\HANA678E`) is the sole display adapter: no other device has a
+display class or lists one of its ranges, which Mu-Silicium's
+`verify-acpi.py` checks. Its `_CRS`
+contains Mali, MFG_TOP, MMSYS, OVL, RDMA, colour, DSI and PWM ranges
+([the list](MT6789.md#gpu0-in-acpi)), the
 GPU/MMU/JOB interrupts, and eight `GpioIo` connections to `GPO0`. `PNLG`
 names the pins in connection order. `DFBI`, `EDID` and `DVIN` each return one
-ACPI buffer. `SPM0` supplies the MFG power lease; GPU0's `_DEP` names it.
+ACPI buffer. `DRDY` and `BLRD` return an integer: one when the firmware's
+handoff record is valid, and one when DISP_PWM0's mux and gates also pass a
+clock. Evaluate `BLRD` before the first access to the PWM. `SPM0` supplies the
+MFG power lease; GPU0's `_DEP` names it.
+
+`_CLS` is 03/02/00. Windows' own display.inf does not match that subclass, so
+without a driver of ours GPU0 stays idle and Microsoft Basic Display draws on
+`ROOT\BasicDisplay`, as it does when a start fails. The three interrupts are
+level triggered, and Windows starts a miniport on GPU0 only if it registers an
+interrupt routine; a display-only driver returns FALSE from it.
 
 The GPO0 connection resources themselves describe the GPIO controller
 dependency. VCU0 is a separately started codec/IOMMU provider: the display

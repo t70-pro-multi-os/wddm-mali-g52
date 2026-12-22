@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Cross-link the MT6789 WDM and KMDF projects with LLVM and the ARM64 WDK.
-The new kernel binaries are unsigned. Provide a local build number and a
-Toolchain directory with the packages from Mu-Silicium/Windows/prepare-toolchain.py.
-The optional packaging step preserves existing user-mode DLLs byte for byte.
-Check ABI compatibility before choosing a Mesa input. It produces no catalog.
+The new kernel binaries are unsigned. --toolchain is the directory with the
+packages from Mu-Silicium/Windows/prepare-toolchain.py. --build goes into the
+DriverVer (the commit's date, 1.0.<build>.0) and into the driver's records: a
+number higher than any installed one, and never one used before. The .pdb and
+.map of each driver stay in --out.
+The optional packaging step preserves existing user-mode DLLs byte for byte:
+--mesa-bundle is the maliwddm-arm64 artifact of a CI run whose user-mode inputs
+are this tree's. It produces no catalog.
 """
 import argparse
 import concurrent.futures
@@ -13,12 +17,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "10.0.26100.0"
-MT6789_DRIVER_BUILD = 60
 
 
 def counters(src, dest):
@@ -96,9 +100,26 @@ def run(cmd):
     result.check_returncode()
 
 
+def git(*argv):
+    return subprocess.check_output(["git", *argv], cwd=ROOT, text=True).strip()
+
+
+def user_mode_source(bundle):
+    """The Mesa run the CI package's DLLs come from; their inputs must be this tree's."""
+    source = json.loads((bundle / "source.json").read_text())
+    commit = source["mesa_commit"]
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    inputs = shlex.split(re.search(r"inputs=\((\.github/workflows/mesa\.yml .*)\)", ci)[1])
+    if git("diff", "--name-only", commit, "--", *inputs) or git("ls-files", "-o", "--exclude-standard", "--", *inputs):
+        raise ValueError(f"the user-mode files are of {commit}, whose inputs are not this tree's: they need a new Mesa run")
+    return f"of Mesa run {source['mesa_run']} ({commit[:12]})"
+
+
 def package(args):
     """Stage just the two unsigned driver folders with an explicit, hashed Mesa input."""
     bundle = args.mesa_bundle.resolve()
+    source = {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain")),
+              "build": args.build, "user_mode": user_mode_source(bundle)}
     sums = {}
     for row in (bundle / "SHA256SUMS").read_text().splitlines():
         digest, name = row.split(None, 1)
@@ -108,8 +129,8 @@ def package(args):
     mesa = {f"mali{group}_{arch}.dll" for group in ("gl", "umd")
             for arch in ("arm64", "x86", "x64", "fwd")} | {"malivk_arm64.dll", "malivk.json"}
     project = ROOT / "drivers"
-    timestamp = subprocess.check_output(["git", "log", "-1", "--format=%ct"], cwd=ROOT)
-    stamp = datetime.datetime.fromtimestamp(int(timestamp), datetime.timezone.utc).strftime("%m/%d/%Y")
+    timestamp = int(git("log", "-1", "--format=%ct"))
+    stamp = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).strftime("%m/%d/%Y")
     version = f"{stamp},1.0.{args.build}.0"
     payload = {}
     for name in sorted(mesa):
@@ -147,7 +168,8 @@ def package(args):
         folder.mkdir()
         for name, data in contents.items():
             (folder / name).write_bytes(data)
-    print("Staged", version, "with verified Mesa inputs from", bundle)
+    (args.package_dir / "source.json").write_text(json.dumps(source, indent=2) + "\n")
+    print("Staged", version, "with user-mode files", source["user_mode"])
 
 
 def build(args):
@@ -167,7 +189,7 @@ def build(args):
     overlay.write_text(json.dumps({"version": 0, "case-sensitive": False, "roots": roots}))
     lib = wdk / "Lib" / VERSION / "km/ARM64"
     wdf = wdk / "Lib/wdf/kmdf/ARM64/1.33"
-    flags = ["clang-cl", "--target=arm64-pc-windows-msvc", "/nologo", "/c", "/kernel", "/O2",
+    flags = ["clang-cl", "--target=arm64-pc-windows-msvc", "/nologo", "/c", "/kernel", "/O2", "/Z7",
              "/GS", "/guard:cf", "/Gy", "/Zl", "/W4", "/WX", "/D_ARM64_", "/DWIN64", "/DWINVER=0x0A00",
              "/D_WIN32_WINNT=0x0A00", "/DMALI_SOC_MT6789=1", "/DMW_BUILD=" + str(args.build),
              "/clang:-Wno-invalid-token-paste", "/clang:-Wno-nonportable-include-path",
@@ -205,6 +227,7 @@ def build(args):
              "/machine:arm64", "/subsystem:native,10.00", "/osversion:10.0", "/nodefaultlib",
              "/entry:" + entry, "/dynamicbase", "/nxcompat", "/guard:cf", "/tsaware:no", "/release", "/Brepro",
              "/opt:ref", "/opt:icf", "/map:" + str(image.with_suffix(".map")), "/out:" + str(image),
+             "/debug", "/pdb:" + str(image.with_suffix(".pdb")), "/pdbaltpath:%_PDB%",
              *map(str, [*objects, *extra, lib / "ntoskrnl.lib", lib / "hal.lib",
                         lib / "libcntpr.lib", lib / "bufferoverflowfastfailk.lib"])])
         print(driver, len(sources), hashlib.sha256(image.read_bytes()).hexdigest(), flush=True)
@@ -214,10 +237,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--toolchain", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--build", type=int, default=MT6789_DRIVER_BUILD,
-                        help=f"MT6789 driver build number (default: {MT6789_DRIVER_BUILD})")
-    parser.add_argument("--package-dir", type=Path, help="new destination for both driver folders")
-    parser.add_argument("--mesa-bundle", type=Path, help="compatible UMD bundle with SHA256SUMS and maliwddm/")
+    parser.add_argument("--build", type=int, required=True, help="driver build number, higher than any installed one")
+    parser.add_argument("--package-dir", type=Path, help="new destination for both driver folders and source.json")
+    parser.add_argument("--mesa-bundle", type=Path, help="CI package with source.json, SHA256SUMS and maliwddm/")
     options = parser.parse_args()
     if bool(options.mesa_bundle) != bool(options.package_dir):
         parser.error("--package-dir and --mesa-bundle must be used together")

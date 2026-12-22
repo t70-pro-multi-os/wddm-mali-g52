@@ -44,6 +44,8 @@ static uint8_t l2_used[L2_COUNT];
 static uint32_t regs[MMU_BLKS][0x400];
 static unsigned writes, inval_all, inval_range, stall_polls, syncs;
 static unsigned stuck_block, stuck_offset;
+static int pt_stuck;		/* PT_BASE keeps what it has */
+static uint32_t pt_low;		/* bits it reads back below the table's address */
 static uint32_t last_wr_off[64];
 static unsigned last_wr_n;
 
@@ -77,6 +79,11 @@ static void m_wr(void *ctx, unsigned blk, uint32_t off, uint32_t val)
 	writes++;
 	if (stuck_offset && blk == stuck_block && off == stuck_offset)
 		return;
+	if (blk == MMU_BLK_IOMMU && off == MMU_PT_BASE) {
+		if (pt_stuck)
+			return;
+		val |= pt_low;
+	}
 	if (blk == MMU_BLK_IOMMU && last_wr_n < 64)
 		last_wr_off[last_wr_n++] = off;
 	if (blk == MMU_BLK_IOMMU && off == MMU_INVALIDATE) {
@@ -134,7 +141,7 @@ static uint64_t ext_pa(uint32_t e, uint32_t mask)
 /* The walker: the physical address for iova, or ~0 for a fault. */
 static uint64_t walk(uint64_t iova)
 {
-	uint32_t base = regs[MMU_BLK_IOMMU][MMU_PT_BASE / 4], e1, e2;
+	uint32_t base = regs[MMU_BLK_IOMMU][MMU_PT_BASE / 4] & ~(MMU_L1_BYTES - 1), e1, e2;
 	uint32_t *t1, *t2;
 
 	if (!base)
@@ -180,6 +187,8 @@ static void reset_model(void)
 	memset(regs, 0, sizeof(regs));
 	memset(tlb, 0, sizeof(tlb));
 	writes = inval_all = inval_range = stall_polls = syncs = last_wr_n = 0;
+	pt_stuck = 0;
+	pt_low = 0;
 	/* What the firmware leaves: bits other than MMU_EN set on the ports,
 	 * register defaults in the IOMMU. */
 	regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] = 0x2;
@@ -270,6 +279,32 @@ static void test_take(void)
 	CHECK(walk(0) == ~0ull && walk(FB_PA) == ~0ull);
 	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == 0x2 && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == 0x8);
 	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(3) / 4] == 0x1);
+	CHECK(M.pt_live == L1_PA);
+}
+
+/* The tablet's PT_BASE read 0x4 with no table: bits below the table's
+ * 64 KiB are the IOMMU's. One that does not take the table is not ours. */
+static void test_take_read_back(void)
+{
+	uint32_t *r = regs[MMU_BLK_IOMMU];
+	struct mmu_boot b;
+
+	reset_model();
+	pt_low = 0x4;
+	r[MMU_PT_BASE / 4] = 0x4;
+	mmu_snapshot(&M, &b);
+	CHECK(mmu_take(&M, &b) == MMU_OK && M.owned && M.pt_live == (L1_PA | 0x4));
+	writes = 0;
+	CHECK(mmu_restore(&M) == MMU_OK && inval_all == 1);	/* still running */
+
+	/* What it read instead stays for the record. */
+	reset_model();
+	pt_stuck = 1;
+	r[MMU_PT_BASE / 4] = 0x4;
+	mmu_snapshot(&M, &b);
+	CHECK(mmu_take(&M, &b) == MMU_E_IO && !M.owned && M.pt_live == 0x4);
+	CHECK(r[MMU_INT_CONTROL0 / 4] == 0 && r[MMU_INT_MAIN_CONTROL / 4] == 0);
+	CHECK(mmu_isr(&M, 0) == MMU_ISR_NONE);
 }
 
 static void test_table_address_range(void)
@@ -435,6 +470,21 @@ static void test_invalidate_timeout(void)
 	mmu_disp_release(&M, token);
 }
 
+/* What the stock files hand back, and the range checks on it. */
+static void test_codec_address(void)
+{
+	const uint64_t base = MMU_VDEC_BASE + 0x40000, size = 3 * MMU_PAGE;
+
+	CHECK(mmu_codec_address(base) == base && mmu_codec_address((uint32_t)base) == base);
+	CHECK(mmu_codec_address((uint32_t)MMU_CODEC_BASE) == MMU_CODEC_BASE);
+	CHECK(mmu_codec_inside(base, size, base, size) && mmu_codec_inside(base, size, base + size - 1, 1));
+	CHECK(mmu_codec_inside(base, size, base + 5, 0) && mmu_codec_inside(base, size, base + size, 0));
+	CHECK(!mmu_codec_inside(base, size, base + size, 1) && !mmu_codec_inside(base, size, base + 1, size));
+	CHECK(!mmu_codec_inside(base, size, base - 1, 1) && !mmu_codec_inside(base, size, base - 1, 0));
+	CHECK(!mmu_codec_inside(base, size, base + 1, ~0ull) && !mmu_codec_inside(base, size, ~0ull, 2));
+	CHECK(!mmu_codec_inside(base, size, 0, 1));
+}
+
 static void test_codec_window(void)
 {
 	uint64_t pfn[259], first = 0, second = 0, retry = 0;
@@ -491,8 +541,11 @@ static void test_codec_window(void)
 	CHECK(mmu_vdec_map(&M, pfn + 3, 2, &vdec_retry) == MMU_OK && vdec_retry == vdec_first);
 	CHECK(xlate(vdec_retry) == pfn[3] * MMU_PAGE);
 	stall_polls = MMU_INV_POLLS + 1;
-	CHECK(mmu_codec_unmap(&M, second, 4) == MMU_E_TIMEOUT && M.codec_fault);
+	CHECK(mmu_codec_unmap(&M, second, 4) == MMU_E_TIMEOUT && M.codec_stale && !M.codec_fault);
 	CHECK(mmu_codec_map(&M, pfn, 1, &retry) == MMU_E_STATE);
+	/* The pages may still be reachable: switching the codecs off does not help. */
+	mmu_codec_recover(&M);
+	CHECK(mmu_codec_faulted(&M) && mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_E_STATE);
 	CHECK(walk(wbase) == pfn[0] * MMU_PAGE);
 	stall_polls = 0;
 	mmu_disp_release(&M, token);
@@ -556,18 +609,25 @@ static void test_codec_routes(void)
 		CHECK(codec_xlate(MMU_BLK_LARB7, port, (uint32_t)iova) == pfn * MMU_PAGE);
 	}
 	CHECK(d[LARB_PORT(14) / 4] == cfg && e[LARB_PORT(13) / 4] == cfg);
-	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == 0x2);
+	/* mtk_smi_larb_mt6789_bwl's rows for larb4 and larb7. */
+	for (unsigned port = 0; port < 14; port++)
+		CHECK(d[LARB_OSTDL(port) / 4] == ((const uint8_t[]){ 40, 1, 12, 1, 1, 1, 1, 1, 1, 2, 24, 1, 2, 2 })[port]);
+	for (unsigned port = 0; port < 13; port++)
+		CHECK(e[LARB_OSTDL(port) / 4] == ((const uint8_t[]){ 1, 3, 1, 1, 1, 3, 2, 13, 7, 5, 3, 1, 5 })[port]);
+	CHECK(d[LARB_OSTDL(14) / 4] == 0 && e[LARB_OSTDL(13) / 4] == 0);
+	CHECK(d[LARB_CMD_THRT / 4] == 0x370256 && e[LARB_CMD_THRT / 4] == 0x370256);
+	CHECK(d[LARB_SW_FLAG / 4] == 1 && e[LARB_SW_FLAG / 4] == 1);
+	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == 0x2 && regs[MMU_BLK_LARB0][LARB_OSTDL(1) / 4] == 0);
 	CHECK(mmu_codec_routed(&M) && mmu_restore(&M) == MMU_E_BUSY && mmu_drop(&M) == MMU_E_BUSY);
 	CHECK(walk(wbase) == pfn * MMU_PAGE);
 
-	/* The journal only restores routing bits. A later QoS change stays. */
-	d[LARB_PORT(1) / 4] |= 0x1000000;
-	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK);
-	CHECK(d[LARB_PORT(1) / 4] == (cfg | 0x1000000));
-	CHECK(d[LARB_PORT(13) / 4] == cfg && e[LARB_PORT(0) / 4] == routed);
+	/* The end of a route touches no larb: the power is gone by then, and
+	 * nothing puts a live port back to bypass. */
+	writes = 0;
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK && !M.routed[MMU_CODEC_VDEC]);
 	CHECK(mmu_codec_routed(&M) && mmu_drop(&M) == MMU_E_BUSY);
-	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_OK);
-	CHECK(e[LARB_PORT(12) / 4] == cfg && !mmu_codec_routed(&M));
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_OK && !mmu_codec_routed(&M));
+	CHECK(writes == 0 && d[LARB_PORT(13) / 4] == routed && e[LARB_PORT(12) / 4] == routed);
 	CHECK(mmu_codec_unmap(&M, iova, 1) == MMU_OK);
 	mmu_disp_release(&M, token);
 	CHECK(mmu_drop(&M) == MMU_OK);
@@ -575,15 +635,16 @@ static void test_codec_routes(void)
 
 static void test_codec_route_failures(void)
 {
-	uint32_t *d = regs[MMU_BLK_LARB4], *e = regs[MMU_BLK_LARB7];
-	unsigned before;
+	uint32_t *d = regs[MMU_BLK_LARB4];
 
+	/* A failure half way keeps the table until the power is off. */
 	take();
 	d[LARB_PORT(13) / 4] = 0xffffffffu;
-	before = writes;
 	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_E_IO);
-	CHECK(!mmu_codec_routed(&M) && writes == before);
-	d[LARB_PORT(13) / 4] = 0;
+	CHECK(d[LARB_PORT(13) / 4] == 0xffffffffu && mmu_codec_routed(&M));
+	CHECK(mmu_drop(&M) == MMU_E_BUSY && M.owned);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK && !mmu_codec_routed(&M));
+	memset(d, 0, sizeof(regs[MMU_BLK_LARB4]));
 
 	stuck_block = MMU_BLK_LARB4;
 	stuck_offset = LARB_PORT(5);
@@ -591,18 +652,8 @@ static void test_codec_route_failures(void)
 	CHECK(d[LARB_PORT(4) / 4] == (LARB_BANK_SEL(1) | LARB_MMU_EN));
 	CHECK(d[LARB_PORT(6) / 4] == 0 && mmu_codec_routed(&M));
 	CHECK(mmu_drop(&M) == MMU_E_BUSY && M.owned);
-	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK);
-	CHECK(!mmu_codec_routed(&M) && d[LARB_PORT(4) / 4] == 0);
-
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK && !mmu_codec_routed(&M));
 	stuck_offset = 0;
-	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 1) == MMU_OK);
-	stuck_block = MMU_BLK_LARB7;
-	stuck_offset = LARB_PORT(6);
-	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_E_IO);
-	CHECK(e[LARB_PORT(7) / 4] == 0 && (e[LARB_PORT(6) / 4] & LARB_MMU_EN));
-	CHECK(mmu_codec_routed(&M) && mmu_drop(&M) == MMU_E_BUSY);
-	stuck_offset = 0;
-	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_OK && !mmu_codec_routed(&M));
 	CHECK(mmu_drop(&M) == MMU_OK);
 }
 
@@ -634,19 +685,21 @@ static void test_ports(void)
 static void test_faults(void)
 {
 	uint32_t *r = regs[MMU_BLK_IOMMU], last = 0, pt, p1;
+	uint64_t pfn = 0x55555, iova = 0;
 
 	acquire();
 	CHECK(mmu_disp_ports(&M, token, 1, 1) == MMU_OK);
 	pt = r[MMU_PT_BASE / 4];
 	p1 = regs[MMU_BLK_LARB1][LARB_PORT(1) / 4];
-	/* Nothing pending: not ours. */
-	CHECK(mmu_isr(&M) == 0);
+	/* The line is only the IOMMU's: cleared whatever the status says. */
+	writes = 0;
+	CHECK(mmu_isr(&M, 5000) == MMU_ISR_HANDLED && writes == 1 && M.faults == 0);
 	/* A translation fault on MMU 0 in the window. */
 	r[MMU_FAULT_ST1 / 4] = 1u;
 	r[MMU0_FAULT_VA / 4] = (wbase + 0x3000u) | 1u;	/* layer bit */
 	r[MMU0_INT_ID / 4] = 0x1234;
 	writes = 0;
-	CHECK(mmu_isr(&M) == 1);
+	CHECK(mmu_isr(&M, 10000) == MMU_ISR_HANDLED);
 	CHECK(mmu_disp_faults(&M, token, &last) == 1 && last == wbase + 0x3000u);
 	CHECK(r[MMU_FAULT_ST1 / 4] == 0 && r[MMU_INT_CONTROL0 / 4] == MMU_INT_CONTROL0_EN);
 	CHECK(writes == 1);	/* only the clear */
@@ -655,15 +708,59 @@ static void test_faults(void)
 	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 1) == MMU_OK);
 	r[MMU_FAULT_ST1 / 4] = 1u | (1u << 7);
 	r[MMU1_FAULT_VA / 4] = 0x00200000u | (1u << 9);
-	CHECK(mmu_isr(&M) == 1);
+	CHECK(mmu_isr(&M, 20000) == MMU_ISR_HANDLED);
 	CHECK(mmu_disp_faults(&M, token, &last) == 2 && M.faults == 2);
 	CHECK(mmu_codec_faulted(&M) && mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_E_STATE);
+	/* No new route while the faulting one is up; with every codec off the
+	 * fault is over. Buffers can be mapped and freed throughout. */
+	CHECK(mmu_codec_map(&M, &pfn, 1, &iova) == MMU_OK && mmu_codec_unmap(&M, iova, 1) == MMU_OK);
+	inval_all = 0;
+	mmu_codec_recover(&M);
+	CHECK(mmu_codec_faulted(&M) && inval_all == 0);
 	CHECK(mmu_codec_route(&M, MMU_CODEC_VENC, 0) == MMU_OK);
+	mmu_codec_recover(&M);
+	CHECK(!mmu_codec_faulted(&M) && inval_all == 1);
+	mmu_codec_recover(&M);
+	CHECK(inval_all == 1);
+	CHECK(mmu_codec_route(&M, MMU_CODEC_VDEC, 1) == MMU_OK && mmu_codec_route(&M, MMU_CODEC_VDEC, 0) == MMU_OK);
+	CHECK(r[MMU_PT_BASE / 4] == pt && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == p1);
 	/* Another error only. */
 	r[MMU_FAULT_ST0 / 4] = 1u << 2;
-	CHECK(mmu_isr(&M) == 1 && mmu_disp_faults(&M, token, NULL) == 2);
+	CHECK(mmu_isr(&M, 30000) == MMU_ISR_HANDLED && mmu_disp_faults(&M, token, NULL) == 2);
 	CHECK(mmu_disp_faults(&M, token + 2, &last) == 0 && last == 0);
 	mmu_disp_release(&M, token);
+}
+
+/* mtk_iommu_isr_record: a second interrupt within a second turns the
+ * interrupts off, whoever caused it, and mtk_iommu_isr_restart turns them
+ * on again. */
+static void test_isr_storm(void)
+{
+	uint32_t *r = regs[MMU_BLK_IOMMU];
+
+	acquire();
+	r[MMU_FAULT_ST1 / 4] = 1u;
+	r[MMU0_FAULT_VA / 4] = wbase + 0x5000u;
+	CHECK(mmu_isr(&M, 5000) == MMU_ISR_HANDLED);
+	r[MMU_FAULT_ST1 / 4] = 1u;
+	CHECK(mmu_isr(&M, 6000) == MMU_ISR_PAUSED && M.isr_pauses == 1);
+	CHECK(mmu_disp_faults(&M, token, NULL) == 2 && r[MMU_FAULT_ST1 / 4] == 0);
+	CHECK(r[MMU_INT_CONTROL0 / 4] == 0 && r[MMU_INT_MAIN_CONTROL / 4] == 0);
+	writes = 0;
+	mmu_isr_resume(&M);
+	CHECK(r[MMU_INT_CONTROL0 / 4] == MMU_INT_CONTROL0_EN && r[MMU_INT_MAIN_CONTROL / 4] == MMU_INT_MAIN_EN);
+	CHECK(writes == 2);
+	mmu_isr_resume(&M);
+	CHECK(writes == 2);
+	/* A new count, and one interrupt a second is not a storm. */
+	CHECK(mmu_isr(&M, 16000) == MMU_ISR_HANDLED && mmu_isr(&M, 17001) == MMU_ISR_HANDLED);
+	CHECK(mmu_isr(&M, 18001) == MMU_ISR_PAUSED && M.isr_pauses == 2);
+	/* D0 entry starts a new count too; a dropped IOMMU stays quiet. */
+	CHECK(mmu_restore(&M) == MMU_OK && r[MMU_INT_MAIN_CONTROL / 4] == MMU_INT_MAIN_EN);
+	CHECK(mmu_isr(&M, 18002) == MMU_ISR_HANDLED && mmu_isr(&M, 18003) == MMU_ISR_PAUSED);
+	CHECK(mmu_drop(&M) == MMU_OK);
+	mmu_isr_resume(&M);
+	CHECK(r[MMU_INT_CONTROL0 / 4] == 0 && r[MMU_INT_MAIN_CONTROL / 4] == 0);
 }
 
 static void test_restore(void)
@@ -681,13 +778,35 @@ static void test_restore(void)
 	regs[MMU_BLK_LARB0][LARB_PORT(2) / 4] = 0x2;
 	memset(tlb, 0x0, sizeof(tlb));
 	CHECK(walk(FB_PA) == ~0ull);
-	CHECK(mmu_restore(&M) == MMU_OK);
+	CHECK(mmu_restore(&M) == MMU_OK && M.losses == 1);
 	CHECK(r[MMU_PT_BASE / 4] == mmu_ttbr(L1_PA));
 	CHECK(r[MMU_INT_MAIN_CONTROL / 4] == MMU_INT_MAIN_EN && r[MMU_IVRP_PADDR / 4] == (uint32_t)PROT_PA);
 	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == (0x2u | LARB_MMU_EN));
 	CHECK(regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] == 0);
 	CHECK(xlate(FB_PA + 4096) == FB_PA + 4096);
 	CHECK(xlate(wbase + 0x10000) == pfn * 4096);
+	/* DISP kept its power: nothing under a live scanout is rewritten. */
+	last_wr_n = inval_all = 0;
+	CHECK(mmu_restore(&M) == MMU_OK && inval_all == 0 && M.losses == 1);
+	for (unsigned i = 0; i < last_wr_n; i++)
+		CHECK(last_wr_off[i] == MMU_INT_CONTROL0 || last_wr_off[i] == MMU_INT_MAIN_CONTROL);
+	CHECK(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] == (0x2u | LARB_MMU_EN));
+	/* Lost again, and the display is first: bypass is always allowed, but
+	 * a port never translates through an IOMMU without its table. */
+	memset(regs, 0, sizeof(regs));
+	writes = 0;
+	CHECK(mmu_disp_ports(&M, token, 0, 1) == MMU_E_LOST && mmu_disp_ports(&M, token, 1, 1) == MMU_E_LOST);
+	CHECK(writes == 0 && M.disp.ports == 1);
+	CHECK(mmu_disp_ports(&M, token, 0, 0) == MMU_OK && M.disp.ports == 0);
+	CHECK(!(regs[MMU_BLK_LARB0][LARB_PORT(1) / 4] & LARB_MMU_EN));
+	CHECK(mmu_restore(&M) == MMU_OK && mmu_disp_ports(&M, token, 1, 1) == MMU_OK);
+	CHECK(xlate(FB_PA) == FB_PA && (regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] & LARB_MMU_EN));
+	/* An IOMMU that does not take the table back is reported. */
+	memset(regs, 0, sizeof(regs));
+	pt_stuck = 1;
+	CHECK(mmu_restore(&M) == MMU_E_IO && mmu_disp_ports(&M, token, 1, 1) == MMU_E_LOST && M.losses == 3);
+	CHECK(regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] == 0 && r[MMU_INT_MAIN_CONTROL / 4] == 0);
+	pt_stuck = 0;
 	mmu_disp_release(&M, token);
 }
 
@@ -715,7 +834,7 @@ static void test_release_and_drop(void)
 	CHECK(!M.owned && regs[MMU_BLK_IOMMU][MMU_PT_BASE / 4] == 0);
 	CHECK(regs[MMU_BLK_LARB1][LARB_PORT(0) / 4] == 0 && regs[MMU_BLK_LARB1][LARB_PORT(1) / 4] == 0x8);
 	CHECK(regs[MMU_BLK_IOMMU][MMU_INT_MAIN_CONTROL / 4] == 0);
-	CHECK(mmu_isr(&M) == 0);
+	CHECK(mmu_isr(&M, 0) == MMU_ISR_NONE);
 	CHECK(mmu_disp_map(&M, t2, b2, pfn, 1) == MMU_E_STATE);
 }
 
@@ -899,6 +1018,33 @@ static void test_devinfo(void)
 	CHECK(vcu_acpi_buffer(out, n, &data, &len) == 0 && len == sizeof(big) && vcu_devinfo_size(data, len) == -1);
 }
 
+/* The decoder's limits in LK's devinfo, as the stock QueryCapability reads
+ * them: the tablet's word, each size, each codec, and no word at all. */
+static void test_devinfo_limits(void)
+{
+	static const struct {
+		uint32_t word, width, height;
+	} sizes[] = {
+		{ 0x40004000u, 2560, 1440 }, { 0x40u, 2560, 1440 }, { 0x80u, 1920, 1088 }, { 0xc0u, 2048, 1088 },
+		{ ~0xc0u, 2560, 1440 },
+	};
+	uint8_t lk[4 + 4 * 4];
+	uint32_t word, width, height;
+
+	put32(lk, 4);
+	for (unsigned i = 0; i < 4; i++)
+		put32(lk + 4 + 4 * i, i == VCU_DEVINFO_CODEC_WORD ? 0x40004000u : ~0u);
+	CHECK(vcu_devinfo_codec(lk, sizeof(lk), &word) && word == 0x40004000u);
+	CHECK(!(word & (VCU_DEVINFO_NO_HEVC | VCU_DEVINFO_NO_VP9)));
+	CHECK(!vcu_devinfo_codec(lk, sizeof(lk) - 1, &word) && !word);
+	CHECK(!vcu_devinfo_codec(NULL, 0, &word) && !word);
+	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		vcu_devinfo_picture(sizes[i].word, &width, &height);
+		CHECK(width == sizes[i].width && height == sizes[i].height);
+	}
+	CHECK(VCU_DEVINFO_NO_HEVC == 0x100u && VCU_DEVINFO_NO_VP9 == 0x400u);
+}
+
 /* mtkvcu with what it kept of DVIN (DevinfoLen, Devinfo), and whether the
  * handle is the service's. */
 struct kmd {
@@ -1015,20 +1161,24 @@ int main(void)
 	test_encodings();
 	test_snapshot_and_verdict();
 	test_take();
+	test_take_read_back();
 	test_acquire();
 	test_placements();
 	test_map();
 	test_invalidate_timeout();
+	test_codec_address();
 	test_codec_window();
 	test_vdec_map_timeout();
 	test_codec_routes();
 	test_codec_route_failures();
 	test_ports();
 	test_faults();
+	test_isr_storm();
 	test_restore();
 	test_release_and_drop();
 	test_random();
 	test_devinfo();
+	test_devinfo_limits();
 	test_devinfo_driver();
 	free(l1_mem);
 	free(l2_mem);

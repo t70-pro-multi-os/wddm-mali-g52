@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-/* SCM lifecycle test for the driverless ARM64 WinPE guest. */
+/* SCM lifecycle test for the driverless ARM64 WinPE guest: of a service of
+ * its own, or of the one MtkVcodec.exe /register made when that is there. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -42,6 +43,7 @@ IMP DWORD GetFileAttributesW(const WCHAR *);
 IMP DWORD GetModuleFileNameW(HANDLE, WCHAR *, DWORD);
 IMP HANDLE OpenProcess(DWORD, BOOL, DWORD);
 IMP BOOL GetExitCodeProcess(HANDLE, DWORD *);
+IMP BOOL TerminateProcess(HANDLE, DWORD);
 IMP DWORD WaitForSingleObject(HANDLE, DWORD);
 IMP BOOL CloseHandle(HANDLE);
 IMP DWORD GetLastError(void);
@@ -65,6 +67,7 @@ IMP __attribute__((noreturn)) void ExitProcess(DWORD);
 #define SERVICE_CONTROL_STOP 1u
 #define SC_STATUS_PROCESS_INFO 0u
 #define SYNCHRONIZE 0x100000u
+#define PROCESS_TERMINATE 0x1u
 #define PROCESS_QUERY_LIMITED_INFORMATION 0x1000u
 #define ERROR_FILE_NOT_FOUND 2u
 #define ERROR_SERVICE_DOES_NOT_EXIST 1060u
@@ -77,6 +80,7 @@ IMP __attribute__((noreturn)) void ExitProcess(DWORD);
 #define DELETE_MS 5000u
 #define POLL_MS 100u
 #define RETRY_OBSERVE_MS 1250u
+#define STAY_MS 7000u	/* longer than the service's restart delay */
 
 static const WCHAR service_name[] = L"MtkVcodec";
 /* The harness locates this tagged disk and runs the controller from VCUTEST. */
@@ -280,6 +284,55 @@ out:
 	return ok;
 }
 
+/* Ended from outside, as mtkvcu ends a daemon that does not answer, the
+ * registered service is started again. A stop it is asked for holds. */
+static int restart(SC_HANDLE service)
+{
+	struct service_process_status status;
+	uint64_t start;
+	HANDLE process;
+	DWORD pid;
+	int ok;
+
+	if (!query(service, &status))
+		return 0;
+	if (!stoppable(&status))
+		return fail("the registered service does not run", status.status.state);
+	pid = status.pid;
+	process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+	if (!process)
+		return fail("OpenProcess", GetLastError());
+	start = GetTickCount64();
+	ok = TerminateProcess(process, 1);
+	CloseHandle(process);
+	if (!ok)
+		return fail("TerminateProcess", GetLastError());
+	do {
+		if (GetTickCount64() - start >= START_MS)
+			return fail("waiting for SCM to start it again", ERROR_TIMEOUT);
+		Sleep(POLL_MS);
+		if (!query(service, &status))
+			return 0;
+	} while (!stoppable(&status) || status.pid == pid);
+	print("RESULT SCM started the ended service again after ms ");
+	number((DWORD)(GetTickCount64() - start));
+	print("\r\n");
+
+	process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, status.pid);
+	if (!process)
+		return fail("OpenProcess", GetLastError());
+	ok = stop_cycle(service, process);
+	CloseHandle(process);
+	if (!ok)
+		return 0;
+	Sleep(STAY_MS);
+	if (!query(service, &status))
+		return 0;
+	if (status.status.state != SERVICE_STOPPED)
+		return fail("the stopped service was started again", status.status.state);
+	return 1;
+}
+
 static int absent(SC_HANDLE manager, const WCHAR *name, DWORD *error)
 {
 	SC_HANDLE service = OpenServiceW(manager, name, SERVICE_QUERY_STATUS);
@@ -325,9 +378,10 @@ static int remove_service(SC_HANDLE manager, SC_HANDLE service, int cycles_passe
 
 static int run(void)
 {
+	const DWORD access = SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE_ACCESS;
 	SC_HANDLE manager, service;
 	DWORD error;
-	int ok, removed;
+	int registered, ok, removed;
 
 	if (!set_paths())
 		return 0;
@@ -338,21 +392,24 @@ static int run(void)
 		CloseServiceHandle(manager);
 		return fail("expected the mtkvcu driver service to be absent", error);
 	}
+	service = OpenServiceW(manager, service_name, access);
+	registered = service != 0;
 	/* A NULL account selects LocalSystem. SCM has no dependency on mtkvcu. */
-	service = CreateServiceW(manager, service_name, service_name,
-				 SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE_ACCESS,
-				 SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-				 image_path, 0, 0, 0, 0, 0);
+	if (!service)
+		service = CreateServiceW(manager, service_name, service_name, access,
+					 SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+					 image_path, 0, 0, 0, 0, 0);
 	if (!service) {
 		error = GetLastError();
 		CloseServiceHandle(manager);
 		return fail("CreateServiceW", error);
 	}
-	ok = run_cycle(service, 1, first_log) && run_cycle(service, 2, second_log);
+	ok = registered ? restart(service) :
+			  run_cycle(service, 1, first_log) && run_cycle(service, 2, second_log);
 	removed = remove_service(manager, service, ok);
 	CloseServiceHandle(manager);
 	if (ok && removed)
-		print("RESULT SCM lifecycle passed\r\n");
+		print(registered ? "RESULT SCM restart passed\r\n" : "RESULT SCM lifecycle passed\r\n");
 	return ok && removed;
 }
 

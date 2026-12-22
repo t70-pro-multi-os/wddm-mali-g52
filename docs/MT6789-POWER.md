@@ -1,11 +1,13 @@
 # Powering the Mali-G57 on the T70 Pro
 
-The upstream driver expects the firmware to power the GPU (as edk2-rk3576
-does for the RK3576). On the T70 Pro the firmware does not: Mu-Silicium's
-`GpuPowerDxe` only surveys what the preloader left and records it at
-`0x43F7F500`, and GPU0's `_STA` is always present. The Windows driver
-powers the GPU itself, through the SoC power driver, in the stock order,
-and records every step (`MT6789-RECORD.md`, linked below).
+The firmware turns the GPU on, at the stock table's lowest point:
+Mu-Silicium's `GpuPowerDxe` (`T70_GPU_POWER_ON`, on by default) runs the
+stock module's power-on at ReadyToBoot, checks `GPU_ID` and writes what it
+found and what it left to a record at `0x43F7F500`. The Windows driver
+takes the GPU over as it is when that is just what its own power-on would
+leave, and otherwise turns it off and on again. From there it is the
+driver's, through the SoC power driver, in the stock order, and every step
+is recorded (`MT6789-RECORD.md`, linked below).
 
 The code is shared by both drivers:
 
@@ -34,26 +36,34 @@ See also [MT6789-RECORD.md](MT6789-RECORD.md) for the record.
   refuses a write that changes any other bit. An access outside the
   contract, or Leave with quarantine, poisons the lease: Enter and Release
   are refused until SPM0 restarts.
-- **GPU0** lists the Mali's registers and MFG_TOP in its `_CRS` (and the
-  display blocks, which this driver does not use yet). The driver takes
-  each range by its address, never by its position, and maps MFG_TOP
-  itself.
+- **GPU0** lists the Mali's registers, MFG_TOP and the display's blocks in
+  its `_CRS`. The driver takes each range by its address, never by its
+  position, and maps MFG_TOP itself.
 - **The driver** finds SPM0 by the device interface (exactly one), opens it
   for `FILE_READ_ATTRIBUTES` while it holds the lease, queries the
   interface (version 2 first, then 1; every function of the version
   present) and takes the lease once per start. Version 2, which DVFS
-  needs, is not in SPM0 yet ("What SPM0 has to add"). It never maps SPM, INFRACFG_AO, TOPCKGEN or APMIXEDSYS, and
-  never calls the PMIC PRM broker directly.
+  needs, is not in SPM0 yet ("What SPM0 has to add"). It never maps SPM,
+  INFRACFG_AO, TOPCKGEN or APMIXEDSYS, and never calls the PMIC PRM broker
+  directly.
+
+Enter holds SPM0's one hardware gate, which the radios', the camera's and
+the codecs' power leases wait on too. So between Enter and Leave the record
+stays in memory, but for a start on trial, which names the step that hangs
+(MT6789-RECORD.md, "When an entry reaches the disk"), and between two uses of
+the GPU the PMIC, whose transfers are the slowest part of a sequence, is not
+asked at all.
 
 When the GPU is powered:
 
 | | maliwddm | malikm |
 |---|---|---|
-| Lease taken | first power-on | PrepareHardware |
-| On | StartDevice, before MkGpuInit; SetPowerState(adapter, D0) if the GPU was up | D0Entry |
+| Lease taken | StartDevice, after the resources and the guard | PrepareHardware |
+| On | StartDevice, before the display is taken over; then at F0, at D0 and for a submission ([MT6789-RUNTIME-POWER.md](MT6789-RUNTIME-POWER.md)) | D0Entry |
+| Off, the rails kept | F1, after 10 ms | |
 | Off | SetPowerState(adapter, D1 to D3); the stop | D0Exit; a D0Entry that fails |
-| Lease given back | the end of the stop, or RemoveDevice after a failed start | ReleaseHardware |
-| A power-on that fails | the GPU stays off, the adapter displays without it | D0Entry fails |
+| Lease given back | the end of the stop, or of a start that failed | ReleaseHardware |
+| A power-on that fails | at the start: the start fails and the basic display driver keeps the panel; later: tried again at the next use | D0Entry fails |
 
 Before the power domains go off the GPU is marked not ready inside the
 interrupt's lock (maliwddm) or the device lock (malikm), so no ISR, job
@@ -98,6 +108,7 @@ against stock sources instead of the hardware:
 | BG3D gate | before `mfg_pll_sel` | after `mfg_pll_sel` | KO |
 | GPU timestamp `MFG_TOP +0x130` = 3 | separate function | right after the clocks, inside power on | KO |
 | Operating table | 45 points, 1100 MHz 850 mV to 390 MHz 625 mV | same 45 frequencies and post-dividers, up to 50 mV more: 1100 MHz 900 mV to 390 MHz 675 mV, `vsram_gpu` 750 mV at the bottom | KO, one row |
+| Coherency port `INFRACFG_AO +0x290` bit 9 (`__gpufreq_init_acp`, "disable acp") | at the module's start, after its first power-on | the same (0x33e8 to 0x341c) | KO, looked at after every power-on |
 
 Identical in SRC and KO: the MFG0 to MFG3 sequence (`PWR_CON` `0x308` to
 `0x314`, status `0x16C`/`0x170` bits 2 to 5, 10 us polls, 100 us before
@@ -113,7 +124,7 @@ MFG1 and MFG2, and the `MFG_TOP` writes. The DT operating table
 | MFG_TOP | `0x13FBF000`, 0x1000 | GPU0 `_CRS`, mapped by the driver |
 | Interrupts GPU, MMU, JOB | GSIV 428, 429, 430 (stock SPI 396 to 398), level high | GPU0 `_CRS` |
 | SPM | `0x10006000`: `PWR_STATUS +0x16C`, `_2ND +0x170`, `MFG0..3_PWR_CON +0x308..0x314` | the lease, region 0 |
-| INFRACFG_AO | `0x10001000`: bus protect `+0x2A0/0x2A4/0x228`, `_1 +0x2A8/0x2AC/0x258`, `_2 +0x714/0x718/0x724` | the lease, region 1 |
+| INFRACFG_AO | `0x10001000`: bus protect `+0x2A0/0x2A4/0x228`, `_1 +0x2A8/0x2AC/0x258`, `_2 +0x714/0x718/0x724`; the GPU's coherency port `+0x290`, off with bit 9 | the lease, region 1 |
 | TOPCKGEN | `0x10000000`: `CLK_CFG_4 +0x50` (set `+0x54`, clear `+0x58`) | the lease, region 2 |
 | APMIXEDSYS | `0x1000C000`: `MFGPLL_CON0 +0x268`, `CON1 +0x26C`, `CON3 +0x274`; `MAINPLL_CON0 +0x340`, `CON3 +0x34C` read only | the lease, region 3 |
 | PMIC (MT6366) | rails below | the lease's PMIC calls |
@@ -225,8 +236,11 @@ The chip's segment picks where the table starts
 (`__gpufreq_init_segment_id`): 2 is MT6789T, rows 0 to 44; any other value
 is MT6789, rows 7 to 44. When the segment cannot be read the module takes
 its engineering segment, from row 0; this driver takes row 7 then, since
-an MT6789 may not run row 0. The setting `Mt6789DvfsTop` can only lower
-it.
+an MT6789 may not run row 0. The module also starts at row 7 when the
+`gpufreq` node has `max_gpufreq_support_off` (read at 0x2d88 to 0x2de4,
+used at 0x342c to 0x345c); the T70's node does not have it, nor the
+`aging-load` and `mcl50-load` flags read beside it. The setting
+`Mt6789DvfsTop` can only lower the top.
 
 The module reads the segment as the low byte of its `efuse_segment_cell`,
 offset `0x78` of the `mediatek,devinfo` nvmem provider. That provider
@@ -246,10 +260,22 @@ buffer and the stock provider's limit of 400 words; `MtDvfsTopFrom` takes
 word 30. No `DVIN`, an empty buffer, a failed evaluation or a malformed
 buffer all mean row 7, and DVFS_START records which (MT6789-RECORD.md).
 
-The module's AVS (PTPOD16 to 18, read raw at efuse `0x11C105C0`,
-`0x5C4`, `0x5C8`: devinfo words 66, 67, 68, plain copies in LK's table)
-and aging margins are not applied: both only lower voltages, so the table
-as written is the safe side of what stock runs. AVS needs no other source
+The voltages are the table's as written. Stock lowers them per chip in two
+ways, neither applied here (KO 0x36a4 to 0x3d50 and 0x3e68 to 0x3ea4):
+
+- **AVS**. Three efuse words, `0x11C105C0`, `0x5C4` and `0x5C8`, calibrate
+  rows 0, 32 and 44 (1100, 700 and 390 MHz). A word of 0 changes nothing.
+  Bits 18 to 8 are the row's MHz and have to match it; the low byte times
+  6.25 mV is the chip's `vgpu` there, taken only if it is not above the
+  table's. An upper one that comes out below the next lower one is put
+  12.5 mV above that, and capped again. The rows between lie on a straight
+  line, rounded up to 6.25 mV, and `vsram_gpu` is `max(vgpu, 750 mV)`.
+- **Aging**, only with the node's `aging-load`: 18.75 mV less for rows
+  before 20, 12.5 mV for 20 to 35, 6.25 mV for 36 to 44.
+
+Both only lower a voltage, so the table is the safe side of what stock
+runs, at the cost of some power. The words are words 66, 67 and 68 of the
+devinfo below (plain copies in LK's table), so AVS needs no other source
 when it comes.
 
 No Vcore or DVFSRC coupling: `gpufreq_mt6789.c`, GED and the kbase
@@ -334,17 +360,20 @@ idle once the GPU is at row 44 with an empty window; the next submission
 starts it again. The row is kept across a power-off: the next power-on is
 at it, as stock keeps its current point.
 
-**The thermal cap**: Windows' passive cooling percentage (100 no limit)
-is a power budget of that share of the top row's model power; the cap is
-the slowest row whose model power reaches it, as the module's
-`__gpufreq_get_idx_by_pgpu` for a power limit (50% of row 7's 889 mW is
-row 29, 733 MHz; 0% is row 44). A faster row is left at once. The entry
-is `MwMt6789GpuCap(A, Percent)`. GPU0 has one cooling interface, which
-the panel answers on `mt6789-panel` (MT6789-PANEL.md, "The thermal cap");
-after the two meet, its `PassiveCooling` hands the same percentage to
-`MwMt6789GpuCap` too, so the zone that lists GPU0 in `_TZD` limits the
-backlight and the GPU together. A cap set before the first power-on is
-kept for it.
+**The thermal cap**: Windows' passive cooling percentage is a threshold
+"the device must not exceed": 100 no limit, 0 the lowest level, 50 the
+heat "roughly halfway between" the two
+([DEVICE_PASSIVE_COOLING](https://learn.microsoft.com/en-us/previous-versions/hh698270(v=vs.85))).
+So it is a budget that share of the way from row 44's model power to the
+top row's, and the cap is the fastest row within it (row 7's 889 mW and
+row 44's 213 mW give 551 mW at 50%: row 23, 801 MHz, 544 mW). A faster
+row is left at once. The entry is `MwMt6789GpuCap(A, Percent)`, at
+`PASSIVE_LEVEL` as Windows calls `PassiveCooling` (the same page: the
+mutex below and the lease need it). GPU0 has one cooling interface, which
+the panel answers (MT6789-PANEL.md, "The thermal cap"), so the call is
+its `PassiveCooling`'s to make: the zone that lists GPU0 in `_TZD` then
+limits the backlight and the GPU together. A cap set before the first
+power-on is kept for it.
 
 **Entry points** for the rest of maliwddm (runtime power, thermal), all
 small and usable from a `PASSIVE_LEVEL` worker that may itself be inside
@@ -432,15 +461,42 @@ maliwddm evaluates `DVIN` once a start, right after it takes SPM0's lease
 (`DvfsStart` in `mt6789.c`, the same way as `DFBI`), at most 1604 bytes
 (400 words). Without it DVFS still starts, from row 7.
 
+And `GpuPowerDxe`'s own record, 96 bytes at `0x43F7F500`, as GPU0's
+`GPHD`, over the region its `_STA` reads:
+
+```asl
+Field (GPHR, DWordAcc, NoLock, Preserve) { GALL, 768 }
+Method (GPHD, 0, NotSerialized) { Return (GALL) }
+```
+
+maliwddm takes the two rails from it (`MtFwGpuRails`: words `+0x44` and
+`+0x48`, read by the firmware after its power-on; bit 31 on, bit 30 read,
+the microvolts below) for its first power-on, and only when the record is
+whole, was written with the power-on built in and says that the GPU
+answered with its ID. Without `GPHD` the first power-on needs the PMIC's
+answer, which SPM0 cannot give before Windows opens the PRM interface.
+
 ## Power on
 
 `MtPowerOn`, with the lease entered:
 
 1. **Survey**: both status registers, the four `PWR_CON`, the three bus
-   protection status registers, `CLK_CFG_4`, MFGPLL, both rails. If anything
-   of the GPU's is on (a domain, a control bit, the ref gate, the mux, the
-   PLL, a rail) it is all turned off first with the power-off below
-   (record step CLEAR).
+   protection status registers, `CLK_CFG_4`, MFGPLL, both rails.
+   - Everything on just as steps 2 to 10 leave it (the domains, the bus
+     released, the ref gate, the mux, MFGPLL at the row's `CON1`, both rails
+     enabled, on and reading back the row's voltages): the GPU is **taken
+     over** (record step TAKE_OVER) and the sequence goes on at step 11, as
+     Linux's regulator core does with a rail it finds on
+     (`drivers/regulator/core.c`, `_regulator_do_enable` is not called for
+     one). The PMIC's answer for the rails can be missing: SPM0 reaches it
+     through PRM, which Windows opens late in a boot. Then the firmware's
+     own measurement (`GPHD`, above) stands in, as nothing has changed the
+     rails since. Neither: the power-on fails with nothing touched.
+   - Off, with the rails kept by the last power-off at this row: the PMIC is
+     not asked, and the sequence starts at step 4.
+   - Anything else of the GPU's on (a domain, a control bit, the ref gate,
+     the mux, the PLL, a rail): all of it is turned off first with the
+     power-off below (record step CLEAR).
 2. **Rail selectors** for both rails, while both are off, bits outside
    [6:0] kept, read back.
 3. **`vgpu` on**, then **`vsram_gpu` on** (KO's order): enable, the
@@ -464,6 +520,9 @@ maliwddm evaluates `DVIN` once a start, right after it takes SPM0's lease
 12. **MFG_TOP**: `+0x20 |= 0x3C00000`, `+0xB0 &= ~0x600`, `+0xB4 |= 0x10`,
     `+0xB0` clear bit 8 and set bit 19, `+0x24 |= 1`, `+0xF60 |= 1`, each
     read back; then `+0x130 = 3`.
+13. **The coherency port off**: INFRACFG_AO `+0x290` bit 9 set if it is not,
+    the other bits kept, read back (KO, `__gpufreq_init_acp`). The register
+    stays as it is when the GPU goes off.
 
 MFG_TOP is touched only from step 11 on, with every domain on, the ref gate
 open, MFGPLL running and selected. Then the driver soft-resets the GPU and
@@ -473,10 +532,17 @@ If any step fails, everything is turned off again with the power-off below
 (record step UNWIND) and the failed step's status is returned; the lease
 stays usable.
 
+The rails' 200 and 240 us (step 3) are waited, not stalled: a stall holds
+the processor and is "typically" for
+[less than 50 us](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kestallexecutionprocessor).
+A wait ends on a clock tick, up to 15.6 ms away, so the 100 us and less of
+the other steps, which every wake-up of the GPU needs, stay stalls.
+
 ## Power off
 
 `MtPowerOff` works from whatever the registers show, so it also clears a
-part-way state:
+part-way state. Between two uses of the GPU (F1, MT6789-RUNTIME-POWER.md)
+it is asked to keep the rails and stops after step 3:
 
 1. If MFG_TOP is reachable (every domain fully on, the ref gate open,
    MFGPLL running and selected): **bus idle** (`+0xB4 = 1`, `+0x170 = 3`,
@@ -489,8 +555,12 @@ part-way state:
    `0x600000` to `+0x2A0`, `0x80` to `+0x714`, each waited for), then
    **MFG0**. Each domain: `SRAM_PDN` and its ack, `PWR_ISO`, `PWR_CLK_DIS`,
    clear `PWR_RST_B`, `PWR_ON`, `PWR_ON_2ND`, both status bits clear. A
-   domain is taken down only with its children off.
-4. **`vsram_gpu` off**, then **`vgpu` off** only if `vsram_gpu` went.
+   domain is taken down only with its children off. One that has no power
+   gives no ack, and none is waited for.
+4. **`vsram_gpu` off**, then **`vgpu` off** only if `vsram_gpu` went. Kept on
+   between uses, at their voltages, only when every step above worked and
+   the rails are known to be at a row: put there or taken over by this
+   driver, with no failed change since.
 
 It carries on past a gate, mux, PLL or rail step that fails. It stops
 where going on could hang the SoC's bus: the bus not idling, bus
@@ -498,10 +568,11 @@ protection not taking, a domain not going off, or the state not readable.
 Then the lease is left with quarantine (poisoned) and kept, and no further
 sequence runs until SPM0 restarts.
 
-A step that hangs the SoC outright leaves its BEGIN entry as the record's
-last word on the sequences. The next start of either driver reads that
-before it touches SPM0 or MFG_TOP, and does not run the sequence again
-unless the override asks for one try
+A hang of the SoC leaves a BEGIN entry as the record's last word on the
+sequences: the step's own on a trial, else the one of SPM0's Enter. The next
+start of either driver reads that before it touches SPM0 or MFG_TOP, and
+does not run the sequence again, unless the override asks for one try or the
+driver is another build
 ([MT6789-RECORD.md](MT6789-RECORD.md), "The start guard").
 
 ## Differences from the stock driver
@@ -514,6 +585,17 @@ unless the override asks for one try
   row 7, not the engineering segment's row 0.
 - A failed change stops DVFS until the next start, at the row it reached;
   the stock module logs it and carries on.
+- Between uses the rails stay on. The stock module turns them off at every
+  power-off (`__gpufreq_power_control`); Linux's panfrost does not touch
+  them in its runtime suspend (`panfrost_device_runtime_suspend`) and keeps
+  this GPU's on while it is bound (`GPU_PM_SUPPLIES_FIRST`, this tablet's
+  6.12 kernel). Here the two rails cost 24 to 26 PMIC transfers through SPM0
+  and PRM at a power-on and 10 at a power-off, any of which can be refused
+  while the PMIC has another user, and up to a clock tick each for their
+  enable times. With the domains off only leakage draws from them. They go
+  off with the adapter (D1 to D3) and at the stop.
+- A GPU the firmware has turned on at the same point is taken over as it is,
+  not turned off and on again.
 - The selectors are written before the rails are enabled, so `vsram_gpu`
   never runs below `vgpu`.
 - `SRAM_PDN_ACK` is not part of a domain's "off" state (Mu-Silicium's
@@ -535,14 +617,29 @@ switched on outside the table or `vsram_gpu` on before `vgpu`, a rail
 switched off under a domain, a selector changed while its rail is on, and a
 PMIC write that changes bits outside the executor's mask. The test checks:
 
-- the step order of power on and power off, from cold, from what the
-  firmware leaves, from a GPU left on and from one left half on;
+- the step order of power on and power off, from cold, from what LK leaves,
+  from a GPU left on and from one left half on;
+- the take-over: a GPU on at the fixed point keeps running, with only the
+  steps from the BG3D gate on; one that differs in any of 16 ways is turned
+  off and on instead; with the PMIC not answering, the firmware's record
+  decides, and without it nothing is touched;
+- the rails kept between uses: no PMIC transfer at an off or an on, and off
+  after a failure, after a failed change and at another row;
+- the coherency port: written once, its other bits kept, and a write that
+  does not take fails the power-on;
+- a domain without power that still has `SRAM_PDN` clear is taken down
+  without a wait for its SRAM;
 - every single access of power on and power off failing in turn (with each
   error status), and every point the hardware can stick at: nothing that
   was off is left on, the model sees no forbidden order, only the
   stop-class steps poison the lease, and after an ordinary failure the next
   off and on succeed;
 - that each step that can hang is preceded by its BEGIN entry;
+- `mt6789_host.c` (`host.c`) on a small model of the kernel: SPM0 found,
+  queried and leased, or the start's failure with nothing held; no registry
+  write while SPM0's lease is entered; what is on the disk when the SoC
+  hangs at any access of any sequence; no stall over 100 us and no wait
+  shorter than asked, wherever the clock tick falls;
 - the start guard on rings the sequences write through the model: a ring
   cut at each BEGIN refuses and names that step for either driver, the
   refusal holds for 300 boots after the BEGIN has left the ring, the
@@ -586,10 +683,15 @@ outside its VCO range. The test checks:
   records' limits and summaries;
 - the decoder on a start with DVFS (`dvfs.bin`, `record-test.py`).
 
+`verify-stock.py` runs the shipped `mtk_gpufreq_mt6789.ko` and this driver's
+sequence on the same model and compares what they write;
+`verify-start.py` runs the linked ARM64 driver from its start to its first
+jobs, with `GpuPowerDxe` run before it.
+
 ## Still open
 
 - Nothing of this has run on the tablet. The first start's record shows
-  what the preloader leaves and how far the sequence gets.
+  what the firmware leaves and how far the sequence gets.
 - DVFS: only the tablet can show the chip's segment (devinfo word 30 as
   the firmware republishes it, and so whether rows 0 to 6 exist on it),
   whether MCUPM hops MFGPLL or leaves FHCTL to the
@@ -602,10 +704,5 @@ outside its VCO range. The test checks:
 - Whether dxgkrnl connects more than GPU0's first interrupt line. The ISR
   reads the job, MMU and GPU status on any line, and a timer polls the job
   status while work is in flight, so one line is enough.
-- A domain the firmware left unpowered but with `SRAM_PDN` clear is taken
-  down by the power-off before power-on; its SRAM ack never sets, so the
-  sequence stops there and the lease is poisoned. The stock module would
-  carry on. The first record shows whether the preloader leaves that state.
-- `GpuPowerDxe` and `Mfg.c` disagree on a `CLK_CFG_UPDATE` write after
-  ungating `mfg_ref_sel`; this driver follows Linux `clk-mux.c` and writes
-  none. `REF_ON` records `CLK_CFG_4` before and after.
+- How long a power-on takes on the tablet, through SPM0 and with the rails
+  kept (RPM_ON's times), against the 5 ms declared to Windows.

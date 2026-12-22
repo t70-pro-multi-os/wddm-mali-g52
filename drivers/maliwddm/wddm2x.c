@@ -46,10 +46,6 @@
 
 /* ---- the copy node ---- */
 
-static volatile LONG CopyFence;     /* last fence completed on node 1 */
-static volatile LONG CopySubmits;
-static volatile LONG CopyPreempts;  /* preemption requests on node 1 */
-
 /* Every node count, paging node and GpuMmu bit below comes from MwPlan
  * (wddm2plan.h, set in DriverEntry), whose rules tests/wddm2-host checks. */
 ULONG MwNodeCount(void)
@@ -80,27 +76,28 @@ static BOOLEAN SyncCopyDone(PVOID Context)
     c->A->Dxgk.DxgkCbNotifyInterrupt(c->A->Dxgk.DeviceHandle, &n);
     c->A->LastNotifiedFence = c->Fence;
     c->A->LastNotifiedNode = MW_COPY_NODE;
-    InterlockedExchange(&CopyFence, (LONG)c->Fence);
+    InterlockedExchange(&c->A->CopyFence, (LONG)c->Fence);
     c->A->Dxgk.DxgkCbQueueDpc(c->A->Dxgk.DeviceHandle);
     return TRUE;
 }
 
 /* A submission on the copy node: its work (paging) was done on the CPU when
- * it was built, so it is complete now. */
+ * it was built, so it is complete now. A failure of SubmitCommand would be
+ * bugcheck 0x119. */
 NTSTATUS MwCopyNodeSubmit(MW_ADAPTER *A, ULONG Fence)
 {
     MW_COPY_DONE c;
-    BOOLEAN ret = FALSE;
 
     c.A = A;
     c.Fence = Fence;
-    InterlockedIncrement(&CopySubmits);
-    return A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncCopyDone, &c, 0, &ret);
+    InterlockedIncrement(&A->CopySubmits);
+    (void)MwSynchronize(A, SyncCopyDone, &c);
+    return STATUS_SUCCESS;
 }
 
-ULONG MwCopyNodeFence(void)
+ULONG MwCopyNodeFence(const MW_ADAPTER *A)
 {
-    return (ULONG)CopyFence;
+    return (ULONG)A->CopyFence;
 }
 
 /* A preemption request on the copy node. Nothing is ever in flight there
@@ -120,7 +117,7 @@ static BOOLEAN SyncCopyPreempt(PVOID Context)
 
     n.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
     n.DmaPreempted.PreemptionFenceId = p->PreemptionFence;
-    n.DmaPreempted.LastCompletedFenceId = (UINT)CopyFence;
+    n.DmaPreempted.LastCompletedFenceId = MwCopyNodeFence(p->A);
     n.DmaPreempted.NodeOrdinal = MW_COPY_NODE;
     n.DmaPreempted.EngineOrdinal = 0;
     MwRing(MW_RING_PREEMPTED, MW_COPY_NODE, p->PreemptionFence);
@@ -132,12 +129,12 @@ static BOOLEAN SyncCopyPreempt(PVOID Context)
 NTSTATUS MwCopyNodePreempt(MW_ADAPTER *A, ULONG PreemptionFence)
 {
     MW_COPY_PREEMPT p;
-    BOOLEAN ret = FALSE;
 
     p.A = A;
     p.PreemptionFence = PreemptionFence;
-    InterlockedIncrement(&CopyPreempts);
-    return A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncCopyPreempt, &p, 0, &ret);
+    InterlockedIncrement(&A->CopyPreempts);
+    (void)MwSynchronize(A, SyncCopyPreempt, &p);
+    return STATUS_SUCCESS;
 }
 
 /* ---- DRIVERCAPS: what a 2.x driver adds ---- */
@@ -576,18 +573,18 @@ void Mw2xBcQai(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info, NTSTATUS St)
 }
 
 /* For the watchdog. */
-void Mw2xCounters(ULONG *Out, ULONG Count)
+void Mw2xCounters(const MW_ADAPTER *A, ULONG *Out, ULONG Count)
 {
     ULONG v[9];
-    v[0] = (ULONG)CopySubmits;
-    v[1] = (ULONG)CopyFence;
+    v[0] = (ULONG)A->CopySubmits;
+    v[1] = (ULONG)A->CopyFence;
     v[2] = (ULONG)Processes;
     v[3] = (ULONG)RootSets;
     v[4] = (ULONG)VirtSubmits;
     v[5] = (ULONG)VirtSubmits3d;
     v[6] = (ULONG)PtEntries;
     v[7] = (ULONG)PtRefusedMode;
-    v[8] = (ULONG)CopyPreempts;
+    v[8] = (ULONG)A->CopyPreempts;
     for (ULONG i = 0; i < Count && i < 9; i++)
         Out[i] = v[i];
 }

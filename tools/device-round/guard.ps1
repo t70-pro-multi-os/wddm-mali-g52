@@ -6,13 +6,15 @@
 # The scan is MtGuardScan (drivers/common/mt6789_calc.c), as the decoder's
 # Ring.guard() has it: from the newest entry back, the first GUARD entry
 # that refused for a hang (it carries the step it refused on) or the first
-# entry of the power sequences or of the GPU's start and stop. A BEGIN there
-# is a step that never came back, and the next start refuses. A refusal of
-# the probation (verdict 5) is passed over: nothing had hung.
+# entry of the sequences (MtStepInSequence: the GPU's power with the lease
+# around it, its start and stop, its runtime power, the display's first
+# reads). A BEGIN there is a step that never came back, and the next start of the
+# maliwddm build that hung refuses. A refusal of the probation (verdict 5) is
+# passed over: nothing had hung.
 #
 # Also here: the probation's values (Mt6789Probation, Mt6789ProbationBoots
-# under a driver's service Parameters key), set, read and deleted, and the
-# guard's values for a round's summary.
+# and Mt6789ProbationBuild under a driver's service Parameters key), set,
+# read and deleted, and the guard's values for a round's summary.
 #
 # SPDX-License-Identifier: GPL-2.0
 
@@ -21,16 +23,21 @@ $script:RecHeader = 32
 $script:RecEntry = 32
 $script:RecCapacity = 511
 $script:RecBegin = 0x8000
+$script:RecStart = 0x01
 $script:RecGuard = 0x72
 $script:RecGuardProbation = 5
+$script:RecAlone = 0x06, 0x07, 0x81, 0x82, 0xA4, 0xC2, 0xC3   # in the sequences, beside 0x20..0x41 and 0x50..0x60
 $script:RecSteps = @{
+  0x06 = 'SPM_ENTER'; 0x07 = 'SPM_LEAVE'
   0x20 = 'RAIL_SELECT'; 0x21 = 'VGPU_ON'; 0x22 = 'VSRAM_ON'; 0x27 = 'BUS_RELEASE'; 0x28 = 'REF_ON'
   0x29 = 'PLL_PROGRAM'; 0x2A = 'PLL_ON'; 0x2B = 'MUX_PLL'; 0x2C = 'BG3D_ON'; 0x2D = 'MFGTOP_CONFIG'
   0x2E = 'MFGTOP_DCM'; 0x2F = 'ON_DONE'; 0x30 = 'BUS_IDLE'; 0x31 = 'BG3D_OFF'; 0x32 = 'MUX_REF'
   0x33 = 'PLL_OFF'; 0x38 = 'BUS_PROTECT'; 0x39 = 'REF_OFF'; 0x3A = 'VSRAM_OFF'; 0x3B = 'VGPU_OFF'
-  0x3F = 'OFF_DONE'; 0x40 = 'UNWIND'; 0x41 = 'CLEAR'; 0x50 = 'GPU_ID'; 0x51 = 'GPU_RESET'
-  0x52 = 'GPU_PRESENT'; 0x53 = 'GPU_FEATURES'; 0x54 = 'GPU_CORES'; 0x55 = 'GPU_AS'; 0x57 = 'GPU_READY'
-  0x58 = 'GPU_OFF'; 0x59 = 'GPU_AGAIN'; 0x60 = 'FIRST_JOB'; 0x72 = 'GUARD'
+  0x3C = 'ACP_OFF'; 0x3D = 'TAKE_OVER'; 0x3F = 'OFF_DONE'; 0x40 = 'UNWIND'; 0x41 = 'CLEAR'
+  0x50 = 'GPU_ID'; 0x51 = 'GPU_RESET'; 0x52 = 'GPU_PRESENT'; 0x53 = 'GPU_FEATURES'; 0x54 = 'GPU_CORES'
+  0x55 = 'GPU_AS'; 0x56 = 'GPU_CONFIG'; 0x57 = 'GPU_READY'; 0x58 = 'GPU_OFF'; 0x59 = 'GPU_AGAIN'
+  0x5A = 'GPU_FAULT'; 0x60 = 'FIRST_JOB'; 0x72 = 'GUARD'; 0x81 = 'PANEL_PWM'; 0x82 = 'PANEL_DSI'
+  0xA4 = 'SCAN_MODE'; 0xC2 = 'RPM_OFF'; 0xC3 = 'RPM_ON'
 }
 
 # The name tools/mt6789-record.py gives a step (only the steps the guard
@@ -49,6 +56,26 @@ function Get-RecWho([long]$Value) {
   $w = [int]($Value -band 0xFF)
   $name = if ($w -eq 0x57) { 'maliwddm' } elseif ($w -eq 0x4B) { 'malikm' } else { 'writer 0x{0:X2}' -f $w }
   return "$name, session byte $(($Value -shr 8) -band 0xFF)"
+}
+
+# The maliwddm build that wrote entry Seq: V[0] of its session's START, at or
+# before it. 0 when that has left the ring, and for malikm (StartBuild).
+function Get-RecBuild([byte[]]$Data, [long]$Next, [long]$Oldest, [long]$Seq, [long]$Who) {
+  if (($Who -band 0xFF) -ne 0x57 -or $Seq -gt $Next) { return 0 }
+  for (; $Seq -ge $Oldest; $Seq--) {
+    $o = $script:RecHeader + [int](($Seq - 1) % $script:RecCapacity) * $script:RecEntry
+    if ([BitConverter]::ToUInt32($Data, $o) -eq $Seq -and [BitConverter]::ToUInt16($Data, $o + 6) -eq $script:RecStart -and
+        [BitConverter]::ToUInt16($Data, $o + 4) -eq $Who) { return [BitConverter]::ToUInt16($Data, $o + 16) }
+  }
+  return 0
+}
+
+# The lines of a refusal. Carried: the line on the GUARD entry that has it.
+function Get-RefusalLines([long]$Seq, [long]$Step, [long]$Who, [long]$Build, [string]$Carried) {
+  "start guard: THE NEXT START REFUSES: seq $Seq $(Get-RecStepName $Step) by $(Get-RecWho $Who) did not come back"
+  if ($Carried) { $Carried }
+  if ($Build) { "  it hung maliwddm build ${Build}: a start of another build goes on" }
+  "  to try once anyway: Mt6789GuardOverride = 1 (REG_DWORD) under the driver's service Parameters key"
 }
 
 # The lines tools/mt6789-record.py prints under its header for this value:
@@ -94,35 +121,30 @@ function Get-GuardLines([byte[]]$Data) {
       if ([BitConverter]::ToUInt32($Data, $o + 28) -eq $script:RecGuardProbation) { continue }
       $hStep = [long][BitConverter]::ToUInt32($Data, $o + 16)
       $hSeq = [long][BitConverter]::ToUInt32($Data, $o + 20)
-      $hWho = [long][BitConverter]::ToUInt32($Data, $o + 24)
+      $hWho = [long][BitConverter]::ToUInt16($Data, $o + 24)
+      $build = [BitConverter]::ToUInt16($Data, $o + 26)
+      if (-not $build) { $build = Get-RecBuild $Data $next $oldest $hSeq $hWho }
       $gone = if ($hSeq -lt $next - $cap + 1) { '; the BEGIN itself is no longer in the ring' } else { '' }
-      return @(
-        "start guard: THE NEXT START REFUSES: seq $hSeq $(Get-RecStepName $hStep) by $(Get-RecWho $hWho) did not come back",
-        "  carried by the GUARD entry seq $eseq$gone",
-        "  to try once anyway: Mt6789GuardOverride = 1 (REG_DWORD) under the driver's service Parameters key")
+      return @(Get-RefusalLines $hSeq $hStep $hWho $build "  carried by the GUARD entry seq $eseq$gone")
     }
-    if (-not (($step -ge 0x20 -and $step -le 0x41) -or ($step -ge 0x50 -and $step -le 0x60))) { continue }
-    $writer = [long]$Data[$o + 4]
-    $session = [long]$Data[$o + 5]
+    if (-not (($step -ge 0x20 -and $step -le 0x41) -or ($step -ge 0x50 -and $step -le 0x60) -or
+              $script:RecAlone -contains $step)) { continue }
     if ($rawStep -band $script:RecBegin) {
-      return @(
-        "start guard: THE NEXT START REFUSES: seq $seq $(Get-RecStepName $step) by $(Get-RecWho ($writer -bor ($session -shl 8))) did not come back",
-        "  to try once anyway: Mt6789GuardOverride = 1 (REG_DWORD) under the driver's service Parameters key")
+      $who = [long][BitConverter]::ToUInt16($Data, $o + 4)       # writer, session
+      return @(Get-RefusalLines $seq $step $who (Get-RecBuild $Data $next $oldest $seq $who))
     }
     return @("start guard: the next start goes on (the newest step of the sequences, seq $seq $(Get-RecStepName $step), came back)")
   }
   return @('start guard: the next start goes on (no step of the sequences in the ring)')
 }
 
-# What the drivers' guards left: Mt6789Guard (0, or the status a refused
-# start failed with) under GPU0's Device Parameters (malikm) and its
-# maliwddm subkey, and an override still set on a service.
 # ---- the probation (drivers/common/mt6789.h) ----
 # Through .NET's registry classes, so that a value set is flushed to the
 # disk at once (RegFlushKey): the driver's start that may hang the tablet
 # comes right after. The root and path are variables for the host checks.
 $script:RegRoot = [Microsoft.Win32.Registry]::LocalMachine
 $script:ServicesPath = 'SYSTEM\CurrentControlSet\Services'
+$script:ProbationValues = 'Mt6789Probation', 'Mt6789ProbationBoots', 'Mt6789ProbationBuild'
 
 # The driver's service Parameters key, or $null when the service or the
 # key is not there. Write: opened for writing; Create: made when missing
@@ -145,14 +167,14 @@ function Get-DwordValue($Key, [string]$Name) {
   return ([long]$v -band 4294967295)
 }
 
-# Mt6789Probation = Limit, the count deleted, flushed: the driver's next
-# start is start 1 of Limit. "FAIL: ..." when the service is not there or
-# the values did not read back.
+# Mt6789Probation = Limit, the count and its build deleted, flushed: the
+# driver's next start is start 1 of Limit. "FAIL: ..." when the service is
+# not there or the values did not read back.
 function Set-Probation([string]$Driver, [int]$Limit) {
   $k = Open-ParamsKey $Driver -Create
   if (-not $k) { return "FAIL: no $Driver service" }
   try {
-    $k.DeleteValue('Mt6789ProbationBoots', $false)
+    foreach ($n in 'Mt6789ProbationBoots', 'Mt6789ProbationBuild') { $k.DeleteValue($n, $false) }
     $k.SetValue('Mt6789Probation', $Limit, [Microsoft.Win32.RegistryValueKind]::DWord)
     $k.Flush()
     $l = Get-DwordValue $k 'Mt6789Probation'
@@ -162,15 +184,15 @@ function Set-Probation([string]$Driver, [int]$Limit) {
   return "$Driver on probation: Mt6789Probation $Limit, flushed"
 }
 
-# Both values deleted and flushed.
+# Its values deleted and flushed.
 function Clear-Probation([string]$Driver) {
   $k = Open-ParamsKey $Driver -Write
   if (-not $k) { return "$Driver none set" }
   try {
-    $had = @('Mt6789Probation', 'Mt6789ProbationBoots' | Where-Object { $null -ne $k.GetValue($_) })
+    $had = @($script:ProbationValues | Where-Object { $null -ne $k.GetValue($_) })
     foreach ($n in $had) { $k.DeleteValue($n, $false) }
     $k.Flush()
-    $left = @('Mt6789Probation', 'Mt6789ProbationBoots' | Where-Object { $null -ne $k.GetValue($_) })
+    $left = @($script:ProbationValues | Where-Object { $null -ne $k.GetValue($_) })
   } finally { $k.Close() }
   if ($left.Count) { return "FAIL: $Driver $($left -join ', ') still there" }
   if ($had.Count) { return "$Driver probation deleted" }
@@ -185,6 +207,7 @@ function Get-Probation([string]$Driver) {
   try {
     $l = Get-DwordValue $k 'Mt6789Probation'
     $b = Get-DwordValue $k 'Mt6789ProbationBoots'
+    $build = Get-DwordValue $k 'Mt6789ProbationBuild'
     $other = $null -ne $k.GetValue('Mt6789Probation')
   } finally { $k.Close() }
   if ($null -eq $l) {
@@ -196,7 +219,8 @@ function Get-Probation([string]$Driver) {
   if ($null -eq $b) { $b = 0 }
   $next = if ($b -ge 4294967295) { $b } else { $b + 1 }
   $fate = if ($next -ge $l) { "the next start, $next of $l, is refused" } else { "the next start is $next of $l" }
-  return "probation $b of $l starts counted; $fate"
+  $of = if ($build) { " for build $build" } else { '' }
+  return "probation $b of $l starts counted$of; $fate"
 }
 
 # The guard's values for the summary: Mt6789Guard of each driver (0 went

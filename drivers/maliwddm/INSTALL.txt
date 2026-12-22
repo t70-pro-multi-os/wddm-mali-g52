@@ -1,6 +1,21 @@
 wddm-mali-g52: installing the driver package (ARM64)
 ====================================================
 
+Teclast T70 Pro (MediaTek MT6789): not from this folder
+
+  A package whose maliwddm.inf names ACPI\HANA678E is built for the T70 Pro.
+  Do not install it with the steps below. They put the driver on no trial,
+  and a T70 whose panel stays dark has no second display to remove it from.
+  It comes to the tablet in the signed graphics set only, which
+  tools/build-mt6789-arm64.py and Mu-Silicium's build-signed-update.py make
+  of this package; Mu-Silicium's Windows/Setup/WoaUpdate/README.md, "The
+  graphics driver", has the steps on the tablet and the ways back. What it
+  needs from the firmware and how far it has come there: docs/MT6789.md.
+
+  Below, the hardware, the display and the install steps are the Rockchip
+  boards'. The user-mode driver and its settings are the same on the T70,
+  under ACPI\HANA678E\0 instead of ACPI\RKCP7402\0.
+
 What is in this folder
 
   driver\maliwddm.inf        the INF
@@ -88,11 +103,14 @@ Check
 WDDM version: 2.0 by default, 1.3 on request
 
   Since 2026-11-24 the driver reports WDDM 2.0 (dxdiag: Driver Model
-  WDDM 2.0). Every 2.0 boot arms a fallback first: if the boot does not
-  reach a confirmed desktop (300 renders, 120 s up, no driver call stuck),
-  the next boot runs WDDM 1.3 by itself, and stays at 1.3 until a
-  different driver package is installed. A hang or a black screen at 2.0
-  therefore costs one boot: power off, boot again.
+  WDDM 2.0). Every 2.0 boot arms a fallback first. A boot counts as good
+  once the desktop has been drawn for 20 s (60 renders, 10 frames on the
+  screen, no driver call stuck, fewer than three GPU timeouts). After two
+  boots in a row without a frame or with three GPU timeouts, or three in a
+  row that did not get that far, the driver runs WDDM 1.3 by itself, and
+  stays at 1.3 until a different driver package is installed. On the T70 Pro
+  1.3 is counted the same way, and after it the driver refuses to start:
+  Windows then draws on its basic display driver.
 
   To go back to WDDM 1.3 for good, as every package before this one,
   from an administrator prompt, then reboot:

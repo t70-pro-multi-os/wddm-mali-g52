@@ -281,13 +281,19 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
         }
     }
 
-    /* The GPU address, for the allocation's whole life. A CSF Mali's
-     * shader pointers are 64-bit: no 16 MB window for code there. */
+    /* The GPU address, for the allocation's whole life, and the page tables
+     * for it: MAP_APERTURE_SEGMENT may not fail for want of one (bugcheck
+     * 0x10E). A CSF Mali's shader pointers are 64-bit: no 16 MB window for
+     * code there. */
     ExAcquireFastMutex(&A->MmuLock);
-    BOOLEAN ok = A->GpuUp && MkVaAlloc(&A->Gpu, pages,
-                                       !(In->Flags & MW_ALLOC_NOEXEC) && A->Csf == NULL, &alloc->GpuVa);
+    BOOLEAN ok = A->Gpu.VaBits == NULL ||       /* no GPU was found */
+                 MkVaAlloc(&A->Gpu, pages, !(In->Flags & MW_ALLOC_NOEXEC) && A->Csf == NULL, &alloc->GpuVa);
+    if (ok && alloc->GpuVa != 0 && A->Csf == NULL && !MkMmuReserve(&A->Gpu, alloc->GpuVa, pages)) {
+        MkVaFree(&A->Gpu, alloc->GpuVa, pages);
+        ok = FALSE;
+    }
     ExReleaseFastMutex(&A->MmuLock);
-    if (!ok && A->GpuUp) {
+    if (!ok) {
         ExFreePoolWithTag(alloc, MW_TAG);
         InterlockedIncrement(&A->MemCreateFails);
         return STATUS_GRAPHICS_NO_VIDEO_MEMORY;
@@ -335,15 +341,18 @@ static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
     MwCopyForget(A, Alloc, TRUE);
     ExAcquireFastMutex(&A->MmuLock);
     MwScanUnmap(A, Alloc);
-    if (Alloc->Mapped && A->GpuUp) {
-        if (A->Csf != NULL)
-            MwCsfUnmap(A->Csf, Alloc->GpuVa);
-        else
+    if (Alloc->GpuVa != 0 && A->Gpu.VaBits != NULL) {
+        /* also with the GPU off: its page tables are what it starts from;
+         * unmapped before, there is VidMm's dummy page */
+        if (A->Csf == NULL)
             MkMmuUnmapPages(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
-    }
-    if (Alloc->GpuVa != 0 && A->GpuUp)
+        else if (Alloc->Mapped)
+            MwCsfUnmap(A->Csf, Alloc->GpuVa);
         MkVaFree(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
+    }
     ExReleaseFastMutex(&A->MmuLock);
+    if (MkMmuStuck(&A->Gpu))
+        MwCommandGpuReset(A);
     /* the copy thread is past it, no present holds it and the display has
      * let go of it: the CPU's view of its pages, if it was never unmapped
      * (MwAllocKva) */
@@ -650,7 +659,9 @@ static void ScanLetGo(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
 /* Map and unmap happen here, on the CPU, as viogpu3d does: the paging
  * buffer itself stays empty. Everything else VidMm may ask (transfers,
  * fills) is not supported, as in viogpu3d; with one aperture segment it
- * has not been needed there. */
+ * has not been needed there. With the GPU off as with it on: what is
+ * recorded here is what the display, the copy thread and the GPU's next
+ * power-on go by, and the pages are gone once an unmap returns. */
 static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
 {
     NTSTATUS st = STATUS_SUCCESS;
@@ -660,7 +671,7 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
     switch (Arg->Operation) {
     case DXGK_OPERATION_MAP_APERTURE_SEGMENT: {
         MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->MapApertureSegment.hAllocation;
-        if (alloc == NULL || !a->GpuUp)
+        if (alloc == NULL)
             return STATUS_SUCCESS;
         ULONG pages = (ULONG)Arg->MapApertureSegment.NumberOfPages;
         if (pages > alloc->Pages)
@@ -679,7 +690,7 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
          * does not reach the KMD here; docs/G610-M4.md). */
         if (a->Csf != NULL)
             st = MwCsfMap(a->Csf, alloc->GpuVa, pfn, pages);
-        else
+        else if (alloc->GpuVa != 0 && a->Gpu.VaBits != NULL)
             st = MkMmuMapPages(&a->Gpu, alloc->GpuVa, pfn, pages, (alloc->Flags & MW_ALLOC_NOEXEC) != 0);
         alloc->Mapped = NT_SUCCESS(st);
         MemResident(a, alloc, alloc->Mapped);
@@ -689,6 +700,8 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         if (alloc->Mapped)
             MwScanMap(a, alloc, pfn, pages);
         ExReleaseFastMutex(&a->MmuLock);
+        if (MkMmuStuck(&a->Gpu))
+            MwCommandGpuReset(a);
         /* Cached pages: VidMm filled them through the CPU's caches, and a
          * dirty line written back later would land on what the GPU has
          * drawn since. To memory now, and out of the caches. */
@@ -714,23 +727,18 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         ULONG mdlPages = 0;
         if (alloc == NULL)
             return STATUS_SUCCESS;
-        if (!a->GpuUp) {
-#ifdef MALI_SOC_MT6789
-            /* The pages go back to VidMm with the GPU down too: the display
-             * and the CPU let go of them. */
-            ScanLetGo(a, alloc);
-            MwCopyForget(a, alloc, FALSE);
-#endif
-            return STATUS_SUCCESS;
-        }
         a->Unmaps++;
         ExAcquireFastMutex(&a->MmuLock);
         MwScanUnmap(a, alloc);
         if (alloc->Mapped) {
+            /* "The driver must map the range that is unmapped to the dummy
+             * page" (Microsoft Learn, DxgkDdiBuildPagingBuffer): VidMm
+             * looks there for what still writes to it. */
             if (a->Csf != NULL)
                 MwCsfUnmap(a->Csf, alloc->GpuVa);
-            else
-                MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
+            else if (alloc->GpuVa != 0 && a->Gpu.VaBits != NULL)
+                MkMmuDummyPages(&a->Gpu, alloc->GpuVa, alloc->Pages,
+                                (PFN_NUMBER)(Arg->UnmapApertureSegment.DummyPage.QuadPart >> PAGE_SHIFT));
             mdl = alloc->Mdl;
             mdlPages = alloc->MdlPages;
         }
@@ -738,6 +746,8 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         alloc->MdlPages = 0;
         MemResident(a, alloc, FALSE);
         ExReleaseFastMutex(&a->MmuLock);
+        if (MkMmuStuck(&a->Gpu))
+            MwCommandGpuReset(a);
         /* Cached pages: what the GPU wrote is in memory, but the CPU's
          * caches may hold lines read before it did. While the allocation
          * is not mapped MW_ESCAPE_SYNC_BO has no pages to clean and
@@ -771,17 +781,18 @@ NTSTATUS APIENTRY MwBuildPagingBuffer(IN_CONST_HANDLE hAdapter, DXGKARG_BUILDPAG
         MwBc("BuildPagingBuffer: operation %u, DMA buffer %p size %u, private size %u",
              (ULONG)Arg->Operation, Arg->pDmaBuffer, Arg->DmaSize, Arg->DmaBufferPrivateDataSize);
 
-    /* WDDM 1.3: as it always was. */
+    /* Only STATUS_SUCCESS, STATUS_GRAPHICS_ALLOCATION_BUSY and
+     * STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER may come back from this DDI,
+     * at any version (Microsoft Learn, DxgkDdiBuildPagingBuffer); anything
+     * else is bugcheck 0x10E. A failure is counted (PgRefused_<op> in the
+     * probe's key, MapFails) and reported as success. */
     if (MwWddmProbe == 0) {
         st = BuildPaging1x(a, Arg);
         MwProbePagingOp((ULONG)Arg->Operation, !NT_SUCCESS(st));
-        return st;
+        return STATUS_SUCCESS;
     }
-    /* WDDM 2.x (wddm2x.c). dxgmms2 accepts only STATUS_SUCCESS or
-     * STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER from this DDI; anything else
-     * is bugcheck 0x10E. Map and unmap are done as before; the operations a
-     * 1.3 driver never sees are taken; a failure is counted (PgRefused_<op>
-     * in the probe's key) and reported as success. */
+    /* WDDM 2.x (wddm2x.c). Map and unmap are done as before; the operations
+     * a 1.3 driver never sees are taken. */
     /* No room for the marker: ask for a new buffer before doing anything,
      * so that the operation is not done twice. */
     if (MwPagingMarker != 0 && Arg->pDmaBuffer != NULL && Arg->DmaSize != 0 && Arg->DmaSize < 8)

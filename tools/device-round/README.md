@@ -1,6 +1,6 @@
-# Device round: malikm, then maliwddm, on the T70 Pro's GPU0
+# Device round: malikm and maliwddm on the T70 Pro's GPU0
 
-Scripts for the first runs of the drivers on the MT6789 (docs:
+Scripts for the runs of the drivers on the MT6789 (docs:
 [MT6789.md](../../docs/MT6789.md), [MT6789-POWER.md](../../docs/MT6789-POWER.md),
 [MT6789-RECORD.md](../../docs/MT6789-RECORD.md)). A person at the tablet
 runs them in a PowerShell window opened as Administrator (Start, type
@@ -19,10 +19,12 @@ are fetched from Ubuntu on the same tablet ("What to send back").
 
 ## What has to be there first
 
-- The firmware with the MT6789 GPU0: `_DEP` on SPM0, the Mali and MFG_TOP
-  ranges in `_CRS`, `DFBI` and `EDID`; Mu-Silicium's MtkSpm running on SPM0.
-- No `mtkmali.inf` or `mtkmaliboard.inf` in the driver store (round A stops
-  when one is there).
+- The firmware with the MT6789 GPU0: `_DEP` on SPM0, every range of
+  [MT6789.md](../../docs/MT6789.md) ("GPU0 in ACPI") in `_CRS`, `DFBI` and
+  `EDID`; Mu-Silicium's MtkSpm running on SPM0. maliwddm fails before it takes
+  the display when a range is missing, and malikm needs the first two.
+- For round A no other package for GPU0 in the driver store: maliwddm,
+  MtkDisplay (it outranks malikm) or the old MtkMali packages.
 - Test signing on (the packages are test-signed).
 - The bundle, one folder anywhere on the Windows volume (`C:\mali-round`,
   say, so that Ubuntu finds the results at one place):
@@ -31,7 +33,6 @@ are fetched from Ubuntu on the same tablet ("What to send back").
 |---|---|
 | `device-round` | these scripts |
 | `malikm` | the signed malikm package (`malikm.inf`, `malikm.sys`, `malikm.cat`) |
-| `maliwddm` | the signed maliwddm package |
 | `tools\arm64` | `m3test.exe`, `m5test.exe`, `d3dprobe.exe`, `fl11test.exe`, `indirecttest.exe`, `emucheck.exe`, `gltri.exe`, `vkprobe.exe` |
 | `tools\mesa` | Mesa's `libgallium_d3d10.dll` (Panfrost and softpipe), `triangle.exe`, `present.exe`, `copytest.exe`, `gsso.exe` |
 | `tools\x64`, `tools\x86` | `emucheck.exe` and that architecture's `libgallium_d3d10.dll` |
@@ -40,30 +41,29 @@ are fetched from Ubuntu on the same tablet ("What to send back").
 
 ## Order
 
-| # | Script | Time | Then |
+| # | | Time | Then |
 |---|---|---|---|
-| 1 | `a-malikm.ps1` | 5 to 10 min | `results\A-*.zip` is fetched from Ubuntu |
-| 2 | `b-prepare.ps1` | 2 min, then it restarts Windows | wait for the screen |
-| 3 | `b-check.ps1` | 5 to 10 min, then a question | `results\B1-*.zip` and `results\B2-*.zip` are fetched from Ubuntu |
+| 1 | `a-malikm.ps1`: the GPU alone, without the display. Optional | 5 to 10 min | `results\A-*.zip` is fetched from Ubuntu |
+| 2 | `Install.cmd` of the signed graphics set (Mu-Silicium, `Windows/Setup/WoaUpdate/README.md`), then Restart | 2 min | wait for the screen |
+| 3 | `b-check.ps1` | 5 to 10 min, then a question | `results\B-*.zip` is fetched from Ubuntu |
 | - | `b-recover.ps1` | 1 min, then it restarts Windows | when the screen stayed dark, or round B is done |
-
-Round B needs a round A that passed (`m3test` and the synced triangle);
-`b-prepare.ps1` reads the last `results\A-*` and stops otherwise (`-Force`
-skips that).
 
 ## The probation
 
 A new driver that starts without a hang but leaves the panel dark would
 start the same way at every boot, and nobody at the tablet could run
-anything. So each script that installs a driver puts it on probation
-before its first start: `Mt6789Probation` = 3 (`-Probation N` for another
-count, `-Probation 0` for none) under the driver's service key. Every start
-of the driver counts itself, on the disk before it touches the GPU or the
-display, and the third start is refused: the driver fails before it takes
+anything. So what installs a driver puts it on probation before its first
+start: `Mt6789Probation` = 3 under the driver's service key, by the graphics
+set for each new maliwddm and by `a-malikm.ps1` for malikm (`-Probation N`
+for another count, `-Probation 0` for none). Every start of the driver that
+finds its resources counts itself, on the disk before it touches the GPU or
+the display, and the third start is refused: the driver fails before it takes
 the display, and Windows comes up on the basic display driver with the
-picture the firmware set. `b-check.ps1` deletes the probation once the
-person at the tablet has said the screen works; `b-recover.ps1` and the end
-of round A delete it too
+picture the firmware set. The count is one build's; another build's first
+start is start 1 again.
+`b-check.ps1`, or the set's `Confirm-Graphics.cmd`, deletes the probation once
+the person at the tablet has said the screen works; `b-recover.ps1` and the
+end of round A delete it too
 ([MT6789-RECORD.md](../../docs/MT6789-RECORD.md), "The probation").
 
 ## Round A: `a-malikm.ps1`
@@ -73,7 +73,7 @@ Round A does not touch the display: the screen stays as it is throughout.
 
 | Step | What it shows |
 |---|---|
-| driver packages | every package of ours or for GPU0/DISP, with oemN, DriverVer and CatalogFile; stops on `mtkmali*.inf` or `maliwddm.inf` |
+| driver packages | every package of ours or for GPU0, with oemN, DriverVer and CatalogFile; stops on another driver for GPU0 |
 | GPU0, resources, SPM0 | the firmware's GPU0 is there with the Mali (`0x13000000`) and MFG_TOP (`0x13FBF000`) ranges, and exactly one enabled SPM0 MFG power interface |
 | install malikm | GPU0 disabled, the package installed, malikm put on probation, GPU0 enabled; the start (SPM0 lease, power on at 390 MHz, GPU_ID 0x9093, reset, MMU) completes: GPU0 is OK with the `malikm` service |
 | service Start 4 | from here, a hang does not come back at every boot: Windows does not load malikm again until it is reinstalled |
@@ -82,7 +82,7 @@ Round A does not touch the display: the screen stays as it is throughout.
 | present | the GDI present path, to be judged by eye: a small window titled `mali-present` opens at the top left corner of the screen, its inside red, then green, then blue, about a second each, and closes. Note anything else (a white, black or torn inside, no window) |
 | m4-trace | the triangle's image (`m4-trace\panfrost.ppm`, `softpipe.ppm`) and pandecode's dump of the job chains |
 | copytest, gsso | GPU copies with the pixels checked; geometry shaders and stream output refused cleanly |
-| fl11test, indirecttest | as Chromium's GPU process (a copy named `msedge.exe`, `--type=gpu-process`): shader model 5 and indirect draws at 11_0 |
+| fl11test, indirecttest | as Chromium's GPU process (`--type=gpu-process`): shader model 5 and indirect draws at 11_0 |
 | emucheck | ARM64, x64 and x86 processes, each with its own DLL (x64 and x86: for information) |
 | stop | GPU0 disabled: malikm's stop and power-off run and are recorded; then malikm leaves the store, and its probation values are deleted |
 
@@ -92,24 +92,13 @@ with its service back to Start 3.
 
 If the tablet stops answering during round A, see "When the tablet hangs".
 
-## Round B: `b-prepare.ps1`, the restart, `b-check.ps1`
+## Round B: the graphics set, the restart, `b-check.ps1`
 
-maliwddm takes GPU0 and the display. MtkDisplay must not be installed next
-to it, so `b-prepare.ps1`:
-
-1. checks round A, the store, GPU0, SPM0, and finds MtkDisplay (the package
-   DISP is installed with);
-2. disables GPU0 and takes malikm out of the store;
-3. exports MtkDisplay's package to `C:\mali\keep\mtkdisplay`, with its oemN,
-   CatalogFile, DriverVer and every file's hash in `C:\mali\keep\mtkdisplay.txt`,
-   and stops (MtkDisplay untouched) if the copy is not complete;
-4. takes MtkDisplay out of the store (the panel stays on the firmware's
-   framebuffer through Windows' basic display driver);
-5. turns the UMD log on (`C:\mali\log`), installs maliwddm on the disabled
-   GPU0, puts it on probation, enables GPU0 and saves its first start;
-6. restarts Windows in 20 seconds (`-NoReboot` leaves that to you).
-
-After the restart there are two ways it goes:
+maliwddm takes GPU0 and the display. The signed graphics set is the one way
+it is installed: `Install.cmd`, as Administrator, stages maliwddm and mtkvcu
+of one build and puts a new maliwddm on probation, and Windows installs them
+as it restarts. For the user-mode driver's logs make the folder `C:\mali\log`
+before that. After the restart there are two ways it goes:
 
 - **The screen comes up** (the sign-in screen, then the desktop). Sign in,
   open PowerShell as Administrator and run `b-check.ps1`. Leave the tablet
@@ -117,8 +106,8 @@ After the restart there are two ways it goes:
   the screen, Y"). Type `Y` and Enter when the screen showed the desktop
   and the tests without anything wrong: that deletes the probation, and
   maliwddm starts at every boot from then on. Any other answer keeps the
-  probation, so that one or two more starts bring Windows up on the basic
-  display driver.
+  probation, so that the third start brings Windows up on the basic display
+  driver.
 - **The screen stays dark** (no sign-in screen a few minutes after the
   restart). Hold the power button until the tablet turns off (about 10
   seconds), then press it again to start. Do that again if the screen
@@ -133,7 +122,7 @@ After the restart there are two ways it goes:
 | Step | What it shows |
 |---|---|
 | the boot | the boot time, and an unexpected shutdown before it |
-| GPU0, DISP, adapters | problem codes, the adapters dxgkrnl made, the current mode, the monitor, dxdiag, the display class keys (UMD, OpenGL and Vulkan names) |
+| GPU0, its ranges, adapters | problem codes, the ranges this firmware gives GPU0 and maliwddm needs, the adapters dxgkrnl made, the current mode, the monitor, dxdiag, the display class keys (UMD, OpenGL and Vulkan names) |
 | record, UMD logs | the record of the boot's start (a refused one too), and the UMD's log of every process since the boot (`dwm.exe`, `LogonUI.exe`) |
 | m5test | one job through the D3DKMT calls alone (the m5-wddm-check); `m5test wddm`: the WDDM version the driver chose |
 | d3dprobe | what DXGI and D3D11 give on each adapter |
@@ -148,12 +137,11 @@ The drawing tests are skipped when `m5test` failed (`-Force` runs them).
 
 At the tablet, after `b-check.ps1`, when the screen stayed dark and the
 probation brought Windows up on the basic display driver, or when round B
-is done: disables GPU0, deletes the probation values of both drivers,
-takes maliwddm (and malikm) out of the store, adds the kept MtkDisplay
-package back, checks that DISP is installed with it, restarts Windows in
-20 seconds. MtkDisplay is never added while maliwddm is still in the store.
-GPU0 is left disabled, without a driver. `-Package <folder>` uses another
-copy.
+is done: disables GPU0, takes every maliwddm and malikm package out of the
+store (Windows would go on to the next older one otherwise), deletes the
+probation values of both drivers, enables GPU0 again and restarts Windows in
+20 seconds. The desktop is then the basic display driver's, or MtkDisplay's
+when that package is in the store.
 
 ## When the tablet hangs
 
@@ -162,8 +150,9 @@ tablet turns off, then start it again. A driver that hangs while it starts
 would start again at every boot (malikm only until round A's "service
 Start 4" step; maliwddm always). Two things stop that:
 
-- the start guard (below): after a hang inside a power sequence or the
-  GPU's first read, the next start refuses and leaves the GPU off;
+- the start guard (below): after a hang inside a power sequence or a first
+  read of the GPU or the display, the next start refuses and leaves both
+  alone;
 - the probation: whatever the hang, the third start refuses.
 
 So Windows comes up again by the third start at the latest, with GPU0
@@ -177,9 +166,32 @@ the basic display driver. Then:
   refused until the next round.
 - round B: `b-check.ps1`, then `b-recover.ps1`, as above.
 
-If Windows still does not come up (a probation of 0, or a hang before the
-driver starts), from WinPE or with the SD in another Windows computer, in
-the offline `SYSTEM` hive:
+If Windows still does not come up (no probation, or a hang before the driver
+counts its start), switch maliwddm off from outside. The driver is not a boot
+driver and its service has ErrorControl 0, so Windows starts without it, on
+the basic display driver.
+
+From Ubuntu on the same tablet, with `ntfs-3g` (its kernel has no NTFS
+driver): rename the driver's file in the driver store. Come there by the power
+button or by Restart: after "Shut down" with fast startup the volume is
+hibernated and `ntfs-3g` mounts it read-only.
+
+```
+lsblk -o NAME,FSTYPE,LABEL,SIZE /dev/mmcblk0      # the large ntfs partition, not SHARE
+sudo mkdir -p /mnt/windows
+sudo ntfs-3g /dev/mmcblk0pN /mnt/windows
+for d in /mnt/windows/Windows/System32/DriverStore/FileRepository/maliwddm.inf_arm64_*; do
+  sudo mv -n "$d/maliwddm.sys" "$d/maliwddm.sys.off"
+done
+sync; sudo umount /mnt/windows
+```
+
+GPU0 then has [problem code 39](https://learn.microsoft.com/windows-hardware/drivers/install/cm-prob-driver-failed-load).
+This is what Microsoft documents; it has not been tried on the tablet. Name
+the files `maliwddm.sys` again before `b-recover.ps1` or an installation.
+
+From WinPE or with the SD in another Windows computer, in the offline
+`SYSTEM` hive:
 
 ```
 reg load HKLM\T70 X:\Windows\System32\config\SYSTEM
@@ -191,24 +203,30 @@ reg unload HKLM\T70
 
 (the control set `Select\Current` names; `malikm` instead of `maliwddm`
 for round A). `reg load` replays the hive's logs, so the export has the
-record's last entries. Windows then boots without the driver (problem code
-32), and `b-recover.ps1` or a new round A can run at the tablet. Only
-Windows writes to the hive; from Linux it is read, never written (below).
+record's last entries. GPU0 then has problem code 32 until the next
+installation. Only Windows writes to the hive; from Linux it is read, never
+written (below).
+
+The boot image from before GPU0 had all its ranges switches maliwddm off too:
+it fails its resource check there.
 
 ## The start guard
 
-Each start of malikm or maliwddm reads the record before it touches the
-GPU's power. If the newest entry of the power sequences is a BEGIN (a
-step that never came back), or a refusal of an earlier start, it does not
-power the GPU. It writes a GUARD entry naming that step and fails the
-start: GPU0 shows a problem code. The driver's own status,
-`STATUS_DEVICE_HARDWARE_ERROR` (`0xC0000483`), is in the GUARD entry and
-in `Mt6789Guard` under GPU0's Device Parameters (maliwddm: its `maliwddm`
-subkey). maliwddm fails before it takes the display, so the basic display
-driver keeps the panel
-([MT6789-RECORD.md](../../docs/MT6789-RECORD.md), "The start guard"). A
-start the probation refuses fails the same way, with its own verdict
-(5); nothing of it is carried to later starts.
+Each start of malikm or maliwddm that finds its resources reads the record
+before it touches the GPU's power or the display. If the newest entry of the
+guarded steps (the power sequences, the GPU's start and stop, its runtime
+power, the display's first reads) is a BEGIN (a step that never came back),
+or a refusal of an earlier start, it does not power the GPU. It writes a
+GUARD entry naming that step and fails the start: GPU0 shows a problem code.
+The driver's own status, `STATUS_DEVICE_HARDWARE_ERROR` (`0xC0000483`), is in
+the GUARD entry and in `Mt6789Guard` under GPU0's Device Parameters
+(maliwddm: its `maliwddm` subkey). maliwddm fails before it takes the
+display, so the basic display driver keeps the panel
+([MT6789-RECORD.md](../../docs/MT6789-RECORD.md), "The start guard"). A start
+the probation refuses fails the same way, with its own verdict (5); nothing
+of it is carried to later starts. A hang speaks for the maliwddm build that
+hung: another build's start goes on (verdict 6), so the set that mends it
+needs no override.
 
 To see what the guard will do, decode the record (from the running
 Windows, from `record-*.bin` in a run's zip, or offline):
@@ -232,12 +250,13 @@ out the decoder's way, since the tablet has no Python; CI checks the two
 agree), and a `guard values:` line, read as the round ends: each driver's
 `Mt6789Guard` (`0` went on, else the status it refused with), any
 `Mt6789GuardOverride` still set, and the probation (`probation 2 of 3
-starts counted; the next start, 3 of 3, is refused`). Every "record" step
-in `round.log` gives the verdict of the record it saved.
+starts counted for build 1001; the next start, 3 of 3, is refused`). Every
+"record" step in `round.log` gives the verdict of the record it saved.
 
-To let the next start try once anyway (after a change that should fix
-the hang, a new firmware say), set the override on the driver that is
-installed, `maliwddm` or `malikm`, in the Administrator PowerShell:
+To let the next start of the same build try once anyway (after a change
+outside the driver that should fix the hang, a new firmware say), set the
+override on the driver that is installed, `maliwddm` or `malikm`, in the
+Administrator PowerShell:
 
 ```
 reg add HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters /v Mt6789GuardOverride /t REG_DWORD /d 1 /f
@@ -261,7 +280,7 @@ counts.
 ## What to send back
 
 Each run leaves its folder and a zip of it in `<bundle>\results`
-(`A-*.zip`, `B1-*.zip`, `B2-*.zip`, `R-*.zip`): `round.log`, `summary.txt`,
+(`A-*.zip`, `B-*.zip`, `R-*.zip`): `round.log`, `summary.txt`,
 each program's output, the record (`record-*.bin` and `record-*.reg`),
 VCU0's record (`vcu-record.bin` and `vcu-record.reg`) when present,
 device and driver state, events, the end of `setupapi.dev.log`,
@@ -269,12 +288,12 @@ minidumps. A run that did not end has its folder and no zip. After a hang,
 also the `SYSTEM` hive with its `.LOG1` and `.LOG2`.
 
 They are fetched from Ubuntu on the same tablet, with the Windows
-partition mounted read-only (`lsblk -f` shows it: the `ntfs` partition of
-the Windows SD). Nothing is written to it:
+partition mounted read-only (`lsblk -f` shows it: the large `ntfs` partition
+of the Windows SD). Nothing is written to it:
 
 ```
 sudo mkdir -p /mnt/windows
-sudo mount -o ro /dev/<windows partition> /mnt/windows
+sudo ntfs-3g -o ro /dev/<windows partition> /mnt/windows
 mkdir -p ~/t70-results
 sudo cp -r /mnt/windows/<bundle>/results/. ~/t70-results/
 cd /mnt/windows/Windows/System32/config
@@ -284,11 +303,8 @@ sudo chown -R "$USER" ~/t70-results
 sudo umount /mnt/windows
 ```
 
-If the mount is refused because Windows did not shut down cleanly (a
-restart by the power button), `sudo mount -t ntfs-3g -o ro ...` mounts it
-read-only all the same. The copies are decoded on the tablet's Ubuntu or
-on any computer they are taken to, with Python and regipy (in a venv, for
-one):
+The copies are decoded on the tablet's Ubuntu or on any computer they are
+taken to, with Python and regipy (in a venv, for one):
 
 ```
 python3 -m venv ~/regipy && ~/regipy/bin/pip install regipy

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* The host tests' check, counted across test.c and dvfs.c. */
+/* The host tests' check, counted across test.c, dvfs.c and host.c. */
 #pragma once
 #include <stdio.h>
 
@@ -24,3 +24,6 @@ void TestOppChanges(void);
 void TestOppFailures(void);
 void TestDvfs(void);
 void TestDvfsFile(const char *Path);
+
+/* host.c */
+void TestHost(void);

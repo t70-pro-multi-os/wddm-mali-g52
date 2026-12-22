@@ -1,0 +1,161 @@
+Subject: [PATCH] d3d10umd: no device on maliwddm's adapter without its GPU
+
+When the GPU had not come up (maliwddm's answer to MW_ESCAPE_GPU_INFO is
+not valid), when the runtime gave the device no context, or when Panfrost
+made no screen, CreateDevice went on with softpipe and returned S_OK.
+softpipe's buffers are no allocations of the runtime's, so nothing it
+draws can be presented: the desktop stays black and nothing says why
+(wddm-mali-g52 docs/WDDM2.md, 16.8).
+
+A device on maliwddm's adapter is now the Mali or it is not made:
+E_OUTOFMEMORY, the one failure PFND3D10DDI_CREATEDEVICE has. The same for
+a context that Panfrost could not make, which was used all the same. The
+device is unbound again, so the next one starts clean. An adapter that is
+not maliwddm's (a software runtime) keeps softpipe.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/gallium/frontends/d3d10umd/Adapter.cpp |  4 ----
+ src/gallium/frontends/d3d10umd/Device.cpp  | 31 +++++++++++++++++++---------
+ src/gallium/targets/d3d10umd/d3d10_gdi.c   | 22 ++++++++++++--------
+ 3 files changed, 34 insertions(+), 23 deletions(-)
+
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -45,10 +45,6 @@
+ #include <string.h>
+ 
+ 
+-EXTERN_C struct pipe_screen *
+-d3d10_create_screen(void);
+-
+-
+ static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
+ 
+ static unsigned long numAdapters = 0;
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -57,7 +57,7 @@
+ 
+ 
+ EXTERN_C struct pipe_screen *
+-d3d10_create_screen(void);
++d3d10_create_screen(bool hardware);
+ /* pKTCallbacks: D3DDDI_DEVICECALLBACKS; pDXGIBaseCallbacks:
+  * DXGI_DDI_BASE_CALLBACKS (void here: the target is C). */
+ EXTERN_C bool
+@@ -193,16 +193,27 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+ 
+    /* A hardware driver's kernel driver is reached through this device's
+     * callbacks (the target decides whether the runtime is a hardware one);
+-    * then the screen, whose buffers become this device's allocations. */
+-   d3d10_bind_runtime(pAdapter->hRTAdapter, (HANDLE)pCreateData->hRTDevice.handle,
+-                      pCreateData->pKTCallbacks, pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks);
+-   struct pipe_screen *screen = d3d10_create_screen();
+-   if (!screen) {
+-      DebugPrintf("CreateDevice: no screen\n");
++    * then the screen, whose buffers become this device's allocations. On
++    * maliwddm's adapter that is the Mali or nothing: softpipe's buffers are
++    * no allocations of the runtime's, so nothing it drew could be presented
++    * and the desktop would stay black with no error anywhere. */
++   HANDLE hRTDevice = (HANDLE)pCreateData->hRTDevice.handle;
++   bool bound = d3d10_bind_runtime(pAdapter->hRTAdapter, hRTDevice, pCreateData->pKTCallbacks,
++                                   pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks);
++   struct pipe_screen *screen = NULL;
++   if (bound || !pAdapter->kmd)
++      screen = d3d10_create_screen(bound);
++   if (screen)
++      DebugPrintf("CreateDevice: screen %s\n", screen->get_name(screen));
++   struct pipe_context *pipe = screen ? screen->context_create(screen, NULL, 0) : NULL;
++   if (!pipe) {
++      DebugPrintf("CreateDevice: failed, %s\n", screen ? "no context" :
++                  bound || !pAdapter->kmd ? "no screen" : "maliwddm has no GPU for this device");
++      if (screen)
++         screen->destroy(screen);
++      d3d10_unbind_runtime(hRTDevice);
+       return E_OUTOFMEMORY;
+    }
+-   DebugPrintf("CreateDevice: screen %s\n", screen->get_name(screen));
+-   struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+    pDevice->screen = screen;
+    pDevice->pipe = pipe;
+    pDevice->msaa = pAdapter->msaa;
+@@ -236,7 +247,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+          screen->caps.max_dual_source_render_targets;
+ 
+    pDevice->hRTCoreLayer = pCreateData->hRTCoreLayer;
+-   pDevice->hDevice = (HANDLE)pCreateData->hRTDevice.handle;
++   pDevice->hDevice = hRTDevice;
+    pDevice->KTCallbacks = *pCreateData->pKTCallbacks;
+    pDevice->UMCallbacks = *pCreateData->pUMCallbacks;
+    pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
+diff --git a/src/gallium/targets/d3d10umd/d3d10_gdi.c b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+--- a/src/gallium/targets/d3d10umd/d3d10_gdi.c
++++ b/src/gallium/targets/d3d10umd/d3d10_gdi.c
+@@ -83,7 +83,7 @@ d3d10_open_mali(void)
+ #include <d3dkmthk.h>
+ 
+ extern struct pipe_screen *
+-d3d10_create_screen(void);
++d3d10_create_screen(bool hardware);
+ 
+ static HDC
+ d3d10_gdi_acquire_hdc(void *winsys_drawable_handle) {
+@@ -494,15 +494,16 @@ d3d10_unbind_runtime(void *hRTDevice)
+ }
+ 
+ static struct pipe_screen *
+-d3d10_create_screen_inner(void);
++d3d10_create_screen_inner(bool hardware);
+ 
+ /* The screen of the device d3d10_bind_runtime was just called for (or of
+  * none). The shim tells this device's fds from other devices' by their
+- * first use happening in here. */
++ * first use happening in here. hardware: the runtime's device is maliwddm's,
++ * so without a Panfrost screen there is none (CreateDevice). */
+ struct pipe_screen *
+-d3d10_create_screen(void)
++d3d10_create_screen(bool hardware)
+ {
+-   struct pipe_screen *screen = d3d10_create_screen_inner();
++   struct pipe_screen *screen = d3d10_create_screen_inner(hardware);
+ #ifdef GALLIUM_PANFROST
+    malikm_bind_done();
+ #endif
+@@ -510,7 +511,7 @@ d3d10_create_screen(void)
+ }
+ 
+ static struct pipe_screen *
+-d3d10_create_screen_inner(void)
++d3d10_create_screen_inner(bool hardware)
+ {
+    const char *default_driver;
+    const char *driver;
+@@ -542,12 +543,13 @@ d3d10_create_screen_inner(void)
+ #else
+    (void)driver;
+ #endif
++   (void)hardware;
+ 
+ #ifdef GALLIUM_PANFROST
+    if (strcmp(driver, "panfrost") == 0) {
+-      /* Arm Mali through Panfrost (wddm-mali-g52). The fd will name the Mali
+-       * kernel driver; until that exists Panfrost finds no device and
+-       * softpipe takes over. */
++      /* Arm Mali through Panfrost (wddm-mali-g52). The fd names the Mali
++       * kernel driver. Under a software runtime on a machine without one
++       * (CI) softpipe takes over. */
+       int fd = d3d10_open_mali();
+       if (fd >= 0) {
+          struct pipe_screen_config config = {
+@@ -571,6 +573,8 @@ d3d10_create_screen_inner(void)
+       }
+       if (fd < 0)
+          DebugPrintf("create screen: no Mali device to open\n");
++      if (screen == NULL && hardware)
++         goto no_screen;
+       if (screen == NULL)
+          fprintf(stderr, "d3d10umd: Panfrost found no Mali device, using softpipe\n");
+    }

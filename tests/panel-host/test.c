@@ -265,6 +265,7 @@ typedef struct {
     int Writes;
     ULONG Now;
     int Light;
+    int PwmGone;                /* DISP_PWM0 has no clock */
     char Log[LOG_MAX][24];
     int N;
     REC Rec[REC_MAX];
@@ -335,8 +336,14 @@ static void DsiWr(void *Ctx, ULONG Off, ULONG V)
 static void Backlight(void *Ctx, BOOLEAN On)
 {
     MODEL *m = (MODEL *)Ctx;
+    CHECK(!m->PwmGone, "DISP_PWM0 written without its clock");
     m->Light = On;
     Log(m, On ? "pwm on" : "pwm off");
+}
+
+static BOOLEAN PwmBack(void *Ctx)
+{
+    return !((MODEL *)Ctx)->PwmGone;
 }
 
 static NTSTATUS GpioOpen(void *Ctx, ULONG Roles, ULONG *Opened)
@@ -410,7 +417,7 @@ static void Lit(MODEL *M, PNL *P, ULONG Depth)
     M->Link = 1;
     M->Light = 1;
     M->Now = 1000;
-    P->Io = (PNL_IO){ M, { M, DsiRd, DsiWr }, Backlight, GpioOpen, GpioWr, SleepMs, NowMs, RecFn };
+    P->Io = (PNL_IO){ M, { M, DsiRd, DsiWr }, Backlight, PwmBack, GpioOpen, GpioWr, SleepMs, NowMs, RecFn };
     P->Have = PNL_ALL_ROLES;
     P->Depth = Depth;
     P->State = PNL_LIT;
@@ -737,22 +744,39 @@ static void TestOpen(void)
     CHECK(PnlOn(&p) == STATUS_SUCCESS && p.State == PNL_LIT && Agrees(&m, &p), "rail pin: on");
 }
 
-static void TestHibernate(void)
+#define SLEEP       2u              /* PowerActionSleep */
+#define HIBERNATE   PNL_ACTION_HIBERNATE
+#define SHUTDOWN    4u              /* PowerActionShutdown */
+
+/* The panel as the firmware's next start leaves it. */
+static void FirmwareLit(MODEL *M)
+{
+    for (ULONG i = 0; i < PNL_ROLES; i++)
+        M->Pin[i] = i != PNL_EDP_RST;
+    M->Ulps = 0;
+    DSI(M, PNL_DSI_MODE_CTRL) = 2;
+    DSI(M, PNL_DSI_START) = 1;
+    DSI(M, PNL_DSI_PHY_LCCON) = 0x11;
+    DSI(M, PNL_DSI_PHY_LD0CON) = 0x20;
+    M->Link = M->Light = 1;
+}
+
+static void TestSystemSleep(void)
 {
     MODEL m;
     PNL p;
 
     const REC *r;
 
-    /* A failed hibernate is still the same off. Preserve the gap and
-     * defer all output while either device is powered down. */
+    /* A transition that did not happen is still the same off. Preserve the
+     * gap and defer all output while either device is powered down. */
     for (ULONG depth = PNL_DEPTH_PWM; depth <= PNL_DEPTH_PANEL; ++depth) {
         for (int first = 0; first < 2; ++first) {
             for (int last = 0; last < 2; ++last) {
                 ULONG offAt;
                 Lit(&m, &p, depth);
-                CHECK(NT_SUCCESS(PnlPower(&p, first, FALSE, 3)) && !m.Light, "first off");
-                CHECK(NT_SUCCESS(PnlPower(&p, !first, FALSE, 3)) && !m.Light, "second off");
+                CHECK(NT_SUCCESS(PnlPower(&p, first, FALSE, SLEEP)) && !m.Light, "first off");
+                CHECK(NT_SUCCESS(PnlPower(&p, !first, FALSE, SLEEP)) && !m.Light, "second off");
                 offAt = p.OffAt;
                 CHECK(p.Offs == 1 && Agrees(&m, &p), "one off per cycle");
                 Clear(&m);
@@ -760,11 +784,11 @@ static void TestHibernate(void)
                 if (last)
                     CHECK(!m.N, "child D0 while adapter off never accesses the panel");
                 if (depth == PNL_DEPTH_PANEL)
-                    CHECK(p.OffAtValid && offAt == p.OffAt, "failed S4 keeps the gap");
+                    CHECK(p.OffAtValid && offAt == p.OffAt, "a failed sleep keeps the gap");
                 CHECK(NT_SUCCESS(PnlPower(&p, last, TRUE, 0)) && p.Ons == 1 && Agrees(&m, &p), "last D0");
                 if (depth == PNL_DEPTH_PANEL) {
                     r = Last(&m, MT_STEP_PANEL_ON_RAILS);
-                    CHECK(r && r->V[1] == 509, "gap across failed S4");
+                    CHECK(r && r->V[1] == 509, "gap across a failed sleep");
                 }
                 CHECK(Last(&m, MT_STEP_PANEL_FOUND) && Last(&m, MT_STEP_PANEL_POWER), "D0 record");
                 Clear(&m);
@@ -776,7 +800,7 @@ static void TestHibernate(void)
 
     /* Adapter-only power and a missing link at the normal shallow depth. */
     Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
-    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 3)) && !m.Light, "adapter D3");
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, SHUTDOWN)) && !m.Light, "adapter D3");
     DSI(&m, PNL_DSI_START) = 0;
     DSI(&m, 0x02C) = DSI(&m, 0x110) = 0;
     LinkUpdate(&m);
@@ -797,44 +821,173 @@ static void TestHibernate(void)
     m.TimingStuck = 0;
     CHECK(NT_SUCCESS(PnlPower(&p, FALSE, TRUE, 0)) && Agrees(&m, &p), "timing retry");
 
-    /* Invalid register reads and an entirely unpowered bank must not
-     * trigger a speculative restore or a backlight flash. */
-    for (int bad = 0; bad < 3; ++bad) {
+    /* Invalid register reads, an entirely unpowered bank and one without
+     * its clock (panel_mt6789.c DsiRd) must not trigger a speculative
+     * restore or a backlight flash. */
+    for (int bad = 0; bad < 4; ++bad) {
         Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
         PnlPower(&p, FALSE, FALSE, 0);
         if (!bad) DSI(&m, 0x02C) = ~0u;
         else if (bad == 1) DSI(&m, PNL_DSI_PHY_LD0CON) = ~0u;
-        else memset(m.Dsi, 0, sizeof(m.Dsi));
+        else memset(m.Dsi, bad == 2 ? 0 : 0xFF, sizeof(m.Dsi));
         CHECK(PnlPower(&p, FALSE, TRUE, 0) == STATUS_DEVICE_NOT_READY && !m.Light &&
             !m.DsiWrites && !NT_SUCCESS(Last(&m, MT_STEP_PANEL_POWER)->St), "unreadable DSI %d", bad);
     }
+
+    /* The same bank at the start, and at a whole off: no link to stop, and
+     * no rail goes while it may stream. */
+    Lit(&m, &p, PNL_DEPTH_PANEL);
+    memset(m.Dsi, 0xFF, sizeof(m.Dsi));
+    CHECK(!PnlDsiFound(&p), "no link without a clock");
+    CHECK(!NT_SUCCESS(PnlOff(&p)) && p.State == PNL_DARK && p.DarkDepth == PNL_DEPTH_BACKLIGHT && !m.Light &&
+          !m.DsiWrites && m.Pin[PNL_AVDD], "dark with the link and the rails left alone");
 
     /* No DSI assigned at all is distinct from a link that stopped. */
     Lit(&m, &p, PNL_DEPTH_PWM);
     p.Mode = 0;
     p.Io.Dsi.Rd = NULL;
     p.Io.Dsi.Wr = NULL;
-    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 3)) && !m.Light, "PWM D3");
+    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, SLEEP)) && !m.Light, "PWM D3");
     CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && m.Light && !m.DsiWrites, "PWM D0");
 
-    /* Firmware re-lit the link during S4. Do not assume pin levels or
-     * release bridge reset while streaming. */
-    Lit(&m, &p, PNL_DEPTH_PANEL);
-    PnlPower(&p, TRUE, FALSE, 3);
-    for (ULONG i = 0; i < PNL_ROLES; i++)
-        m.Pin[i] = i != PNL_EDP_RST;
-    m.Ulps = 0;
-    DSI(&m, PNL_DSI_MODE_CTRL) = 2;
-    DSI(&m, PNL_DSI_START) = 1;
-    DSI(&m, PNL_DSI_PHY_LCCON) = 0x11;
-    DSI(&m, PNL_DSI_PHY_LD0CON) = 0x20;
-    m.Link = m.Light = 1;
-    Clear(&m);
-    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && Agrees(&m, &p), "firmware resumed");
-    CHECK(!strcmp(m.Log[0], "pwm off") && !strcmp(m.Log[2], "link down") &&
-          !strcmp(m.Log[m.N-1], "pwm on"), "dark before reset, light last");
-    CHECK(Last(&m, MT_STEP_PANEL_PREPARE) && Last(&m, MT_STEP_PANEL_ON_RAILS), "re-sequenced");
+    /* Firmware re-lit the link meanwhile (a fast startup's shutdown, or a
+     * hibernation, for which nothing was turned off). Do not assume pin
+     * levels or release bridge reset while streaming. */
+    for (int hib = 0; hib < 2; ++hib) {
+        Lit(&m, &p, PNL_DEPTH_PANEL);
+        PnlPower(&p, TRUE, FALSE, hib ? HIBERNATE : SHUTDOWN);
+        FirmwareLit(&m);
+        Clear(&m);
+        CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && Agrees(&m, &p), "firmware resumed");
+        CHECK(!strcmp(m.Log[0], "pwm off") && !strcmp(m.Log[2], "link down") &&
+              !strcmp(m.Log[m.N-1], "pwm on"), "dark before reset, light last");
+        CHECK(Last(&m, MT_STEP_PANEL_PREPARE) && Last(&m, MT_STEP_PANEL_ON_RAILS), "re-sequenced");
+    }
+}
 
+/* DxgkDdiSetPowerState: "a request to put the VGA-enabled display adapter
+ * into hibernation ... should not power down the display adapter", whose
+ * progress the power manager shows. The monitor's own off is one. */
+static void TestHibernate(void)
+{
+    MODEL m;
+    PNL p;
+
+    for (ULONG depth = PNL_DEPTH_PWM; depth <= PNL_DEPTH_PANEL; ++depth) {
+        /* The adapter first: lit until the power goes, whatever the monitor
+         * is told after it. The firmware starts again. */
+        for (int child = 0; child < 2; ++child) {
+            Lit(&m, &p, depth);
+            Clear(&m);
+            CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, HIBERNATE)) && p.State == PNL_LIT && !m.N && Agrees(&m, &p),
+                  "depth %u: lit through a hibernation", depth);
+            if (child)
+                CHECK(NT_SUCCESS(PnlPower(&p, FALSE, FALSE, HIBERNATE)) && !m.N && Agrees(&m, &p),
+                      "depth %u: the monitor's off waits", depth);
+            FirmwareLit(&m);
+            CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && Last(&m, MT_STEP_PANEL_FOUND) && m.Light == !child &&
+                  p.State != PNL_BROKEN, "depth %u: found again, light %d, state %u", depth, m.Light, p.State);
+            CHECK(NT_SUCCESS(PnlPower(&p, FALSE, TRUE, 0)) && p.State == PNL_LIT && Agrees(&m, &p),
+                  "depth %u: lit after a hibernation", depth);
+        }
+
+        /* The monitor first: off, and the adapter's changes nothing. */
+        Lit(&m, &p, depth);
+        CHECK(NT_SUCCESS(PnlPower(&p, FALSE, FALSE, HIBERNATE)) && !m.Light && p.Offs == 1 && Agrees(&m, &p),
+              "depth %u: the monitor's own off", depth);
+        Clear(&m);
+        CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, HIBERNATE)) && !m.N && Agrees(&m, &p),
+              "depth %u: nothing more with the adapter", depth);
+        FirmwareLit(&m);
+        CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && !m.Light, "depth %u: dark until the monitor is on", depth);
+        CHECK(NT_SUCCESS(PnlPower(&p, FALSE, TRUE, 0)) && p.State == PNL_LIT && Agrees(&m, &p),
+              "depth %u: lit with the monitor", depth);
+    }
+}
+
+/* DISP_PWM0 does not answer at the adapter's D0: the panel is left alone,
+ * what was asked is kept, and the first call that finds it does it. */
+static void TestPwmLate(void)
+{
+    static const ULONG action[] = { SLEEP, HIBERNATE, SHUTDOWN };
+    MODEL m;
+    PNL p;
+
+    for (ULONG a = 0; a < ARRAYSIZE(action); ++a) {
+        for (ULONG depth = PNL_DEPTH_PWM; depth <= PNL_DEPTH_PANEL; ++depth) {
+            for (int child = 0; child < 2; ++child) {
+                ULONG state;
+                Lit(&m, &p, depth);
+                if (child)
+                    PnlPower(&p, FALSE, FALSE, action[a]);
+                PnlPower(&p, TRUE, FALSE, action[a]);
+                state = p.State;
+                m.PwmGone = 1;
+                Clear(&m);
+                CHECK(PnlPower(&p, TRUE, TRUE, 0) == STATUS_DEVICE_NOT_READY && !p.AdapterOff && p.State == state,
+                      "D0 without the PWM");
+                CHECK(Last(&m, MT_STEP_PANEL_POWER) &&
+                      Last(&m, MT_STEP_PANEL_POWER)->St == STATUS_DEVICE_NOT_READY, "recorded");
+                CHECK(PnlPower(&p, FALSE, TRUE, 0) == STATUS_DEVICE_NOT_READY && !p.ChildOff, "monitor on, not yet");
+                CHECK(PnlPower(&p, FALSE, FALSE, 0) == STATUS_DEVICE_NOT_READY && p.ChildOff, "monitor off, not yet");
+                CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, action[a])) && p.AdapterOff, "away again");
+                CHECK(PnlPower(&p, TRUE, TRUE, 0) == STATUS_DEVICE_NOT_READY && !p.AdapterOff, "back, not yet");
+                CHECK(!m.N && p.State == state, "nothing touched meanwhile: %d", m.N);
+                m.PwmGone = 0;
+                CHECK(NT_SUCCESS(PnlPower(&p, FALSE, TRUE, 0)) && p.State == PNL_LIT && Agrees(&m, &p) &&
+                      Last(&m, MT_STEP_PANEL_FOUND), "lit once it answers: state %u", p.State);
+            }
+        }
+    }
+}
+
+static ULONG PwmGoneRd(void *Ctx, ULONG Off)
+{
+    (void)Ctx;
+    (void)Off;
+    return ~0u;
+}
+
+/* The bugcheck screen: lit, or lit by one write, or an honest no with
+ * nothing touched. */
+static void TestBugcheck(void)
+{
+    MODEL m;
+    PNL p;
+    PWM_MODEL w;
+    PNL_REGS r = { &w, PwmRd, PwmWr }, gone = { &w, PwmGoneRd, PwmWr }, none = { &w, NULL, PwmWr };
+    PNL_PWM pwm;
+
+    memset(&w, 0, sizeof(w));
+    Programmed(&pwm, 0, 1023, 876);
+    w.Reg[PNL_PWM_CON1 / 4] = 1023u | 876u << 16;
+
+    Lit(&m, &p, PNL_DEPTH_PWM);
+    CHECK(PnlBugcheck(&p, FALSE, &r, &pwm, 474) && PnlBugcheck(&p, FALSE, &none, &pwm, 474) && !w.N, "lit");
+    CHECK(!PnlBugcheck(&p, TRUE, &r, &pwm, 474) && !w.N, "an off under way");
+
+    PnlOff(&p);
+    CHECK(PnlBugcheck(&p, TRUE, &r, &pwm, 474), "the PWM alone was off");
+    CHECK(PwmLogIs(&w, 4, "1C=01DA03FF", "0C=00000001", "0C=00000000", "00=00000001"), "one write of the level");
+    w.N = 0;
+    CHECK(!PnlBugcheck(&p, TRUE, &none, &pwm, 474), "no PWM");
+    CHECK(!PnlBugcheck(&p, TRUE, &gone, &pwm, 474), "a PWM that takes nothing");
+    w.N = 0;
+
+    PnlPower(&p, TRUE, FALSE, PNL_ACTION_NONE);
+    CHECK(!PnlBugcheck(&p, TRUE, &r, &pwm, 474) && !w.N, "the adapter away");
+    PnlPower(&p, TRUE, FALSE, SLEEP);
+    m.PwmGone = 1;
+    PnlPower(&p, TRUE, TRUE, 0);
+    CHECK(!PnlBugcheck(&p, TRUE, &r, &pwm, 474) && !w.N, "the PWM not back");
+
+    for (ULONG depth = PNL_DEPTH_BACKLIGHT; depth <= PNL_DEPTH_PANEL; ++depth) {
+        Lit(&m, &p, depth);
+        PnlOff(&p);
+        CHECK(!PnlBugcheck(&p, TRUE, &r, &pwm, 474) && !w.N, "depth %u: needs the pins", depth);
+    }
+    p.State = PNL_BROKEN;
+    CHECK(!PnlBugcheck(&p, FALSE, &r, &pwm, 474) && !w.N, "broken");
 }
 
 static void TestAdapterIdle(void)
@@ -874,13 +1027,15 @@ static void TestAdapterIdle(void)
 
     /* A system transition can follow an idle D3. It must not touch
      * the gated registers, but the next D0 must check the link. */
-    Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
-    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 0)), "idle ahead of system sleep");
-    Clear(&m);
-    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 3)) && m.Light && !m.N,
-          "hibernate while already in idle D3 does no panel writes");
-    CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && m.Light &&
-          Last(&m, MT_STEP_PANEL_FOUND), "system wake still rechecks the link");
+    for (ULONG action = SLEEP; action <= SHUTDOWN; ++action) {
+        Lit(&m, &p, PNL_DEPTH_BACKLIGHT);
+        CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, 0)), "idle ahead of action %u", action);
+        Clear(&m);
+        CHECK(NT_SUCCESS(PnlPower(&p, TRUE, FALSE, action)) && m.Light && !m.N,
+              "action %u while already in idle D3 does no panel writes", action);
+        CHECK(NT_SUCCESS(PnlPower(&p, TRUE, TRUE, 0)) && m.Light &&
+              Last(&m, MT_STEP_PANEL_FOUND), "action %u: the wake still rechecks the link", action);
+    }
 }
 
 int main(void)
@@ -893,8 +1048,11 @@ int main(void)
     TestPersistent();
     TestDsi();
     TestOpen();
+    TestSystemSleep();
     TestHibernate();
+    TestPwmLate();
     TestAdapterIdle();
+    TestBugcheck();
     printf("panel-host: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "gce_hw.h"
+#include "vdec_mmio.h"
 
 static const uint64_t packet = 0x22008000ull;
 static const uint64_t scratch = 0x120004000ull;
@@ -98,6 +99,29 @@ static void packets(void)
 	assert(vcu_gce_compile(&req, &op, NULL, NULL, packet, words, 64, &n) == VCU_GCE_DENIED && !n);
 	req.count = 0;
 	assert(vcu_gce_compile(&req, NULL, owns, NULL, packet, words, 64, &n) == VCU_GCE_OK && n == 2);
+
+	/* The decoder's registers are the ones the CPU has: every page of
+	 * vdec_mmio.h, neither larb4 nor the gaps, and on the SYS page only the
+	 * library's two writes. */
+	req.codec = VCU_VDEC;
+	req.count = 1;
+	op = (struct mtkvcu_gce_op){.data = 1, .mask = 0xffffffff};
+	for (uint32_t off = 0; off < 0x40000u; off += 8) {
+		int page = vcu_vdec_mmio_page(off), sys = off >= 0x2f000 && off < 0x30000;
+
+		op.addr = 0x16000000 + off;
+		op.opcode = CMD_READ;
+		assert(vcu_gce_compile(&req, &op, owns, NULL, packet, words, 64, &n) ==
+		       (page >= 0 ? VCU_GCE_OK : VCU_GCE_DENIED));
+		op.opcode = CMD_WRITE;
+		assert(vcu_gce_compile(&req, &op, owns, NULL, packet, words, 64, &n) ==
+		       (page >= 0 && (!sys || off == 0x2f000 || off == 0x2f018) ? VCU_GCE_OK : VCU_GCE_DENIED));
+	}
+	op.addr = 0x1602f018;
+	op.data = 0;
+	assert(vcu_gce_compile(&req, &op, owns, NULL, packet, words, 64, &n) == VCU_GCE_DENIED && !n);
+	op.addr = 0x116020000ull;
+	assert(vcu_gce_compile(&req, &op, owns, NULL, packet, words, 64, &n) == VCU_GCE_DENIED && !n);
 }
 
 #define THREAD_BASE(t) (0x100u + (t) * 0x80u)

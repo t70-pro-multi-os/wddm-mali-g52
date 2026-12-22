@@ -46,6 +46,31 @@ static inline uint32_t vcu_devinfo_le32(const uint8_t *p)
 	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+/* The codec's word out of the bytes mtkvcu keeps: 0 when they end before. */
+static inline int vcu_devinfo_codec(const uint8_t *kept, uint32_t len, uint32_t *word)
+{
+	*word = 0;
+	if (len < 4u + 4u * (VCU_DEVINFO_CODEC_WORD + 1u))
+		return 0;
+	*word = vcu_devinfo_le32(kept + 4u + 4u * VCU_DEVINFO_CODEC_WORD);
+	return 1;
+}
+
+/* What the stock decoder takes from that word (libvcodecdrv_v3a.so,
+ * QueryCapability at 0x50c54): bits 7:6 the largest picture, bit 8 HEVC
+ * off, bit 10 VP9 off. Its own answer for HEVC is 4096x2176 whatever bits
+ * 7:6 say, but the stock system offers HEVC at the size of the others
+ * (media_codecs_c2.xml:142, 175, 228). */
+#define VCU_DEVINFO_NO_HEVC (1u << 8)
+#define VCU_DEVINFO_NO_VP9 (1u << 10)
+static inline void vcu_devinfo_picture(uint32_t word, uint32_t *width, uint32_t *height)
+{
+	const uint32_t size = word >> 6 & 3u;
+
+	*width = size == 2 ? 1920 : size == 3 ? 2048 : 2560;
+	*height = size >= 2 ? 1088 : 1440;
+}
+
 /* The bytes of LK's devinfo at the start of buf: 0 when len is 0 (none),
  * 4 + 4 * count when the count is at most VCU_DEVINFO_MAX_WORDS and its
  * words are all in buf, else -1 (not LK's devinfo). Bytes past the count's

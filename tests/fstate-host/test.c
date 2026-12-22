@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * drivers/maliwddm/fstate_calc.c on the host, against a model of the
- * adapter: the GPU's power, cores and ready flag, the submission queue
- * (held while the GPU is off), the job manager's chain, and SyncReset. The
- * model does what fstate_mt6789.c's steps do to the adapter and counts
- * every register access made while the GPU is not powered.
+ * adapter: the GPU's power and its rails, cores and ready flag, the
+ * submission queue (held while the GPU is off), the job manager's chain, and
+ * a fault's or a timeout's reset with what MwFsRecoveryEnd does after it. The
+ * model does what fstate_mt6789.c's steps do to the adapter and counts every
+ * register access made while the GPU is not powered.
  *
  * The sequences: idle, hold-off, off, a submission, on; F0 inside the
- * hold-off; a failure at every step of the off and the on; D3 and D0 in
- * each F-state; a reset inside every step; each request completed once;
- * the record's detail and summary entries. Then a long random run with the
- * invariants checked after every event.
+ * hold-off; a failure at every step of the off and the on, once and for good;
+ * a reset that does not bring the GPU back; D3 and D0 in each F-state; a
+ * reset inside every step; each request completed once; the record's detail
+ * and summary entries. Then a long random run with the invariants checked
+ * after every event.
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -35,9 +37,9 @@ static int fails, checks;
 
 /* ---- the model ---- */
 
-enum { AT_NONE, AT_QUIESCE, AT_CORES, AT_POWEROFF, AT_POWERON, AT_INIT, AT_RELEASE, AT_COUNT };
+enum { AT_NONE, AT_QUIESCE, AT_CORES, AT_POWEROFF, AT_POWERON, AT_INIT, AT_RELEASE, AT_BRINGUP, AT_COUNT };
 static const char *const AtName[AT_COUNT] = { "none", "quiesce", "cores off", "power off", "power on", "init",
-                                              "release" };
+                                              "release", "bringup" };
 
 typedef struct {
     ULONG Step;
@@ -49,6 +51,8 @@ typedef struct {
 
 typedef struct {
     BOOLEAN Powered, Partial, Cores, Ready, Held, Up, Regs;
+    BOOLEAN Rails;              /* on, also with the GPU off */
+    BOOLEAN Poisoned;           /* an off that ended Uncertain: the lease is gone */
     BOOLEAN Running, Wake;
     ULONG Queued;               /* submissions with work, the running one included */
     ULONG Ran, Dropped;         /* completed: ran, or without running */
@@ -56,11 +60,15 @@ typedef struct {
     ULONG Violations;
     const char *Violation;
     ULONG FailAt, TdrAt;        /* the next call of this step fails, has a reset inside */
+    ULONG FailAlways;           /* every call of this step fails */
+    BOOLEAN PoisonNext;         /* the next failed off poisons */
+    BOOLEAN Forget;             /* a failed bringup clears GpuUp and releases */
     ULONG Calls[AT_COUNT];
     ULONG64 Now;
     ULONG OnCostUs, OffCostUs;
-    BOOLEAN Quiet;
+    ULONG Quiet;                /* FS_REC_* */
     ULONG Quieted;
+    ULONG Open;                 /* the transition whose BEGIN has no end yet */
     ENTRY Rec[MAX_ENTRIES];
     ULONG Entries;
 } MODEL;
@@ -94,7 +102,31 @@ static void Kick(void)
     }
 }
 
-/* SyncReset: the queue dropped; the GPU brought up again unless held. */
+static BOOLEAN Hit(ULONG At);
+
+/* MwCommandGpuRecover, with the GPU marked not ready and submissions held:
+ * brought up again and let go; a GPU the state machine took down is left
+ * alone; one that does not come up stays held. */
+static void Recover(void)
+{
+    if (!S.D0 || !S.On)
+        return;
+    M.Bringups++;
+    if (!M.Powered)
+        Violate("a bringup with the GPU off");
+    if (Hit(AT_BRINGUP)) {
+        M.Cores = FALSE;
+        if (!M.Forget)
+            return;
+        M.Up = FALSE;
+    } else {
+        M.Cores = M.Ready = TRUE;
+    }
+    M.Held = FALSE;
+    Kick();
+}
+
+/* SyncReset: the queue dropped; the GPU left alone while held. */
 static void Tdr(void)
 {
     M.Tdrs++;
@@ -106,13 +138,9 @@ static void Tdr(void)
     }
     if (!M.Regs)
         return;
-    M.Bringups++;
-    /* MkGpuBringup: FALSE without power, no register touched. */
-    if (!M.Powered) {
-        M.Up = FALSE;
-        return;
-    }
-    M.Cores = M.Ready = M.Up = TRUE;
+    M.Ready = FALSE;
+    M.Held = TRUE;
+    Recover();
 }
 
 static BOOLEAN Hit(ULONG At)
@@ -126,7 +154,35 @@ static BOOLEAN Hit(ULONG At)
         M.FailAt = AT_NONE;
         return TRUE;
     }
-    return FALSE;
+    return M.FailAlways == At;
+}
+
+/* MtRecPut with its quiet filter; the order of the transitions' entries. */
+static void IoRec(void *Ctx, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
+{
+    (void)Ctx;
+    if (M.Quiet == FS_REC_NONE || (M.Quiet == FS_REC_FAILED && NT_SUCCESS(St))) {
+        M.Quieted++;
+        return;
+    }
+    if (Step & MT_STEP_BEGIN) {
+        if (M.Open != 0)
+            Violate("a BEGIN inside another");
+        M.Open = Step & ~MT_STEP_BEGIN;
+    } else if (Step == MT_STEP_RPM_OFF || Step == MT_STEP_RPM_ON) {
+        if (M.Open != 0 && M.Open != Step)
+            Violate("another transition's end");
+        M.Open = 0;
+    }
+    if (M.Entries < MAX_ENTRIES)
+        M.Rec[M.Entries++] = (ENTRY){ Step, St, A, B, C, D };
+}
+
+/* A step's own entry, as the drivers' (MtPowerOn, MkGpuInit) come. */
+static NTSTATUS Entry(ULONG Step, NTSTATUS St)
+{
+    IoRec(NULL, Step, St, 0, 0, 0, 0);
+    return St;
 }
 
 static BOOLEAN IoQuiesce(void *Ctx, BOOLEAN Force, ULONG *Running, ULONG *Queued)
@@ -158,25 +214,33 @@ static NTSTATUS IoCoresOff(void *Ctx)
         Violate("cores off with the GPU ready");
     if (!M.Held)
         Violate("cores off with submissions not held");
-    if (fail)
-        return STATUS_IO_TIMEOUT;
-    M.Cores = FALSE;
-    return STATUS_SUCCESS;
+    if (!fail)
+        M.Cores = FALSE;
+    return Entry(0x58, fail ? STATUS_IO_TIMEOUT : STATUS_SUCCESS);     /* MK_STEP_GPU_OFF */
 }
 
-static NTSTATUS IoPowerOff(void *Ctx)
+static NTSTATUS IoPowerOff(void *Ctx, BOOLEAN KeepRails)
 {
     (void)Ctx;
     BOOLEAN fail = Hit(AT_POWEROFF);
     if (M.Ready)
         Violate("power off with the GPU ready");
-    if (!M.Powered && !M.Partial)
+    if (KeepRails && !M.Powered)
+        Violate("the rails to stay with the GPU off");
+    if (!M.Powered && !M.Partial && !M.Rails)
         return STATUS_SUCCESS;
+    if (M.Poisoned)
+        return Entry(MT_STEP_SPM_ENTER, STATUS_DEVICE_NOT_READY);
     M.Now += M.OffCostUs;
     M.Powered = M.Cores = FALSE;
-    /* MtPowerOff stops part way: some of it left on. */
+    /* MtPowerOff stops part way: some of it left on. Uncertain, that is for
+     * good; else the rails went. */
     M.Partial = fail;
-    return fail ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_SUCCESS;
+    M.Poisoned = fail && M.PoisonNext;
+    M.Rails = M.Poisoned || (KeepRails && !fail);
+    if (M.Poisoned)
+        M.PoisonNext = FALSE;
+    return Entry(MT_STEP_OFF_DONE, fail ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_SUCCESS);
 }
 
 static NTSTATUS IoPowerOn(void *Ctx)
@@ -185,15 +249,15 @@ static NTSTATUS IoPowerOn(void *Ctx)
     BOOLEAN fail = Hit(AT_POWERON);
     if (M.Powered)
         return STATUS_SUCCESS;
+    if (M.Poisoned)
+        return Entry(MT_STEP_SPM_ENTER, STATUS_DEVICE_NOT_READY);
     M.Now += M.OnCostUs;
     /* MtPowerOn clears what it finds on first, and on a failure turns
      * off what it turned on. */
     M.Partial = FALSE;
-    if (fail)
-        return STATUS_DEVICE_NOT_READY;
-    M.Powered = TRUE;
+    M.Rails = M.Powered = !fail;
     M.Cores = FALSE;
-    return STATUS_SUCCESS;
+    return Entry(MT_STEP_ON_DONE, fail ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS);
 }
 
 static NTSTATUS IoInit(void *Ctx)
@@ -205,18 +269,16 @@ static NTSTATUS IoInit(void *Ctx)
     if (!M.Held)
         Violate("init with submissions not held");
     M.Cores = TRUE;
-    if (fail)
-        return STATUS_IO_TIMEOUT;
-    M.Ready = TRUE;
-    return STATUS_SUCCESS;
+    M.Ready = !fail;
+    return Entry(0x57, fail ? STATUS_IO_TIMEOUT : STATUS_SUCCESS);      /* MK_STEP_GPU_READY */
 }
 
 static void IoRelease(void *Ctx, BOOLEAN Lost)
 {
     (void)Ctx;
     (void)Hit(AT_RELEASE);
-    if (Lost && M.Up)
-        Violate("released as lost with the GPU up");
+    if (Lost == M.Ready)
+        Violate("released as lost with the GPU ready, or the other way round");
     M.Held = FALSE;
     Kick();
 }
@@ -224,7 +286,7 @@ static void IoRelease(void *Ctx, BOOLEAN Lost)
 static BOOLEAN IoUp(void *Ctx)
 {
     (void)Ctx;
-    return M.Up && M.Regs;
+    return M.Up && M.Regs && !M.Poisoned;
 }
 
 static BOOLEAN IoWaiting(void *Ctx)
@@ -233,18 +295,18 @@ static BOOLEAN IoWaiting(void *Ctx)
     return M.Queued != 0;
 }
 
-static void IoLose(void *Ctx)
+static ULONG IoResets(void *Ctx)
 {
     (void)Ctx;
-    M.Up = FALSE;
+    return M.HeldResets;
 }
 
-static void IoQuiet(void *Ctx, BOOLEAN On)
+static void IoQuiet(void *Ctx, ULONG Level)
 {
     (void)Ctx;
-    if (M.Quiet == On)
+    if ((M.Quiet == FS_REC_ALL) == (Level == FS_REC_ALL))
         Violate("quiet set twice");
-    M.Quiet = On;
+    M.Quiet = Level;
 }
 
 static ULONG64 IoNowUs(void *Ctx)
@@ -253,23 +315,11 @@ static ULONG64 IoNowUs(void *Ctx)
     return M.Now;
 }
 
-/* MtRecPut with its quiet filter. */
-static void IoRec(void *Ctx, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
-{
-    (void)Ctx;
-    if (M.Quiet && NT_SUCCESS(St)) {
-        M.Quieted++;
-        return;
-    }
-    if (M.Entries < MAX_ENTRIES)
-        M.Rec[M.Entries++] = (ENTRY){ Step, St, A, B, C, D };
-}
-
 static const FS_IO Io = { NULL,      IoQuiesce, IoCoresOff, IoPowerOff, IoPowerOn, IoInit,
-                          IoRelease, IoUp,      IoWaiting,  IoLose,     IoQuiet,   IoNowUs,
+                          IoRelease, IoUp,      IoWaiting,  IoResets,   IoQuiet,   IoNowUs,
                           IoRec };
 
-/* ---- the driver's side: the worker, the D-state path ---- */
+/* ---- the driver's side: the worker, the D-state path, the resets ---- */
 
 static ULONG Due;                       /* the worker's timed wait, FS_FOREVER none */
 static ULONG64 DueAt;
@@ -294,7 +344,7 @@ static void Worker(BOOLEAN Asked, ULONG Want)
         Completes++;
     if (complete != Asked)
         Violate("a request completed other than once");
-    if (M.Quiet)
+    if (M.Quiet != FS_REC_ALL)
         Violate("quiet left set");
 }
 
@@ -315,12 +365,23 @@ static void Advance(ULONG64 Us)
     M.Now = end;
 }
 
+/* The F1 hold-off over. */
+static void HoldOff(void)
+{
+    Advance(FS_HOLDOFF_MS * 1000);
+}
+
+static void Woken(void)
+{
+    if (M.Wake)
+        Worker(FALSE, 0);
+}
+
 static void Submit(void)
 {
     M.Queued++;
     Kick();
-    if (M.Wake)
-        Worker(FALSE, 0);
+    Woken();
 }
 
 static void ChainDone(void)
@@ -333,8 +394,7 @@ static void ChainDone(void)
     M.Queued--;
     M.Ran++;
     Kick();
-    if (M.Wake)
-        Worker(FALSE, 0);
+    Woken();
 }
 
 static void Dstate(BOOLEAN D0)
@@ -343,10 +403,42 @@ static void Dstate(BOOLEAN D0)
     Worker(FALSE, 0);
 }
 
+/* MwFsRecoveryEnd. */
+static void RecoveryEnd(void)
+{
+    if (!M.Ready) {
+        FsLost(&S);
+        if (M.Queued != 0)
+            M.Wake = TRUE;
+    }
+    Woken();
+}
+
+/* dxgkrnl's timeout. */
+static void Timeout(void)
+{
+    Tdr();
+    RecoveryEnd();
+}
+
+/* The running chain faulted: it is done, the GPU reset for those behind it. */
+static void Fault(void)
+{
+    if (!M.Running)
+        return;
+    M.Running = FALSE;
+    M.Queued--;
+    M.Ran++;
+    M.Ready = FALSE;
+    M.Held = TRUE;
+    Recover();
+    RecoveryEnd();
+}
+
 static void Reset(ULONG OnCostUs, BOOLEAN DetailAll)
 {
     memset(&M, 0, sizeof(M));
-    M.Powered = M.Cores = M.Ready = M.Up = M.Regs = TRUE;
+    M.Powered = M.Rails = M.Cores = M.Ready = M.Up = M.Regs = TRUE;
     M.OnCostUs = OnCostUs;
     M.OffCostUs = 200;
     M.Now = 1000000;
@@ -360,14 +452,18 @@ static void Invariants(const char *Where)
 {
     CHECK(M.Violations == 0, "%s: %u violations, first: %s", Where, M.Violations, M.Violation ? M.Violation : "");
     CHECK(!M.Running || (M.Powered && M.Ready), "%s: a chain runs on a GPU that is not on", Where);
-    CHECK(S.Held == M.Held, "%s: held %u, the adapter's %u", Where, S.Held, M.Held);
+    /* A reset holds submissions too; the next one asks for the GPU then. */
+    CHECK(!S.Held || M.Held, "%s: held, the adapter not", Where);
     if (S.On)
         CHECK(M.Powered && M.Ready && !M.Held && !M.Partial, "%s: on but powered %u ready %u held %u partial %u",
               Where, M.Powered, M.Ready, M.Held, M.Partial);
     else
-        CHECK(!M.Ready && (M.Held || !M.Up), "%s: off but ready %u held %u up %u", Where, M.Ready, M.Held, M.Up);
+        CHECK(!M.Ready && (M.Held || S.OnRow != 0 || !IoUp(NULL)), "%s: off but ready %u held %u up %u", Where,
+              M.Ready, M.Held, M.Up);
     CHECK(M.Powered || (!M.Ready && !M.Cores), "%s: ready %u cores %u without power", Where, M.Ready, M.Cores);
-    CHECK(!M.Quiet, "%s: quiet left set", Where);
+    CHECK(S.D0 || !M.Rails || M.Poisoned, "%s: the rails on outside D0", Where);
+    CHECK(M.Quiet == FS_REC_ALL, "%s: quiet left set", Where);
+    CHECK(M.Open == 0, "%s: a BEGIN without its end", Where);
     CHECK(Asks == Completes, "%s: %u requests, %u completions", Where, Asks, Completes);
 }
 
@@ -397,7 +493,7 @@ static void TestDescribe(void)
     CHECK(d.States == 2, "states %u", d.States);
     CHECK(d.Latency[0] == 0 && d.Residency[0] == 0, "F0 latency and residency 0");
     CHECK(d.Latency[1] == 50000, "F1 latency %llu, 5 ms in 100 ns", (unsigned long long)d.Latency[1]);
-    CHECK(d.Residency[1] == 1300000, "F1 residency %llu, 130 ms in 100 ns", (unsigned long long)d.Residency[1]);
+    CHECK(d.Residency[1] == 400000, "F1 residency %llu, 40 ms in 100 ns", (unsigned long long)d.Residency[1]);
     CHECK(d.PowerUw[0] == 284000 && d.PowerUw[1] == 0, "power %u %u", d.PowerUw[0], d.PowerUw[1]);
     CHECK(d.Node == 0, "node %u", d.Node);
     CHECK(strlen(d.Name) < 40, "the name fits ComponentName[40]");
@@ -406,8 +502,10 @@ static void TestDescribe(void)
     CHECK(FsCheck(0, 0) == STATUS_SUCCESS && FsCheck(0, 1) == STATUS_SUCCESS, "F0 and F1");
     CHECK(FsCheck(0, 2) == STATUS_INVALID_PARAMETER, "F2");
     CHECK(FsCheck(1, 0) == STATUS_INVALID_PARAMETER, "component 1");
-    /* Residency: the hold-off and the break-even; latency above the
-     * fixed delays of a power-on (mt6789-host: 892 us). */
+    /* The stock kbase's 25 ticks of 400 us, and the break-even; latency
+     * above the fixed delays of a power-on (mt6789-host: 452 us between
+     * uses, 892 us with the rails). */
+    CHECK(FS_HOLDOFF_MS * 1000 == 25 * 400, "the hold-off");
     CHECK(FS_F1_RESIDENCY_MS == FS_HOLDOFF_MS + FS_BREAKEVEN_MS, "residency");
     CHECK(FS_F1_LATENCY_US > 892, "latency above the power-on's fixed delays");
 }
@@ -422,10 +520,11 @@ static void TestCycle(void)
     Ask(1);
     CHECK(S.On && S.F == 1, "F1 completed, the GPU still on");
     CHECK(Due == FS_HOLDOFF_MS, "the hold-off %u", Due);
-    Advance(50000);
+    Advance(FS_HOLDOFF_MS * 500);
     CHECK(S.On && M.Calls[AT_QUIESCE] == 0, "on halfway through the hold-off");
-    Advance(50000);
+    Advance(FS_HOLDOFF_MS * 500);
     CHECK(!S.On && !M.Powered && M.Held, "off after the hold-off");
+    CHECK(M.Rails, "the rails stay on");
     CHECK(Due == FS_FOREVER, "nothing to wait for once off");
     Invariants("off");
 
@@ -450,7 +549,7 @@ static void TestCycle(void)
 
         M.Running = FALSE;
         M.Queued = 0;
-        Advance(FS_HOLDOFF_MS * 1000);
+        HoldOff();
         CHECK(!S.On, "off before the wake");
         M.Queued = 1;
         Kick();
@@ -465,7 +564,7 @@ static void TestCycle(void)
     }
 
     /* Busy at the hold-off's end: put back, retried. */
-    Advance(100000);
+    HoldOff();
     CHECK(S.On && S.Busy == 1 && Due == FS_RETRY_MS, "busy %u due %u", S.Busy, Due);
     e = LastStep(MT_STEP_RPM_BUSY);
     CHECK(e != NULL && e->St == STATUS_DEVICE_BUSY && e->A == 1 && e->B == 1, "the busy entry");
@@ -490,17 +589,17 @@ static void TestFastPath(void)
 {
     Reset(1500, FALSE);
     Ask(1);
-    Advance(30000);
+    Advance(FS_HOLDOFF_MS * 300);
     Ask(0);
     CHECK(S.On && S.Offs == 0 && S.Ons == 0 && Due == FS_FOREVER, "F0 within the hold-off");
     Advance(1000000);
     CHECK(S.On && M.Calls[AT_QUIESCE] == 0, "nothing touched");
     /* F1 again: the hold-off starts from the new F1. */
     Ask(1);
-    Advance(99000);
-    CHECK(S.On, "on 99 ms into the new hold-off");
+    Advance(FS_HOLDOFF_MS * 1000 - 1000);
+    CHECK(S.On, "on 1 ms before the end of the new hold-off");
     Advance(1000);
-    CHECK(!S.On, "off at 100 ms");
+    CHECK(!S.On, "off at its end");
     Invariants("fast path");
 }
 
@@ -511,14 +610,14 @@ static void TestSlow(void)
 
     Reset(FS_F1_LATENCY_US + 1000, FALSE);
     Ask(1);
-    Advance(FS_HOLDOFF_MS * 1000);
+    HoldOff();
     Ask(0);
     CHECK(S.On && S.Slow == 1, "slow %u", S.Slow);
     e = LastStep(MT_STEP_RPM_SLOW);
     CHECK(e != NULL && e->A == FS_F1_LATENCY_US + 1000 && e->B == FS_F1_LATENCY_US, "the slow entry");
     /* A wake is not an F0: not counted. */
     Ask(1);
-    Advance(FS_HOLDOFF_MS * 1000);
+    HoldOff();
     Submit();
     CHECK(S.On && S.Slow == 1, "a wake is not slow");
     Invariants("slow");
@@ -536,7 +635,7 @@ static void TestOffFailures(void)
         Reset(1500, FALSE);
         Ask(1);
         M.FailAt = at[i];
-        Advance(FS_HOLDOFF_MS * 1000);
+        HoldOff();
         CHECK(!S.On && S.OffFails == 1, "%s failed: off %u fails %u", AtName[at[i]], S.On, S.OffFails);
         CHECK(!M.Powered && !M.Ready && M.Held, "%s failed: the GPU down as far as it went", AtName[at[i]]);
         CHECK(M.Calls[AT_POWEROFF] == 1, "%s failed: the power domains went anyway", AtName[at[i]]);
@@ -548,6 +647,28 @@ static void TestOffFailures(void)
         CHECK(S.On && M.Powered && !M.Partial && M.Running, "%s failed: on again after", AtName[at[i]]);
         Invariants(AtName[at[i]]);
     }
+
+    /* One that ends Uncertain: SPM0's lease is poisoned and no power-on can
+     * work. Nothing waits for one, also when a reset has held submissions. */
+    Reset(1500, FALSE);
+    Ask(1);
+    M.FailAt = AT_POWEROFF;
+    M.PoisonNext = TRUE;
+    HoldOff();
+    CHECK(!S.On && M.Poisoned, "poisoned");
+    for (ULONG i = 0; i < 4; i++) {
+        Submit();
+        CHECK(M.Queued == 0 && M.Dropped == i + 1 && M.Calls[AT_POWERON] == 0, "poisoned: submission %u completed", i);
+        Timeout();
+        if (i == 1)
+            Ask(0);
+        if (i == 2) {
+            Dstate(FALSE);
+            Dstate(TRUE);
+        }
+        Invariants("poisoned");
+    }
+    CHECK(M.Calls[AT_POWERON] == 0, "poisoned: no power-on");
 }
 
 static void TestOnFailures(void)
@@ -557,11 +678,11 @@ static void TestOnFailures(void)
     for (ULONG i = 0; i < ARRAYSIZE(at); i++) {
         for (ULONG why = 0; why < 3; why++) {
             const ENTRY *e;
-            ULONG want = why == 0 ? FS_WHY_F0 : why == 1 ? FS_WHY_SUBMIT : FS_WHY_D0;
+            ULONG want = why == 0 ? FS_WHY_F0 : why == 1 ? FS_WHY_SUBMIT : FS_WHY_D0, queued;
 
             Reset(1500, FALSE);
             Ask(1);
-            Advance(FS_HOLDOFF_MS * 1000);
+            HoldOff();
             M.Queued = 2;           /* waiting, held */
             M.FailAt = at[i];
             if (why == 0) {
@@ -574,25 +695,117 @@ static void TestOnFailures(void)
                 CHECK(!S.On && M.Calls[AT_POWERON] == 0, "no power-on in D3");
                 Dstate(TRUE);
             }
-            CHECK(!S.On && !M.Up && S.OnFails == 1, "%s failed (%u): lost", AtName[at[i]], want);
-            CHECK(!M.Powered && !M.Partial && !M.Ready, "%s failed (%u): nothing left on", AtName[at[i]], want);
-            CHECK(!M.Held && M.Queued == 0 && M.Dropped >= 2, "%s failed (%u): what waited completed",
-                  AtName[at[i]], want);
+            queued = why == 1 ? 3 : 2;
+            CHECK(!S.On && M.Up && S.OnFails == 1, "%s failed (%u): off, not lost", AtName[at[i]], want);
+            CHECK(!M.Powered && !M.Partial && !M.Ready && !M.Rails, "%s failed (%u): nothing left on", AtName[at[i]],
+                  want);
+            CHECK(M.Held && M.Queued == queued && M.Dropped == 0, "%s failed (%u): what waited waits", AtName[at[i]],
+                  want);
             e = LastStep(MT_STEP_RPM_ON);
             CHECK(e != NULL && !NT_SUCCESS(e->St) && (e->A & 0xFF) == want &&
                       e->A >> 8 == (at[i] == AT_POWERON ? FS_ON_POWER : FS_ON_INIT),
                   "%s failed (%u): recorded", AtName[at[i]], want);
             Invariants(AtName[at[i]]);
-            /* Lost: no more power-ons, submissions complete without running. */
-            ULONG ons = M.Calls[AT_POWERON];
-            Submit();
-            Ask(0);
-            Dstate(FALSE);
-            Dstate(TRUE);
-            CHECK(M.Calls[AT_POWERON] == ons && !M.Powered && M.Ran == 0, "%s failed (%u): stays off",
-                  AtName[at[i]], want);
+            /* The next use, in any of the three ways, gets it back and all
+             * that waited runs. */
+            if (i == 0) {
+                Submit();
+                queued++;
+            } else if (S.F == 0) {
+                Ask(1);
+                Ask(0);
+            } else {
+                Dstate(FALSE);
+                Dstate(TRUE);
+            }
+            CHECK(S.On && S.OnRow == 0 && M.Running, "%s failed (%u): on at the next use", AtName[at[i]], want);
+            while (M.Running)
+                ChainDone();
+            CHECK(M.Ran == queued && M.Dropped == 0, "%s failed (%u): ran %u, dropped %u", AtName[at[i]], want, M.Ran,
+                  M.Dropped);
             Invariants(AtName[at[i]]);
         }
+    }
+}
+
+/* A power-on that keeps failing: one timeout, then nothing waits any more;
+ * every F0 asks again, and the first that works has the GPU back. */
+static void TestOnStaysAway(void)
+{
+    static const ULONG at[] = { AT_POWERON, AT_INIT };
+
+    for (ULONG i = 0; i < ARRAYSIZE(at); i++) {
+        ULONG ons, entries;
+
+        Reset(1500, FALSE);
+        Ask(1);
+        HoldOff();
+        M.FailAlways = at[i];
+        Submit();
+        CHECK(M.Queued == 1 && M.Held, "%s stays away: the first waits", AtName[at[i]]);
+        Timeout();
+        CHECK(M.HeldResets == 1 && M.Bringups == 0 && M.Queued == 0, "%s stays away: its timeout", AtName[at[i]]);
+        Submit();
+        CHECK(M.Queued == 0 && M.Dropped == 1 && !M.Held, "%s stays away: the next is let go", AtName[at[i]]);
+        CHECK(LastStep(MT_STEP_RPM_ON)->A & FS_ON_LOST, "%s stays away: recorded so", AtName[at[i]]);
+        Invariants("stays away");
+        ons = M.Calls[AT_POWERON];
+        for (ULONG n = 0; n < 100; n++)
+            Submit();
+        CHECK(M.Dropped == 101 && M.Queued == 0 && M.Calls[AT_POWERON] == ons, "%s stays away: none waits",
+              AtName[at[i]]);
+        entries = M.Entries;
+        for (ULONG n = 0; n < 1000; n++) {
+            Ask(1);
+            Ask(0);
+            Submit();
+            CHECK(M.Queued == 0, "%s stays away: none waits after F0", AtName[at[i]]);
+            Invariants("stays away");
+        }
+        CHECK(M.Calls[AT_POWERON] == ons + 1000, "%s stays away: asked for at every F0", AtName[at[i]]);
+        CHECK(M.Entries - entries < 80, "%s stays away: %u entries for 1000 tries", AtName[at[i]], M.Entries - entries);
+        M.FailAlways = AT_NONE;
+        Ask(1);
+        Ask(0);
+        Submit();
+        CHECK(S.On && M.Running && S.OnRow == 0, "%s came back", AtName[at[i]]);
+        Invariants("came back");
+    }
+}
+
+/* A reset that does not bring the GPU back: its power goes, and what waits or
+ * comes next runs after a power-on. With Forget, as long as command.c
+ * gives the GPU up there, nothing waits either. */
+static void TestResetFails(void)
+{
+    for (ULONG kind = 0; kind < 4; kind++) {
+        const ENTRY *e;
+
+        Reset(1500, FALSE);
+        M.Forget = kind >> 1;
+        M.Queued = 3;
+        Kick();
+        M.FailAt = AT_BRINGUP;
+        if (kind & 1)
+            Fault();
+        else
+            Timeout();
+        CHECK(M.Bringups == 1, "reset failed (%u): one bringup", kind);
+        e = LastStep(MT_STEP_RPM_OFF);
+        CHECK(e != NULL && e->A == FS_WHY_RESET && e->St == STATUS_SUCCESS, "reset failed (%u): powered off", kind);
+        Invariants("reset failed");
+        if (M.Forget) {
+            CHECK(!S.On && !M.Rails && M.Queued == 0, "reset failed (%u): let go", kind);
+            Submit();
+            CHECK(M.Queued == 0 && !S.On, "reset failed (%u): lost", kind);
+        } else if (kind & 1) {
+            CHECK(S.On && M.Running && M.Queued == 2 && M.Dropped == 0, "reset failed (%u): the rest runs", kind);
+        } else {
+            CHECK(!S.On && !M.Rails && M.Held, "reset failed (%u): off and held", kind);
+            Submit();
+            CHECK(S.On && M.Running, "reset failed (%u): on for the next", kind);
+        }
+        Invariants("reset failed");
     }
 }
 
@@ -605,7 +818,7 @@ static void TestDstates(void)
     M.Queued = 1;
     M.Running = TRUE;
     Dstate(FALSE);
-    CHECK(!S.On && !M.Powered && M.Held && M.Queued == 0, "D3 in F0 forced off");
+    CHECK(!S.On && !M.Powered && !M.Rails && M.Held && M.Queued == 0, "D3 in F0 forced off");
     Dstate(TRUE);
     CHECK(S.On && M.Powered && M.Ready, "D0 in F0 on");
     Invariants("D3 D0 in F0");
@@ -613,10 +826,10 @@ static void TestDstates(void)
     /* D3 inside F1's hold-off: off; D0 in F1: stays off until F0. */
     Reset(1500, FALSE);
     Ask(1);
-    Advance(20000);
+    Advance(FS_HOLDOFF_MS * 200);
     Dstate(FALSE);
     CHECK(!S.On && S.Offs == 1, "D3 in F1 off");
-    Advance(FS_HOLDOFF_MS * 1000);
+    HoldOff();
     CHECK(S.Offs == 1 && M.Calls[AT_QUIESCE] == 1, "no second off in D3");
     Dstate(TRUE);
     CHECK(!S.On && M.Calls[AT_POWERON] == 0, "D0 in F1 stays off");
@@ -624,13 +837,15 @@ static void TestDstates(void)
     CHECK(S.On, "F0 after D0 on");
     Invariants("D3 D0 in F1");
 
-    /* D3 with the GPU already off: nothing; a wake in D3 waits, and D0 in
-     * F1 powers on for the work that waits. */
+    /* D3 with the GPU already off: its rails go, its cores are not touched; a
+     * wake in D3 waits, and D0 in F1 powers on for the work that waits. */
     Reset(1500, FALSE);
     Ask(1);
-    Advance(FS_HOLDOFF_MS * 1000);
+    HoldOff();
+    CHECK(M.Rails, "the rails on between uses");
     Dstate(FALSE);
-    CHECK(S.Offs == 1 && M.Calls[AT_QUIESCE] == 1, "D3 off already");
+    CHECK(S.Offs == 2 && M.Calls[AT_CORES] == 1 && !M.Rails, "D3 from F1: the rails");
+    Invariants("D3 from F1");
     M.Queued = 1;
     Kick();
     Worker(FALSE, 0);
@@ -638,7 +853,7 @@ static void TestDstates(void)
     Dstate(TRUE);
     CHECK(S.On && M.Running, "D0 in F1 with work waiting: on");
     ChainDone();
-    Advance(FS_HOLDOFF_MS * 1000);
+    HoldOff();
     CHECK(!S.On, "off a hold-off after");
     Dstate(FALSE);
     Dstate(TRUE);
@@ -648,35 +863,45 @@ static void TestDstates(void)
     /* D0 in F1 with the GPU on (D3 never came): the hold-off from D0. */
     Reset(1500, FALSE);
     Ask(1);
-    Advance(90000);
+    Advance(FS_HOLDOFF_MS * 900);
     Dstate(TRUE);
-    Advance(20000);
+    Advance(FS_HOLDOFF_MS * 200);
     CHECK(S.On, "the hold-off restarted at D0");
-    Advance(80000);
+    Advance(FS_HOLDOFF_MS * 800);
     CHECK(!S.On, "off a hold-off after D0");
     Invariants("D0 in F1");
 
-    /* The record: D-state transitions always in full. */
+    /* The record: the first of them in full, whatever went before. */
     Reset(1500, FALSE);
+    for (ULONG i = 0; i < 10; i++) {
+        Ask(1);
+        HoldOff();
+        Ask(0);
+    }
+    CHECK(CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN) == FS_DETAIL, "between uses: %u",
+          CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN));
     for (ULONG i = 0; i < 10; i++) {
         Dstate(FALSE);
         Dstate(TRUE);
     }
-    CHECK(CountStep(MT_STEP_RPM_OFF) == 10 && CountStep(MT_STEP_RPM_ON) == 10, "D-states recorded: %u %u",
-          CountStep(MT_STEP_RPM_OFF), CountStep(MT_STEP_RPM_ON));
-    CHECK(M.Quieted == 0, "nothing left out");
+    CHECK(CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN) == 2 * FS_DETAIL &&
+              CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN) == 2 * FS_DETAIL,
+          "D-states in full: %u %u", CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN),
+          CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN));
+    /* 1, 2, 4, 8 and 16 of the 20 offs, and the 11th and 12th in full. */
+    CHECK(CountStep(MT_STEP_RPM_OFF) == 7, "offs recorded: %u", CountStep(MT_STEP_RPM_OFF));
 }
 
 /* ---- resets ---- */
 
 static void TestResets(void)
 {
-    for (ULONG at = AT_QUIESCE; at < AT_COUNT; at++) {
+    for (ULONG at = AT_QUIESCE; at <= AT_RELEASE; at++) {
         /* Inside an off. */
         Reset(1500, FALSE);
         Ask(1);
         M.TdrAt = at;
-        Advance(FS_HOLDOFF_MS * 1000);
+        HoldOff();
         CHECK(M.Bringups == 0 || at == AT_QUIESCE || at >= AT_POWERON, "reset in %s: no bringup while held",
               AtName[at]);
         Invariants(AtName[at]);
@@ -685,12 +910,12 @@ static void TestResets(void)
         /* Inside an on, with work waiting. */
         if (S.On) {
             /* The reset came before the off (Quiesce) and was not held. */
-            Advance(FS_HOLDOFF_MS * 1000);
+            HoldOff();
         }
         M.TdrAt = at;
         M.Tdrs = M.HeldResets = M.Bringups = 0;
         Submit();
-        if (at >= AT_POWERON && at <= AT_RELEASE) {
+        if (at >= AT_POWERON) {
             CHECK(M.Tdrs == 1 && M.HeldResets == 1 && M.Bringups == 0, "reset in %s during the on: held %u up %u",
                   AtName[at], M.HeldResets, M.Bringups);
         }
@@ -703,12 +928,17 @@ static void TestResets(void)
     /* A reset with the GPU off and nothing in flight: no bringup. */
     Reset(1500, FALSE);
     Ask(1);
-    Advance(FS_HOLDOFF_MS * 1000);
-    Tdr();
-    CHECK(M.Bringups == 0 && M.HeldResets == 1 && M.Up, "a reset while off");
+    HoldOff();
+    Timeout();
+    CHECK(M.Bringups == 0 && M.HeldResets == 1 && M.Up && M.Calls[AT_POWEROFF] == 1, "a reset while off");
     Ask(0);
     CHECK(S.On, "on after");
     Invariants("reset while off");
+    /* With it on: brought up again where it is. */
+    Submit();
+    Timeout();
+    CHECK(S.On && M.Ready && M.Bringups == 1 && M.Calls[AT_POWEROFF] == 1, "a reset while on");
+    Invariants("reset while on");
 }
 
 /* ---- the stop ---- */
@@ -729,43 +959,57 @@ static void TestStop(void)
 
 /* ---- the record ---- */
 
-static void TestRecord(void)
+static void Cycles(ULONG N)
 {
-    ULONG offs, ons;
-
-    Reset(1500, FALSE);
-    for (ULONG i = 0; i < 100; i++) {
+    while (N-- > 0) {
         Ask(1);
-        Advance(FS_HOLDOFF_MS * 1000);
+        HoldOff();
         Ask(0);
     }
+}
+
+static void TestRecord(void)
+{
+    ULONG offs, ons, begins, steps, entries;
+
+    Reset(1500, FALSE);
+    Cycles(100);
     CHECK(S.Offs == 100 && S.Ons == 100, "offs %u ons %u", S.Offs, S.Ons);
     offs = CountStep(MT_STEP_RPM_OFF);
     ons = CountStep(MT_STEP_RPM_ON);
     /* 1, 2 in full; then 4, 8, 16, 32, 64. */
     CHECK(offs == 7 && ons == 7, "summary entries: offs %u ons %u", offs, ons);
-    CHECK(CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN) == FS_DETAIL, "BEGIN entries only for the detailed: %u",
-          CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN));
+    CHECK(CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN) == FS_DETAIL && CountStep(MT_STEP_OFF_DONE) == FS_DETAIL,
+          "BEGIN and step entries only for the detailed: %u", CountStep(MT_STEP_RPM_OFF | MT_STEP_BEGIN));
     CHECK(M.Quieted > 0, "the rest left out");
     CHECK(M.Entries < 64, "%u entries for 100 cycles", M.Entries);
 
-    /* A failure inside a quiet transition still goes in, and from then on
-     * every transition in full. */
+    /* A failure inside a quiet transition still goes in, the step that
+     * failed too; the next ones then in full, and no more than that. */
     M.FailAt = AT_CORES;
     Ask(1);
-    Advance(FS_HOLDOFF_MS * 1000);
-    CHECK(LastStep(MT_STEP_RPM_OFF)->St != STATUS_SUCCESS && S.Offs == 101, "the failure recorded");
-    ULONG quieted = M.Quieted, begins = CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN);
+    HoldOff();
+    CHECK(LastStep(MT_STEP_RPM_OFF)->St != STATUS_SUCCESS && LastStep(0x58)->St != STATUS_SUCCESS && S.Offs == 101,
+          "the failure recorded");
+    begins = CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN);
+    steps = CountStep(MT_STEP_ON_DONE);
     Ask(0);
-    CHECK(M.Quieted == quieted && CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN) == begins + 1, "in full after a failure");
+    CHECK(CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN) == begins + 1 && CountStep(MT_STEP_ON_DONE) == steps + 1,
+          "in full after a failure");
+    Cycles(20);
+    CHECK(CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN) == begins + FS_DETAIL, "%u of 21 in full",
+          CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN) - begins);
+
+    /* An off that fails every time, the GPU coming back each time. */
+    entries = M.Entries;
+    M.FailAlways = AT_CORES;
+    Cycles(1000);
+    CHECK(S.On && S.OffRow == 1000, "in a row %u", S.OffRow);
+    CHECK(M.Entries - entries < 80, "%u entries for 1000 failed offs", M.Entries - entries);
 
     /* RuntimePowerTrace: all of it. */
     Reset(1500, TRUE);
-    for (ULONG i = 0; i < 20; i++) {
-        Ask(1);
-        Advance(FS_HOLDOFF_MS * 1000);
-        Ask(0);
-    }
+    Cycles(20);
     CHECK(CountStep(MT_STEP_RPM_OFF) == 20 && CountStep(MT_STEP_RPM_ON | MT_STEP_BEGIN) == 20 &&
               CountStep(MT_STEP_RPM_F) == 40 && M.Quieted == 0,
           "trace: everything");
@@ -782,14 +1026,15 @@ static ULONG Rand(ULONG N)
 }
 
 /* The last events, printed at the first failure. */
-static char Trail[16][96];
+static char Trail[16][128];
 static ULONG Trails;
 
 static void Note(ULONG I, ULONG R)
 {
     snprintf(Trail[Trails++ % 16], sizeof(Trail[0]),
-             "%u: r %u F%u on %u held %u up %u pow %u ready %u run %u q %u fail %u tdr %u", I, R, S.F, S.On, M.Held,
-             M.Up, M.Powered, M.Ready, M.Running, M.Queued, M.FailAt, M.TdrAt);
+             "%u: r %u F%u on %u held %u/%u row %u pow %u ready %u run %u q %u fail %u/%u tdr %u poison %u", I, R, S.F,
+             S.On, S.Held, M.Held, S.OnRow, M.Powered, M.Ready, M.Running, M.Queued, M.FailAt, M.FailAlways, M.TdrAt,
+             M.Poisoned);
 }
 
 static ULONG Total[7];
@@ -801,86 +1046,96 @@ static void Tally(void)
         Total[i] += v[i];
 }
 
+static void Restart(void)
+{
+    BOOLEAN complete;
+
+    FsStop(&S, FALSE, 0, 0, &complete);
+    Tally();
+    M.HeldResets = M.Queued = 0;
+    M.Powered = M.Rails = M.Cores = M.Ready = M.Up = TRUE;
+    M.Running = M.Held = M.Partial = M.Poisoned = M.PoisonNext = M.Wake = FALSE;
+    M.FailAt = M.FailAlways = M.TdrAt = AT_NONE;
+    FsStart(&S, &Io, TRUE, FALSE);
+    Due = FS_FOREVER;
+}
+
 static void TestRandom(void)
 {
     BOOLEAN d0 = TRUE;
-    ULONG lost = 0;
+    ULONG restarts = 0;
     int before = fails;
 
     Reset(1500, FALSE);
     for (ULONG i = 0; i < 400000 && fails == before; i++) {
-        ULONG r = Rand(100);
+        ULONG r = Rand(1000);
 
         Note(i, r);
+        if (M.Entries > MAX_ENTRIES / 2)
+            M.Entries = 0;
 
-        if (r < 12) {
+        if (r < 120) {
             if (d0)
                 Ask(Rand(2));
-        } else if (r < 30) {
-            Advance(Rand(150000));
-        } else if (r < 45) {
+        } else if (r < 300) {
+            Advance(Rand(FS_HOLDOFF_MS * 1500));
+        } else if (r < 450) {
             if (d0)
                 Submit();
-        } else if (r < 60) {
+        } else if (r < 600) {
             ChainDone();
-        } else if (r < 63) {
+        } else if (r < 630) {
             d0 = !d0;
             Dstate(d0);
-            if (d0 && S.F == 0 && M.Up)
-                CHECK(S.On, "D0 in F0 with the GPU up: on (%u)", i);
-        } else if (r < 66) {
+        } else if (r < 660) {
             if (d0)
-                Tdr();
-        } else if (r < 67) {
+                Timeout();
+        } else if (r < 680) {
+            if (d0)
+                Fault();
+        } else if (r < 690) {
             M.FailAt = 1 + Rand(AT_COUNT - 1);
-        } else if (r < 71) {
-            M.TdrAt = 1 + Rand(AT_COUNT - 1);
-        } else if (r < 73 && !M.Up) {
-            /* A start again: the GPU back. */
-            if (M.Running || M.Queued)
-                continue;
-            BOOLEAN complete;
-            FsStop(&S, FALSE, 0, 0, &complete);
-            Tally();
-            M.HeldResets = 0;
-            M.Up = M.Powered = M.Cores = M.Ready = TRUE;
-            M.Held = M.Partial = FALSE;
-            FsStart(&S, &Io, TRUE, FALSE);
-            Due = FS_FOREVER;
+        } else if (r < 692) {
+            M.FailAlways = 1 + Rand(AT_COUNT - 1);
+        } else if (r < 700) {
+            M.FailAlways = AT_NONE;
+        } else if (r < 740) {
+            M.TdrAt = 1 + Rand(AT_RELEASE);
+        } else if (r < 741) {
+            M.PoisonNext = TRUE;
+        } else if (r < 760 && M.Poisoned) {
+            Restart();
             d0 = TRUE;
-            lost++;
+            restarts++;
         }
         Invariants("random");
-        /* Nothing waits on a GPU that could be on. */
-        if (d0 && M.Up && M.Queued != 0 && !M.Running)
-            CHECK(!M.Held && M.Ready, "work waits with the GPU off in D0 (%u)", i);
-        /* In F0 and D0 the GPU is on unless lost. */
-        if (d0 && S.F == 0 && M.Up)
-            CHECK(S.On, "F0 in D0 but off (%u)", i);
+        /* In D0 work waits only for a power-on that has failed, and only until
+         * a reset has come for it. */
+        if (d0 && M.Queued != 0 && !M.Running)
+            CHECK(S.OnRow != 0 && M.Held && M.HeldResets == S.FailResets, "work waits with the GPU off in D0 (%u)", i);
+        /* In F0 and D0 the GPU is on unless a power-on failed. */
+        if (d0 && S.F == 0 && IoUp(NULL) && !M.Held)
+            CHECK(S.On || S.OnRow != 0, "F0 in D0 but off (%u)", i);
     }
     if (fails != before)
         for (ULONG i = 0; i < 16; i++)
             printf("  %s\n", Trail[(Trails + i) % 16]);
     /* Idle in F1 and D0: off a hold-off later. */
-    if (!M.Up) {
-        M.Up = M.Powered = M.Cores = M.Ready = TRUE;
-        M.Held = M.Partial = FALSE;
-        FsStart(&S, &Io, TRUE, FALSE);
-        Due = FS_FOREVER;
-    }
-    if (!d0)
-        Dstate(TRUE);
+    if (M.Poisoned)
+        Restart();
+    M.FailAt = M.FailAlways = M.TdrAt = AT_NONE;
+    Dstate(TRUE);
+    Ask(0);
+    CHECK(S.On, "at the end: on");
     while (M.Running)
         ChainDone();
-    M.Queued = 0;
-    M.FailAt = M.TdrAt = AT_NONE;
     Ask(1);
     Advance((FS_HOLDOFF_MS + FS_RETRY_MS) * 1000);
-    CHECK(!S.On || !M.Up, "idle in F1: off");
+    CHECK(!S.On && M.Rails, "idle in F1: off");
     Tally();
     printf("random: %u offs, %u ons, %u busy, %u wakes, %u off and %u on failures, %u resets while held, "
-           "%u restarts after a loss\n",
-           Total[0], Total[1], Total[2], Total[3], Total[4], Total[5], Total[6], lost);
+           "%u restarts after a lost lease\n",
+           Total[0], Total[1], Total[2], Total[3], Total[4], Total[5], Total[6], restarts);
 }
 
 int main(void)
@@ -891,6 +1146,8 @@ int main(void)
     TestSlow();
     TestOffFailures();
     TestOnFailures();
+    TestOnStaysAway();
+    TestResetFails();
     TestDstates();
     TestResets();
     TestStop();

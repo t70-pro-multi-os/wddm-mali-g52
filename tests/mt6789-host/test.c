@@ -4,8 +4,11 @@
  * model of the SoC (model.c), and mt6789_calc.c and malimmu_calc.h as they
  * are. Run under ASan/UBSan. What is checked:
  *
- *   - the power sequence's order, from a cold SoC, from what the firmware
- *     leaves, from a GPU left on and from one left half on;
+ *   - the power sequence's order, from a cold SoC, from clocks and rails
+ *     left on, from a GPU left on at another rate and from one half on; a
+ *     GPU left on as the firmware leaves it taken over, with the PMIC and
+ *     without it, and never one that differs in any one thing;
+ *   - off and on between uses with the rails kept, the PMIC not asked;
  *   - a failure at every single access of power-on and power-off, and every
  *     point the hardware can stick at: nothing new is left on, nothing is
  *     done in an order the hardware would not survive, and only the steps
@@ -312,7 +315,7 @@ static const ULONG OnOrder[] = {
     MT_STEP_SURVEY_SPM, MT_STEP_SURVEY_BUS, MT_STEP_SURVEY_CLK, MT_STEP_SURVEY_RAILS, MT_STEP_RAIL_SELECT,
     MT_STEP_VGPU_ON, MT_STEP_VSRAM_ON, MT_STEP_MFG_ON(0), MT_STEP_MFG_ON(1), MT_STEP_BUS_RELEASE, MT_STEP_REF_ON,
     MT_STEP_MFG_ON(2), MT_STEP_MFG_ON(3), MT_STEP_PLL_PROGRAM, MT_STEP_PLL_ON, MT_STEP_MUX_PLL, MT_STEP_BG3D_ON,
-    MT_STEP_MFGTOP_CONFIG, MT_STEP_MFGTOP_DCM, MT_STEP_ON_DONE,
+    MT_STEP_MFGTOP_CONFIG, MT_STEP_MFGTOP_DCM, MT_STEP_ACP_OFF, MT_STEP_ON_DONE,
 };
 static const ULONG OffOrder[] = {
     MT_STEP_BUS_IDLE, MT_STEP_BG3D_OFF, MT_STEP_MUX_REF, MT_STEP_PLL_OFF, MT_STEP_MFG_OFF(3), MT_STEP_MFG_OFF(2),
@@ -320,59 +323,78 @@ static const ULONG OffOrder[] = {
     MT_STEP_VGPU_OFF, MT_STEP_OFF_DONE,
 };
 
-static void TestPowerOrder(void)
+/* A GPU found on as this driver leaves it. */
+static const ULONG TakeOrder[] = {
+    MT_STEP_SURVEY_SPM, MT_STEP_SURVEY_BUS, MT_STEP_SURVEY_CLK, MT_STEP_SURVEY_RAILS, MT_STEP_TAKE_OVER,
+    MT_STEP_BG3D_ON, MT_STEP_MFGTOP_CONFIG, MT_STEP_MFGTOP_DCM, MT_STEP_ACP_OFF, MT_STEP_ON_DONE,
+};
+/* Between uses: off without the rails' steps, on without the PMIC's. */
+static const ULONG IdleOffOrder[] = {
+    MT_STEP_BUS_IDLE, MT_STEP_BG3D_OFF, MT_STEP_MUX_REF, MT_STEP_PLL_OFF, MT_STEP_MFG_OFF(3), MT_STEP_MFG_OFF(2),
+    MT_STEP_REF_OFF, MT_STEP_BUS_PROTECT, MT_STEP_MFG_OFF(1), MT_STEP_MFG_OFF(0), MT_STEP_OFF_DONE,
+};
+static const ULONG IdleOnOrder[] = {
+    MT_STEP_SURVEY_SPM, MT_STEP_SURVEY_BUS, MT_STEP_SURVEY_CLK, MT_STEP_MFG_ON(0), MT_STEP_MFG_ON(1),
+    MT_STEP_BUS_RELEASE, MT_STEP_REF_ON, MT_STEP_MFG_ON(2), MT_STEP_MFG_ON(3), MT_STEP_PLL_PROGRAM, MT_STEP_PLL_ON,
+    MT_STEP_MUX_PLL, MT_STEP_BG3D_ON, MT_STEP_MFGTOP_CONFIG, MT_STEP_MFGTOP_DCM, MT_STEP_ACP_OFF, MT_STEP_ON_DONE,
+};
+
+static void Order(const char *What, unsigned From, const ULONG *Want, int N)
 {
     ULONG got[64];
+    int n = Ends(From, got, 64), i = 0;
+
+    while (i < n && i < N && got[i] == Want[i])
+        i++;
+    CHECK(n == N && i == n, "%s: %d steps, want %d; step %d is 0x%x, want 0x%x", What, n, N, i, i < n ? got[i] : 0,
+          i < N ? Want[i] : 0);
+}
+#define ORDER(what, from, want) Order(what, from, want, (int)ARRAYSIZE(want))
+
+static int Recorded(ULONG Step)
+{
+    for (unsigned i = 0; i < Soc.Steps && i < 1024; i++)
+        if (Soc.Step[i] == Step)
+            return 1;
+    return 0;
+}
+
+static void TestPowerOrder(void)
+{
     NTSTATUS st;
-    int n;
 
     Fresh(SOC_COLD);
     st = MtPowerOn(&P);
     CHECK(st == STATUS_SUCCESS && P.On && P.Hz == 390000000, "cold on: 0x%x step 0x%x", st, P.FailStep);
     CHECK(SocAllOn(), "cold on: not all on");
     CHECK(Soc.Violations == 0, "cold on: %s", Soc.FirstViolation);
-    n = Ends(0, got, 64);
-    CHECK(n == (int)ARRAYSIZE(OnOrder) && !memcmp(got, OnOrder, sizeof(OnOrder)), "on order (%d steps)", n);
-    for (int i = 0; i < n && i < (int)ARRAYSIZE(OnOrder); i++)
-        if (got[i] != OnOrder[i]) {
-            printf("  step %d: 0x%x, want 0x%x\n", i, got[i], OnOrder[i]);
-            break;
-        }
+    ORDER("cold on", 0, OnOrder);
     CheckBegins("cold on");
-    CHECK(Soc.Us < 100000, "cold on took %llu us", Soc.Us);
+    CHECK(Soc.Us == 892, "cold on waited %llu us", Soc.Us);
     CHECK((Soc.Sel[0] & ~0x7F) == 0x0180 && (Soc.Sel[1] & ~0x7F) == 0x8000, "selector high bits kept");
     CHECK(Soc.Top[0x20 / 4] == 0x3C00000 && Soc.Top[0xB0 / 4] == 0x80000 && Soc.Top[0xB4 / 4] == 0x10 &&
           Soc.Top[0x24 / 4] == 1 && Soc.Top[0xF60 / 4] == 1, "MFG_TOP configuration");
+    CHECK(Soc.Acp == 0x205, "the coherency port 0x%x", Soc.Acp);
 
     unsigned mark = Soc.Steps;
-    st = MtPowerOff(&P);
+    st = MtPowerOff(&P, FALSE);
     CHECK(st == STATUS_SUCCESS && !P.On && P.Hz == 0 && !P.Uncertain, "off: 0x%x step 0x%x", st, P.FailStep);
     CHECK(SocAllOff(), "off: 0x%x still on", SocOnSet());
     CHECK(Soc.Violations == 0, "off: %s", Soc.FirstViolation);
     CHECK(Soc.Mfg1WentOff && (Soc.ProtA & 0x600000) && (Soc.ProtB & 0x200000) && (Soc.ProtC & 0xE0) == 0xE0,
           "MFG1's bus protected after");
-    n = Ends(mark, got, 64);
-    CHECK(n == (int)ARRAYSIZE(OffOrder) && !memcmp(got, OffOrder, sizeof(OffOrder)), "off order (%d steps)", n);
-    for (int i = 0; i < n && i < (int)ARRAYSIZE(OffOrder); i++)
-        if (got[i] != OffOrder[i]) {
-            printf("  step %d: 0x%x, want 0x%x\n", i, got[i], OffOrder[i]);
-            break;
-        }
+    ORDER("off", mark, OffOrder);
     CheckBegins("off");
 
-    /* From each state something can be left in: clear, then on, then off. */
+    /* From each state something can be left in: clear, then on, then off.
+     * But a GPU on as this driver leaves it is taken over. */
     for (int s = SOC_BOOT; s < SOC_STATES; s++) {
         Fresh(s);
         st = MtPowerOn(&P);
         CHECK(st == STATUS_SUCCESS && SocAllOn(), "state %d on: 0x%x step 0x%x", s, st, P.FailStep);
         CHECK(Soc.Violations == 0, "state %d on: %s", s, Soc.FirstViolation);
-        {
-            int cleared = 0;
-            for (unsigned i = 0; i < Soc.Steps && i < 1024; i++)
-                cleared |= Soc.Step[i] == MT_STEP_CLEAR;
-            CHECK(cleared, "state %d: nothing cleared first", s);
-        }
-        st = MtPowerOff(&P);
+        CHECK(Recorded(MT_STEP_CLEAR) == (s != SOC_ON), "state %d: cleared %d", s, Recorded(MT_STEP_CLEAR));
+        st = MtPowerOff(&P, FALSE);
         CHECK(st == STATUS_SUCCESS && SocAllOff() && Soc.Violations == 0, "state %d off: 0x%x 0x%x %s", s, st,
               SocOnSet(), Soc.FirstViolation);
     }
@@ -384,9 +406,216 @@ static void TestPowerOrder(void)
         unsigned calls = Soc.Calls;
         CHECK(MtPowerOn(&P) == STATUS_SUCCESS && Soc.Calls == calls, "second on did something");
     }
-    (void)MtPowerOff(&P);
-    (void)MtPowerOff(&P);
+    (void)MtPowerOff(&P, FALSE);
+    (void)MtPowerOff(&P, FALSE);
     CHECK(SocAllOff() && Soc.Violations == 0, "second off: %s", Soc.FirstViolation);
+
+    /* A domain without power whose SRAM was never told so: nothing in it
+     * can acknowledge that, and nothing waits for it. */
+    Fresh(SOC_COLD);
+    Soc.Con[2] &= ~0x100u;
+    Soc.Ack[2] = 0;
+    st = MtPowerOff(&P, FALSE);
+    CHECK(st == STATUS_SUCCESS && !P.Uncertain && SocAllOff() && Soc.Us == 0, "MFG2 off without SRAM_PDN: 0x%x at 0x%x",
+          st, P.FailStep);
+    Soc.Con[2] &= ~0x100u;
+    st = MtPowerOn(&P);
+    CHECK(st == STATUS_SUCCESS && Recorded(MT_STEP_CLEAR) && SocAllOn() && Soc.Violations == 0,
+          "MFG2 off without SRAM_PDN, on: 0x%x at 0x%x %s", st, P.FailStep, Soc.FirstViolation);
+}
+
+/* The firmware's own measurement of the rails (GPU0's GPHD). */
+static void FwRails(void)
+{
+    P.FwUv[0] = MtOpp[MT_OPP_FIXED].VgpuUv;
+    P.FwUv[1] = MtOpp[MT_OPP_FIXED].VsramUv;
+}
+
+/* Everything the SoC's owner lends: nothing written but Infra writes of
+ * the coherency port. */
+static int Untouched(unsigned Infra)
+{
+    return Soc.PmicWrites == 0 && Soc.Writes[MT_R_SPM] == 0 && Soc.Writes[MT_R_INFRA] == Infra &&
+           Soc.Writes[MT_R_TOPCKGEN] == 0 && Soc.Writes[MT_R_APMIXED] == 0;
+}
+
+/* The GPU found on: kept only if it is on just as this driver leaves it,
+ * and then nothing of its power, clocks or rails is written. The PMIC
+ * confirms the rails, or the firmware's measurement while the PMIC's route
+ * is not open yet. */
+static void TestTakeOver(void)
+{
+    static const struct { const char *What; int Rail; } diff[] = {
+        { "MFG3's clock off", 0 }, { "MFG2 isolated", 0 }, { "MFG1's SRAM down", 0 }, { "MFG0's status off", 0 },
+        { "mfg_ref gated", 0 }, { "mfg_pll_sel on mfg_ref", 0 }, { "MFGPLL off", 0 }, { "MFGPLL at another rate", 0 },
+        { "MFGPLL at another post-divider", 0 }, { "bus protection A", 0 }, { "bus protection B", 0 },
+        { "bus protection C", 0 }, { "VGPU a step off", 1 }, { "VSRAM_GPU a step off", 1 }, { "VGPU not on", 1 },
+        { "VSRAM_GPU not enabled", 1 },
+    };
+    NTSTATUS st;
+
+    for (int shut = 0; shut < 2; shut++) {
+        unsigned ops, mark;
+
+        Fresh(SOC_ON);
+        FwRails();
+        Soc.PmicShut = shut;
+        st = MtPowerOn(&P);
+        CHECK(st == STATUS_SUCCESS && P.On && P.FailStep == 0 && P.Hz == 390000000 && SocAllOn(),
+              "take-over, PMIC shut %d: 0x%x step 0x%x", shut, st, P.FailStep);
+        CHECK(Untouched(1) && Soc.Us == 0 && Soc.Acp == 0x205 && Soc.Violations == 0, "take-over, PMIC shut %d: %s",
+              shut, Soc.FirstViolation);
+        ORDER("take-over", 0, TakeOrder);
+        CheckBegins("take-over");
+
+        /* Off and on between uses from there: the PMIC still not asked. */
+        ops = Soc.PmicOps;
+        for (int i = 0; i < 3; i++) {
+            mark = Soc.Steps;
+            st = MtPowerOff(&P, TRUE);
+            CHECK(st == STATUS_SUCCESS && !P.On && P.Rails && P.Hz == 0 && SocOnSet() == SOC_RAILS,
+                  "off between uses, PMIC shut %d: 0x%x, on 0x%x", shut, st, SocOnSet());
+            ORDER("off between uses", mark, IdleOffOrder);
+            mark = Soc.Steps;
+            Soc.Us = 0;
+            st = MtPowerOn(&P);
+            CHECK(st == STATUS_SUCCESS && P.On && !P.Rails && SocAllOn() && Soc.Us == 452,
+                  "on between uses, PMIC shut %d: 0x%x step 0x%x after %llu us", shut, st, P.FailStep, Soc.Us);
+            ORDER("on between uses", mark, IdleOnOrder);
+        }
+        CHECK(Soc.PmicOps == ops && Soc.Violations == 0, "between uses, PMIC shut %d: %u transfers %s", shut,
+              Soc.PmicOps - ops, Soc.FirstViolation);
+
+        /* Off for good: that is the PMIC's. */
+        st = MtPowerOff(&P, FALSE);
+        CHECK(!P.On && !P.Rails && !P.Uncertain && P.FwUv[0] == 0 &&
+                  (shut ? st == STATUS_DEVICE_NOT_READY && SocOnSet() == SOC_RAILS :
+                          st == STATUS_SUCCESS && SocAllOff()),
+              "off, PMIC shut %d: 0x%x, on 0x%x", shut, st, SocOnSet());
+        if (shut) {
+            /* Rails nobody can vouch for: nothing goes on over them. */
+            memset(Soc.Writes, 0, sizeof(Soc.Writes));
+            Soc.PmicWrites = 0;
+            st = MtPowerOn(&P);
+            CHECK(st == STATUS_DEVICE_NOT_READY && P.FailStep == MT_STEP_SURVEY_RAILS && Untouched(0) && !P.On,
+                  "on over unknown rails: 0x%x step 0x%x", st, P.FailStep);
+            Soc.PmicShut = 0;
+        }
+        st = MtPowerOn(&P);
+        CHECK(st == STATUS_SUCCESS && SocAllOn() && Soc.Violations == 0, "on after, PMIC shut %d: 0x%x %s", shut, st,
+              Soc.FirstViolation);
+    }
+
+    /* Rails already off: an off for good after one between uses. */
+    Fresh(SOC_COLD);
+    (void)MtPowerOn(&P);
+    (void)MtPowerOff(&P, TRUE);
+    st = MtPowerOff(&P, FALSE);
+    CHECK(st == STATUS_SUCCESS && !P.Rails && SocAllOff() && Soc.Violations == 0, "the kept rails off: 0x%x %s", st,
+          Soc.FirstViolation);
+    /* Something found on over the kept rails: all of it off, them too, and
+     * on again from the start. */
+    Fresh(SOC_COLD);
+    (void)MtPowerOn(&P);
+    (void)MtPowerOff(&P, TRUE);
+    Soc.Clk &= ~0x800000u;
+    st = MtPowerOn(&P);
+    CHECK(st == STATUS_SUCCESS && Recorded(MT_STEP_CLEAR) && SocAllOn() && !P.Rails && Soc.Violations == 0,
+          "mfg_ref on over the kept rails: 0x%x step 0x%x %s", st, P.FailStep, Soc.FirstViolation);
+    /* Rails this driver did not put there are not kept, nor are they after
+     * a change of the operating point that failed. */
+    Fresh(SOC_ON);
+    st = MtPowerOff(&P, TRUE);
+    CHECK(st == STATUS_SUCCESS && !P.Rails && SocAllOff(), "another's rails: 0x%x, on 0x%x", st, SocOnSet());
+    Fresh(SOC_COLD);
+    (void)MtPowerOn(&P);
+    P.OppFault = TRUE;
+    st = MtPowerOff(&P, TRUE);
+    CHECK(st == STATUS_SUCCESS && !P.Rails && SocAllOff(), "rails of a failed change: 0x%x, on 0x%x", st, SocOnSet());
+
+    for (unsigned d = 0; d < ARRAYSIZE(diff); d++)
+        for (int shut = 0; shut < 2; shut++) {
+            ULONG before;
+
+            Fresh(SOC_ON);
+            FwRails();
+            Soc.PmicShut = shut;
+            switch (d) {
+            case 0: Soc.Con[3] |= 0x10; break;
+            case 1: Soc.Con[2] |= 0x02; break;
+            case 2: Soc.Ack[1] = 1; break;
+            case 3: Soc.Powered[0] = 0; break;
+            case 4: Soc.Clk |= 0x800000; break;
+            case 5: Soc.Clk &= ~0x040000u; break;
+            case 6: Soc.Pll0 &= ~1u; break;
+            case 7: Soc.Pll1 += 0x1000; break;
+            case 8: Soc.Pll1 += 0x1000000; break;
+            case 9: Soc.ProtA = 0x200000; break;
+            case 10: Soc.ProtB = 0x200000; break;
+            case 11: Soc.ProtC = 0x80; break;
+            case 12: Soc.Sel[0]++; break;
+            case 13: Soc.Sel[1]++; break;
+            case 14: Soc.On[0] = 0; break;
+            case 15: Soc.En[1] &= (USHORT)~1u; Soc.On[1] = 0; break;
+            }
+            before = SocOnSet();
+            st = MtPowerOn(&P);
+            if (!shut) {
+                CHECK(st == STATUS_SUCCESS && Recorded(MT_STEP_CLEAR) && SocAllOn() && Soc.Violations == 0,
+                      "%s: 0x%x step 0x%x, cleared %d %s", diff[d].What, st, P.FailStep, Recorded(MT_STEP_CLEAR),
+                      Soc.FirstViolation);
+            } else if (!diff[d].Rail) {
+                CHECK(st == STATUS_DEVICE_NOT_READY && Untouched(0) && SocOnSet() == before && !P.On && !P.Uncertain,
+                      "%s, PMIC shut: 0x%x step 0x%x", diff[d].What, st, P.FailStep);
+            }
+        }
+
+    /* Without the PMIC only the firmware's measurement of both rails at the
+     * row's voltages will do. */
+    for (int d = 0; d < 3; d++) {
+        Fresh(SOC_ON);
+        FwRails();
+        Soc.PmicShut = 1;
+        if (d == 2)
+            P.FwUv[0] = P.FwUv[1] = 0;
+        else
+            P.FwUv[d] += 6250;
+        st = MtPowerOn(&P);
+        CHECK(st == STATUS_DEVICE_NOT_READY && Untouched(0) && !P.On && !P.Uncertain &&
+                  P.FailStep == MT_STEP_SURVEY_RAILS,
+              "the firmware's rails, case %d: 0x%x step 0x%x", d, st, P.FailStep);
+    }
+}
+
+/* GPU0's GPHD: the firmware's record (GpuPowerDxe). */
+static void TestFwRails(void)
+{
+    ULONG w[MT_FWGPU_BYTES / 4], uv[2];
+    static const struct { ULONG Word, Value; } bad[] = {
+        { 0, 0 }, { 0, 0x47303755 }, { 1, 0x001 }, { 1, 0x102 }, { 2, 0 }, { 2, 2 }, { 17, 0x40000000 | 675000 },
+        { 17, 0x80000000 | 675000 }, { 18, 0x40000000 | 750000 }, { 18, 750000 },
+    };
+
+    memset(w, 0, sizeof(w));
+    w[0] = 0x47303754;
+    w[1] = 0x101;
+    w[2] = 1;
+    w[17] = 0xC0000000 | 675000;
+    w[18] = 0xC0000000 | 750000;
+    CHECK(MtFwGpuRails((const UCHAR *)w, sizeof(w), uv) && uv[0] == 675000 && uv[1] == 750000, "GPHD: %u/%u uV", uv[0],
+          uv[1]);
+    for (unsigned i = 0; i < ARRAYSIZE(bad); i++) {
+        ULONG was = w[bad[i].Word];
+
+        w[bad[i].Word] = bad[i].Value;
+        uv[0] = uv[1] = 1;
+        CHECK(!MtFwGpuRails((const UCHAR *)w, sizeof(w), uv) && uv[0] == 0 && uv[1] == 0, "GPHD: word %u 0x%x taken",
+              bad[i].Word, bad[i].Value);
+        w[bad[i].Word] = was;
+    }
+    uv[0] = 1;
+    CHECK(!MtFwGpuRails((const UCHAR *)w, sizeof(w) - 4, uv) && uv[0] == 0, "GPHD: a short buffer");
+    CHECK(!MtFwGpuRails(NULL, sizeof(w), uv), "GPHD: none");
 }
 
 static int StopStep(ULONG S)
@@ -398,20 +627,36 @@ static int StopStep(ULONG S)
 static const NTSTATUS Errors[] = { STATUS_DEVICE_BUSY, STATUS_IO_TIMEOUT, STATUS_ACCESS_DENIED,
                                    STATUS_DEVICE_HARDWARE_ERROR };
 
+/* What a power-on is tried from: each state of the SoC, the firmware's
+ * state with its account of the rails, and off between uses. */
+enum { FROM_FW = SOC_STATES, FROM_IDLE, FROM_COUNT };
+
+static void From(int S)
+{
+    Fresh(S < SOC_STATES ? S : S == FROM_FW ? SOC_ON : SOC_COLD);
+    if (S == FROM_FW)
+        FwRails();
+    if (S == FROM_IDLE)
+        CHECK(MtPowerOn(&P) == STATUS_SUCCESS && MtPowerOff(&P, TRUE) == STATUS_SUCCESS && P.Rails, "off between uses");
+    Soc.Calls = Soc.PmicWrites = 0;
+    Soc.Us = 0;
+    memset(Soc.Writes, 0, sizeof(Soc.Writes));
+}
+
 static void TestPowerFailures(void)
 {
-    int runs = 0, uncertain = 0;
+    int runs = 0, uncertain = 0, untouched = 0;
 
-    for (int s = 0; s < SOC_STATES; s++) {
+    for (int s = 0; s < FROM_COUNT; s++) {
         unsigned total;
         ULONG before;
 
-        Fresh(s);
+        From(s);
         (void)MtPowerOn(&P);
         total = Soc.Calls;
         for (unsigned k = 1; k <= total; k++) {
             NTSTATUS st;
-            Fresh(s);
+            From(s);
             before = SocOnSet();
             Soc.FailAt = k;
             Soc.FailStatus = Errors[k % ARRAYSIZE(Errors)];
@@ -420,60 +665,87 @@ static void TestPowerFailures(void)
             CHECK(Soc.Violations == 0, "state %d, access %u fails: %s", s, k, Soc.FirstViolation);
             CHECK(Soc.Us < 2000000, "state %d, access %u: %llu us", s, k, Soc.Us);
             if (NT_SUCCESS(st)) {
-                /* Only an access for the record after the last step. */
-                CHECK(SocAllOn(), "state %d, access %u: success but not on", s, k);
+                /* An access for the record after the last step, or one of
+                 * the PMIC's about rails the firmware vouches for. */
+                CHECK(SocAllOn() && P.FailStep == 0, "state %d, access %u: success but not on", s, k);
                 continue;
             }
             CHECK(!P.On && P.FailStep != 0, "state %d, access %u: no failed step", s, k);
             CHECK((SocOnSet() & ~before) == 0, "state %d, access %u: 0x%x newly on", s, k, SocOnSet() & ~before);
-            if (P.FailStep >= MT_STEP_RAIL_SELECT && P.FailStep <= MT_STEP_ON_DONE)
-                CHECK(SocAllOff() && !P.Uncertain, "state %d, access %u (step 0x%x): 0x%x left on", s, k, P.FailStep,
-                      SocOnSet());
+            if (P.FailStep <= MT_STEP_SURVEY_RAILS) {
+                /* Not known what is there: nothing touched, and the kept
+                 * rails still the driver's. */
+                untouched++;
+                CHECK(Untouched(0) && SocOnSet() == before && !P.Uncertain && P.Rails == (s == FROM_IDLE),
+                      "state %d, access %u: touched at step 0x%x", s, k, P.FailStep);
+            }
+            if ((P.FailStep >= MT_STEP_RAIL_SELECT && P.FailStep <= MT_STEP_ON_DONE) || P.FailStep == MT_STEP_ACP_OFF)
+                CHECK(SocAllOff() && !P.Uncertain && !P.Rails, "state %d, access %u (step 0x%x): 0x%x left on", s, k,
+                      P.FailStep, SocOnSet());
             if (P.Uncertain) {
                 uncertain++;
                 CHECK(StopStep(P.FailStep), "state %d, access %u: poisoned at step 0x%x", s, k, P.FailStep);
-                CHECK(MtPowerOn(&P) == STATUS_INVALID_DEVICE_STATE && MtPowerOff(&P) == STATUS_INVALID_DEVICE_STATE,
+                CHECK(MtPowerOn(&P) == STATUS_INVALID_DEVICE_STATE &&
+                          MtPowerOff(&P, FALSE) == STATUS_INVALID_DEVICE_STATE,
                       "a poisoned sequence ran again");
                 continue;
             }
-            /* What the driver does next: off at stop, and a later start. */
+            /* What the driver does next: off at stop, and a later start; or
+             * with the runtime power the next use, straight away. */
             Soc.FailAt = 0;
-            CHECK(MtPowerOff(&P) == STATUS_SUCCESS && SocAllOff(), "state %d, access %u: off after: 0x%x", s, k,
-                  SocOnSet());
+            if (k & 1)
+                CHECK(MtPowerOff(&P, FALSE) == STATUS_SUCCESS && SocAllOff(), "state %d, access %u: off after: 0x%x", s,
+                      k, SocOnSet());
             CHECK(MtPowerOn(&P) == STATUS_SUCCESS && SocAllOn(), "state %d, access %u: on again", s, k);
             CHECK(Soc.Violations == 0, "state %d, access %u, after: %s", s, k, Soc.FirstViolation);
         }
     }
 
-    /* Power-off from on, every access failing in turn. */
-    {
-        unsigned total;
-        Fresh(SOC_ON);
-        (void)MtPowerOff(&P);
-        total = Soc.Calls;
-        for (unsigned k = 1; k <= total; k++) {
+    /* Power-off from on, every access failing in turn: from a GPU this
+     * driver never turned on, from its own, and its own between uses. */
+    for (int how = 0; how < 3; how++) {
+        const BOOLEAN keep = how == 2;
+        unsigned total = 0;
+
+        for (unsigned k = 0; k <= total; k++) {
             NTSTATUS st;
-            Fresh(SOC_ON);
+
+            Fresh(how == 0 ? SOC_ON : SOC_COLD);
+            if (how != 0)
+                CHECK(MtPowerOn(&P) == STATUS_SUCCESS, "off %d: on first", how);
+            Soc.Calls = 0;
             Soc.FailAt = k;
             Soc.FailStatus = Errors[k % ARRAYSIZE(Errors)];
-            st = MtPowerOff(&P);
-            runs++;
-            CHECK(Soc.Violations == 0, "off, access %u fails: %s", k, Soc.FirstViolation);
-            if (NT_SUCCESS(st)) {
-                CHECK(SocAllOff(), "off, access %u: success but 0x%x on", k, SocOnSet());
+            st = MtPowerOff(&P, keep);
+            if (k == 0) {
+                total = Soc.Calls;
                 continue;
             }
+            runs++;
+            CHECK(Soc.Violations == 0, "off %d, access %u fails: %s", how, k, Soc.FirstViolation);
+            CHECK(!P.On && P.Hz == 0, "off %d, access %u: still on", how, k);
+            if (NT_SUCCESS(st)) {
+                CHECK(keep ? P.Rails && SocOnSet() == SOC_RAILS : !P.Rails && SocAllOff(),
+                      "off %d, access %u: success but 0x%x on", how, k, SocOnSet());
+                continue;
+            }
+            /* Rails stay on only under a GPU known to be off. */
+            CHECK(!P.Rails, "off %d, access %u: rails kept after a failure", how, k);
             if (P.Uncertain) {
                 uncertain++;
-                CHECK(StopStep(P.FailStep), "off, access %u: poisoned at step 0x%x", k, P.FailStep);
+                CHECK(StopStep(P.FailStep), "off %d, access %u: poisoned at step 0x%x", how, k, P.FailStep);
                 continue;
             }
             Soc.FailAt = 0;
-            CHECK(MtPowerOff(&P) == STATUS_SUCCESS && SocAllOff() && Soc.Violations == 0,
-                  "off, access %u: second off 0x%x %s", k, SocOnSet(), Soc.FirstViolation);
+            if (k & 1)
+                CHECK(MtPowerOff(&P, FALSE) == STATUS_SUCCESS && SocAllOff(), "off %d, access %u: second off 0x%x", how,
+                      k, SocOnSet());
+            CHECK(MtPowerOn(&P) == STATUS_SUCCESS && SocAllOn() && Soc.Violations == 0, "off %d, access %u: on after %s",
+                  how, k, Soc.FirstViolation);
         }
     }
-    printf("power: %d single-failure runs, %d left the lease poisoned\n", runs, uncertain);
+    CHECK(untouched > 100, "%d runs failed in the survey", untouched);
+    printf("power: %d single-failure runs, %d left the lease poisoned, %d touched nothing\n", runs, uncertain, untouched);
 }
 
 static void TestPowerStuck(void)
@@ -498,6 +770,9 @@ static void TestPowerStuck(void)
         { STUCK_BG3D, 0, SOC_COLD, 1, MT_STEP_BG3D_ON, 0 },
         { STUCK_TOP_CFG, 0, SOC_COLD, 1, MT_STEP_MFGTOP_CONFIG, 0 },
         { STUCK_DCM, 0, SOC_COLD, 1, MT_STEP_MFGTOP_DCM, 0 },
+        { STUCK_ACP, 0, SOC_COLD, 1, MT_STEP_ACP_OFF, 0 },
+        { STUCK_ACP, 0, SOC_ON, 1, MT_STEP_ACP_OFF, 0 },
+        { STUCK_TOP_CFG, 0, SOC_ON, 1, MT_STEP_MFGTOP_CONFIG, 0 },
         { STUCK_RAIL_ON, 0, SOC_COLD, 1, MT_STEP_VGPU_ON, 0 },
         { STUCK_RAIL_ON, 1, SOC_COLD, 1, MT_STEP_VSRAM_ON, 0 },
         { STUCK_DA, 1, SOC_COLD, 1, MT_STEP_VSRAM_ON, 0 },
@@ -510,7 +785,7 @@ static void TestPowerStuck(void)
         { STUCK_RAIL_OFF, 1, SOC_ON, 0, MT_STEP_VSRAM_OFF, 0 },
         { STUCK_RAIL_OFF, 0, SOC_ON, 0, MT_STEP_VGPU_OFF, 0 },
         /* The stuck point met by a power-on's survey: cleared first. */
-        { STUCK_IDLE, 0, SOC_ON, 1, MT_STEP_BUS_IDLE, 1 },
+        { STUCK_IDLE, 0, SOC_OTHER, 1, MT_STEP_BUS_IDLE, 1 },
         { STUCK_RAIL_OFF, 1, SOC_BOOT, 1, MT_STEP_VSRAM_OFF, 0 },
     };
 
@@ -525,12 +800,12 @@ static void TestPowerStuck(void)
             Soc.Main0 = 0;
         }
         before = SocOnSet();
-        st = t[i].On ? MtPowerOn(&P) : MtPowerOff(&P);
+        st = t[i].On ? MtPowerOn(&P) : MtPowerOff(&P, FALSE);
         CHECK(!NT_SUCCESS(st) && P.FailStep == t[i].Step && P.Uncertain == t[i].Uncertain,
               "stuck %d/%d: 0x%x at step 0x%x, poisoned %d", t[i].Stuck, t[i].Arg, st, P.FailStep, P.Uncertain);
         CHECK(Soc.Violations == 0, "stuck %d/%d: %s", t[i].Stuck, t[i].Arg, Soc.FirstViolation);
         CHECK(Soc.Us < 200000, "stuck %d/%d: %llu us", t[i].Stuck, t[i].Arg, Soc.Us);
-        if (t[i].On && !t[i].Uncertain && t[i].State == SOC_COLD)
+        if (t[i].On && !t[i].Uncertain && t[i].State != SOC_BOOT)
             CHECK(SocAllOff(), "stuck %d/%d: 0x%x left on", t[i].Stuck, t[i].Arg, SocOnSet());
         CHECK((SocOnSet() & ~before) == 0, "stuck %d/%d: 0x%x newly on", t[i].Stuck, t[i].Arg, SocOnSet() & ~before);
         if (t[i].Stuck == STUCK_RAIL_OFF && t[i].Arg == 1)
@@ -573,28 +848,29 @@ static NTSTATUS OvrClear(void *Ctx)
     return STATUS_SUCCESS;
 }
 
-/* Mt6789Probation and Mt6789ProbationBoots: there or not, their values,
- * whether writing works, and where the ring the start writes to was when
- * the count went to the disk. */
+/* Mt6789Probation, Mt6789ProbationBoots and Mt6789ProbationBuild: there or
+ * not, their values, whether writing works, and where the ring the start
+ * writes to was when the count went to the disk. */
 static struct {
     BOOLEAN Set, HaveBoots, WriteFails;
-    ULONG Limit, Boots;
+    ULONG Limit, Boots, Build;
     int Writes;
     ULONG NextAtWrite;
 } Prob;
 static const unsigned char *ProbRing;
 
-static BOOLEAN ProbRead(void *Ctx, ULONG *Limit, ULONG *Boots)
+static BOOLEAN ProbRead(void *Ctx, ULONG *Limit, ULONG *Boots, ULONG *Build)
 {
     (void)Ctx;
     if (!Prob.Set)
         return FALSE;
     *Limit = Prob.Limit;
     *Boots = Prob.HaveBoots ? Prob.Boots : 0;
+    *Build = Prob.HaveBoots ? Prob.Build : 0;
     return TRUE;
 }
 
-static NTSTATUS ProbWrite(void *Ctx, ULONG Boots)
+static NTSTATUS ProbWrite(void *Ctx, ULONG Boots, ULONG Build)
 {
     (void)Ctx;
     Prob.Writes++;
@@ -602,6 +878,7 @@ static NTSTATUS ProbWrite(void *Ctx, ULONG Boots)
     if (Prob.WriteFails)
         return STATUS_ACCESS_DENIED;
     Prob.Boots = Boots;
+    Prob.Build = Build;
     Prob.HaveBoots = TRUE;
     return STATUS_SUCCESS;
 }
@@ -624,6 +901,8 @@ static void OvrSet(ULONG Value)
 
 static MT_GUARD GLast;
 static ULONG GV[4];
+static ULONG GBuild;            /* the maliwddm that starts; malikm has no number */
+static BOOLEAN GTrial;          /* MtGuardRun's, of the last start */
 
 static ULONG GNext(void)
 {
@@ -640,19 +919,23 @@ static void GRec(void *Ctx, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, 
     MtRecAppend(GRing, (UCHAR)(uintptr_t)Ctx, Step, St, 0, A, B, C, D);
 }
 
-/* A start: the ring as read back, scanned, START, then MtGuardRun (the
- * probation's count and entry, the verdict and its GUARD entry). GV gets
- * the GUARD entry's values from the ring. */
+/* A start: the ring as read back, scanned, START (and maliwddm's
+ * RESOURCES), then MtGuardRun (the probation's count and entry, the verdict
+ * and its GUARD entry). GV gets the GUARD entry's values from the ring. */
 static NTSTATUS GStart(UCHAR Writer)
 {
     const MT_REC_ENTRY *g;
+    const ULONG build = Writer == 'W' ? GBuild : 0;
     NTSTATUS st;
 
     MtRecAdopt(GRing, MT_REC_BYTES);
     MtGuardScan(GRing, &GLast);
-    MtRecAppend(GRing, Writer, MT_STEP_START, STATUS_SUCCESS, 0, 0, 0, 0, 0);
+    MtRecAppend(GRing, Writer, MT_STEP_START, STATUS_SUCCESS, 0, Writer == 'W' ? build : 8, 0, 0, 0);
+    if (Writer == 'W')
+        MtRecAppend(GRing, Writer, MT_STEP_RESOURCES, STATUS_SUCCESS, 0, 0x7FF, 5, 0, 0);
     ProbRing = GRing;
-    st = MtGuardRun(&GLast, &OvrIo, GRec, (void *)(uintptr_t)Writer);
+    GTrial = 2;
+    st = MtGuardRun(&GLast, build, &OvrIo, GRec, (void *)(uintptr_t)Writer, &GTrial);
     ProbRing = NULL;
     g = GEntry(GNext());
     CHECK(g->Step == MT_STEP_GUARD && (NTSTATUS)g->Status == st && g->Writer == Writer,
@@ -674,7 +957,7 @@ static NTSTATUS GPower(UCHAR Writer, BOOLEAN On)
     SocRing = GRing;
     SocRingWriter = Writer;
     SocRingT0 = 0;
-    st = On ? MtPowerOn(&P) : MtPowerOff(&P);
+    st = On ? MtPowerOn(&P) : MtPowerOff(&P, FALSE);
     SocRing = NULL;
     return st;
 }
@@ -699,6 +982,21 @@ static void GCut(ULONG Seq)
     h->Next = (LONG)Seq;
 }
 
+/* maliwddm's start hangs at Step's BEGIN; its Seq. */
+static ULONG GHang(ULONG Step)
+{
+    ULONG from = GNext() + 1, hung = 0;
+
+    Fresh(SOC_BOOT);
+    CHECK(GPower('W', TRUE) == STATUS_SUCCESS, "guard: the power-on that hangs");
+    for (ULONG seq = from; seq <= GNext() && !hung; seq++)
+        if (GEntry(seq)->Step == (Step | MT_STEP_BEGIN))
+            hung = seq;
+    CHECK(hung != 0, "guard: no BEGIN of 0x%x", Step);
+    GCut(hung);
+    return hung;
+}
+
 static unsigned char GTemplate[MT_REC_BYTES];
 
 static int GRefused(ULONG Step, ULONG Seq, ULONG Why)
@@ -719,19 +1017,31 @@ static void TestGuard(void)
               MtRecHard(0x57u, STATUS_SUCCESS) && MtRecHard(0x58u, STATUS_SUCCESS),
           "guard: entries flushed hard");
     CHECK(!MtRecHard(MT_STEP_MFG_ON(2), STATUS_SUCCESS) && !MtRecHard(MT_STEP_SPM_FIND, STATUS_SUCCESS) &&
-              !MtRecHard(MT_STEP_START, STATUS_SUCCESS) && !MtRecHard(0x60u, STATUS_SUCCESS),
+              !MtRecHard(MT_STEP_START, STATUS_SUCCESS) && !MtRecHard(0x60u, STATUS_SUCCESS) &&
+              !MtRecHard(MT_STEP_SCAN_MODE, STATUS_SUCCESS) && !MtRecHard(MT_STEP_PANEL_DSI, STATUS_SUCCESS),
           "guard: entries written without a flush");
     CHECK(MtStepInSequence(MT_STEP_RAIL_SELECT) && MtStepInSequence(MT_STEP_CLEAR) && MtStepInSequence(0x50u) &&
               MtStepInSequence(0x60u) && MtStepInSequence(MT_STEP_BUS_IDLE | MT_STEP_BEGIN) &&
-              !MtStepInSequence(MT_STEP_SURVEY_RAILS) && !MtStepInSequence(MT_STEP_SPM_LEAVE) &&
-              !MtStepInSequence(MT_STEP_GUARD) && !MtStepInSequence(MT_STEP_START_DONE),
+              MtStepInSequence(MT_STEP_SPM_ENTER | MT_STEP_BEGIN) && MtStepInSequence(MT_STEP_SPM_LEAVE) &&
+              MtStepInSequence(MT_STEP_SCAN_MODE | MT_STEP_BEGIN) &&
+              MtStepInSequence(MT_STEP_PANEL_PWM | MT_STEP_BEGIN) &&
+              MtStepInSequence(MT_STEP_PANEL_DSI | MT_STEP_BEGIN) && MtStepInSequence(MT_STEP_RPM_OFF) &&
+              MtStepInSequence(MT_STEP_RPM_ON | MT_STEP_BEGIN) && MtStepInSequence(MT_STEP_ACP_OFF) &&
+              MtStepInSequence(MT_STEP_TAKE_OVER),
           "guard: the steps of the sequences");
+    CHECK(!MtStepInSequence(MT_STEP_SURVEY_RAILS) && !MtStepInSequence(MT_STEP_SPM_ACQUIRE) &&
+              !MtStepInSequence(MT_STEP_SPM_RELEASE) && !MtStepInSequence(MT_STEP_PANEL_OPEN) &&
+              !MtStepInSequence(MT_STEP_SCAN_FIND) && !MtStepInSequence(MT_STEP_SCAN_LOCK) &&
+              !MtStepInSequence(MT_STEP_RPM_BUSY) && !MtStepInSequence(MT_STEP_GUARD) &&
+              !MtStepInSequence(MT_STEP_START_DONE),
+          "guard: not the steps of the sequences");
 
     /* A ring with nothing in it, and one with starts but no sequence. */
     memset(&Ovr, 0, sizeof(Ovr));
     MtRecAdopt(GRing, 0);
     st = GStart('W');
-    CHECK(st == STATUS_SUCCESS && !GLast.Hung && GV[0] == 0 && GV[3] == MT_GUARD_GO, "guard: empty ring 0x%x", st);
+    CHECK(st == STATUS_SUCCESS && !GLast.Hung && GV[0] == 0 && GV[3] == MT_GUARD_GO && GTrial == FALSE,
+          "guard: empty ring 0x%x", st);
     GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
     st = GStart('K');
     CHECK(st == STATUS_SUCCESS && !GLast.Hung && GV[0] == 0 && Ovr.Clears == 0, "guard: no sequence yet");
@@ -909,13 +1219,16 @@ static void PUp(UCHAR Writer)
 }
 
 /* The start's PROBATION entry, right before its GUARD entry, and the
- * count on the disk before both. */
+ * count on the disk before both. maliwddm's comes after its resources: a
+ * start without them is no try. */
 static int PCounted(ULONG Boots, ULONG Limit, NTSTATUS Written)
 {
     const MT_REC_ENTRY *e = GEntry(GNext() - 1);
 
     return e->Step == MT_STEP_PROBATION && (NTSTATUS)e->Status == Written && e->V[0] == Boots && e->V[1] == Limit &&
-           GEntry(GNext() - 2)->Step == MT_STEP_START && Prob.NextAtWrite == GNext() - 2;
+           e->V[2] == (e->Writer == 'W' ? GBuild : 0) &&
+           GEntry(GNext() - 2)->Step == (e->Writer == 'W' ? MT_STEP_RESOURCES : MT_STEP_START) &&
+           Prob.NextAtWrite == GNext() - 2 && GTrial == TRUE;
 }
 
 static void TestProbation(void)
@@ -930,31 +1243,45 @@ static void TestProbation(void)
     /* Not there, no key, or 0: nothing is written and nothing refuses. */
     memset(&Prob, 0, sizeof(Prob));
     memset(&Ovr, 0, sizeof(Ovr));
-    MtProbationCount(&OvrIo, &p);
+    MtProbationCount(&OvrIo, 0, &p);
     CHECK(!p.Set && !MtProbationRefuses(&p) && Prob.Writes == 0, "probation: not set");
-    MtProbationCount(NULL, &p);
+    MtProbationCount(NULL, 0, &p);
     CHECK(!p.Set && !MtProbationRefuses(&p), "probation: no key");
     ProbSet(0);
-    MtProbationCount(&OvrIo, &p);
+    MtProbationCount(&OvrIo, 0, &p);
     CHECK(!p.Set && !MtProbationRefuses(&p) && Prob.Writes == 0, "probation: a limit of 0 is none");
     /* At its top the count stays there. */
     ProbSet(3);
     Prob.HaveBoots = TRUE;
     Prob.Boots = 0xFFFFFFFFu;
-    MtProbationCount(&OvrIo, &p);
+    MtProbationCount(&OvrIo, 0, &p);
     CHECK(p.Set && p.Boots == 0xFFFFFFFFu && MtProbationRefuses(&p) && Prob.Boots == 0xFFFFFFFFu,
           "probation: the count does not wrap");
     /* A limit of 1: the first start is refused. */
     ProbSet(1);
-    MtProbationCount(&OvrIo, &p);
+    MtProbationCount(&OvrIo, 0, &p);
     CHECK(p.Set && p.Boots == 1 && MtProbationRefuses(&p) && Prob.Writes == 1, "probation: a limit of 1");
+    /* One build's count: another starts from 1, and so does one that finds
+     * a count nobody put a build to. */
+    ProbSet(3);
+    for (ULONG n = 1; n <= 2; n++) {
+        MtProbationCount(&OvrIo, 93, &p);
+        CHECK(p.Set && p.Boots == n && Prob.Build == 93 && !MtProbationRefuses(&p), "probation: build 93, start %u", n);
+    }
+    MtProbationCount(&OvrIo, 94, &p);
+    CHECK(p.Set && p.Boots == 1 && Prob.Boots == 1 && Prob.Build == 94 && !MtProbationRefuses(&p),
+          "probation: build 94 counts from %u", p.Boots);
+    Prob.Boots = 2;
+    Prob.Build = 0;
+    MtProbationCount(&OvrIo, 94, &p);
+    CHECK(p.Boots == 1 && Prob.Build == 94, "probation: a count without a build, then %u", p.Boots);
 
     /* A start with none set writes no PROBATION entry. */
     memset(&Prob, 0, sizeof(Prob));
     MtRecAdopt(GRing, 0);
     st = GStart('W');
-    CHECK(st == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && GEntry(GNext() - 1)->Step == MT_STEP_START &&
-              Prob.Writes == 0,
+    CHECK(st == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && GEntry(GNext() - 1)->Step == MT_STEP_RESOURCES &&
+              Prob.Writes == 0 && GTrial == FALSE,
           "probation: not set, no entry 0x%x", st);
     PUp('W');
 
@@ -986,7 +1313,7 @@ static void TestProbation(void)
     memset(&Prob, 0, sizeof(Prob));
     st = GStart('W');
     CHECK(st == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && Prob.Writes == 0 &&
-              GEntry(GNext() - 1)->Step == MT_STEP_START,
+              GEntry(GNext() - 1)->Step == MT_STEP_RESOURCES,
           "probation: deleted, the next start goes on 0x%x", st);
     /* malikm's values are its own: the same for the other writer. */
     ProbSet(3);
@@ -1039,24 +1366,131 @@ static void TestProbation(void)
     GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
     memset(&Prob, 0, sizeof(Prob));
     st = GStart('W');
-    CHECK(st == STATUS_SUCCESS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_OVERRIDE) && !Ovr.Set,
+    CHECK(st == STATUS_SUCCESS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_OVERRIDE) && !Ovr.Set && GTrial == TRUE,
           "probation: deleted, the override's try 0x%x verdict %u", st, GV[3]);
     memset(&Ovr, 0, sizeof(Ovr));
+}
+
+/* A hang speaks for the build that hung: the next one goes on, counted from
+ * its own first start and recorded step by step, and is refused only for a
+ * hang of its own. */
+static void TestGuardBuild(void)
+{
+    ULONG hung, who, own;
+    NTSTATUS st;
+
+    memset(&Ovr, 0, sizeof(Ovr));
+    memset(&Prob, 0, sizeof(Prob));
+    MtRecAdopt(GRing, 0);
+    GBuild = 93;
+    CHECK(GStart('W') == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && GTrial == FALSE, "build: 93's first start");
+    hung = GHang(MT_STEP_MFG_ON(2));
+    who = 'W' | (ULONG)GEntry(hung)->Session << 8 | 93u << 16;
+    memcpy(GTemplate, GRing, sizeof(GRing));
+
+    /* 93 again, malikm, and a driver that does not know its number: refused,
+     * also once 93's START and BEGIN have left the ring. */
+    for (int boot = 0; boot < 200; boot++) {
+        GBuild = boot % 3 == 0 ? 0 : 93;
+        st = GStart(boot % 3 == 1 ? 'K' : 'W');
+        if (st != MT_GUARD_STATUS || !GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_REFUSED) || GV[2] != who ||
+            GLast.Build != 93) {
+            CHECK(0, "build: boot %d after 93's hang 0x%x, verdict %u by 0x%x", boot, st, GV[3], GV[2]);
+            break;
+        }
+        GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+    }
+    CHECK(GNext() > hung + MT_REC_CAPACITY, "build: the BEGIN has left the ring (next %u)", GNext());
+
+    /* 94 goes on, from there and from right after the hang, and a try on
+     * the override is not needed: one left set goes. */
+    for (int late = 0; late < 2; late++) {
+        if (late)
+            memcpy(GRing, GTemplate, sizeof(GRing));
+        OvrSet(1);
+        GBuild = 94;
+        st = GStart('W');
+        CHECK(st == STATUS_SUCCESS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_OTHER) && GV[2] == who &&
+                  GTrial == TRUE && !Ovr.Set && Ovr.Clears == 1,
+              "build: 94 after 93's hang 0x%x verdict %u", st, GV[3]);
+    }
+    /* It stops before the sequences: 93's hang still stands, for 93. */
+    GPut('W', MT_STEP_SPM_FIND, STATUS_DEVICE_NOT_CONNECTED);
+    GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+    GBuild = 93;
+    CHECK(GStart('W') == MT_GUARD_STATUS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_REFUSED),
+          "build: 93 after that");
+
+    /* 94 hangs too, further on: refused for that, and 95 goes on. */
+    GBuild = 94;
+    CHECK(GStart('W') == STATUS_SUCCESS && GV[3] == MT_GUARD_OTHER, "build: 94 again");
+    own = GHang(MT_STEP_MFG_ON(3));
+    st = GStart('W');
+    CHECK(st == MT_GUARD_STATUS && GRefused(MT_STEP_MFG_ON(3), own, MT_GUARD_REFUSED) && GV[2] >> 16 == 94,
+          "build: 94 after its own hang 0x%x verdict %u", st, GV[3]);
+    GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+    GBuild = 95;
+    CHECK(GStart('W') == STATUS_SUCCESS && GRefused(MT_STEP_MFG_ON(3), own, MT_GUARD_OTHER), "build: 95 goes on");
+    PUp('W');
+    CHECK(GStart('W') == STATUS_SUCCESS && GV[3] == MT_GUARD_GO && GTrial == FALSE, "build: 95 came up");
+
+    /* A probation at its limit refuses 94 for itself; the hang it did not
+     * get to is still 93's, so that without the values it goes on. */
+    memcpy(GRing, GTemplate, sizeof(GRing));
+    GBuild = 94;
+    ProbSet(1);
+    CHECK(GStart('W') == MT_GUARD_STATUS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_REFUSED) && GV[2] == who,
+          "build: 94 on a probation of 1, verdict %u", GV[3]);
+    GPut('W', MT_STEP_STOP, STATUS_SUCCESS);
+    memset(&Prob, 0, sizeof(Prob));
+    CHECK(GStart('W') == STATUS_SUCCESS && GRefused(MT_STEP_MFG_ON(2), hung, MT_GUARD_OTHER), "build: 94 after it");
+
+    /* A hang so late in its session that the START has left the ring:
+     * nobody knows whose build it was, and every build is refused. */
+    MtRecAdopt(GRing, 0);
+    GBuild = 93;
+    (void)GStart('W');
+    for (ULONG i = 0; i < MT_REC_CAPACITY; i++)
+        GPut('W', MT_STEP_DSTATE, STATUS_SUCCESS);
+    GPut('W', MT_STEP_RPM_ON | MT_STEP_BEGIN, STATUS_PENDING);
+    GBuild = 94;
+    st = GStart('W');
+    CHECK(st == MT_GUARD_STATUS && GV[3] == MT_GUARD_REFUSED && GV[0] == MT_STEP_RPM_ON && GV[2] >> 16 == 0,
+          "build: a hang whose START is gone 0x%x verdict %u", st, GV[3]);
+    /* Nor when only the START's own entry is torn, whatever build started
+     * before it. */
+    MtRecAdopt(GRing, 0);
+    GBuild = 93;
+    (void)GStart('W');
+    PUp('W');
+    GBuild = 94;
+    hung = GNext() + 1;
+    (void)GStart('W');
+    (void)GHang(MT_STEP_MFG_ON(2));
+    GEntry(hung)->Seq = 0;
+    GBuild = 95;
+    CHECK(GStart('W') == MT_GUARD_STATUS && GV[3] == MT_GUARD_REFUSED && GV[2] >> 16 == 0,
+          "build: a hang whose START is torn, verdict %u by 0x%x", GV[3], GV[2]);
+    GBuild = 0;
 }
 
 /* ---- a record as the drivers leave it, for tools/mt6789-record.py ----
  * mt6789-host --record FILE also writes a ring the way the drivers do:
  * MtRecAdopt and MtRecAppend, the power sequences of mt6789_power.c run on
- * the model, and the drivers' own entries as mt6789.c, device.c,
- * mt6789_host.c and maligpu.c make them, the start guard's verdict with
- * them. Four boots: maliwddm, going to D3 and back often enough to wrap
- * the ring; malikm with MFG2 never powering up; maliwddm starting, its
- * first job and its stop; malikm stopping at its first read of GPU_ID, as
- * a hang leaves it. A second file (mt6789-host --record RING GUARD) goes
- * on from there: maliwddm and malikm refused by the start guard, then
- * maliwddm on the override, up again; then maliwddm on a probation of 3,
- * up twice with no stop (a dark panel, restarted by hand), and refused by
- * the probation at the third start. */
+ * the model, and the drivers' own entries as mt6789.c, fstate_calc.c,
+ * device.c, mt6789_host.c and maligpu.c make them, the start guard's verdict
+ * with them. Four boots: maliwddm taking the GPU over from the firmware
+ * before the PMIC's route is open, then off between uses and going to D3
+ * and back (RuntimePowerTrace) often enough to wrap the ring; malikm, from
+ * a GPU the firmware left off, with MFG2 never powering up; maliwddm
+ * starting, its first job, off and on between uses, and its stop; malikm
+ * stopping at its first read of GPU_ID, as a hang leaves it. A second file
+ * (mt6789-host --record RING GUARD) goes on from there: maliwddm and malikm
+ * refused by the start guard, then maliwddm on the override, up again; then
+ * maliwddm on a probation of 3, up twice with no stop (a dark panel,
+ * restarted by hand), and refused by the probation at the third start; then
+ * maliwddm hung in a power sequence whose steps were only in memory, refused
+ * for it, and the next build going on and up. */
 
 static unsigned char Out[MT_REC_BYTES];
 
@@ -1068,6 +1502,7 @@ static unsigned char Out[MT_REC_BYTES];
 #define MK_STEP_GPU_FEATURES    0x53u
 #define MK_STEP_GPU_CORES       0x54u
 #define MK_STEP_GPU_AS          0x55u
+#define MK_STEP_GPU_CONFIG      0x56u
 #define MK_STEP_GPU_READY       0x57u
 #define MK_STEP_GPU_OFF         0x58u
 #define MK_STEP_FIRST_JOB       0x60u
@@ -1081,10 +1516,13 @@ static void Put(ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)
 }
 
 static MT_GUARD OutGuard;
+static ULONG OutBuild;          /* maliwddm's */
+static ULONG OutOffs, OutOns;   /* fstate_calc.c's counts of this start */
 
-static void Boot(UCHAR Writer, ULONG T0)
+static void Boot(UCHAR Writer, ULONG T0, int State)
 {
-    Fresh(SOC_BOOT);
+    Fresh(State);
+    OutOffs = OutOns = 0;
     SocRing = Out;
     SocRingWriter = Writer;
     SocRingT0 = T0;
@@ -1098,14 +1536,14 @@ static void PutHook(void *Ctx, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG 
     Put(Step, St, A, B, C, D);
 }
 
-/* MtGuardStart, right after START; Ovr is the override, Prob the
- * probation. */
+/* MtGuardStart; Ovr is the override, Prob the probation. */
 static NTSTATUS Guard(void)
 {
+    BOOLEAN trial;
     NTSTATUS st;
 
     ProbRing = Out;
-    st = MtGuardRun(&OutGuard, &OvrIo, PutHook, NULL);
+    st = MtGuardRun(&OutGuard, SocRingWriter == 'W' ? OutBuild : 0, &OvrIo, PutHook, NULL, &trial);
     ProbRing = NULL;
     return st;
 }
@@ -1120,12 +1558,16 @@ static void Attach(void)
 }
 
 /* mt6789_host.c Run. */
-static NTSTATUS Leased(BOOLEAN On)
+enum { RUN_OFF, RUN_ON, RUN_IDLE = 3 };
+
+static NTSTATUS Leased(ULONG Op)
 {
     NTSTATUS st;
-    Put(MT_STEP_SPM_ENTER, STATUS_SUCCESS, On, 0, 0, 0);
-    st = On ? MtPowerOn(&P) : MtPowerOff(&P);
-    Put(MT_STEP_SPM_LEAVE, st, P.Uncertain, P.FailStep, P.Hz, On);
+
+    Put(MT_STEP_SPM_ENTER | MT_STEP_BEGIN, STATUS_PENDING, Op, 0, 0, 0);
+    Put(MT_STEP_SPM_ENTER, STATUS_SUCCESS, Op, 0, 1, 0);
+    st = Op == RUN_ON ? MtPowerOn(&P) : MtPowerOff(&P, Op == RUN_IDLE);
+    Put(MT_STEP_SPM_LEAVE, st, P.Uncertain, P.FailStep, P.Hz, Op);
     return st;
 }
 
@@ -1137,6 +1579,7 @@ static void GpuUp(void)
     Put(MK_STEP_GPU_RESET, STATUS_SUCCESS, 1, 0x100, 0, 0);
     Put(MK_STEP_GPU_PRESENT, STATUS_SUCCESS, 0x5, 0x1, 0x1, 0x5);
     Put(MK_STEP_GPU_FEATURES, STATUS_SUCCESS, 0x07120206, 0x1, 0x2830, 0xFF | 0x7 << 16);
+    Put(MK_STEP_GPU_CONFIG, STATUS_SUCCESS, 0, 0, 0, 0);
     Put(MK_STEP_GPU_CORES, STATUS_SUCCESS, 0x1, 0x5, 0x1, 0);
     Put(MK_STEP_GPU_AS, STATUS_SUCCESS, 0x40000003, 0x00000006, 0x88888888, 0x88888888);
     Put(MK_STEP_GPU_READY, STATUS_SUCCESS, 0, 0, 0, 0);
@@ -1147,27 +1590,89 @@ static void GpuDown(void)
     Put(MK_STEP_GPU_OFF, STATUS_SUCCESS, 0, 0, 0, 0);
 }
 
-/* maliwddm's start after the guard, up to the lease (mt6789.c):
- * resources, the display dxgkrnl handed over against DFBI, the panel's
- * EDID. */
-static void WddmResources(void)
+/* maliwddm's MwMt6789Open: START, the resources, the panel's pins, the
+ * guard. */
+static NTSTATUS WddmOpen(void)
 {
-    Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
-        0, 0);
+    Put(MT_STEP_START, STATUS_SUCCESS, OutBuild, 0, 0, 0);
+    Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_DISPLAY_ALL, 8, 0, 0);
+    Put(MT_STEP_PANEL_ACPI, STATUS_SUCCESS, 0xFF, 8, 8, 0);
+    return Guard();
+}
+
+/* The rest of its start (adapter.c StartGpu and after): the lease, with the
+ * firmware's rails and DVFS as set (off), the GPU, its timestamp (13 MHz, the
+ * system count, GPU_TIMESTAMP 0x1_00000040 ahead of CNTVCT_EL0,
+ * QueryPerformanceCounter at 13 MHz too), what dxgkrnl is told of its runtime
+ * power; then the display dxgkrnl handed over against DFBI, the panel's
+ * EDID, the scan-out's and the panel's first reads, and the first job. */
+static void WddmUp(const char *What)
+{
+    static MT_DVFS off;
+    NTSTATUS st;
+
+    Attach();
+    FwRails();
+    P.Opp = MT_OPP_FIXED;
+    MtDvfsStart(&off, &P, MT_DVFS_OFF, MT_OPP_TOP, MT_TOP_SOURCE(MT_TOP_SEGMENT, 1, MT_OPP_COUNT), STATUS_SUCCESS);
+    st = Leased(RUN_ON);
+    CHECK(st == STATUS_SUCCESS, "record: %s, power-on 0x%x at 0x%x", What, st, P.FailStep);
+    GpuUp();
+    Put(MT_STEP_GPU_TIME, MtGpuTimeCheck(TRUE, 26004, 26001, 3, 26010), 13000000, 26004, 26001, 3);
+    Put(MT_STEP_GPU_TIME_BASE, STATUS_SUCCESS, 0x40, 0x1, 13000000, 26010);
+    Put(MT_STEP_RPM_DECLARE, STATUS_SUCCESS, 1, 1, 5000, 40);
     Put(MT_STEP_POST_DISPLAY, STATUS_SUCCESS, 2240, 1400, 8960, MT_D3DFMT_R8G8B8);
     Put(MT_STEP_POST_FB, STATUS_SUCCESS, OUT_FB, 0, MT_D3DFMT_X8R8G8B8, 0);
     Put(MT_STEP_DFBI, STATUS_SUCCESS, 2240u << 16 | 1400, 8960, OUT_FB, 0);
     Put(MT_STEP_DFBI_FB, STATUS_SUCCESS, 0, OUT_FB_SIZE, 1 | 1 << 8 | 1 << 16, 0);
     Put(MT_STEP_EDID, STATUS_SUCCESS, 128, 0x0E4C, 0x7010, 0);
-    Attach();
+    Put(MT_STEP_SCAN_MODE | MT_STEP_BEGIN, STATUS_PENDING, 0, 0, 0, 0);
+    Put(MT_STEP_SCAN_MODE, STATUS_SUCCESS, 2, 17, 1 | 0x7FF << 8, 1670 | 1400u << 16);
+    Put(MT_STEP_PANEL_PWM | MT_STEP_BEGIN, STATUS_PENDING, 0, 0, 0, 0);
+    Put(MT_STEP_PANEL_PWM, STATUS_SUCCESS, 1, 0, 600u << 16 | 1023, 1 | 1023u << 16);
+    Put(MT_STEP_PANEL_DSI | MT_STEP_BEGIN, STATUS_PENDING, 0, 0, 0, 0);
+    Put(MT_STEP_PANEL_DSI, STATUS_SUCCESS, 1, 1, 0x101, 0);
+    Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 1, 1, 1);
+    Put(MK_STEP_FIRST_JOB, STATUS_SUCCESS, 1, 0x2, 0x1, 0);
 }
 
-/* maliwddm's start: START, the guard going on, the rest. */
-static void WddmStart(void)
+/* fstate_calc.c Off and On, a transition recorded in full. */
+enum { WHY_F1 = 1, WHY_D3, WHY_F0, WHY_D0 };
+
+static void RuntimeOff(ULONG Why)
 {
-    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
-    CHECK(Guard() == STATUS_SUCCESS, "record: maliwddm's guard");
-    WddmResources();
+    unsigned long long t0 = Soc.Us;
+    NTSTATUS st;
+
+    Put(MT_STEP_RPM_OFF | MT_STEP_BEGIN, STATUS_PENDING, Why, ++OutOffs, 0, 0);
+    if (P.On)
+        GpuDown();
+    st = Leased(Why == WHY_F1 ? RUN_IDLE : RUN_OFF);
+    CHECK(st == STATUS_SUCCESS && SocOnSet() == (Why == WHY_F1 ? SOC_RAILS : 0), "record: off %u, why %u: 0x%x",
+          OutOffs, Why, st);
+    Put(MT_STEP_RPM_OFF, st, Why, OutOffs, (ULONG)(Soc.Us - t0), (ULONG)(Soc.Us - t0));
+}
+
+static void RuntimeOn(ULONG Why)
+{
+    unsigned long long t0 = Soc.Us;
+    NTSTATUS st;
+
+    Put(MT_STEP_RPM_ON | MT_STEP_BEGIN, STATUS_PENDING, Why, ++OutOns, 0, 0);
+    st = Leased(RUN_ON);
+    CHECK(st == STATUS_SUCCESS && SocAllOn(), "record: on %u, why %u: 0x%x", OutOns, Why, st);
+    GpuUp();
+    Put(MT_STEP_RPM_ON, st, Why, OutOns, (ULONG)(Soc.Us - t0), (ULONG)(Soc.Us - t0));
+}
+
+/* maliwddm disabled: D3, then its stop. */
+static void WddmStop(ULONG Jobs)
+{
+    Put(MT_STEP_DSTATE, STATUS_SUCCESS, 1, 4, 1, 1);
+    RuntimeOff(WHY_D3);
+    Put(MT_STEP_RPM_STOP, STATUS_SUCCESS, OutOffs, OutOns, 0, 0);
+    Put(MT_STEP_SPM_RELEASE, STATUS_SUCCESS, 0, 0, 0, 0);
+    Put(MT_STEP_STOP, STATUS_SUCCESS, Jobs, 0, 0, 0);
 }
 
 /* maliwddm's look at the GPU's timestamp at a start (MtGpuTimeCheck): a
@@ -1201,40 +1706,37 @@ static void TestRecordFile(const char *Path)
     NTSTATUS st;
     FILE *f;
 
-    /* Boot 1, maliwddm: the display handed over, the GPU from what the
-     * firmware left, six trips to D3 and back, then the stop. */
-    Boot('W', 7400);
-    WddmStart();
-    st = Leased(TRUE);
-    CHECK(st == STATUS_SUCCESS, "record: first power-on 0x%x", st);
-    GpuUp();
-    /* The timestamp: 13 MHz, the system count (GPU_TIMESTAMP 0x1_00000040
-     * ahead of CNTVCT_EL0), QueryPerformanceCounter at 13 MHz too. */
-    Put(MT_STEP_GPU_TIME, MtGpuTimeCheck(TRUE, 26004, 26001, 3, 26010), 13000000, 26004, 26001, 3);
-    Put(MT_STEP_GPU_TIME_BASE, STATUS_SUCCESS, 0x40, 0x1, 13000000, 26010);
-    Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
-    Put(MK_STEP_FIRST_JOB, STATUS_SUCCESS, 1, 0x2, 0, 0);
+    memset(&Ovr, 0, sizeof(Ovr));
+    memset(&Prob, 0, sizeof(Prob));
+    OutBuild = 94;
+    /* Boot 1, maliwddm: the GPU as the firmware handed it over, off and on
+     * between uses, six trips to D3 and back, then the stop. */
+    Boot('W', 7400, SOC_ON);
+    Soc.PmicShut = 1;
+    CHECK(WddmOpen() == STATUS_SUCCESS, "record: boot 1 guard");
+    WddmUp("boot 1");
+    CHECK(Untouched(1), "record: boot 1 wrote more than the coherency port");
+    Soc.PmicShut = 0;
+    SocRingT0 += 2000;
+    RuntimeOff(WHY_F1);
+    SocRingT0 += 500;
+    RuntimeOn(WHY_F0);
     for (int i = 0; i < 6; i++) {
         SocRingT0 += 60000;
         Put(MT_STEP_DSTATE, STATUS_SUCCESS, 1, 4, 1, 1);
-        GpuDown();
-        CHECK(Leased(FALSE) == STATUS_SUCCESS, "record: off %d", i);
+        RuntimeOff(WHY_D3);
         SocRingT0 += 5000;
-        Put(MT_STEP_DSTATE, STATUS_SUCCESS, 4, 1, 0, 0);
-        CHECK(Leased(TRUE) == STATUS_SUCCESS, "record: on %d", i);
-        GpuUp();
+        Put(MT_STEP_DSTATE, STATUS_SUCCESS, 4, 1, 1, 0);
+        RuntimeOn(WHY_D0);
     }
     SocRingT0 += 30000;
-    GpuDown();
-    (void)Leased(FALSE);
-    Put(MT_STEP_STOP, STATUS_SUCCESS, 5210, 0, 0, 0);
-    Put(MT_STEP_SPM_RELEASE, STATUS_SUCCESS, 0, 0, 0, 0);
+    WddmStop(5210);
 
     /* Boot 2, malikm: MFG2 never says it is on; the sequence unwinds, D0
      * entry fails, the lease goes back. */
-    Boot('K', 6900);
+    Boot('K', 6900, SOC_BOOT);
     Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
-    CHECK(Guard() == STATUS_SUCCESS && !OutGuard.Hung && OutGuard.Step == MT_STEP_OFF_DONE,
+    CHECK(Guard() == STATUS_SUCCESS && !OutGuard.Hung && OutGuard.Step == MT_STEP_RPM_OFF,
           "record: boot 2 guard, step 0x%x", OutGuard.Step);
     Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
         0, 0);
@@ -1242,40 +1744,36 @@ static void TestRecordFile(const char *Path)
     Put(MT_STEP_DSTATE, STATUS_SUCCESS, 5, 1, 0, 0);
     Soc.Stuck = STUCK_POWER_ON;
     Soc.StuckArg = 2;
-    st = Leased(TRUE);
+    st = Leased(RUN_ON);
     CHECK(!NT_SUCCESS(st) && P.FailStep == MT_STEP_MFG_ON(2), "record: MFG2 0x%x step 0x%x", st, P.FailStep);
     Soc.Stuck = STUCK_NONE;
     Put(MT_STEP_SPM_RELEASE, STATUS_SUCCESS, 0, 0, 0, 0);
     Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
 
-    /* Boot 3, maliwddm: up, its first job, then disabled: D3, the GPU
-     * off, the stop. */
-    Boot('W', 7300);
-    WddmStart();
-    CHECK(Leased(TRUE) == STATUS_SUCCESS, "record: boot 3 on");
-    GpuUp();
-    Put(MT_STEP_GPU_TIME, MtGpuTimeCheck(TRUE, 26004, 26001, 3, 26010), 13000000, 26004, 26001, 3);
-    Put(MT_STEP_GPU_TIME_BASE, STATUS_SUCCESS, 0x40, 0x1, 13000000, 26010);
-    Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
-    Put(MK_STEP_FIRST_JOB, STATUS_SUCCESS, 1, 0x2, 0x1, 0);
+    /* Boot 3, maliwddm: up, its first job, off and on between uses, then
+     * disabled: D3, the GPU off, the stop. */
+    Boot('W', 7300, SOC_ON);
+    CHECK(WddmOpen() == STATUS_SUCCESS && !OutGuard.Hung && OutGuard.Step == MT_STEP_SPM_LEAVE,
+          "record: boot 3 guard, step 0x%x", OutGuard.Step);
+    WddmUp("boot 3");
+    SocRingT0 += 2000;
+    RuntimeOff(WHY_F1);
+    SocRingT0 += 500;
+    RuntimeOn(WHY_F0);
     SocRingT0 += 20000;
-    Put(MT_STEP_DSTATE, STATUS_SUCCESS, 1, 4, 1, 1);
-    GpuDown();
-    (void)Leased(FALSE);
-    Put(MT_STEP_STOP, STATUS_SUCCESS, 96, 0, 0, 0);
-    Put(MT_STEP_SPM_RELEASE, STATUS_SUCCESS, 0, 0, 0, 0);
+    WddmStop(96);
 
     /* Boot 4, malikm: powered, then nothing after the BEGIN of the first
      * read of GPU_ID. */
-    Boot('K', 7100);
+    Boot('K', 7100, SOC_ON);
     Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
-    CHECK(Guard() == STATUS_SUCCESS && !OutGuard.Hung && OutGuard.Step == MT_STEP_OFF_DONE,
+    CHECK(Guard() == STATUS_SUCCESS && !OutGuard.Hung && OutGuard.Step == MT_STEP_RPM_OFF,
           "record: boot 4 guard, step 0x%x", OutGuard.Step);
     Put(MT_STEP_RESOURCES, STATUS_SUCCESS, MT_HAVE_GPU | MT_HAVE_MFGTOP | MT_HAVE_OVL | MT_HAVE_DSI | MT_HAVE_PWM, 5,
         0, 0);
     Attach();
     Put(MT_STEP_DSTATE, STATUS_SUCCESS, 5, 1, 0, 0);
-    CHECK(Leased(TRUE) == STATUS_SUCCESS, "record: boot 4 on");
+    CHECK(Leased(RUN_ON) == STATUS_SUCCESS, "record: boot 4 on");
     Put(MK_STEP_GPU_ID | MK_STEP_BEGIN, STATUS_SUCCESS, 0, 0x9093, 0, 0);
     SocRing = NULL;
 
@@ -1300,36 +1798,32 @@ static void TestGuardFile(const char *Path)
     FILE *f;
 
     memset(&Ovr, 0, sizeof(Ovr));
-    /* Boot 5, maliwddm: refused at START; dxgkrnl's RemoveDevice then
-     * closes the record (MwMt6789Close). */
-    Boot('W', 7400);
-    CHECK(OutGuard.Hung && OutGuard.Step == MK_STEP_GPU_ID && OutGuard.Seq == hung && OutGuard.Who == ('K' | 4u << 8),
+    /* Boot 5, maliwddm: refused by the guard; the failed start closes the
+     * record (MwMt6789Close). malikm's build is not known, so any is. */
+    Boot('W', 7400, SOC_ON);
+    CHECK(OutGuard.Hung && OutGuard.Step == MK_STEP_GPU_ID && OutGuard.Seq == hung &&
+              OutGuard.Who == ('K' | 4u << 8) && OutGuard.Build == 0,
           "guard file: boot 5 scan step 0x%x seq %u", OutGuard.Step, OutGuard.Seq);
-    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
-    CHECK(Guard() == MT_GUARD_STATUS, "guard file: boot 5 refused");
+    CHECK(WddmOpen() == MT_GUARD_STATUS, "guard file: boot 5 refused");
     Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
 
     /* Boot 6, malikm: refused too, on boot 5's GUARD entry. */
-    Boot('K', 6900);
+    Boot('K', 6900, SOC_ON);
     CHECK(OutGuard.Hung && OutGuard.Step == MK_STEP_GPU_ID && OutGuard.Seq == hung, "guard file: boot 6 scan");
     Put(MT_STEP_START, STATUS_SUCCESS, 8, 0, 0, 0);
     CHECK(Guard() == MT_GUARD_STATUS, "guard file: boot 6 refused");
     Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
 
     /* Boot 7, maliwddm on the override: one try, which comes up. */
-    Boot('W', 7300);
+    Boot('W', 7300, SOC_ON);
     OvrSet(1);
-    Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
-    CHECK(Guard() == STATUS_SUCCESS && !Ovr.Set, "guard file: boot 7 override");
-    WddmResources();
-    CHECK(Leased(TRUE) == STATUS_SUCCESS, "guard file: boot 7 on");
-    GpuUp();
-    Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
+    CHECK(WddmOpen() == STATUS_SUCCESS && !Ovr.Set, "guard file: boot 7 override");
+    WddmUp("boot 7");
     SocRing = NULL;
     {
         MT_GUARD g;
         MtGuardScan(Out, &g);
-        CHECK(!g.Hung && g.Step == MK_STEP_GPU_READY && g.Seq == (ULONG)h->Next - 1, "guard file: goes on after");
+        CHECK(!g.Hung && g.Step == MK_STEP_FIRST_JOB && g.Seq == (ULONG)h->Next, "guard file: goes on after");
     }
 
     /* Boots 8 and 9, maliwddm on a probation of 3: counted, up, and never
@@ -1337,16 +1831,13 @@ static void TestGuardFile(const char *Path)
     memset(&Ovr, 0, sizeof(Ovr));
     ProbSet(3);
     for (int boot = 8; boot <= 10; boot++) {
-        Boot('W', 7200 + 10 * (ULONG)boot);
-        Put(MT_STEP_START, STATUS_SUCCESS, 14, 0, 0, 0);
+        Boot('W', 7200 + 10 * (ULONG)boot, SOC_ON);
         if (boot < 10) {
-            CHECK(Guard() == STATUS_SUCCESS && Prob.Boots == (ULONG)boot - 7, "guard file: boot %d on probation", boot);
-            WddmResources();
-            CHECK(Leased(TRUE) == STATUS_SUCCESS, "guard file: boot %d on", boot);
-            GpuUp();
-            Put(MT_STEP_START_DONE, STATUS_SUCCESS, 1, 3, 1, 1);
+            CHECK(WddmOpen() == STATUS_SUCCESS && Prob.Boots == (ULONG)boot - 7 && Prob.Build == OutBuild,
+                  "guard file: boot %d on probation", boot);
+            WddmUp("on probation");
         } else {
-            CHECK(Guard() == MT_GUARD_STATUS && Prob.Boots == 3, "guard file: boot 10 refused by the probation");
+            CHECK(WddmOpen() == MT_GUARD_STATUS && Prob.Boots == 3, "guard file: boot 10 refused by the probation");
             Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
         }
     }
@@ -1355,8 +1846,26 @@ static void TestGuardFile(const char *Path)
     {
         MT_GUARD g;
         MtGuardScan(Out, &g);
-        CHECK(!g.Hung && g.Step == MK_STEP_GPU_READY, "guard file: goes on after the probation's refusal");
+        CHECK(!g.Hung && g.Step == MK_STEP_FIRST_JOB, "guard file: goes on after the probation's refusal");
     }
+
+    /* Boot 11: hung inside the lease, whose BEGIN alone reached the disk
+     * (MT_REC). Boot 12: refused for it, and boot 13, the next build, up. */
+    Boot('W', 7400, SOC_ON);
+    CHECK(WddmOpen() == STATUS_SUCCESS, "guard file: boot 11");
+    Attach();
+    Put(MT_STEP_SPM_ENTER | MT_STEP_BEGIN, STATUS_PENDING, RUN_ON, 0, 0, 0);
+    hung = (ULONG)h->Next;
+    Boot('W', 7400, SOC_ON);
+    CHECK(OutGuard.Hung && OutGuard.Step == MT_STEP_SPM_ENTER && OutGuard.Seq == hung && OutGuard.Build == 94 &&
+              WddmOpen() == MT_GUARD_STATUS,
+          "guard file: boot 12 step 0x%x of build %u", OutGuard.Step, OutGuard.Build);
+    Put(MT_STEP_STOP, STATUS_SUCCESS, 0, 0, 0, 0);
+    OutBuild = 95;
+    Boot('W', 7400, SOC_ON);
+    CHECK(WddmOpen() == STATUS_SUCCESS && OutGuard.Hung && OutGuard.Seq == hung, "guard file: boot 13");
+    WddmUp("boot 13");
+    SocRing = NULL;
     f = fopen(Path, "wb");
     CHECK(f != NULL && fwrite(Out, 1, sizeof(Out), f) == sizeof(Out) && fclose(f) == 0, "guard file: writing %s",
           Path);
@@ -1380,10 +1889,13 @@ int main(int argc, char **argv)
     TestFramebuffer();
     TestRecord();
     TestPowerOrder();
+    TestTakeOver();
+    TestFwRails();
     TestPowerFailures();
     TestPowerStuck();
     TestGuard();
     TestProbation();
+    TestGuardBuild();
     TestGpuTime();
     TestOppTables();
     TestDevinfo();
@@ -1391,6 +1903,7 @@ int main(int argc, char **argv)
     TestOppChanges();
     TestOppFailures();
     TestDvfs();
+    TestHost();
     if (record)
         TestRecordFile(record);
     if (guard)

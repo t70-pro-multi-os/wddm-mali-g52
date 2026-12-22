@@ -150,6 +150,10 @@ NTSTATUS PnlMatchPins(const UCHAR *Pins, ULONG Count, UCHAR *Role, ULONG *Have);
 #define PNL_DEPTH_BACKLIGHT     1u      /* and edp_en, bl_power */
 #define PNL_DEPTH_PANEL         2u      /* and the DSI link and the rails */
 
+/* POWER_ACTION (wdm.h), as far as PnlPower tells them apart. */
+#define PNL_ACTION_NONE         0u
+#define PNL_ACTION_HIBERNATE    3u
+
 /* Stock delays, in ms (panel-along_cyx_cv101wu_lh1038b.c). */
 #define PNL_MS_EDP_EN_OFF       50u     /* edp_en 0 -> bl_power 0 */
 #define PNL_MS_BL_OFF           10u     /* bl_power 0 -> edp_rst 0 */
@@ -165,6 +169,9 @@ typedef struct _PNL_IO {
     PNL_REGS Dsi;                       /* Rd NULL: GPU0 has no DSI0 */
     /* DISP_PWM0 to the level Windows set, or off. */
     void (*Backlight)(void *Ctx, BOOLEAN On);
+    /* DISP_PWM0 read again after a system transition, and what it holds
+     * taken over. FALSE while it cannot be: its clock does not run. */
+    BOOLEAN (*PwmBack)(void *Ctx);
     /* The connections of Roles that are not open yet, in role order up to
      * the first that fails. *Opened: every role open after it. */
     NTSTATUS (*GpioOpen)(void *Ctx, ULONG Roles, ULONG *Opened);
@@ -187,7 +194,7 @@ typedef struct _PNL {
     ULONG OffAt;                /* NowMs when the rails went off */
     ULONG Timing[PNL_TIMINGS];  /* static video and PHY timing at takeover */
     BOOLEAN OffAtValid, AdapterOff, ChildOff;
-    BOOLEAN AdapterResume;     /* A system power transition needs a panel recheck in D0. */
+    BOOLEAN AdapterResume;     /* after a system transition: nothing touched until PwmBack, in D0 */
     ULONG Offs, Ons, Unwinds;
 } PNL;
 
@@ -199,5 +206,11 @@ BOOLEAN PnlDsiFound(PNL *P);
 NTSTATUS PnlOff(PNL *P);
 NTSTATUS PnlOn(PNL *P);
 /* Serialized by the owner. Adapter and child power can arrive in either
- * order. Adapter-only idle leaves the current panel state in place. */
+ * order. Action (PNL_ACTION_*) is the adapter's, for its off: idle and
+ * hibernation leave the panel as it is. STATUS_DEVICE_NOT_READY: back in D0
+ * without PwmBack; what was asked is kept, and the next call tries again. */
 NTSTATUS PnlPower(PNL *P, BOOLEAN Adapter, BOOLEAN On, ULONG Action);
+/* The bugcheck screen's light (DxgkDdiSystemDisplayEnable), any IRQL: TRUE
+ * if the panel is lit, or if DISP_PWM0 (R, Pwm) alone was off and takes High.
+ * Dark: DISP_PWM0 was turned off, also by a sequence still under way. */
+BOOLEAN PnlBugcheck(const PNL *P, BOOLEAN Dark, const PNL_REGS *R, PNL_PWM *Pwm, ULONG High);

@@ -3,19 +3,19 @@
  * the GPU's power and the record. The work is in drivers/common/mt6789*.c;
  * this file places it in the adapter's start, stop and power changes.
  *
- * The firmware leaves the GPU off. GPU0 depends on SPM0 (Mu-Silicium
+ * The firmware turns the GPU on (Mu-Silicium GpuPowerDxe), at the stock
+ * table's lowest point: 390 MHz, VGPU 675 mV, VSRAM_GPU 750 mV. The first
+ * power-on takes it over as it is, or turns it off and on again if it is
+ * anything else (mt6789.h, MtPowerOn). GPU0 depends on SPM0 (Mu-Silicium
  * MtkSpm), which owns SPM, INFRACFG_AO, TOPCKGEN, APMIXEDSYS and the PMIC
  * and lends their GPU part through its MFG power interface: the lease is
- * taken at the first power-on and kept until the adapter stops. The GPU
- * starts at the stock table's lowest point (390 MHz, VGPU 675 mV,
- * VSRAM_GPU 750 mV) and stays there unless the Mt6789Dvfs setting turns
- * DVFS on: then the governor moves it through the stock table by the
- * GPU's busy time, under the thermal cap (docs/MT6789-POWER.md).
+ * taken before that and kept until the adapter stops. The GPU stays at the
+ * lowest point unless the Mt6789Dvfs setting turns DVFS on: then the
+ * governor moves it through the stock table by the GPU's busy time, under
+ * the thermal cap (docs/MT6789-POWER.md).
  *
- * The GPU is optional to the adapter: a power-on that fails leaves it off
- * and the adapter displays without it, as upstream does without a GPU.
- * Without MFG_TOP or the Mali's own range in GPU0's resources the start
- * fails, recorded, before the display is taken over.
+ * Without its resources, the lease or a GPU that comes up the start fails,
+ * recorded, before the display is taken over (adapter.c, StartGpu).
  *
  * Every step goes to the record ("Mt6789Record" in Device Parameters,
  * docs/MT6789-RECORD.md). */
@@ -31,6 +31,9 @@
 void MwMt6789Rec(MW_ADAPTER *A, ULONG Step, NTSTATUS Status, ULONG V0, ULONG V1, ULONG V2, ULONG V3)
 {
     MtRecPut(&A->Mt.Rec, Step, Status, V0, V1, V2, V3);
+    /* Started: none of dxgkrnl's calls waits for the disk from here on. */
+    if (Step == MT_STEP_START_DONE)
+        A->Mt.Rec.Lazy = TRUE;
 }
 
 /* StartDevice, first. */
@@ -45,27 +48,13 @@ NTSTATUS MwMt6789Open(MW_ADAPTER *A)
 
     if (!m->Opened) {
         MtRecOpen(&m->Rec, A->Pdo, MwDriverObject, 'W');
+        m->Rec.Build = MW_BUILD;
         m->Opened = TRUE;
     }
+    m->Refused = FALSE;
     A->Gpu.Rec = MtRecHook;
     A->Gpu.RecOwner = &m->Rec;
     MtRecPut(&m->Rec, MT_STEP_START, STATUS_SUCCESS, MW_BUILD, 0, 0, 0);
-
-    /* The start guard (mt6789.h): a power sequence that hung the SoC at an
-     * earlier start is not run again unless asked, and while the probation
-     * is set this start is counted first and refused at its limit (a dark
-     * panel hangs nothing the record could show). Refused, the start fails
-     * here: before DxgkCbAcquirePostDisplayOwnership, with no display or
-     * GPU register touched, so the GOP framebuffer stays as the firmware
-     * set it for the basic display driver, which is what WDDM 1.2's PnP
-     * rules ask of a start that fails on a UEFI system. */
-    m->Refused = FALSE;
-    st = MtGuardStart(&m->Rec, MwParamsKey());
-    MwLog(A, L"Mt6789Guard", NT_SUCCESS(st) ? 0 : (ULONG)st);
-    if (!NT_SUCCESS(st)) {
-        m->Refused = TRUE;
-        return st;
-    }
 
     RtlZeroMemory(&pick, sizeof(pick));
     st = A->Dxgk.DxgkCbGetDeviceInformation(A->Dxgk.DeviceHandle, &info);
@@ -98,7 +87,26 @@ NTSTATUS MwMt6789Open(MW_ADAPTER *A)
         return st;
     m->GpuPa.QuadPart = (LONGLONG)res[pick.Gpu].Start;
     m->MfgTopPa.QuadPart = (LONGLONG)res[pick.MfgTop].Start;
-    return STATUS_SUCCESS;
+#if !MW_RENDER_ONLY
+    st = MwPanelCheckAcpi(A);
+    if (!NT_SUCCESS(st))
+        return st;
+#endif
+
+    /* The start guard (mt6789.h): a power sequence that hung the SoC at an
+     * earlier start is not run again unless asked, and while the probation
+     * is set this start is counted first and refused at its limit (a dark
+     * panel hangs nothing the record could show). Not before the resources
+     * and the panel's pins: a start without them touches nothing and is no
+     * try. Refused, the start fails here: before
+     * DxgkCbAcquirePostDisplayOwnership, with no display or GPU register
+     * touched, so the GOP framebuffer stays as the firmware set it for the
+     * basic display driver, which is what WDDM 1.2's PnP rules ask of a
+     * start that fails on a UEFI system. */
+    st = MtGuardStart(&m->Rec, MwParamsKey());
+    MwLog(A, L"Mt6789Guard", NT_SUCCESS(st) ? 0 : (ULONG)st);
+    m->Refused = !NT_SUCCESS(st);
+    return st;
 }
 
 /* The Mali's registers, at the address MwMt6789Open found. */
@@ -113,7 +121,61 @@ NTSTATUS MwMt6789MapGpu(MW_ADAPTER *A)
     return STATUS_SUCCESS;
 }
 
+/* One of GPU0's methods that return a buffer, of Min to Max bytes, read as
+ * the EDID is (display.c ReadEdid). Method: its name, last letter first. *Out:
+ * the caller's to free, NULL unless this succeeds. */
+static NTSTATUS EvalBuffer(MW_ADAPTER *A, ULONG Method, ULONG Min, ULONG Max, ACPI_EVAL_OUTPUT_BUFFER **Out)
+{
+    static const ULONG sig[] = {
+#ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
+        DXGK_ACPI_PASS_ARGS_TO_CHILDREN,
+#endif
+        ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE,
+    };
+    const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
+                       (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+    const ULONG size = head + Max;
+    ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
+    ACPI_EVAL_OUTPUT_BUFFER *out;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+
+    *Out = NULL;
+    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, size, MW_TAG);
+    if (out == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(&in, sizeof(in));
+    in.MethodNameAsUlong = Method;
+    for (ULONG i = 0; i < ARRAYSIZE(sig) && !NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND; i++) {
+        in.Signature = sig[i];
+        RtlZeroMemory(out, size);
+        st = A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID, &in, sizeof(in), out, size);
+    }
+    if (NT_SUCCESS(st) && (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+                           !MtAcpiBufferBounds(out->Length, out->Count, out->Argument[0].Type,
+                                               out->Argument[0].DataLength, size, head, ACPI_METHOD_ARGUMENT_BUFFER,
+                                               Min, Max)))
+        st = STATUS_INVALID_PARAMETER;
+    if (NT_SUCCESS(st))
+        *Out = out;
+    else
+        ExFreePoolWithTag(out, MW_TAG);
+    return st;
+}
+
 static void DvfsStart(MW_ADAPTER *A);
+
+/* The rails as the firmware measured them when it turned the GPU on, GPU0's
+ * GPHD (mt6789.h, MtFwGpuRails), for the first power-on. Without it that one
+ * needs the PMIC's answer. */
+static void FwRails(MW_ADAPTER *A)
+{
+    ACPI_EVAL_OUTPUT_BUFFER *out;
+
+    if (NT_SUCCESS(EvalBuffer(A, (ULONG)'DHPG', MT_FWGPU_BYTES, MT_FWGPU_BYTES, &out))) {
+        (void)MtFwGpuRails(out->Argument[0].Data, out->Argument[0].DataLength, A->Mt.Host.Power.FwUv);
+        ExFreePoolWithTag(out, MW_TAG);
+    }
+}
 
 /* PASSIVE_LEVEL. Acquire the SPM0 MFG lease before the display takeover,
  * without switching rails or reading GPU registers. A missing or invalid
@@ -127,6 +189,7 @@ NTSTATUS MwMt6789PowerReady(MW_ADAPTER *A)
         st = MtHostAttach(&m->Host, &m->Rec, m->MfgTopPa);
         m->Attached = NT_SUCCESS(st);
         if (m->Attached) {
+            FwRails(A);
             DvfsStart(A);
             if (m->CapSet)
                 (void)MtHostSetCap(&m->Host, m->CapPercent);
@@ -146,35 +209,30 @@ NTSTATUS MwMt6789GpuOn(MW_ADAPTER *A)
     st = MwMt6789PowerReady(A);
     if (NT_SUCCESS(st))
         st = MtHostPowerOn(&m->Host);
-    MwLog(A, L"Mt6789PowerOn", (ULONG)st);
-    if (!NT_SUCCESS(st))
-        return st;
-    A->Gpu.Powered = TRUE;
-    return STATUS_SUCCESS;
-}
-
-/* PASSIVE_LEVEL, with the GPU not ready (MkGpuStop) and its cores down:
- * its power domains, clocks and rails. */
-NTSTATUS MwMt6789PowerDown(MW_ADAPTER *A)
-{
-    NTSTATUS st;
-
-    if (!A->Gpu.Powered)
-        return STATUS_SUCCESS;
-    A->Gpu.Powered = FALSE;
-    st = MtHostPowerOff(&A->Mt.Host);
-    A->RailUv = 0;
-    MwLog(A, L"Mt6789PowerOff", (ULONG)st);
+    A->Gpu.Powered = NT_SUCCESS(st);
     return st;
 }
 
-/* PASSIVE_LEVEL, with the GPU not ready (MkGpuStop): its cores, then its
- * power domains, clocks and rails. */
+/* PASSIVE_LEVEL, with the GPU not ready (MkGpuStop) and its cores down:
+ * its power domains, clocks and rails, or the rails alone if they were left
+ * on between uses. */
+NTSTATUS MwMt6789PowerDown(MW_ADAPTER *A)
+{
+    if (!A->Gpu.Powered && !A->Mt.Host.Power.Rails)
+        return STATUS_SUCCESS;
+    A->Gpu.Powered = FALSE;
+    A->RailUv = 0;
+    return MtHostPowerOff(&A->Mt.Host);
+}
+
+/* The adapter's stop, or a start that failed, PASSIVE_LEVEL, with the GPU
+ * not ready (MkGpuStop): its cores, then its power domains, clocks and rails.
+ * Nobody waits for a power change now: on disk as at the start. */
 void MwMt6789GpuOff(MW_ADAPTER *A)
 {
-    if (!A->Gpu.Powered)
-        return;
-    (void)MkGpuCoresOff(&A->Gpu);
+    A->Mt.Rec.Lazy = FALSE;
+    if (A->Gpu.Powered)
+        (void)MkGpuCoresOff(&A->Gpu);
     (void)MwMt6789PowerDown(A);
 }
 
@@ -204,6 +262,7 @@ void MwMt6789Close(MW_ADAPTER *A)
 
     if (!m->Opened)
         return;
+    m->Rec.Lazy = FALSE;
     if (A->Gpu.Powered && A->Gpu.Regs != NULL) {
         MwCommandGpuStop(A);
         MwMt6789GpuOff(A);
@@ -224,49 +283,18 @@ void MwMt6789Close(MW_ADAPTER *A)
 
 /* ---- the firmware framebuffer ---- */
 
-static NTSTATUS EvalDfbi(MW_ADAPTER *A, ULONG Signature, ACPI_EVAL_OUTPUT_BUFFER *Out, ULONG OutSize)
-{
-    ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
-
-    RtlZeroMemory(&in, sizeof(in));
-    in.Signature = Signature;
-    in.MethodNameAsUlong = (ULONG)'IBFD';       /* "DFBI" */
-    in.Size = 0;
-    in.ArgumentCount = 0;
-    RtlZeroMemory(Out, OutSize);
-    return A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID, &in, sizeof(in), Out,
-                                        OutSize);
-}
-
 /* GPU0's DFBI: the firmware's own account of the framebuffer it hands
- * over, read as the EDID is (display.c ReadEdid). */
+ * over. */
 static NTSTATUS ReadDfbi(MW_ADAPTER *A, MT_DFBI *D)
 {
-    const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
-                       (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
-    const ULONG outSize = head + sizeof(MT_DFBI) + 64;
     ACPI_EVAL_OUTPUT_BUFFER *out;
-    NTSTATUS st;
+    NTSTATUS st = EvalBuffer(A, (ULONG)'IBFD', sizeof(*D), sizeof(*D), &out);
 
     RtlZeroMemory(D, sizeof(*D));
-    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
-    if (out == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-#ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
-    st = EvalDfbi(A, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, out, outSize);
-    if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND)
-#endif
-        st = EvalDfbi(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
     if (NT_SUCCESS(st)) {
-        if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
-            !MtAcpiBufferBounds(out->Length, out->Count, out->Argument[0].Type,
-                                out->Argument[0].DataLength, outSize, head, ACPI_METHOD_ARGUMENT_BUFFER,
-                                sizeof(MT_DFBI), sizeof(MT_DFBI)))
-            st = STATUS_INVALID_PARAMETER;
-        else
-            RtlCopyMemory(D, out->Argument[0].Data, sizeof(*D));
+        RtlCopyMemory(D, out->Argument[0].Data, sizeof(*D));
+        ExFreePoolWithTag(out, MW_TAG);
     }
-    ExFreePoolWithTag(out, MW_TAG);
     return st;
 }
 
@@ -350,57 +378,18 @@ ULONG MwMt6789RailUv(MW_ADAPTER *A)
 
 /* ---- DVFS (docs/MT6789-POWER.md) ---- */
 
-static NTSTATUS EvalDvin(MW_ADAPTER *A, ULONG Signature, ACPI_EVAL_OUTPUT_BUFFER *Out, ULONG OutSize)
-{
-    ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
-
-    RtlZeroMemory(&in, sizeof(in));
-    in.Signature = Signature;
-    in.MethodNameAsUlong = (ULONG)'NIVD';       /* "DVIN" */
-    in.Size = 0;
-    in.ArgumentCount = 0;
-    RtlZeroMemory(Out, OutSize);
-    return A->Dxgk.DxgkCbEvalAcpiMethod(A->Dxgk.DeviceHandle, DISPLAY_ADAPTER_HW_ID, &in, sizeof(in), Out,
-                                        OutSize);
-}
-
 /* PASSIVE_LEVEL, once a start, the lease just taken: DVFS from GPU0's
  * DVIN, LK's devinfo as the firmware republishes it (mt6789.h,
- * MT_DEVINFO_SEGMENT), read as DFBI is. Whatever DVIN does, DVFS starts:
- * without a segment from the fastest row an MT6789 has. */
+ * MT_DEVINFO_SEGMENT). Whatever DVIN does, DVFS starts: without a segment
+ * from the fastest row an MT6789 has. */
 static void DvfsStart(MW_ADAPTER *A)
 {
-    const ULONG head = (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) +
-                       (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
-    const ULONG outSize = head + 4u + 4u * MT_DEVINFO_MAX;
     ACPI_EVAL_OUTPUT_BUFFER *out;
-    const UCHAR *buf = NULL;
-    ULONG len = 0;
-    NTSTATUS st;
+    NTSTATUS st = EvalBuffer(A, (ULONG)'NIVD', 0, 4u + 4u * MT_DEVINFO_MAX, &out);
 
-    out = (ACPI_EVAL_OUTPUT_BUFFER *)ExAllocatePool2(POOL_FLAG_PAGED, outSize, MW_TAG);
-    if (out == NULL) {
-        st = STATUS_INSUFFICIENT_RESOURCES;
-    } else {
-#ifdef DXGK_ACPI_PASS_ARGS_TO_CHILDREN
-        st = EvalDvin(A, DXGK_ACPI_PASS_ARGS_TO_CHILDREN, out, outSize);
-        if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND)
-#endif
-            st = EvalDvin(A, ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE, out, outSize);
-        if (NT_SUCCESS(st)) {
-            if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
-                !MtAcpiBufferBounds(out->Length, out->Count, out->Argument[0].Type,
-                                    out->Argument[0].DataLength, outSize, head, ACPI_METHOD_ARGUMENT_BUFFER,
-                                    0, 4u + 4u * MT_DEVINFO_MAX)) {
-                st = STATUS_INVALID_PARAMETER;
-            } else {
-                buf = out->Argument[0].Data;
-                len = out->Argument[0].DataLength;
-            }
-        }
-    }
     MtHostDvfsStart(&A->Mt.Host, MwSetting(A, MT_DVFS_VALUE, MT_DVFS_OFF),
-                    MwSetting(A, MT_DVFS_TOP_VALUE, MT_OPP_COUNT), st, buf, len);
+                    MwSetting(A, MT_DVFS_TOP_VALUE, MT_OPP_COUNT), st, out != NULL ? out->Argument[0].Data : NULL,
+                    out != NULL ? out->Argument[0].DataLength : 0);
     if (out != NULL)
         ExFreePoolWithTag(out, MW_TAG);
 }

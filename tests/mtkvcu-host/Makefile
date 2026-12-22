@@ -14,8 +14,8 @@ DEPS = $(SRC) $(MTKVCU)/mmu_core.h $(MTKVCU)/vcu_devinfo.h $(HOST)/vcu_driver.h 
 mtkvcu-host: $(DEPS)
 	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(HOST) -I$(INC) -o $@ $(SRC)
 
-service: service.c $(HOST)/vcu_device.c $(HOST)/rt.h $(HOST)/plat.h $(HOST)/vcu_driver.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
-	$(CC) $(CFLAGS) -I$(HOST) -I$(INC) -pthread -o $@ service.c $(HOST)/vcu_device.c
+service: service.c $(HOST)/vcu_device.c $(HOST)/rt.h $(HOST)/plat.h $(HOST)/vcu_driver.h $(MTKVCU)/mmu_core.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
+	$(CC) $(CFLAGS) -I$(HOST) -I$(MTKVCU) -I$(INC) -pthread -o $@ service.c $(HOST)/vcu_device.c
 
 POWER_SRC = codec-power.c $(MTKVCU)/codec_power.c $(MTKVCU)/mmu_core.c
 
@@ -35,7 +35,7 @@ codec-irq-wdm-test: $(IRQ_WDM_SRC) $(MTKVCU)/codec_interrupt.h $(IRQ_HDR) irq-sh
 
 GCE_SRC = gce.c $(MTKVCU)/gce_core.c $(MTKVCU)/gce_hw.c
 
-gce-test: $(GCE_SRC) $(MTKVCU)/gce_core.h $(MTKVCU)/gce_hw.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
+gce-test: $(GCE_SRC) $(MTKVCU)/gce_core.h $(MTKVCU)/gce_hw.h $(MTKVCU)/vdec_mmio.h $(INC)/mtkvcu_ioctl.h $(INC)/vcu_uapi.h
 	$(CC) $(CFLAGS) -I$(MTKVCU) -I$(INC) -o $@ $(GCE_SRC)
 
 vdec-mmio-test: vdec-mmio.c $(MTKVCU)/vdec_mmio.h $(INC)/mtkvcu_ioctl.h

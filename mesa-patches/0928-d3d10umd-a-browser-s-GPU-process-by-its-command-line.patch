@@ -1,0 +1,217 @@
+Subject: [PATCH] d3d10umd: a browser's GPU process by its command line
+
+The multisample answers, D3D11.1 at feature level 11_0 and the redirected
+present were for msedge.exe, chrome.exe and msedgewebview2.exe, each with
+its own copy of the list. Every other program built on Chromium has the
+same GPU process under its own name (an Electron application is one), and
+got feature level 10_1, no multisampling and DXGI_STATUS_NO_REDIRECTION.
+
+Chromium starts that process with --type=gpu-process whatever the program
+is called (content/public/common/content_switches.cc: kProcessType "type",
+kGpuProcess "gpu-process"), so that is what is asked, in one place. The
+named programs keep the answers their other processes had.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/gallium/frontends/d3d10umd/Adapter.cpp | 87 ++++++++++------------------
+ src/gallium/frontends/d3d10umd/Device.cpp  | 28 +--------
+ src/gallium/frontends/d3d10umd/State.h     |  5 ++
+ src/gallium/frontends/d3d10umd/Video.cpp   |  2 +-
+ 4 files changed, 37 insertions(+), 85 deletions(-)
+
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -173,90 +173,63 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+ }
+ 
+ /*
+- * Whether this process gets the multisample answers (Device.cpp,
+- * CheckFormatSupport). With them on in every process, dwm.exe's render
+- * thread failed at start (0x8898008d, TaishanPi 3M, 2026-11-21) and the
+- * logon screen never came. Only ANGLE needs them, so by default they are
+- * for the browsers and d3dprobe alone: UmdMsaa 1 (and 4, the same since
+- * 0066) applies to these, 2 (and 5) to every process.
++ * Whether this process is a browser's: the GPU process of anything built on
++ * Chromium, which draws through ANGLE and presents through DirectComposition,
++ * is started with --type=gpu-process (content/public/common/
++ * content_switches.cc) whatever the program is called: Edge, Chrome, WebView2
++ * and every Electron application. gpu_process asks for that process alone;
++ * otherwise the other processes of the named ones count too, and d3dprobe,
++ * which runs the browsers' steps.
+  */
+-static bool
+-IsMsaaProcess(void)
++bool
++IsBrowserProcess(bool gpu_process)
+ {
+    static const char *const names[] = {
+       "msedge.exe", "chrome.exe", "msedgewebview2.exe", "d3dprobe.exe",
+    };
+-   char path[MAX_PATH];
+-   DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+-   const char *base = path;
+-
+-   if (n == 0 || n >= sizeof path)
+-      return false;
+-   for (const char *c = path; *c; c++)
+-      if (*c == '\\' || *c == '/')
+-         base = c + 1;
+-   for (unsigned i = 0; i < ARRAYSIZE(names); i++)
+-      if (_stricmp(base, names[i]) == 0)
+-         return true;
+-   return false;
++   const wchar_t *cmd = GetCommandLineW();
++
++   if (cmd && wcsstr(cmd, L"--type=gpu-process"))
++      return true;
++   return !gpu_process && ProcessIs(names, ARRAYSIZE(names));
+ }
+ 
++/*
++ * Which processes get the multisample answers (Device.cpp,
++ * CheckFormatSupport). With them on in every process, dwm.exe's render
++ * thread failed at start (0x8898008d, TaishanPi 3M, 2026-11-21) and the
++ * logon screen never came. Only ANGLE needs them, so by default they are
++ * for the browsers alone: UmdMsaa 1 (and 4, the same since 0066) applies to
++ * these, 2 (and 5) to every process.
++ */
+ static unsigned
+ EffectiveMsaa(unsigned setting)
+ {
+    bool all = setting == 2 || setting == 5;
+    unsigned samples = setting >= 4 ? 4 : (setting ? 1 : 0);
+ 
+-   if (!samples || !(all || IsMsaaProcess()))
++   if (!samples || !(all || IsBrowserProcess(false)))
+       return 0;
+    return samples;
+ }
+ 
+-/*
+- * Whether this is Chromium's GPU process: msedge.exe, chrome.exe or
+- * msedgewebview2.exe started with --type=gpu-process. Its D3D11 video
+- * decoder takes ANGLE's device and refuses one below feature level 11_0
+- * (media/gpu/windows/d3d11_video_decoder_backend.cc). The browser process,
+- * the renderers and the utility processes have other --type values, or
+- * none, and keep what they had.
+- */
+-static bool
+-IsChromiumGpuProcess(void)
+-{
+-   static const char *const names[] = {
+-      "msedge.exe", "chrome.exe", "msedgewebview2.exe",
+-   };
+-   char path[MAX_PATH];
+-   DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+-   const char *base = path;
+-   const wchar_t *cmd = GetCommandLineW();
+-   bool named = false;
+-
+-   if (n == 0 || n >= sizeof path || !cmd)
+-      return false;
+-   for (const char *c = path; *c; c++)
+-      if (*c == '\\' || *c == '/')
+-         base = c + 1;
+-   for (unsigned i = 0; i < ARRAYSIZE(names); i++)
+-      if (_stricmp(base, names[i]) == 0)
+-         named = true;
+-   return named && wcsstr(cmd, L"--type=gpu-process") != NULL;
+-}
+-
+ /*
+  * UmdReportFL11 (maliwddm Device Parameters, default 0):
+  *   0  nothing changes anywhere.
+  *   1  Chromium's GPU process gets the D3D11.1 interface (D3D11.cpp) at
+- *      feature level 11_0: shader model 5 shaders are taken (the subset
+- *      FXC emits for OpenGL ES 3.0 code, ShaderParse.c), hull, domain and
+- *      compute shaders and unordered access views fail as the DDI allows.
++ *      feature level 11_0: its video decoder takes ANGLE's device and
++ *      refuses one below that (media/gpu/windows/
++ *      d3d11_video_decoder_backend.cc). Shader model 5 shaders are taken
++ *      (the subset FXC emits for OpenGL ES 3.0 code, ShaderParse.c), hull,
++ *      domain and compute shaders and unordered access views fail as the
++ *      DDI allows.
+  *      ANGLE stays on OpenGL ES 3.0 at 11_0 (renderer11_utils.cpp,
+  *      GetMaximumClientVersion), so it never asks for them.
+  */
+ static bool
+ EffectiveFl11(unsigned setting)
+ {
+-   return setting == 1 && IsChromiumGpuProcess();
++   return setting == 1 && IsBrowserProcess(true);
+ }
+ 
+ static bool
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -112,32 +112,6 @@ CalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,                          // IN
+  * ----------------------------------------------------------------------
+  */
+ 
+-/*
+- * The processes that get DXGI redirection without C:\mali\redirect: the
+- * browsers, which present through DirectComposition, and d3dprobe (its
+- * "edge path" and "sandbox" steps), run under any of these names.
+- */
+-static bool
+-IsRedirectProcess(void)
+-{
+-   static const char *const names[] = {
+-      "msedge.exe", "chrome.exe", "msedgewebview2.exe", "d3dprobe.exe",
+-   };
+-   char path[MAX_PATH];
+-   DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+-   const char *base = path;
+-
+-   if (n == 0 || n >= sizeof path)
+-      return false;
+-   for (const char *c = path; *c; c++)
+-      if (*c == '\\' || *c == '/')
+-         base = c + 1;
+-   for (unsigned i = 0; i < ARRAYSIZE(names); i++)
+-      if (_stricmp(base, names[i]) == 0)
+-         return true;
+-   return false;
+-}
+-
+ HRESULT APIENTRY
+ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+              __in D3D10DDIARG_CREATEDEVICE *pCreateData) // IN
+@@ -465,7 +439,7 @@ CreateDeviceResult(const Adapter *pAdapter)
+       DebugPrintf("CreateDevice: done, S_OK (redirection allowed: UmdRedirect 3)\n");
+       return S_OK;
+    }
+-   if (IsRedirectProcess()) {
++   if (IsBrowserProcess(false)) {
+       if (pAdapter->redirect != 1) {
+          DebugPrintf("CreateDevice: done, S_OK (redirection allowed: a browser, UmdRedirect %u)\n",
+                      pAdapter->redirect);
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -76,6 +76,11 @@ struct Adapter
+    bool kmd;
+ };
+ 
++/* Whether this process's file has one of these names (Video.cpp), and
++ * whether it is a browser's (Adapter.cpp). */
++bool ProcessIs(const char *const *names, unsigned count);
++bool IsBrowserProcess(bool gpu_process);
++
+ 
+ static inline Adapter *
+ CastAdapter(D3D10DDI_HADAPTER hAdapter)
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -59,7 +59,7 @@
+ 
+ /* ----------------------------------------------------------- settings */
+ 
+-static bool
++bool
+ ProcessIs(const char *const *names, unsigned count)
+ {
+    char path[MAX_PATH];

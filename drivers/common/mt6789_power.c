@@ -14,6 +14,7 @@
  *   - the clocks and MFG_TOP: the stock mtk_gpufreq_mt6789.ko
  *     __gpufreq_power_control and __gpufreq_clock_control, and Linux
  *     clk-pll and clk-mux for MFGPLL and the two muxes;
+ *   - the coherency port: the module's __gpufreq_init_acp;
  *   - the operating point: the module's table, row MT_OPP_FIXED until a
  *     change (MtPowerSetOpp) has run; the changes as the module's
  *     __gpufreq_generic_commit_gpu, __gpufreq_volt_scale_gpu and
@@ -53,6 +54,8 @@
 #define PROT_C_CLR              0x718u
 #define PROT_C_STA              0x724u
 #define PROT_C_MFG              0xE0u       /* set as 0x60 then 0x80, released 0x80 then 0x60 */
+#define INFRA_MFG2ACP           0x290u      /* the GPU's port into the CPUs' coherency; bit 9 off */
+#define ACP_DISABLE             0x200u
 
 /* ---- TOPCKGEN (MT_R_TOPCKGEN): CLK_CFG with set and clear registers ---- */
 #define TOP_CLK_CFG             0x50u
@@ -231,13 +234,14 @@ static NTSTATUS Survey(MT_POWER *P, SURVEY *S)
 {
     NTSTATUS st;
 
+    RtlZeroMemory(S, sizeof(*S));
     P->IoErr = STATUS_SUCCESS;
     S->Sta = Rd(P, MT_R_SPM, SPM_PWR_STATUS);
     S->Sta2 = Rd(P, MT_R_SPM, SPM_PWR_STATUS_2ND);
     for (ULONG n = 0; n < 4; n++)
         S->Con[n] = Rd(P, MT_R_SPM, SPM_PWR_CON(n));
-    st = Step(P, MT_STEP_SURVEY_SPM, STATUS_SUCCESS, S->Sta, S->Sta2, S->Con[0] | S->Con[1] << 16,
-              S->Con[2] | S->Con[3] << 16);
+    st = Step(P, MT_STEP_SURVEY_SPM, STATUS_SUCCESS, S->Sta, S->Sta2, (USHORT)S->Con[0] | S->Con[1] << 16,
+              (USHORT)S->Con[2] | S->Con[3] << 16);
     if (!NT_SUCCESS(st))
         return st;
     S->ProtA = Rd(P, MT_R_INFRA, PROT_A_STA);
@@ -250,9 +254,12 @@ static NTSTATUS Survey(MT_POWER *P, SURVEY *S)
     S->Pll0 = Rd(P, MT_R_APMIXED, MFGPLL_CON0);
     S->Pll1 = Rd(P, MT_R_APMIXED, MFGPLL_CON1);
     S->Pll3 = Rd(P, MT_R_APMIXED, MFGPLL_CON3);
-    st = Step(P, MT_STEP_SURVEY_CLK, STATUS_SUCCESS, S->Clk, S->Pll0, S->Pll1, S->Pll3);
-    if (!NT_SUCCESS(st))
-        return st;
+    return Step(P, MT_STEP_SURVEY_CLK, STATUS_SUCCESS, S->Clk, S->Pll0, S->Pll1, S->Pll3);
+}
+
+static NTSTATUS SurveyRails(MT_POWER *P, SURVEY *S)
+{
+    P->IoErr = STATUS_SUCCESS;
     for (ULONG r = 0; r < 2; r++) {
         S->En[r] = PRd(P, Rail[r].En);
         S->RSta[r] = PRd(P, Rail[r].Sta);
@@ -275,6 +282,42 @@ static BOOLEAN AnyOn(const SURVEY *S)
     if ((S->Pll0 & 1) || (S->Pll3 & 3) != 2)
         return TRUE;
     return (S->En[0] & 1) || (S->En[1] & 1);
+}
+
+/* Everything on up to MFG_TOP, which answers only then. */
+static BOOLEAN AllOn(const SURVEY *S)
+{
+    for (ULONG n = 0; n < 4; n++)
+        if ((S->Con[n] & (PWR_CON_BITS | PWR_SRAM_PDN_ACK)) != PWR_CON_ON)
+            return FALSE;
+    return (S->Sta & S->Sta2 & MFG_ALL) == MFG_ALL && !(S->Clk & MFG_REF_PDN) && (S->Clk & MFG_PLL_SEL) &&
+           (S->Pll0 & 1) && (S->Pll3 & 3) == 1;
+}
+
+/* What the survey found is the GPU on at row O, just as MtPowerOn and the
+ * firmware leave it. Rails: SurveyRails' status. The firmware's own
+ * measurement stands in for a PMIC that does not answer; nothing has
+ * changed the rails since. */
+static BOOLEAN TakeOver(MT_POWER *P, const SURVEY *S, const MT_OPP *O, ULONG Con1, const ULONG Sel[2],
+                        NTSTATUS Rails)
+{
+    BOOLEAN ok = TRUE;
+
+    if (!AllOn(S) || (S->Pll1 & PLL_FIELDS) != Con1 || (S->ProtA & PROT_A_MFG) || (S->ProtB & PROT_B_MFG) ||
+        (S->ProtC & PROT_C_MFG))
+        return FALSE;
+    if (NT_SUCCESS(Rails)) {
+        for (ULONG r = 0; r < 2; r++)
+            if (!(S->En[r] & 1) || !(S->RSta[r] & 1) || (((ULONG)S->Da[r] >> Rail[r].DaShift) & 0x7Fu) != Sel[r])
+                ok = FALSE;
+    } else {
+        ok = P->FwUv[0] == O->VgpuUv && P->FwUv[1] == O->VsramUv;
+    }
+    Rec(P, MT_STEP_TAKE_OVER, ok ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR, (ULONG)Rails, P->FwUv[0],
+        P->FwUv[1], S->Pll1);
+    if (ok)
+        P->FailStep = 0;        /* a PMIC that did not answer is no failure then */
+    return ok;
 }
 
 /* ---- MFG1's bus protection ---- */
@@ -376,7 +419,9 @@ static NTSTATUS DomainOff(MT_POWER *P, ULONG N)
     Begin(P, MT_STEP_MFG_OFF(N));
     if (!(con & PWR_SRAM_PDN)) {
         Rmw(P, MT_R_SPM, o, 0, PWR_SRAM_PDN);
-        st = Wait(P, MT_R_SPM, o, PWR_SRAM_PDN_ACK, PWR_SRAM_PDN_ACK, SPM_POLLS);
+        /* A domain without power has no SRAM that could answer. */
+        if ((sta | sta2) & bit)
+            st = Wait(P, MT_R_SPM, o, PWR_SRAM_PDN_ACK, PWR_SRAM_PDN_ACK, SPM_POLLS);
     }
     if (NT_SUCCESS(st)) {
         Rmw(P, MT_R_SPM, o, 0, PWR_ISO);
@@ -654,6 +699,25 @@ static NTSTATUS MfgTopDcm(MT_POWER *P)
     return Step(P, MT_STEP_MFGTOP_DCM, (v & 3) == 3 ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR, v, 0, 0, 0);
 }
 
+/* __gpufreq_init_acp ("disable acp"), which the stock module runs once, right
+ * after its first power-on: the register is INFRACFG_AO's and keeps it.
+ * Looked at after every power-on, written when it is not so. */
+static NTSTATUS AcpOff(MT_POWER *P)
+{
+    ULONG was, now;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    P->IoErr = STATUS_SUCCESS;
+    was = now = Rd(P, MT_R_INFRA, INFRA_MFG2ACP);
+    if (!(was & ACP_DISABLE)) {
+        Wr(P, MT_R_INFRA, INFRA_MFG2ACP, was | ACP_DISABLE);
+        now = Rd(P, MT_R_INFRA, INFRA_MFG2ACP);
+    }
+    if (NT_SUCCESS(P->IoErr) && !(now & ACP_DISABLE))
+        st = STATUS_DEVICE_HARDWARE_ERROR;
+    return Step(P, MT_STEP_ACP_OFF, st, was, now, 0, 0);
+}
+
 /* The stock power-off's first writes: the GPU's bus to idle, acknowledged
  * in 0x178 bit 2 (the stock module waits without a limit). */
 static NTSTATUS BusIdle(MT_POWER *P)
@@ -685,39 +749,35 @@ static void Keep(NTSTATUS *First, NTSTATUS St)
         *First = St;
 }
 
-NTSTATUS MtPowerOff(MT_POWER *P)
+NTSTATUS MtPowerOff(MT_POWER *P, BOOLEAN KeepRails)
 {
+    /* Only rails this driver knows: put, or taken over, at row Opp. */
+    BOOLEAN keep = KeepRails && P->On && !P->OppFault;
     NTSTATUS first = STATUS_SUCCESS, st;
-    ULONG sta, sta2, con[4], clk, c0, c3, n;
-    BOOLEAN top;
+    SURVEY s;
+    ULONG n;
 
-    P->On = FALSE;
+    P->On = P->Rails = FALSE;
+    P->FwUv[0] = P->FwUv[1] = 0;
     P->Hz = 0;
     P->FailStep = 0;
     if (P->Uncertain)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /* MFG_TOP answers only with everything under it on. */
     P->IoErr = STATUS_SUCCESS;
-    sta = Rd(P, MT_R_SPM, SPM_PWR_STATUS);
-    sta2 = Rd(P, MT_R_SPM, SPM_PWR_STATUS_2ND);
+    s.Sta = Rd(P, MT_R_SPM, SPM_PWR_STATUS);
+    s.Sta2 = Rd(P, MT_R_SPM, SPM_PWR_STATUS_2ND);
     for (n = 0; n < 4; n++)
-        con[n] = Rd(P, MT_R_SPM, SPM_PWR_CON(n));
-    clk = Rd(P, MT_R_TOPCKGEN, TOP_CLK_CFG);
-    c0 = Rd(P, MT_R_APMIXED, MFGPLL_CON0);
-    c3 = Rd(P, MT_R_APMIXED, MFGPLL_CON3);
+        s.Con[n] = Rd(P, MT_R_SPM, SPM_PWR_CON(n));
+    s.Clk = Rd(P, MT_R_TOPCKGEN, TOP_CLK_CFG);
+    s.Pll0 = Rd(P, MT_R_APMIXED, MFGPLL_CON0);
+    s.Pll3 = Rd(P, MT_R_APMIXED, MFGPLL_CON3);
     if (!NT_SUCCESS(P->IoErr)) {
         /* Not even the state can be read: nothing may be touched. */
         P->Uncertain = TRUE;
-        return Step(P, MT_STEP_OFF_DONE, P->IoErr, sta, sta2, clk, c0);
+        return Step(P, MT_STEP_OFF_DONE, P->IoErr, s.Sta, s.Sta2, s.Clk, s.Pll0);
     }
-    top = (sta & sta2 & MFG_ALL) == MFG_ALL && !(clk & MFG_REF_PDN) && (clk & MFG_PLL_SEL) && (c0 & 1) &&
-          (c3 & 3) == 1;
-    for (n = 0; n < 4; n++)
-        if ((con[n] & (PWR_CON_BITS | PWR_SRAM_PDN_ACK)) != PWR_CON_ON)
-            top = FALSE;
-
-    if (top) {
+    if (AllOn(&s)) {
         st = BusIdle(P);
         if (!NT_SUCCESS(st)) {
             P->Uncertain = TRUE;
@@ -736,13 +796,18 @@ NTSTATUS MtPowerOff(MT_POWER *P)
         if (n == 2)
             Keep(&first, RefOff(P));
     }
-    st = RailOff(P, 1);
-    Keep(&first, st);
-    if (NT_SUCCESS(st))
-        Keep(&first, RailOff(P, 0));    /* never VGPU off under a VSRAM_GPU still on */
+    if (keep && NT_SUCCESS(first)) {
+        P->Rails = TRUE;
+        P->RailsRow = P->Opp;
+    } else {
+        st = RailOff(P, 1);
+        Keep(&first, st);
+        if (NT_SUCCESS(st))
+            Keep(&first, RailOff(P, 0));    /* never VGPU off under a VSRAM_GPU still on */
+    }
     P->IoErr = STATUS_SUCCESS;
-    (void)Step(P, MT_STEP_OFF_DONE, first, Rd(P, MT_R_SPM, SPM_PWR_STATUS), Rd(P, MT_R_TOPCKGEN, TOP_CLK_CFG),
-               Rd(P, MT_R_APMIXED, MFGPLL_CON0), P->FailStep);
+    Rec(P, MT_STEP_OFF_DONE, first, Rd(P, MT_R_SPM, SPM_PWR_STATUS), Rd(P, MT_R_TOPCKGEN, TOP_CLK_CFG),
+        Rd(P, MT_R_APMIXED, MFGPLL_CON0), P->FailStep);
     return first;
 }
 
@@ -754,6 +819,7 @@ NTSTATUS MtPowerOn(MT_POWER *P)
     ULONG row = P->OppKept && !P->OppFault && P->Opp < MT_OPP_COUNT ? P->Opp : MT_OPP_FIXED;
     const MT_OPP *o = &MtOpp[row];
     ULONG sel[2], con1 = MtPllCon1(o->Khz, o->Posdiv), failed;
+    BOOLEAN kept = P->Rails && P->RailsRow == row, on = FALSE;
     SURVEY s;
     NTSTATUS st;
 
@@ -770,43 +836,58 @@ NTSTATUS MtPowerOn(MT_POWER *P)
     st = Survey(P, &s);
     if (!NT_SUCCESS(st))
         return st;
-    if (AnyOn(&s)) {
+    if (!kept) {
+        st = SurveyRails(P, &s);
+        on = TakeOver(P, &s, o, con1, sel, st);
+        if (!on && !NT_SUCCESS(st))
+            return st;
+    }
+    if (!on && AnyOn(&s)) {
         Rec(P, MT_STEP_CLEAR | MT_STEP_BEGIN, STATUS_PENDING, 0, 0, 0, 0);
-        st = MtPowerOff(P);
+        st = MtPowerOff(P, FALSE);
         Rec(P, MT_STEP_CLEAR, st, P->FailStep, P->Uncertain, 0, 0);
         if (!NT_SUCCESS(st))
             return st;
+        kept = FALSE;
     }
 
-    st = RailSelect(P, sel);
-    if (NT_SUCCESS(st))
-        st = RailOn(P, 0, sel[0]);
-    if (NT_SUCCESS(st))
-        st = RailOn(P, 1, sel[1]);
-    if (NT_SUCCESS(st))
-        st = DomainOn(P, 0);
-    if (NT_SUCCESS(st))
-        st = DomainOn(P, 1);
-    if (NT_SUCCESS(st))
-        st = RefOn(P);
-    if (NT_SUCCESS(st))
-        st = DomainOn(P, 2);
-    if (NT_SUCCESS(st))
-        st = DomainOn(P, 3);
-    if (NT_SUCCESS(st))
-        st = PllProgram(P, con1);
-    if (NT_SUCCESS(st))
-        st = PllOn(P, con1);
-    if (NT_SUCCESS(st))
-        st = MuxPll(P);
+    st = STATUS_SUCCESS;
+    if (!on && !kept) {
+        st = RailSelect(P, sel);
+        if (NT_SUCCESS(st))
+            st = RailOn(P, 0, sel[0]);
+        if (NT_SUCCESS(st))
+            st = RailOn(P, 1, sel[1]);
+    }
+    if (!on) {
+        if (NT_SUCCESS(st))
+            st = DomainOn(P, 0);
+        if (NT_SUCCESS(st))
+            st = DomainOn(P, 1);
+        if (NT_SUCCESS(st))
+            st = RefOn(P);
+        if (NT_SUCCESS(st))
+            st = DomainOn(P, 2);
+        if (NT_SUCCESS(st))
+            st = DomainOn(P, 3);
+        if (NT_SUCCESS(st))
+            st = PllProgram(P, con1);
+        if (NT_SUCCESS(st))
+            st = PllOn(P, con1);
+        if (NT_SUCCESS(st))
+            st = MuxPll(P);
+    }
     if (NT_SUCCESS(st))
         st = Bg3dOn(P);
     if (NT_SUCCESS(st))
         st = MfgTopConfig(P);
     if (NT_SUCCESS(st))
         st = MfgTopDcm(P);
+    if (NT_SUCCESS(st))
+        st = AcpOff(P);
     if (NT_SUCCESS(st)) {
         P->On = TRUE;
+        P->Rails = FALSE;
         P->Hz = MtPllHz(con1);
         P->IoErr = STATUS_SUCCESS;
         Rec(P, MT_STEP_ON_DONE, STATUS_SUCCESS, Rd(P, MT_R_SPM, SPM_PWR_STATUS),
@@ -817,7 +898,7 @@ NTSTATUS MtPowerOn(MT_POWER *P)
     failed = P->FailStep;
     Rec(P, MT_STEP_UNWIND | MT_STEP_BEGIN, STATUS_PENDING, failed, 0, 0, 0);
     {
-        NTSTATUS off = MtPowerOff(P);
+        NTSTATUS off = MtPowerOff(P, FALSE);
         Rec(P, MT_STEP_UNWIND, off, failed, P->FailStep, P->Uncertain, 0);
     }
     P->FailStep = failed;
@@ -1180,7 +1261,7 @@ NTSTATUS MtDvfsCap(MT_DVFS *D, MT_POWER *P, ULONG Percent)
         D->Caps++;
         if (D->CapsWritten < MT_DVFS_REC_FIRST) {
             D->CapsWritten++;
-            Rec(P, MT_STEP_OPP_CAP, STATUS_SUCCESS, pct, D->Cap | was << 8, MtOppPowerMw(D->Top) * pct / 100u,
+            Rec(P, MT_STEP_OPP_CAP, STATUS_SUCCESS, pct, D->Cap | was << 8, MtOppCapMw(pct, D->Top),
                 P->Opp | D->Shadow << 8 | D->Mode << 16);
         }
     }

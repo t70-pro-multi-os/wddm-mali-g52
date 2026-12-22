@@ -1,5 +1,6 @@
 LIBRARY advapi32.dll
 EXPORTS
+ChangeServiceConfig2W
 CloseServiceHandle
 CreateServiceW
 OpenSCManagerW

@@ -42,6 +42,7 @@ typedef unsigned __int64 uint64_t;
 #define MMU_E_TIMEOUT (-4)	/* an invalidation did not complete */
 #define MMU_E_BUSY (-5)		/* a lease or DMA route is held */
 #define MMU_E_IO (-6)		/* a register could not be read or verified */
+#define MMU_E_LOST (-7)		/* the table went with DISP's power: restore it */
 
 /* Register blocks */
 enum { MMU_BLK_IOMMU, MMU_BLK_LARB0, MMU_BLK_LARB1, MMU_BLK_LARB4, MMU_BLK_LARB7, MMU_BLKS };
@@ -78,12 +79,22 @@ enum { MMU_BLK_IOMMU, MMU_BLK_LARB0, MMU_BLK_LARB1, MMU_BLK_LARB4, MMU_BLK_LARB7
 #define MMU1_FAULT_VA 0x144
 #define MMU0_INT_ID 0x150
 #define MMU1_INT_ID 0x154
+/* mtk_iommu_isr_record: a second interrupt within a second turns the
+ * interrupts off, mtk_iommu_isr_restart turns them on 10 s later. */
+#define MMU_ISR_WINDOW_MS 1000u
+#define MMU_ISR_PAUSE_MS 10000u
 
-/* SMI larb: SMI_LARB_NONSEC_CON(port) */
+/* SMI larb: SMI_LARB_NONSEC_CON(port), and the rest of what
+ * mtk_smi_larb_config_port_gen2_general writes when a larb powers up. */
 #define LARB_PORT(p) (0x380 + 4 * (p))
 #define LARB_MMU_EN (1u << 0)
+#define LARB_BW_THRT (1u << 3)
 #define LARB_BANK_SEL(b) ((((b) & 3u) << 8) | (((b) & 3u) << 10) | (((b) & 3u) << 12) | (((b) & 3u) << 14))
 #define LARB_BANK_MASK LARB_BANK_SEL(3)
+#define LARB_OSTDL(p) (0x200 + 4 * (p))	/* requests a port may have outstanding */
+#define LARB_CMD_THRT 0x024
+#define LARB_CMD_THRT_MT6789 0x370256u
+#define LARB_SW_FLAG 0x040
 
 /* Table sizes */
 #define MMU_L1_ENTRIES 16384u
@@ -137,11 +148,6 @@ struct mmu_disp {
 enum mmu_codec_engine { MMU_CODEC_VDEC, MMU_CODEC_VENC, MMU_CODEC_ENGINES };
 #define MMU_CODEC_PORTS_MAX 14u
 
-struct mmu_codec_route {
-	uint16_t saved[MMU_CODEC_PORTS_MAX];
-	int active;
-};
-
 struct mmu_core {
 	const struct mmu_ops *ops;
 	void *ctx;
@@ -155,13 +161,19 @@ struct mmu_core {
 	uint8_t *l2_used;	/* per second-level table */
 	uint64_t prot_pa;	/* where faulting accesses go (IVRP) */
 	int owned;
-	volatile int32_t codec_fault;
-	struct mmu_codec_route routes[MMU_CODEC_ENGINES];
+	uint32_t pt_live;	/* PT_BASE as it read back after our table went in */
+	uint32_t losses;	/* restores that found the table gone */
+	volatile int32_t codec_fault;	/* no route until the codecs were off */
+	volatile int32_t codec_stale;	/* an invalidation did not complete: no table changes */
+	int routed[MMU_CODEC_ENGINES];	/* the codec is powered and its ports translate */
 	uint64_t generation;
 	uint32_t port_base[4];	/* the ports' words without MMU_EN and BANK_SEL */
 	struct mmu_disp disp;
 	/* every fault the ISR saw */
 	uint32_t faults, last_st1, last_va, last_id;
+	uint64_t isr_first_ms;
+	int isr_counting, isr_paused;
+	uint32_t isr_pauses;
 };
 
 /* l2_of must hold MMU_L1_ENTRIES entries, l2_used l2_count. */
@@ -172,15 +184,20 @@ void mmu_snapshot(struct mmu_core *m, struct mmu_boot *b);
 int mmu_verdict(const struct mmu_boot *b);
 /* Takes the IOMMU: the empty table, the stock settings, all invalidated. */
 int mmu_take(struct mmu_core *m, const struct mmu_boot *b);
-/* After DISP comes back: the same settings and table, the ports as leased. */
+/* After DISP comes back: the same settings and table if they are gone, the
+ * ports as leased. */
 int mmu_restore(struct mmu_core *m);
-/* Gives the IOMMU back once all codec routes have been restored. */
+/* Gives the IOMMU back once every codec is off. */
 int mmu_drop(struct mmu_core *m);
 int mmu_flush_all(struct mmu_core *m);
 int mmu_flush_range(struct mmu_core *m, uint64_t iova, uint64_t bytes);
-/* The interrupt: nonzero when it was the IOMMU's. Records and clears; never
- * resets the IOMMU or switches a port. */
-int mmu_isr(struct mmu_core *m);
+/* The interrupt, at now_ms: always cleared and counted while the IOMMU is
+ * owned, as the stock handler does. Never resets the IOMMU or switches a
+ * port. PAUSED: its interrupts are off until mmu_isr_resume. */
+enum { MMU_ISR_NONE, MMU_ISR_HANDLED, MMU_ISR_PAUSED };
+int mmu_isr(struct mmu_core *m, uint64_t now_ms);
+/* MMU_ISR_PAUSE_MS after a pause, with mmu_isr held off. */
+void mmu_isr_resume(struct mmu_core *m);
 
 /* The display lease (docs/MT6789-DISPLAY.md, "The IOMMU lease"). */
 int mmu_disp_acquire(struct mmu_core *m, uint64_t fb_pa, uint32_t fb_bytes, uint64_t *token, uint32_t *base,
@@ -188,24 +205,48 @@ int mmu_disp_acquire(struct mmu_core *m, uint64_t fb_pa, uint32_t fb_bytes, uint
 int mmu_disp_map(struct mmu_core *m, uint64_t token, uint32_t iova, const uint64_t *pfn, uint32_t pages);
 void mmu_disp_unmap(struct mmu_core *m, uint64_t token, uint32_t iova, uint32_t pages);
 int mmu_disp_invalidate(struct mmu_core *m, uint64_t token, uint32_t iova, uint32_t bytes);
+/* MMU_E_LOST: asked to translate without the table; nothing was changed. */
 int mmu_disp_ports(struct mmu_core *m, uint64_t token, uint32_t ovl, int translate);
 uint32_t mmu_disp_faults(struct mmu_core *m, uint64_t token, uint32_t *last_iova);
 void mmu_disp_release(struct mmu_core *m, uint64_t token);
 
 /* The stock VCU and VDEC dma-ranges select bank 1 (4 to 8 GiB).
- * Carve out 64 MiB above the low register windows. The page tables stay
- * attached while the IOMMU is live. Only the owner passes page numbers.
- * If invalidation times out, retain the pages until teardown. */
+ * Carve out 256 MiB above the low register windows: the stock daemon takes
+ * 20 MiB for an H.264 decoder at 1920x1080 and 28 MiB at 2560x1440. The
+ * page tables stay attached while the IOMMU is live. Only the owner passes
+ * page numbers. If invalidation times out, retain the pages until teardown:
+ * the codecs may still reach them, so no table changes and no route from
+ * then on. */
 #define MMU_CODEC_BANK 1u
 #define MMU_CODEC_BASE 0x120000000ull
-#define MMU_CODEC_BYTES 0x4000000u
+#define MMU_CODEC_BYTES 0x10000000u
 /* Decoder frame DMA has its own 512 MiB window, still in bank 1. */
 #define MMU_VDEC_BASE 0x130000000ull
 #define MMU_VDEC_BYTES 0x20000000u
+
+/* The stock files hand back the low 32 bits of an address, and the stock
+ * driver adds the bank (mtk_vcu.c:2354, iommu-padding). */
+static __inline uint64_t mmu_codec_address(uint64_t address)
+{
+	return address | (uint64_t)MMU_CODEC_BANK << 32;
+}
+
+/* All of [address, address + bytes) in the buffer [base, base + size). */
+static __inline int mmu_codec_inside(uint64_t base, uint64_t size, uint64_t address, uint64_t bytes)
+{
+	return bytes <= size && address >= base && address - base <= size - bytes;
+}
+
 int mmu_codec_faulted(const struct mmu_core *m);
 int mmu_codec_routed(const struct mmu_core *m);
-/* Caller owns the IOMMU and the powered, quiesced codec larb. On a partial
- * enable failure, restore the journal before shutting down the island. */
+/* With no route a codec's translation fault is over: everything out of the
+ * TLB, and the next codec may route again. */
+void mmu_codec_recover(struct mmu_core *m);
+/* 1 with the codec's larb just powered up, 0 once its power is off, also
+ * after a failure. The ports translate until then, as in the stock driver
+ * (mtk_smi_larb_suspend, mtk-smi.c:4748): a codec whose daemon died can
+ * still be at a picture, and in bypass its IO addresses would go out as
+ * physical ones. */
 int mmu_codec_route(struct mmu_core *m, enum mmu_codec_engine engine, int enable);
 int mmu_codec_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pages, uint64_t *address);
 int mmu_codec_unmap(struct mmu_core *m, uint64_t address, uint32_t pages);

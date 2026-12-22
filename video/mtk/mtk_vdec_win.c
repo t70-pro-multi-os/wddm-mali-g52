@@ -142,7 +142,7 @@ MtkVdecWin *mtk_vdec_win_create(vdec_codec codec, unsigned width, unsigned heigh
     unsigned index = (unsigned)codec;
 
     if (!d || find_device(d, &caps) || index >= 2 || !(caps.Codecs & (1u << index)) ||
-        width > caps.MaxWidth[index] || height > caps.MaxHeight[index]) {
+        !mtk_vdec_fits(&caps, index, width, height)) {
         if (err && errlen)
             snprintf(err, errlen, "MediaTek decoder unavailable for %ux%u", width, height);
         mtk_vdec_win_destroy(d);

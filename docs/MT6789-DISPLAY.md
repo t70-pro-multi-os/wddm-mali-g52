@@ -48,14 +48,16 @@ IOMMU's owner, and where each fact comes from.
   waiting for the start of frame, 0x20 fetching (DRM `ovl_printf_status`).
   `ADDCON_DBG` (`0x244`) bits 28:16 are the row it produces. RDMA0's FIFO
   holds about six lines, so OVL runs that far ahead of DSI0 and finishes a
-  frame about 70 µs before DSI0's end of frame.
+  frame about 70 µs before DSI0's end of frame. `DxgkDdiGetScanLine` is
+  answered from the two (`MwScanLine`).
 
 ## Mode 0: copy
 
 Every flip is copied by the CPU into the GOP framebuffer the panel shows
-(`command.c`, `ShowPrimary`), turned if the path is rotated. No display
-register is written. This is the fallback whenever a check below fails or
-`ScanOut` is 0. It can tear: the copy runs while OVL reads.
+(`command.c`, `ShowPrimary`), turned if the path is rotated: at the next
+vsync, or at once while dxgkrnl has the vsync off. No display register is
+written. This is the fallback whenever a check below fails or `ScanOut` is
+0. It can tear: the copy runs while OVL reads.
 
 ## Mode 2a: the layer's address switched in the blank
 
@@ -73,10 +75,19 @@ path, and the layer's address is switched to it in the vertical blank.
 - A back buffer OVL reads (Shown) or is about to read (Pending) is never
   written; the copy waits for a free one.
 - The GOP framebuffer is never a back buffer: it is where OVL goes back to
-  (fallback, D3, stop, bugcheck), with the picture on the screen copied
-  there first.
+  (a blt to the primary, fallback, D3, stop, bugcheck). A blt, a fallback
+  and D3 copy the newest frame there first, the one waiting for the blank or
+  else the one on the screen.
+- A present that is a blt or a fill to the primary on the screen (GDI's,
+  while DWM does not draw) is drawn there by the CPU (`DoPresent`,
+  `command.c`). The next flip goes to a back buffer again.
 - A copy of a flip older than the one waiting or on the screen is dropped
   when it finishes.
+- The GPU is not coherent with the CPU's caches (GPU0's `_CCA` is 0), and
+  the driver's own view of a primary is a cached one. So a primary's lines
+  leave the caches before the copy reads it (`ReadView`), unless only the
+  CPU writes it (`MW_ALLOC_CPU`); else the copy takes 64-byte blocks of an
+  older frame, as was seen on the RK3588.
 - A primary that OVL can read as it is is scanned in place, with no copy:
   the framebuffer's size, pitch and format, not cached for the CPU, path
   not rotated, and either reached through the display IOMMU
@@ -91,8 +102,9 @@ path, and the layer's address is switched to it in the vertical blank.
 
 ### When the address is written
 
-The emulated vsync (the high-resolution timer, `VsyncTimer` 1) is aimed at
-the panel's own blank instead of running at the mode's nominal period.
+While dxgkrnl wants the vsync, the emulated one (the high-resolution timer,
+`VsyncTimer` 1) is aimed at the panel's own blank instead of running at the
+mode's nominal period.
 
 1. The phase. Each tick reads `FLOW_CTRL_DBG` and `ADDCON_DBG` between two
    reads of the interrupt time. While OVL fetches, the row and the line
@@ -102,11 +114,16 @@ the panel's own blank instead of running at the mode's nominal period.
    error (a line, the row being whole) is divided by every frame since; it
    is measured again from the latest row 0 every 4096 frames, and the
    longer measure is kept. After eight samples that agree within four
-   lines it is locked. Three that disagree in a row start it again; a gap
-   of more than 240 frames keeps the period and re-learns only the phase.
+   lines it is locked. Three that disagree in a row start it again. After a
+   gap of more than 240 frames (the vsync was off) the lock stays if the
+   first sample finds row 0 where the period puts it and the frames between
+   can be counted: the period's error, a line at each end of the frames it
+   was measured over, adds up to less than half a frame. Otherwise the
+   period is kept and only the phase learned again.
 2. While learning, each tick comes an eighth of a frame later than the
    period, so the ticks walk through the frame and land in the picture
-   (after 90 such ticks, the mode's period).
+   (after 90 such ticks, the mode's period). A flip does not wait until one
+   of them happens to land in a blank (5).
 3. Locked, each tick is aimed 12 rows into the blank, and every eighth
    frame gets one more tick before it, at the middle of the picture, that
    only samples the phase again (`MwScanAim`, `MwScanSample`, `MtsAim`):
@@ -120,36 +137,71 @@ the panel's own blank instead of running at the mode's nominal period.
    and its checks run under the interrupt's lock; OVL is read again after
    the write, and a write that OVL may have caught after its start of
    frame is counted (`LateLatch`).
+5. No tick is aimed at the blank while the phase is learned, and none comes
+   at all while dxgkrnl has the vsync off, as it has on an idle desktop
+   ([Saving Energy with VSync Control](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/saving-energy-with-vsync-control)).
+   A flip is shown all the same: it wakes the copy thread, which waits for
+   the blank itself and makes the switch under the same checks (`Untimed`,
+   `LatchUntimed`). The thread sleeps until a millisecond before a blank it
+   can predict and polls OVL otherwise. If none comes within 40 ms, the
+   switch is made without. The next vsync reports the flip.
 
 ### Checks
 
-At the start, any of these keeps mode 0 (the reason is in the record,
-`SCAN_CHECK` and `SCAN_MODE`):
+At the start all of this must hold, or mode 0 stays (the reason is in the
+record, `SCAN_CHECK` and `SCAN_MODE`):
 
-- OVL among GPU0's ranges, its clock not gated (MMSYS `CG_CON0`, when MMSYS
-  is listed), a layer on that reads the framebuffer, the framebuffer below
-  4 GB;
+- OVL among GPU0's ranges, a layer on that reads the framebuffer, the
+  framebuffer below 4 GB. A block whose clock MMSYS gates (`CG_CON0`) is
+  taken as missing: a read of it would stop the bus;
 - OVL on with its shadow bypassed, the layer not flipped, its pitch, size,
   offset and OVL's ROI the framebuffer's;
 - RDMA0 on and in direct link (when listed), DSI0 in video mode;
 - OVL seen fetching and waiting within 50 ms, with a plausible row;
 - two back buffers at least, the copy thread running.
 
+The first access to these blocks is recorded as begun (`SCAN_MODE`), so a
+start that hangs in one of them is found by
+[the start guard](MT6789-RECORD.md#the-start-guard).
+
 While running, every eighth vsync, any of these goes back to mode 0 from
 the copy thread: the layer's address not what was written (twice in a
 row), OVL or the layer no longer as found, OVL underflowing at eight looks
 in a row, a flip waiting 2 s for a blank, or the escape asking for it.
 
+The same look counts the underruns of RDMA0 (`INT_STATUS` bits 3 and 4) and
+DSI0 (`INTSTA` bit 12) beside OVL's and clears them; they are only recorded
+(`SCAN_FLIP` 2, as they double and at the stop). The stock driver has these
+interrupts enabled and this one has not. No source says that the bits are
+set all the same, so a count of 0 proves nothing.
+
 ### Power, stop, bugcheck
 
+- Start: the framebuffer is cleared, and the source is invisible until
+  dxgkrnl has the first frame and makes it visible
+  ([Plug and Play (PnP) in WDDM 1.2 and later](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/plug-and-play--pnp--start-and-stop-cases),
+  "PnP start operation").
+- Invisible is black: the framebuffer cleared, OVL there. A flip meanwhile
+  is done without being shown, and the newest one goes on the screen when
+  the source is visible again, whether or not the vsync is on.
 - Leaving D0: OVL to the framebuffer with the picture, FRAME_DONE off, no
   register touched until D0.
-- D0 again: the layer must read the framebuffer as found, or mode 0. The
-  phase is learned again; FRAME_DONE is enabled again if it was.
-- Stop: OVL to the framebuffer with the picture, the interrupt off, the
-  colour blocks as found, the back buffers freed after 40 ms.
-- Bugcheck (`SystemDisplayEnable`): OVL to the framebuffer at once,
-  without any lock.
+- D0 again: the display is asked for again, as
+  [DxgkDdiSetPowerState](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_set_power_state)
+  has it, since after a hibernation the firmware and the loader had it
+  (`AcquirePostDisplayD0` in GPU0's trace). The screen starts black and
+  invisible, as at the start. No register is touched unless every block has
+  its clock. The framebuffer must be where it was and the layer read it as
+  found, or mode 0. The phase is learned again; FRAME_DONE is enabled again
+  if it was.
+- Stop: the framebuffer cleared for the next owner ("PnP stop operation",
+  the same page), OVL there, the interrupt off, the colour blocks as found,
+  the back buffers freed after 40 ms. The colour blocks also when the stop
+  comes out of D3, if they have their clocks.
+- Bugcheck (`SystemDisplayEnable`): the GPU's chain stopped and its
+  interrupts masked, then OVL to the framebuffer at once, without any lock.
+  What a dark panel gets is in
+  [MT6789-PANEL.md](MT6789-PANEL.md#the-bugcheck-screen).
 
 ## Mode 2b: DSI0's frame done
 
@@ -166,8 +218,9 @@ OVL has read the whole frame and about 2.3 ms of blank remain.
   triggered.
 - `INTSTA` bits are cleared by writing 0 to them (`writel(~status)` in the
   DRM ISR). The ISR writes `~FRAME_DONE`, which clears that bit and leaves
-  every other bit as it is, for anyone who polls them. Any other enabled
-  source found set is disabled.
+  every other bit as it is, for anyone who polls them; the look for
+  underruns clears bit 12 the same way. Any other enabled source found set
+  is disabled.
 - On `FRAME_DONE` the ISR latches the waiting frame (OVL is waiting, so it
   is in the blank) and reports the vsync to dxgkrnl itself; the emulated
   vsync stays quiet.
@@ -805,9 +858,11 @@ The record steps 0xA0 to 0xB0 are in [MT6789-RECORD.md](MT6789-RECORD.md).
   60 Hz mode, with the timer up to 300 µs late and 2 µs read jitter: lock
   within 60 ticks, the rate within 3 mHz, every tick aimed into the blank
   landing in the window OVL is safe in, the learned row 0 within two lines
-  of the panel's, the predicted blank right half a second ahead, learning
-  again and relocking after a 10 s gap and after a phase jump, an outlier
-  not losing the lock;
+  of the panel's, the predicted blank right half a second ahead, the lock
+  kept over a gap of 10 s, 30 s or an hour whose end the period still
+  predicts, learning again and relocking after one it does not (its frames
+  no longer countable, or the panel stopped meanwhile) and after a phase
+  jump, an outlier not losing the lock;
 - the flips: fixed scenarios, then 400,000 random events checking after
   each that no buffer OVL reads or will read is written, that the
   framebuffer is never a back buffer, that addresses are written only in
@@ -815,7 +870,8 @@ The record steps 0xA0 to 0xB0 are in [MT6789-RECORD.md](MT6789-RECORD.md).
 - the turned copy at 0, 90, 180 and 270 degrees against a per-pixel
   reference, at the panel's size and at odd sizes and pitches, and the
   shapes it refuses;
-- which primaries may be read in place;
+- which primaries may be read in place, and which of a primary's bytes
+  leave the CPU's caches before a copy (`MtsStaleBytes`);
 - which flips are shown at all (`MtsFlipWhy`): the formats, empty
   allocations, short pitches and allocations shorter than their rows, and
   that whatever may be read in place is shown (200,000 random shapes);
@@ -873,9 +929,11 @@ The record steps 0xA0 to 0xB0 are in [MT6789-RECORD.md](MT6789-RECORD.md).
 Only the tablet shows: that the layer found is the one the panel shows;
 that the line counter reads as described in video mode and the phase locks
 on the real panel; that a write in the blank does not tear (and how often
-`LateLatch` counts); whether `FRAME_DONE` arrives once a frame; the colour
+`LateLatch` counts); whether the picture ever underruns, and whether RDMA0
+and DSI0 say so; whether `FRAME_DONE` arrives once a frame; the colour
 blocks' state at handoff and whether CCORR changes the picture as
-expected; the cost of the copies.
+expected; the cost of the copies; what a sleep and a hibernation leave of
+the framebuffer's address and the blocks' clocks (`SCAN_POWER`).
 
 For the IOMMU path only the tablet shows:
 
@@ -895,36 +953,33 @@ For the IOMMU path only the tablet shows:
   `T_FlipCopyUsAvg`, `SCAN_STOP`);
 - that no fault is ever counted (`SCAN_IOMMU`).
 
-## ACPI needs (GPU0, `_CRS`)
+## What GPU0 lists
 
-GPU0 now lists the Mali, MFG_TOP, OVL0 and OVL0_2L (`0x14005000`,
-0x2000), DSI0 (`0x14013000`, 0x1000), DISP_PWM0 and GSIV 428 to 430. Mode
-2a works with that as it is: the RDMA0 check and the clock checks are
-skipped when their ranges are missing.
+GPU0's `_CRS` has every range the modes use
+([the contract](MT6789-ACPI-CONTRACT.md), [the list](MT6789.md#gpu0-in-acpi)),
+at the stock DT's addresses and sizes: `dispsys_config@14000000`,
+`disp_ovl0@14005000`, `disp_ovl0_2l@14006000`, `disp_rdma0@14007000`,
+`disp_color0@14009000`, `disp_ccorr0@1400b000`, `disp_aal0@1400c000`,
+`disp_gamma0@1400d000`, `disp_postmask0@1400e000`, `disp_dither0@1400f000`
+and `dsi@14013000`, each 0x1000 (`0x1400A000` is a reserved node). A block is
+found by its address inside any range, never by its place in the list.
 
-For the full checks, colour and 2b, add:
+- MMSYS, COLOR0, AAL0, GAMMA0 and POSTMASK0 are only read. Written are the
+  OVL layer's address, CCORR0 and DITHER0 for a gamma ramp, and DSI0's
+  `INTEN` with 2b; the status bits looked at in OVL, RDMA0 and DSI0 are
+  cleared. What the panel's code writes to DSI0 is in
+  [MT6789-PANEL.md](MT6789-PANEL.md).
+- Mode 2b needs DSI0's interrupt too, which GPU0 does not list yet:
+  `dsi@14013000` has `interrupts = <0 0x12d 4 0>`, SPI 301, level high,
+  GSIV 333.
 
-```
-Memory32Fixed (ReadWrite, 0x14000000, 0x1000) // MMSYS config: routing and clock gates, read only
-Memory32Fixed (ReadWrite, 0x14007000, 0x1000) // RDMA0, read only
-Memory32Fixed (ReadWrite, 0x14009000, 0x7000) // COLOR0 .. DITHER0 (0x1400A000 unused)
-Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 333 } // DSI0 FRAME_DONE
-```
+  ```
+  Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 333 } // DSI0 FRAME_DONE
+  ```
 
-- Addresses and sizes as the stock DT: `dispsys_config@14000000` 0x1000,
-  `disp_rdma0@14007000`, `disp_color0@14009000`, `disp_ccorr0@1400b000`,
-  `disp_aal0@1400c000`, `disp_gamma0@1400d000`, `disp_postmask0@1400e000`,
-  `disp_dither0@1400f000`, each 0x1000 (`0x1400A000` is a reserved node).
-  OVL0's range may instead grow to 0x3000 to take in RDMA0; the driver
-  finds each block by address inside any range.
-- `dsi@14013000` has `interrupts = <0 0x12d 4 0>`: SPI 301, level high,
-  GSIV 333. List it only together with DSI0's range and a `maliwddm` that
-  has 2b; GPU0's other interrupts are unchanged.
-- MMSYS and RDMA0 are only read. Only CCORR0 and DITHER0 (and OVL's layer
-  address, DSI0's `INTEN`/`INTSTA`) are written.
-- No other device in the DSDT claims these ranges (DISP lists only its
-  handoff record). Ranges added for the panel's own needs go in the same
-  `_CRS`.
+  It is level triggered, so list it only with a driver that clears `INTSTA`
+  in its ISR, as `MwScanIsr` does; one that does not is caught in a storm.
+  GPU0's other interrupts are unchanged by it.
 - The translated interrupt's vector is recorded (`SCAN_RESOURCES`); the
   driver takes 333 as either the vector or the level, which on the tablet
   will show which Windows gives.

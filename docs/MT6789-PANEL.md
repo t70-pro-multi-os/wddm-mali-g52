@@ -131,10 +131,13 @@ started, recorded as PANEL_UNWIND:
 | edp_en or bl_power, on at depth 1 | dark |
 
 If the way back fails too the state is "broken": the next off or on then
-runs every step, from wherever the pins are. When the adapter is in D0, stop and removal
-turn the panel on again before the connections close, so Basic Display or
-the next start finds it lit; the pins keep their levels after a close
-(`IoRestrictionNoneAndPreserve`).
+runs every step, from wherever the pins are. Stop and removal turn the panel
+on again before the connections close, also when the adapter is out of D0,
+so Basic Display or the next start finds it lit; the pins keep their levels
+after a close (`IoRestrictionNoneAndPreserve`).
+
+DSI0's registers are read and written only while MMSYS passes its clock
+(`MtdDsiClocked`). Without one they count as unreadable.
 
 ### Standby, the cover, hibernation
 
@@ -143,12 +146,20 @@ the next start finds it lit; the pins keep their levels after a close
   cover (LID0, PNP0C0D, makes Windows turn the display off; no lid DDI is
   needed). Windows takes no failure from `DxgkDdiSetPowerState`; a failed
   sequence is in the record.
-- A child power-down or an adapter system power transition turns the
-  backlight off. Adapter-only idle keeps the current panel state. Child
-  power and brightness changes while the adapter is away take effect on D0.
+- A child power-down turns the backlight off, and so does the adapter's
+  own for a system transition. Not for a hibernation: Windows shows its
+  progress after the adapter was told, and the driver "should not power down
+  the display adapter"
+  ([DxgkDdiSetPowerState](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_set_power_state)).
+  Adapter-only idle keeps the current panel state too. Child power and
+  brightness changes while the adapter is away take effect on D0.
 - On adapter D0 after a system transition the driver reads the current
   PWM and DSI registers and keeps the rail timer. A hibernate request can
   be cancelled. The action alone tells us nothing about whether firmware ran.
+- If DISP_PWM0 has no clock then (GPU0's `BLRD`, below), nothing is touched:
+  what was asked is kept, PANEL_PWM and PANEL_POWER have
+  `STATUS_DEVICE_NOT_READY`, and the next call, the child's or the stop's,
+  tries again.
 - If a previously streaming link has stopped or its settings changed,
   the driver checks the static video and PHY timing against the takeover
   snapshot, even at depth 0 or 1. It stops video before restoring changed
@@ -161,6 +172,15 @@ the next start finds it lit; the pins keep their levels after a close
 - GPU runtime power is described in [MT6789-RUNTIME-POWER.md](MT6789-RUNTIME-POWER.md).
 - CommitVidPn's `PathPowerTransition` is the display code's; presents
   complete while the panel is off.
+
+### The bugcheck screen
+
+[DxgkDdiSystemDisplayEnable](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_system_display_enable)
+is to fail if the driver cannot power the display on. A lit panel needs
+nothing. One that is dark by the PWM alone is lit with one write of the
+level (`PnlBugcheck`). One with its backlight power or its rails off needs
+the GPIO controller's driver and up to a second, and neither can be had in a
+stopped system: the call fails.
 
 ## Brightness
 
@@ -176,7 +196,10 @@ sets goes through the stock arithmetic:
 4. `led_pwm_set`: duty = 39385 ns x hw / 2047.
 5. `mtk_disp_pwm_apply`: high = duty x clock / (1e9 x (divider + 1)).
 
-DISP_PWM0 is GPU0's memory range at 0x1100E000, found by address. Only
+DISP_PWM0 is GPU0's memory range at 0x1100E000, found by address. GPU0's
+`BLRD` says whether its mux and gates pass a clock, and is asked before the
+first access at the start and in D0: without one the block does not answer
+(Mu-Silicium's MtkDisplay asks the same, `BacklightClockReady`). Only
 `CON_1`'s high width, the commit pulse and `EN` are written. The divider
 (`CON_0`) and the period (`CON_1` [11:0]) the firmware left name the clock
 in use, since each parent of `disp_pwm_sel` gives 39385 ns its own pair:
@@ -213,8 +236,8 @@ stock backlight cooler's `setMaxBrightness`. At 0% the backlight stays at
 the lowest level, not off: Windows asks that the minimum stay visible.
 Each change is recorded (PANEL_CAP).
 
-How the WoA thermal side drives it: list GPU0 in the skin zone's `_TZD`
-(below). The zone's passive algorithm (`_TC1`, `_TC2`, `_TSP`) then sets
+How the WoA thermal side drives it: the skin zone SKN0 lists GPU0 in its
+`_TZD`. The zone's passive algorithm (`_TC1`, `_TC2`, `_TSP`) then sets
 one percentage for everything in it, the CPUs of `_PSL` and the backlight
 alike; a device in several zones gets the lowest, so GPU0 belongs in one
 zone only. The zone's `_DSM` function 1 (minimum throttle) can keep the
@@ -226,94 +249,31 @@ throttling monitor.sys applies through the brightness interface, needs an
 ACPI child device for the panel under GPU0 and leaves the curve and the
 100-nit floor to monitor.sys. It is not used.
 
-## ACPI needs
+## What ACPI gives
 
-Nothing below is in Silicium-ACPI yet; the driver runs at depth 0 without
-it, and records why (PANEL_OPEN).
+In Silicium-ACPI's `Platforms/Teclast/t70pro/DSDT.asl`:
 
-**GPU0**, `\_SB.GPU0` in `Platforms/Teclast/t70pro/DSDT.asl`: the eight
-pins after the existing resources, in any order, and `PNLG` listing their
-pin numbers in the same order:
+- `\_SB.GPU0` lists DISP_PWM0, DSI0 and the eight pins as `GpioIo`
+  connections to GPO0 (`IoRestrictionNoneAndPreserve`: a closed pin keeps its
+  last level). `PNLG` returns their pin numbers in the order of the list, by
+  which the driver tells the connections apart. The start fails unless all
+  eight are there (`MwPanelCheckAcpi`); they are opened when the display
+  first goes off.
+- `SKN0` lists GPU0 in its `_TZD`, for the cap, and no other zone does.
+- `I2C5` is there, but GPU0 lists no connection to the bridge. Only the
+  bridge's chip number and firmware version would be read through one, at the
+  start and after each on (PANEL_BRIDGE). To have them, add to GPU0's `_CRS`
+  (stock `i2c@11017000`, 400 kHz):
 
-```asl
-            Name (_CRS, ResourceTemplate ()
-            {
-                // ... the memory ranges and interrupts as now ...
-                // The panel: edp_en, edp_rst, bl_power, avdd, vdd18, vdd33,
-                // avee, vdd12 (stock panel1@0). Opened only when the display
-                // first goes off; a closed pin keeps its last level.
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 37 }
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 43 }
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 15 }
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 3 }
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 155 }
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 49 }
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 153 }
-                GpioIo (Exclusive, PullDefault, 0, 0, IoRestrictionNoneAndPreserve,
-                    "\\_SB.GPO0", 0, ResourceConsumer, , ) { 36 }
-            })
-            // The pin of each GpioIo resource above, in order (maliwddm
-            // panel_mt6789.c tells the connections apart by it).
-            Method (PNLG, 0, NotSerialized)
-            {
-                Return (Buffer () { 37, 43, 15, 3, 155, 49, 153, 36 })
-            }
-```
-
-Only edp_en and bl_power (37, 15) give depth 1. No `_DEP` on GPO0 is
-needed: nothing is opened at the start.
-
-**The skin zone**, `ThermalZone (SKN0)`:
-
-```asl
-            // The backlight, capped by maliwddm's thermal cooling interface.
-            Name (_TZD, Package () { \_SB.GPU0 })
-```
-
-and GPU0 in no other zone's `_TZD`.
-
-**The bridge (optional).** Only the chip number and firmware version are
-read, at the start, after each on, and into the record. It needs an I2C5
-device, which needs the firmware's I2C handoff (T70I2cPlatformDxe, the
-`I2HO` record) to validate and publish I2C5 the way it does I2C0, 1 and 6;
-until then GPU0 must not list it. With that, a device like I2C6 with
-`_UID` 5:
-
-```asl
-        Device (I2C5)
-        {
-            Name (_HID, "HANA6789")
-            Name (_UID, 5)
-            Name (_CCA, Zero)
-            // IRDY, ICLK, IRCK, IRRS, _STA as I2C6's, on I2C5's ready bit
-            // and rate in the handoff record
-            Name (_CRS, ResourceTemplate ()
-            {
-                Memory32Fixed (ReadWrite, 0x11017000, 0x1000)
-                Memory32Fixed (ReadWrite, 0x10217400, 0x80)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 181 }
-            })
-        }
-```
-
-(stock `i2c@11017000`: SPI 149, 400 kHz), and in GPU0's `_CRS`:
-
-```asl
-                I2cSerialBusV2 (0x58, ControllerInitiated, 400000,
-                    AddressingMode7Bit, "\\_SB.I2C5", 0, ResourceConsumer, , Exclusive, )
-```
+  ```asl
+  I2cSerialBusV2 (0x58, ControllerInitiated, 400000,
+      AddressingMode7Bit, "\\_SB.I2C5", 0, ResourceConsumer, , Exclusive, )
+  ```
 
 ### Conflicts
 
-- No device in the DSDT has pins 3, 15, 36, 37, 43, 49, 153 or 155 as a
-  resource. The GPIO users are LID0's hall sensor (0), the charger
+- No other device in the DSDT has pins 3, 15, 36, 37, 43, 49, 153 or 155 as
+  a resource. The other GPIO users are LID0's hall sensor (0), the charger
   interrupt (12), the touch interrupt (9), USB0's charger pins (48, 86),
   the SD card detect (7) and HXT0's reset (152, read through an
   OperationRegion).
@@ -332,9 +292,10 @@ until then GPU0 must not list it. With that, a device like I2C6 with
   and HimaxTouchDxe, and both stop at ExitBootServices.
 - I2C5 has no other user (rt5133 disabled). The bridge's firmware updater
   (registers 0x2D, 0x22, 0x2C, 0x30, 0x40, 0x80, 0x2F) is never written.
-- DSI0 is shared with the display code, which may use `DSI_INTSTA` and
-  `DSI_INTEN` for frame-done: this code only reads `DSI_INTSTA`. While the
-  panel is off at depth 2 the link sends no frames.
+- DSI0 is shared with the display code, which uses `DSI_INTEN` for
+  frame-done and clears that bit and the underrun's in `DSI_INTSTA`: this
+  code only reads `DSI_INTSTA`. While the panel is off at depth 2 the link
+  sends no frames.
 
 ## Tested on the host, and only on the tablet
 
@@ -352,9 +313,15 @@ until then GPU0 must not list it. With that, a device like I2C6 with
   gap, the record entries;
 - a failure at every pin write of an off and of an on, a pin that keeps
   failing, connections that will not open, a DSI engine that stays busy, a
-  link that does not restart, and a return from hibernation: after each
-  sequence the model's pins, link and backlight are what the state says,
-  and the next sequences work.
+  link that does not restart, and a return from a system transition with the
+  link up or down: after each sequence the model's pins, link and backlight
+  are what the state says, and the next sequences work;
+- a hibernation, the adapter or the monitor told first: the panel lit until
+  the power goes unless the monitor was turned off, and found again after;
+- DISP_PWM0 or DSI0 without its clock in D0: nothing written, and lit once
+  the clock is there;
+- the bugcheck's light in every state: lit, lit by one write, or refused
+  with nothing touched.
 
 Only the tablet can show:
 
@@ -363,7 +330,9 @@ Only the tablet can show:
 - what MtkGpio does to a pin when an output connection opens (the driver
   opens them only while the panel is dark);
 - DISP_PWM0's clock and whether its pad is muxed to the PWM: the first
-  PANEL_PWM entry shows what the firmware left;
+  PANEL_PWM entry shows what `BLRD` said and what the firmware left;
+- whether that clock, DSI0's and the link are there at once in D0 after a
+  sleep and a hibernation (PANEL_PWM, PANEL_FOUND, PANEL_POWER);
 - whether the lanes in ULPS and back bring the picture back without
   restarting the rest of the pipeline, and how long the bridge takes;
 - whether the touch controller (HXT0) shares the panel's rails, which a

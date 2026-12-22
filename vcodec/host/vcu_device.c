@@ -5,6 +5,7 @@
 #include "vcu_driver.h"
 #include "vcu_uapi.h"
 #include "mtkvcu_ioctl.h"
+#include "mmu_core.h"
 
 static struct {
 	intptr_t file;
@@ -12,19 +13,25 @@ static struct {
 } service;
 
 /* Frequently requested objects are mapped a page at a time. Only return
- * virtual addresses from allocations made by this service process. */
-#define SERVICE_BUFFERS 128u
+ * virtual addresses from allocations made by this service process, or from
+ * mtkvcu for a buffer of its own.
+ *
+ * Their memory is write-combined, as mtk_vcu.c maps it (2338, 2389): the
+ * stock files make no cache request for what they allocate as uncached, and
+ * the allocation does not say which it is (libvcodec_utility_v3a.so
+ * 0x14af8-0x14b54 decides only when it maps). */
+#define SERVICE_PROT (PLAT_R | PLAT_W | PLAT_WC)
 static struct {
 	uintptr_t va;
 	uint64_t iova;
 	size_t bytes;
-} buffers[SERVICE_BUFFERS];
+} buffers[MTKVCU_SERVICE_BUFFERS];
 static struct {
 	uintptr_t va;
 	uint64_t pa;
 	size_t bytes;
 	uint32_t len;
-} pa_buffers[SERVICE_BUFFERS];
+} pa_buffers[MTKVCU_SERVICE_BUFFERS];
 static rt_lock buffer_lock;
 static uint32_t map_type;
 
@@ -32,16 +39,11 @@ static void *owned_buffer(uint64_t off, size_t len)
 {
 	void *address = (void *)(intptr_t)-E_INVAL;
 
+	off = mmu_codec_address(off);
 	rt_lock_take(&buffer_lock);
-	for (unsigned i = 0; i < SERVICE_BUFFERS; ++i) {
-		uint64_t base = buffers[i].iova;
-
-		if (!buffers[i].va || buffers[i].bytes < len)
-			continue;
-		if (off <= UINT32_MAX)
-			base &= UINT32_MAX;
-		if (off >= base && off - base <= buffers[i].bytes - len) {
-			address = (void *)(buffers[i].va + (uintptr_t)(off - base));
+	for (unsigned i = 0; i < MTKVCU_SERVICE_BUFFERS; ++i) {
+		if (buffers[i].va && mmu_codec_inside(buffers[i].iova, buffers[i].bytes, off, len)) {
+			address = (void *)(buffers[i].va + (uintptr_t)(off - buffers[i].iova));
 			break;
 		}
 	}
@@ -56,16 +58,31 @@ static void *owned_pa_buffer(uint64_t off, size_t len)
 	void *address = (void *)(intptr_t)-E_INVAL;
 
 	rt_lock_take(&buffer_lock);
-	for (unsigned i = 0; i < SERVICE_BUFFERS; ++i) {
-		if (!pa_buffers[i].va || pa_buffers[i].bytes < len)
-			continue;
-		if (off >= pa_buffers[i].pa && off - pa_buffers[i].pa <= pa_buffers[i].bytes - len) {
+	for (unsigned i = 0; i < MTKVCU_SERVICE_BUFFERS; ++i) {
+		if (pa_buffers[i].va && mmu_codec_inside(pa_buffers[i].pa, pa_buffers[i].bytes, off, len)) {
 			address = (void *)(pa_buffers[i].va + (uintptr_t)(off - pa_buffers[i].pa));
 			break;
 		}
 	}
 	rt_lock_give(&buffer_lock);
 	return address;
+}
+
+/* A buffer by its IO address: the service's own, or the driver's for a
+ * picture, which mtkvcu then maps here. */
+static void *map_buffer(uint64_t off, size_t len)
+{
+	struct mtkvcu_map req = { .offset = off, .len = len };
+	void *address = owned_buffer(off, len);
+	uint32_t got = 0;
+	int rc;
+
+	if ((intptr_t)address != -E_INVAL)
+		return address;
+	rc = plat_vcu_ioctl(service.file, IOCTL_MTKVCU_MAP, &req, sizeof(req), &req, sizeof(req), &got);
+	if (rc < 0)
+		return (void *)(intptr_t)rc;
+	return got == sizeof(req) && req.va ? (void *)(uintptr_t)req.va : (void *)(intptr_t)-E_IO;
 }
 
 static int64_t service_buffer(struct mtkvcu_call *call, struct mem_obj *obj, int allocate)
@@ -78,19 +95,19 @@ static int64_t service_buffer(struct mtkvcu_call *call, struct mem_obj *obj, int
 	int rc = -E_INVAL;
 
 	rt_lock_take(&buffer_lock);
-	for (i = 0; i < SERVICE_BUFFERS; ++i) {
-		if (allocate ? !buffers[i].va : buffers[i].va && buffers[i].iova == obj->iova)
+	for (i = 0; i < MTKVCU_SERVICE_BUFFERS; ++i) {
+		if (allocate ? !buffers[i].va : buffers[i].va && buffers[i].iova == mmu_codec_address(obj->iova))
 			break;
 	}
-	if (i == SERVICE_BUFFERS) {
+	if (i == MTKVCU_SERVICE_BUFFERS) {
 		rc = allocate ? -E_NOMEM : -E_INVAL;
 		goto out;
 	}
 	if (allocate) {
-		if (!m.len || m.len > 64u * 1024 * 1024)
+		if (!m.len || m.len > MMU_CODEC_BYTES)
 			goto out;
 		bytes = (m.len + PLAT_PAGE - 1) & ~(size_t)(PLAT_PAGE - 1);
-		p = plat_map(bytes, PLAT_R | PLAT_W);
+		p = plat_map(bytes, SERVICE_PROT);
 		if (!p) {
 			rc = -E_NOMEM;
 			goto out;
@@ -99,6 +116,7 @@ static int64_t service_buffer(struct mtkvcu_call *call, struct mem_obj *obj, int
 		m.iova = m.pa = 0;
 	} else {
 		m.va = buffers[i].va;
+		m.iova = buffers[i].iova;
 	}
 	memcpy(call->arg, &m, sizeof(m));
 	rc = plat_vcu_ioctl(service.file, IOCTL_MTKVCU_CALL, call, sizeof(*call), call, sizeof(*call), &got);
@@ -130,7 +148,9 @@ out:
 	return rc;
 }
 
-/* Allocate and own one page for a stock VCU_PA_ALLOCATION. */
+/* Allocate and own one page for a stock VCU_PA_ALLOCATION. The stock free
+ * names it by pa, with that in iova too and the page's length
+ * (libvcodec_utility_v3a.so 0x15264-0x152d0; mtk_vcodec_mem.c:579). */
 static int64_t service_pa_buffer(struct mtkvcu_call *call, struct mem_obj *obj, int allocate)
 {
 	struct mem_obj m = *obj;
@@ -140,21 +160,21 @@ static int64_t service_pa_buffer(struct mtkvcu_call *call, struct mem_obj *obj, 
 	uint32_t got = 0;
 	int rc = -E_INVAL;
 
-	if (!allocate && (!obj->pa || obj->iova))
+	if (!allocate && !obj->pa)
 		return -E_INVAL;
 	rt_lock_take(&buffer_lock);
-	for (i = 0; i < SERVICE_BUFFERS; ++i) {
+	for (i = 0; i < MTKVCU_SERVICE_BUFFERS; ++i) {
 		if (allocate ? !pa_buffers[i].va : pa_buffers[i].va && pa_buffers[i].pa == obj->pa)
 			break;
 	}
-	if (i == SERVICE_BUFFERS) {
+	if (i == MTKVCU_SERVICE_BUFFERS) {
 		rc = allocate ? -E_NOMEM : -E_INVAL;
 		goto out;
 	}
 	if (allocate) {
 		if (!m.len || m.len > PLAT_PAGE)
 			goto out;
-		p = plat_map(bytes, PLAT_R | PLAT_W);
+		p = plat_map(bytes, SERVICE_PROT);
 		if (!p) {
 			rc = -E_NOMEM;
 			goto out;
@@ -163,8 +183,6 @@ static int64_t service_pa_buffer(struct mtkvcu_call *call, struct mem_obj *obj, 
 		m.iova = 0;
 		m.pa = 0;
 	} else {
-		if (obj->len && obj->len != pa_buffers[i].len)
-			goto out;
 		m.va = pa_buffers[i].va;
 		m.iova = 0;
 		m.pa = pa_buffers[i].pa;
@@ -285,8 +303,8 @@ static int64_t service_ioctl(void *opaque, uint64_t cmd, void *arg)
 	(void)opaque;
 	if (cmd > UINT32_MAX || ((cmd >> 8) & 255) != 'v')
 		return -E_NOTTY;
-	if (nr == VCU_GET_LOG_OBJECT_NR || nr == VCU_SET_LOG_OBJECT_NR)
-		len = 0; /* no payload in the Windows log-wait contract */
+	if (nr == VCU_GET_LOG_OBJECT_NR || nr == VCU_SET_LOG_OBJECT_NR || cmd == VCU_CACHE_FLUSH_ALL)
+		len = 0; /* no payload in the Windows log-wait contract, nor in mtk_vcu.c:2784 */
 	if (len > sizeof(call.arg) || (len && !arg))
 		return -E_INVAL;
 	if (nr == VCU_IOC_NR(VCU_GCE_SET_CMD_FLUSH)) {
@@ -327,6 +345,7 @@ static int64_t service_ioctl(void *opaque, uint64_t cmd, void *arg)
 static void *service_map(void *opaque, void *addr, size_t len, int prot, uint64_t off)
 {
 	uint32_t got = 0;
+	void *page;
 	int rc;
 
 	(void)opaque;
@@ -334,14 +353,15 @@ static void *service_map(void *opaque, void *addr, size_t len, int prot, uint64_
 		return (void *)(intptr_t)-E_INVAL;
 	uint32_t type = __atomic_load_n(&map_type, __ATOMIC_ACQUIRE);
 	if (type == MAP_TYPE_SHMEM_MM || type == MAP_TYPE_SHMEM_MM_CACHEABLE)
-		return addr ? (void *)(intptr_t)-E_INVAL : owned_buffer(off, len);
-	if (type == MAP_TYPE_SHMEM_MM_PA) {
-		uint64_t pa = off >= MAP_SHMEM_PA_BASE ? off - MAP_SHMEM_PA_BASE : off;
-		return addr ? (void *)(intptr_t)-E_INVAL : owned_pa_buffer(pa, len);
-	}
+		return addr ? (void *)(intptr_t)-E_INVAL : map_buffer(off, len);
+	/* The library maps a page it allocated by the plain physical address,
+	 * with no type set (0x14d98-0x14de8; mtk_vcu.c:2324). */
+	page = addr ? (void *)(intptr_t)-E_INVAL : owned_pa_buffer(off, len);
+	if ((intptr_t)page != -E_INVAL)
+		return page;
 	if (off >= MAP_SHMEM_MM_BASE && off < MAP_SHMEM_PA_BASE) {
 		uint64_t base = off >= MAP_SHMEM_MM_CACHEABLE_BASE ? MAP_SHMEM_MM_CACHEABLE_BASE : MAP_SHMEM_MM_BASE;
-		return addr ? (void *)(intptr_t)-E_INVAL : owned_buffer(off - base, len);
+		return addr ? (void *)(intptr_t)-E_INVAL : map_buffer(off - base, len);
 	}
 	if (off == MAP_SHMEM_COMMIT_BASE && len <= VCU_SHMEM_SIZE) {
 		/* remap_shmem commits the library's writable segment in place.

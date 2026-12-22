@@ -35,7 +35,7 @@
  * Locking: the flip state (D->F) belongs to the interrupt's lock. It is
  * changed in the ISR, in SetVidPnSourceAddress (which dxgkrnl calls at
  * DIRQL for an MMIO flip), and elsewhere through DxgkCbSynchronizeExecution
- * (MtdSync). The phase (D->Ph) belongs to the vsync tick.
+ * (MwSynchronize). The phase (D->Ph) belongs to the vsync tick.
  */
 #include "maliwddm.h"
 
@@ -46,7 +46,8 @@
 #include "mtdisp.h"
 
 C_ASSERT(sizeof(PFN_NUMBER) == sizeof(mts_u64));
-C_ASSERT(MTS_ALLOC_PRIMARY == MW_ALLOC_PRIMARY && MTS_ALLOC_SCANOUT == MW_ALLOC_SCANOUT);
+C_ASSERT(MTS_ALLOC_PRIMARY == MW_ALLOC_PRIMARY && MTS_ALLOC_SCANOUT == MW_ALLOC_SCANOUT &&
+         MTS_ALLOC_CPU == MW_ALLOC_CPU);
 
 #define MTD_GSIV_DSI0           333u
 #define MTD_PA_LIMIT            0x100000000ull  /* OVL's addresses are 32 bits on the MT6789 */
@@ -93,7 +94,7 @@ typedef struct _MTD_CTX {
     ULONG Idx, Buf, Flow, Row, Why;
     ULONG Format, Shape, Pitch;     /* a refused flip's allocation, read under the lock */
     int Result;
-    BOOLEAN Shown, Visible;
+    BOOLEAN Shown, AnyTime;         /* AnyTime: SyncLatch outside a blank too */
 } MTD_CTX;
 
 #define MTD_SNAP_NOTHING        0       /* the newest flip is already taken */
@@ -105,28 +106,13 @@ typedef struct _MTD_CTX {
 /* SCAN_FLIP (0xB0) V0: the event. */
 #define MTD_FLIP_EV_CAPS        0       /* direct and independent flip offered, or not */
 #define MTD_FLIP_EV_REFUSED     1       /* a flip to an allocation the scan-out does not show */
-#define MTD_FLIP_EV_STOP        2       /* at the stop: the refusals */
+#define MTD_FLIP_EV_SUMS        2       /* the refusals and the underruns since the start */
 #define MTD_FLIP_REC_FIRST      8       /* refusals recorded one by one, then every 64th */
 
 static ULONG64 Now(void)
 {
     ULONG64 qpc;
     return KeQueryInterruptTimePrecise(&qpc);
-}
-
-/* At DIRQL already (the ISR, an MMIO flip) the routine runs as it is;
- * before the interrupt is connected there is nothing to synchronize with. */
-BOOLEAN MtdSync(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context)
-{
-    BOOLEAN ret = FALSE;
-    NTSTATUS st;
-
-    if (KeGetCurrentIrql() > DISPATCH_LEVEL)
-        return Routine(Context);
-    st = A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, Routine, Context, 0, &ret);
-    if (!NT_SUCCESS(st))
-        return Routine(Context);
-    return ret;
 }
 
 ULONG64 MtdNow(void)
@@ -207,11 +193,31 @@ static void ReportShown(MW_ADAPTER *A, const MTS_FRAME *F)
     A->ScanShowing = F->Buf != MTS_BUF_FB;
 }
 
-static void Wake(MW_ADAPTER *A, MW_MTDISP *D)
+/* 2a, and no tick is aimed at the blank for the frame that waits: the vsync
+ * is off, or its phase still to be learned (MwScanAim). */
+static BOOLEAN Untimed(const MW_ADAPTER *A, const MW_MTDISP *D)
 {
-    if (A->CopyThread == NULL || A->Stopping)
-        return;
-    if ((A->FlipSeq != D->TakenSeq || D->WantFallback != 0) && InterlockedCompareExchange(&A->CopyBusy, 1, 0) == 0)
+    return (!A->VsyncOn || !D->Ph.Locked) && D->Mode == MTD_MODE_BLANK && D->F.Pending.Buf != MTS_BUF_NONE;
+}
+
+/* Whether there is something the copy thread can do now. A flip is shown
+ * whether or not dxgkrnl wants its vsync (DxgkDdiControlInterrupt says only
+ * what is reported, "Saving Energy with VSync Control" that it is off on an
+ * idle desktop): with the vsync off the thread also does what the tick
+ * would, mode 0's copy (command.c VsyncDpc) and 2a's switch in the blank
+ * (Untimed). A flip that finds no back buffer free waits for the blank that
+ * frees one. */
+static BOOLEAN Work(const MW_ADAPTER *A, const MW_MTDISP *D)
+{
+    if (D == NULL || D->Mode == MTD_MODE_COPY)
+        return !A->VsyncOn && A->FlipSeq != A->ShownSeq && A->ScanAlloc != NULL && A->SourceVisible;
+    return !D->Paused && (D->WantFallback != 0 || Untimed(A, D) ||
+                          (A->FlipSeq != D->TakenSeq && MtsFreeBack(&D->F) != MTS_NO_BACK));
+}
+
+static void Wake(MW_ADAPTER *A, const MW_MTDISP *D)
+{
+    if (A->CopyThread != NULL && !A->Stopping && Work(A, D) && InterlockedCompareExchange(&A->CopyBusy, 1, 0) == 0)
         KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
 }
 
@@ -221,17 +227,33 @@ static void WantFallback(MW_ADAPTER *A, MW_MTDISP *D, ULONG Why)
         Wake(A, D);
 }
 
+/* A primary for the CPU to copy: its kernel view (MwAllocKva) is cached and
+ * the GPU writes past the CPU's caches (GPU0's _CCA is 0), so what they
+ * hold of it goes first, or blocks of an older frame are copied. */
+static PUCHAR ReadView(MW_ALLOCATION *P)
+{
+    PUCHAR va = MwAllocKva(P, P->Mdl);
+
+    if (va != NULL)
+        MwDcCleanInvalidate(va, (SIZE_T)MtsStaleBytes(P->Flags, P->Size, P->MdlPages));
+    return va;
+}
+
 /* ---- the framebuffer again ---- */
 
-static BOOLEAN SyncShownBuf(PVOID Context)
+static BOOLEAN SyncNewestBuf(PVOID Context)
 {
     MTD_CTX *c = (MTD_CTX *)Context;
-    c->Buf = c->D->F.Shown.Buf;
-    c->Owner = c->D->F.Shown.Owner;
+    const MTS_FRAME *f = MtsNewest(&c->D->F);
+
+    c->Buf = f->Buf;
+    c->Owner = f->Owner;
+    c->Seq = f->Seq;
     return TRUE;
 }
 
-/* OVL to the framebuffer. A flip that waited is done as it stands. With
+/* OVL to the framebuffer. A flip that waited is done as it stands, and
+ * taken again if it came after the one the framebuffer was given. With
  * c->P (a primary losing its pages), only if OVL still reads that one, and
  * a flip waiting stays: SyncForget dropped that primary's, so it is
  * another primary's (DWM's own, as an application's swap chain shown by
@@ -244,8 +266,11 @@ static BOOLEAN SyncToFb(PVOID Context)
 
     if (c->P != NULL && !(D->F.Shown.Buf == MTS_BUF_DIRECT && D->F.Shown.Owner == (mts_u64)(ULONG_PTR)c->P))
         return TRUE;
-    if (c->P == NULL && D->F.Pending.Buf != MTS_BUF_NONE)
+    if (c->P == NULL && D->F.Pending.Buf != MTS_BUF_NONE) {
         ReportShown(c->A, &D->F.Pending);
+        if (D->F.Pending.Seq != c->Seq)
+            D->TakenSeq = c->Seq;
+    }
     if (D->F.Shown.Buf != MTS_BUF_FB && D->Ovl != NULL && !D->Paused)
         MtdW(D->Ovl, OVL_L_ADDR(D->Layer), (ULONG)D->F.FbPa);
     MtiShownMoved(&D->Io, D->F.Shown.Pa, D->F.FbPa, Now());
@@ -258,8 +283,8 @@ static BOOLEAN SyncToFb(PVOID Context)
     return TRUE;
 }
 
-/* OVL back to the framebuffer, with the picture on the screen copied there
- * first (Copy), in a blank if one comes within two frames. IRQL up to
+/* OVL back to the framebuffer, with the newest frame copied there first
+ * (Copy), in a blank if one comes within two frames. IRQL up to
  * DISPATCH_LEVEL; MmuLock not held. A primary read in place is copied
  * under MmuLock, which MwScanUnmap holds before its pages can go: below
  * DISPATCH_LEVEL only (at it, the framebuffer keeps what it had). */
@@ -273,22 +298,21 @@ static void ToFb(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN Copy)
     c.D = D;
     if (locked)
         ExAcquireFastMutex(&A->MmuLock);
-    (void)MtdSync(A, SyncShownBuf, &c);
+    (void)MwSynchronize(A, SyncNewestBuf, &c);
     if (c.Buf != MTS_BUF_FB) {
         if (Copy && A->FbVa != NULL) {
             if (c.Buf >= MTS_BUF_BACK && c.Buf - MTS_BUF_BACK < D->Backs) {
                 RtlCopyMemory(A->FbVa, D->BackVa[c.Buf - MTS_BUF_BACK], A->FbSize);
             } else if (c.Buf == MTS_BUF_DIRECT && locked) {
                 /* In place only in the framebuffer's own layout and size. */
-                MW_ALLOCATION *p = (MW_ALLOCATION *)(ULONG_PTR)c.Owner;
-                PUCHAR src = MwAllocKva(p, p->Mdl);
+                PUCHAR src = ReadView((MW_ALLOCATION *)(ULONG_PTR)c.Owner);
                 if (src != NULL)
                     RtlCopyMemory(A->FbVa, src, A->FbSize);
             }
         }
         (void)MtdWaitBlank(A, D, KeGetCurrentIrql() < DISPATCH_LEVEL ? 40000 : MTD_SPIN_US);
     }
-    (void)MtdSync(A, SyncToFb, &c);
+    (void)MwSynchronize(A, SyncToFb, &c);
     if (locked)
         ExReleaseFastMutex(&A->MmuLock);
 }
@@ -307,6 +331,21 @@ static BOOLEAN Clocked(MW_MTDISP *D, ULONG Block)
     if (Blocks[Block].Cg == 0 || D->Blk[MTD_MMSYS] == NULL)
         return TRUE;
     return (MtdR(D->Blk[MTD_MMSYS], MMSYS_CG_CON0) & Blocks[Block].Cg) == 0;
+}
+
+BOOLEAN MtdDsiClocked(MW_ADAPTER *A)
+{
+    MW_MTDISP *D = A->Mt.Disp;
+    return D != NULL && Clocked(D, MTD_DSI);
+}
+
+/* Every block in use still has its clock. */
+static BOOLEAN AllClocked(MW_MTDISP *D)
+{
+    for (ULONG b = 0; b < MTD_BLOCKS; b++)
+        if (D->Blk[b] != NULL && !Clocked(D, b))
+            return FALSE;
+    return TRUE;
 }
 
 /* GPU0's memory ranges that hold display blocks are mapped; a block is
@@ -584,7 +623,7 @@ static BOOLEAN SyncIrqOff(PVOID Context)
 }
 
 /* FRAME_DONE again after a park (MwScanIsr): a vsync is wanted again, or
- * a flip waits. Under the interrupt's lock. */
+ * a frame waits for its blank. Under the interrupt's lock. */
 static BOOLEAN SyncUnpark(PVOID Context)
 {
     MW_MTDISP *D = (MW_MTDISP *)Context;
@@ -632,7 +671,7 @@ static void IrqStart(MW_ADAPTER *A, MW_MTDISP *D)
     MtdW(dsi, DSI_INTSTA, ~DSI_INT_FRAME_DONE);
     if (D->Mode != MTD_MODE_BLANK || D->Setting == 2)
         return;
-    (void)MtdSync(A, SyncIrqOn, D);
+    (void)MwSynchronize(A, SyncIrqOn, D);
     MwMt6789Rec(A, MT_STEP_SCAN_IRQ, STATUS_SUCCESS, 1, 0, MtdR(dsi, DSI_INTEN), 0);
 }
 
@@ -641,12 +680,12 @@ static void IrqStart(MW_ADAPTER *A, MW_MTDISP *D)
 static void IrqProbe(MW_ADAPTER *A, MW_MTDISP *D)
 {
     if (D->FrameDones >= MTD_PROBE_DONES) {
-        (void)MtdSync(A, SyncIrqConfirmed, D);
+        (void)MwSynchronize(A, SyncIrqConfirmed, D);
         MwMt6789Rec(A, MT_STEP_SCAN_IRQ, STATUS_SUCCESS, 2, D->FrameDones, MtdR(D->Blk[MTD_DSI], DSI_INTEN),
                     FrameDoneMilliHz(D));
         RecMode(A, D);
     } else if (++D->ProbeTicks >= MTD_PROBE_TICKS) {
-        (void)MtdSync(A, SyncIrqOff, D);
+        (void)MwSynchronize(A, SyncIrqOff, D);
         D->Why = MTD_WHY_IRQ_SILENT;
         MwMt6789Rec(A, MT_STEP_SCAN_IRQ, STATUS_IO_TIMEOUT, 3, D->FrameDones, MtdR(D->Blk[MTD_DSI], DSI_INTSTA),
                     D->ProbeTicks);
@@ -667,6 +706,42 @@ static void FreeDisp(MW_MTDISP *D)
     FreeBacks(D);
     Unmap(D);
     ExFreePoolWithTag(D, MW_TAG);
+}
+
+/* Whether one of the status bits Bits came on since the last look; each is
+ * cleared by a 0, as the stock ISRs do (mtk_disp_rdma.c, mtk_dsi.c). */
+static BOOLEAN Took(PUCHAR Blk, ULONG Reg, ULONG Bits)
+{
+    ULONG sta = Blk != NULL ? MtdR(Blk, Reg) & Bits : 0;
+
+    if (sta != 0)
+        MtdW(Blk, Reg, ~sta);
+    return sta != 0;
+}
+
+/* RDMA0's and DSI0's counted; TRUE if OVL had one. Under the interrupt's
+ * lock: DSI0's status is also the ISR's. */
+static BOOLEAN Underruns(MW_MTDISP *D)
+{
+    D->RdmaUnderruns += Took(D->Blk[MTD_RDMA], RDMA_INT_STATUS, RDMA_INT_UNDERRUN);
+    D->DsiUnderruns += Took(D->Blk[MTD_DSI], DSI_INTSTA, DSI_INT_UNDERRUN);
+    return Took(D->Ovl, OVL_INTSTA, OVL_INT_FME_UND);
+}
+
+static ULONG UnderrunLooks(const MW_MTDISP *D)
+{
+    return D->Underflows + D->RdmaUnderruns + D->DsiUnderruns;
+}
+
+/* The flips not shown and the underruns, if any: at the stop, and as the
+ * underruns grow (MwScanCheck), since a shutdown stops nothing. */
+static void RecSums(MW_ADAPTER *A, const MW_MTDISP *D)
+{
+    ULONG refused = (ULONG)A->Mt.FlipRefused;
+
+    if ((refused | UnderrunLooks(D)) != 0)
+        MwMt6789Rec(A, MT_STEP_SCAN_FLIP, STATUS_SUCCESS, MTD_FLIP_EV_SUMS, refused, D->Underflows,
+                    (D->RdmaUnderruns & 0xFFFFu) | D->DsiUnderruns << 16);
 }
 
 /* StartDevice, the framebuffer mapped (display.c MwDisplayStart). */
@@ -699,6 +774,9 @@ void MwScanStart(MW_ADAPTER *A)
     A->ScanSetting = D->Setting != 0;
     D->TakenSeq = A->FlipSeq;
     D->Mode = MTD_MODE_COPY;
+    /* The first touch of the display's blocks, to RecMode's entry below: one
+     * that stops the bus is what the start guard finds (mt6789.h). */
+    MwMt6789Rec(A, MT_STEP_BEGIN | MT_STEP_SCAN_MODE, STATUS_PENDING, 0, 0, 0, 0);
     MapBlocks(A, D);
     why = FindLayer(A, D);
     if (why == 0)
@@ -715,6 +793,8 @@ void MwScanStart(MW_ADAPTER *A)
             pa[i] = (mts_u64)D->BackPa[i].QuadPart;
         StartPhase(A, D);
         MtsFlipsInit(&D->F, A->Fb.PhysicAddress.LowPart, pa, D->Backs, D->TakenSeq);
+        (void)Underruns(D);         /* the firmware's own are not counted */
+        D->RdmaUnderruns = D->DsiUnderruns = 0;
         D->Mode = MTD_MODE_BLANK;
         MtdIoStart(A, D);
     }
@@ -730,10 +810,11 @@ void MwScanStart(MW_ADAPTER *A)
     MwLog(A, L"ScanOutAtStart", (ULONG)D->Mode | why << 8);
 }
 
-/* The stop: the framebuffer shows the last picture again, as the next
- * owner (the firmware's, the basic display driver) expects, the interrupt
- * is off, the colour blocks as they were found. PASSIVE_LEVEL, the copy
- * thread and the vsync already stopped (MwAdapterStop). */
+/* The stop: OVL reads the framebuffer again, which display.c has cleared,
+ * as the next owner (the firmware's, the basic display driver) expects, the
+ * interrupt is off, the colour blocks as they were found, also when the
+ * stop comes out of D0. PASSIVE_LEVEL, the copy thread and the vsync
+ * already stopped (MwAdapterStop). */
 void MwScanStop(MW_ADAPTER *A)
 {
     MW_MTDISP *D = A->Mt.Disp;
@@ -746,21 +827,21 @@ void MwScanStop(MW_ADAPTER *A)
     MtdIoQuiet(A, D);
     if (D->Mode != MTD_MODE_COPY && !D->Paused && !D->Bugcheck) {
         LARGE_INTEGER frames;
-        ToFb(A, D, TRUE);
+        ToFb(A, D, FALSE);
         frames.QuadPart = -400000;      /* 40 ms: OVL has read its last frame from a back buffer */
         KeDelayExecutionThread(KernelMode, FALSE, &frames);
     }
     if (!D->Bugcheck)
         MtdIoStop(A, D);
     if (!D->Paused)
-        (void)MtdSync(A, SyncIrqOff, D);
+        (void)MwSynchronize(A, SyncIrqOff, D);
     D->Mode = MTD_MODE_COPY;
+    D->Paused = D->Paused && !AllClocked(D);
     MtdColorStop(A, D);
     MwMt6789Rec(A, MT_STEP_SCAN_STOP, STATUS_SUCCESS, D->F.Latches, D->Copies,
                 (D->F.Deferred & 0xFFFFu) | D->LateLatch << 16, (D->Direct & 0xFFFFu) | D->CopyStale << 16);
-    if (A->Mt.FlipRefused != 0)
-        MwMt6789Rec(A, MT_STEP_SCAN_FLIP, STATUS_SUCCESS, MTD_FLIP_EV_STOP, (ULONG)A->Mt.FlipRefused, 0, 0);
-    (void)MtdSync(A, SyncDetach, A);
+    RecSums(A, D);
+    (void)MwSynchronize(A, SyncDetach, A);
     FreeDisp(D);
 }
 
@@ -783,22 +864,19 @@ static BOOLEAN SyncQueueDirect(PVOID Context)
     if (MtsOlder(D->TakenSeq, c->Seq))
         D->TakenSeq = c->Seq;
     D->Direct++;
-    return TRUE;
+    return SyncUnpark(D);
 }
 
 /* SetVidPnSourceAddress, at DIRQL for an MMIO flip (display.c): TRUE when
  * a scan mode takes the flip. A primary OVL can read in place is queued
- * for the next blank; any other is copied by the copy thread, which the
- * DPC wakes at once. */
+ * for the next blank; what is left for the copy thread (Work) is done as
+ * soon as the DPC wakes it. */
 BOOLEAN MwScanQueue(MW_ADAPTER *A, MW_ALLOCATION *P, LONG Seq)
 {
     MW_MTDISP *D = A->Mt.Disp;
+    BOOLEAN mine = MwScanUsable(A, P);
 
-    if (D == NULL || D->Mode == MTD_MODE_COPY || D->Paused || D->Bugcheck)
-        return FALSE;
-    if (D->IrqParked)
-        (void)MtdSync(A, SyncUnpark, D);
-    if (P != NULL && P->ScanIova != 0 && MwFlipDegrees(A, P) == 0) {
+    if (mine && P->ScanIova != 0 && MwFlipDegrees(A, P) == 0) {
         MTD_CTX c;
         RtlZeroMemory(&c, sizeof(c));
         c.A = A;
@@ -807,20 +885,18 @@ BOOLEAN MwScanQueue(MW_ADAPTER *A, MW_ALLOCATION *P, LONG Seq)
         c.Seq = Seq;
         c.Addr = (ULONG64)A->ScanAddr.QuadPart;
         c.Tick = A->FlipTick;
-        (void)MtdSync(A, SyncQueueDirect, &c);
+        (void)MwSynchronize(A, SyncQueueDirect, &c);
         if (c.Result) {
             A->FlipsScanned++;
             A->LastPath = 1;
             A->CopyBytesAvoided += (ULONG64)(P->Pitch ? P->Pitch : P->Width * 4) * P->Height;
-            return TRUE;
         }
     }
-    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
-        A->Dxgk.DxgkCbQueueDpc(A->Dxgk.DeviceHandle);
-    } else {
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL)
         Wake(A, D);
-    }
-    return TRUE;
+    else if (Work(A, D))
+        A->Dxgk.DxgkCbQueueDpc(A->Dxgk.DeviceHandle);
+    return mine;
 }
 
 /* Whether the scan-out shows the flip's allocation at all, in place or
@@ -919,7 +995,7 @@ static BOOLEAN SyncFilled(PVOID Context)
     c->Result = MtsFilled(&D->F, c->Idx, c->Addr, c->Seq, c->Tick);
     if (MtsOlder(D->TakenSeq, c->Seq))
         D->TakenSeq = c->Seq;
-    return TRUE;
+    return SyncUnpark(D);
 }
 
 /* A copy that could not be made: the buffer is free again and the flip is
@@ -964,7 +1040,7 @@ static void Fallback(MW_ADAPTER *A, MW_MTDISP *D)
     if (from == MTD_MODE_COPY)
         return;
     ToFb(A, D, TRUE);
-    (void)MtdSync(A, SyncCopyMode, D);
+    (void)MwSynchronize(A, SyncCopyMode, D);
     D->Why = (ULONG)why;
     D->Fallbacks++;
     A->ScanOn = 0;
@@ -974,13 +1050,10 @@ static void Fallback(MW_ADAPTER *A, MW_MTDISP *D)
     RecMode(A, D);
 }
 
-/* The copy thread's work in 2a and 2b (command.c CopyThread, CopyLock
- * held, PASSIVE_LEVEL): the newest flip into a free back buffer, turned
- * as MwFlipDegrees says, to be shown from the next blank. FALSE: mode 0,
- * the copy into the framebuffer as before. */
-BOOLEAN MwScanCopy(MW_ADAPTER *A)
+/* The newest flip into a free back buffer, turned as MwFlipDegrees says,
+ * to be shown from the next blank. FALSE: none is free before that. */
+static BOOLEAN CopyNewest(MW_ADAPTER *A, MW_MTDISP *D)
 {
-    MW_MTDISP *D = A->Mt.Disp;
     MTD_CTX c;
     MW_ALLOCATION *p;
     PUCHAR src;
@@ -989,20 +1062,14 @@ BOOLEAN MwScanCopy(MW_ADAPTER *A)
     ULONG64 t0;
     BOOLEAN ok;
 
-    if (D == NULL)
-        return FALSE;
-    if (D->WantFallback != 0) {
-        Fallback(A, D);
-        return FALSE;
-    }
-    if (D->Mode == MTD_MODE_COPY || D->Paused || D->Bugcheck)
-        return FALSE;
     RtlZeroMemory(&c, sizeof(c));
     c.A = A;
     c.D = D;
-    (void)MtdSync(A, SyncSnap, &c);
-    if (c.Result == MTD_SNAP_NO_BACK)
+    (void)MwSynchronize(A, SyncSnap, &c);
+    if (c.Result == MTD_SNAP_NO_BACK) {
         D->CopyNoBack++;
+        return FALSE;
+    }
     if (c.Result == MTD_SNAP_REFUSED) {
         Refused(A, c.Why, c.Format, c.Shape, c.Pitch);
         return TRUE;
@@ -1015,18 +1082,18 @@ BOOLEAN MwScanCopy(MW_ADAPTER *A)
     w = p->Width ? p->Width : A->Fb.Width;
     h = p->Height ? p->Height : A->Fb.Height;
     rp = p->Pitch ? p->Pitch : w * 4;
-    src = MwAllocKva(p, p->Mdl);
+    src = ReadView(p);
     ok = src != NULL && rp >= w * 4 && (SIZE_T)rp * h <= p->Size &&
          MtsFrameCopy(deg, D->BackVa[c.Idx], (long)A->Fb.Pitch, A->Fb.Width, A->Fb.Height, src, (long)rp, w, h);
     if (!ok) {
         D->CopySkips++;
         A->FlipCopySkips++;
-        (void)MtdSync(A, SyncAbandon, &c);
+        (void)MwSynchronize(A, SyncAbandon, &c);
         return TRUE;
     }
     /* The write-combined stores in memory before OVL is pointed there. */
     MkStoreBarrier();
-    (void)MtdSync(A, SyncFilled, &c);
+    (void)MwSynchronize(A, SyncFilled, &c);
     if (c.Result == 0)
         D->CopyStale++;
     D->Copies++;
@@ -1043,20 +1110,7 @@ BOOLEAN MwScanCopy(MW_ADAPTER *A)
         D->LastRotHow = how;
         MwMt6789Rec(A, MT_STEP_SCAN_ROTATE, STATUS_SUCCESS, deg, how, w << 16 | (h & 0xFFFFu), A->RotDeg);
     }
-    /* A flip that came during the copy found the thread busy: once more. */
-    if (A->FlipSeq != D->TakenSeq)
-        KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
     return TRUE;
-}
-
-/* The DPC (adapter.c): a flip taken at DIRQL, or a blank passed, wakes
- * the copy thread. */
-void MwScanDpc(MW_ADAPTER *A)
-{
-    MW_MTDISP *D = A->Mt.Disp;
-
-    if (D != NULL && D->Mode != MTD_MODE_COPY && !D->Paused)
-        Wake(A, D);
 }
 
 /* ---- the blank ---- */
@@ -1076,7 +1130,7 @@ static BOOLEAN SyncLatch(PVOID Context)
     }
     flow = MtdR(D->Ovl, OVL_FLOW_CTRL_DBG);
     old = D->F.Shown.Pa;
-    c->Result = MtsLatch(&D->F, BlankAt(D, flow, Now()), &pa);
+    c->Result = MtsLatch(&D->F, c->AnyTime || BlankAt(D, flow, Now()), &pa);
     if (c->Result == MTS_LATCH_WRITE) {
         MtdW(D->Ovl, OVL_L_ADDR(D->Layer), (ULONG)pa);
         MtiShownMoved(&D->Io, old, pa, Now());
@@ -1087,6 +1141,50 @@ static BOOLEAN SyncLatch(PVOID Context)
     if (c->Result == MTS_LATCH_WRITE || c->Result == MTS_LATCH_SAME)
         ReportShown(c->A, &D->F.Shown);
     return TRUE;
+}
+
+/* 2a's switch while no tick makes it (Untimed), in a blank if one comes
+ * within two frames, as ToFb's. The copy thread. */
+static void LatchUntimed(MW_ADAPTER *A, MW_MTDISP *D)
+{
+    MTD_CTX c;
+
+    RtlZeroMemory(&c, sizeof(c));
+    c.A = A;
+    c.D = D;
+    c.AnyTime = !MtdWaitBlank(A, D, 40000);
+    (void)MwSynchronize(A, SyncLatch, &c);
+}
+
+/* The copy thread's work in 2a and 2b (command.c CopyThread, CopyLock
+ * held). FALSE: mode 0, the copy into the framebuffer as before. The frame
+ * just copied is switched to here as well if no tick is to do it, and with
+ * the vsync off none wakes the thread again for a flip that came during the
+ * copy: it goes on until nothing is left. */
+BOOLEAN MwScanCopy(MW_ADAPTER *A)
+{
+    MW_MTDISP *D = A->Mt.Disp;
+
+    do {
+        if (D == NULL || D->Paused || D->Bugcheck)
+            return FALSE;
+        if (D->WantFallback != 0)
+            Fallback(A, D);
+        if (D->Mode == MTD_MODE_COPY)
+            return FALSE;
+        if (Untimed(A, D))
+            LatchUntimed(A, D);
+        else if (!CopyNewest(A, D))
+            break;
+    } while (Untimed(A, D) || (!A->VsyncOn && Work(A, D)));
+    return TRUE;
+}
+
+/* The DPC (adapter.c): a flip taken at DIRQL, or a blank passed, wakes
+ * the copy thread. */
+void MwScanDpc(MW_ADAPTER *A)
+{
+    Wake(A, A->Mt.Disp);
 }
 
 /* A phase sample from OVL's line counter; OVL_FLOW_CTRL_DBG as read, and
@@ -1151,7 +1249,7 @@ static void Tick2a(MW_ADAPTER *A, MW_MTDISP *D)
             D->SpinUs += us;
         }
     }
-    (void)MtdSync(A, SyncLatch, &c);
+    (void)MwSynchronize(A, SyncLatch, &c);
     if (c.Result == MTS_LATCH_DEFER && A->SourceVisible) {
         if (++D->DeferStreak >= MTD_DEFER_LIMIT)
             WantFallback(A, D, MTD_WHY_DEFER);
@@ -1184,7 +1282,7 @@ ULONG MwScanTick(MW_ADAPTER *A)
     D->Ticks++;
     /* The vsync DPC runs only while dxgkrnl wants vsyncs. */
     if (D->IrqParked)
-        (void)MtdSync(A, SyncUnpark, D);
+        (void)MwSynchronize(A, SyncUnpark, D);
     if (D->IrqProbe)
         IrqProbe(A, D);
     if (D->Mode == MTD_MODE_FRAMEDONE) {
@@ -1199,7 +1297,7 @@ ULONG MwScanTick(MW_ADAPTER *A)
         if (OVL_FSM(MtdR(D->Ovl, OVL_FLOW_CTRL_DBG)) == OVL_FSM_IDLE)
             D->SilentTicks = 0;
         else if (A->SourceVisible && ++D->SilentTicks >= MTD_SILENT_TICKS) {
-            (void)MtdSync(A, SyncIrqOff, D);
+            (void)MwSynchronize(A, SyncIrqOff, D);
             D->Why = MTD_WHY_IRQ_STOPPED;
             MwMt6789Rec(A, MT_STEP_SCAN_IRQ, STATUS_IO_TIMEOUT, 4, D->FrameDones,
                         MtdR(D->Blk[MTD_DSI], DSI_INTSTA), FrameDoneMilliHz(D));
@@ -1298,8 +1396,9 @@ BOOLEAN MwScanIsr(MW_ADAPTER *A)
             }
             A->Dxgk.DxgkCbQueueDpc(A->Dxgk.DeviceHandle);
             /* dxgkrnl wants no vsync and nothing waits: masked until it
-             * does, or a flip comes (MwScanTick, MwScanQueue), so that an
-             * idle desktop takes no interrupt a frame. */
+             * does (MwScanTick) or a frame waits (SyncQueueDirect,
+             * SyncFilled), so that an idle desktop takes no interrupt a
+             * frame. */
             if (!A->VsyncOn && D->F.Pending.Buf == MTS_BUF_NONE) {
                 MtdW(dsi, DSI_INTEN, 0);
                 D->IrqParked = TRUE;
@@ -1316,7 +1415,7 @@ static BOOLEAN SyncCheck(PVOID Context)
     MTD_CTX *c = (MTD_CTX *)Context;
     MW_MTDISP *D = c->D;
     PUCHAR ovl = D->Ovl;
-    ULONG keep = OVL_EN_ON | OVL_EN_BYPASS_SHADOW, sta;
+    ULONG keep = OVL_EN_ON | OVL_EN_BYPASS_SHADOW;
 
     if (D->Paused || D->Bugcheck || D->Mode == MTD_MODE_COPY)
         return TRUE;
@@ -1329,10 +1428,8 @@ static BOOLEAN SyncCheck(PVOID Context)
     if ((MtdR(ovl, OVL_EN) & keep) != (D->OvlEn & keep) || !(MtdR(ovl, OVL_SRC_CON) & (1u << D->Layer)) ||
         (MtdR(ovl, OVL_L_CON(D->Layer)) & OVL_L_CON_FLIPS) != (D->LayerCon & OVL_L_CON_FLIPS))
         c->Why = MTD_WHY_STATE;
-    sta = MtdR(ovl, OVL_INTSTA);
-    if (sta & OVL_INT_FME_UND) {
+    if (Underruns(D)) {
         D->Underflows++;
-        MtdW(ovl, OVL_INTSTA, ~OVL_INT_FME_UND);
         if (++D->UnderflowChecks >= MTD_UNDERFLOW_CHECKS)
             c->Why = MTD_WHY_UNDERFLOW;
     } else {
@@ -1343,18 +1440,24 @@ static BOOLEAN SyncCheck(PVOID Context)
 
 /* Every 8th vsync (command.c), DISPATCH_LEVEL: the layer still reads what
  * was written, is still on and as found, and OVL does not underflow at
- * every look; otherwise the copy thread goes to copying. */
+ * every look; otherwise the copy thread goes to copying. Underruns of
+ * RDMA0 and DSI0 behind it are only counted; every doubling of the looks
+ * that found one is recorded. */
 void MwScanCheck(MW_ADAPTER *A)
 {
     MW_MTDISP *D = A->Mt.Disp;
     MTD_CTX c;
+    ULONG was;
 
     if (D == NULL || D->Mode == MTD_MODE_COPY || D->Paused || D->Bugcheck || D->WantFallback != 0)
         return;
     RtlZeroMemory(&c, sizeof(c));
     c.A = A;
     c.D = D;
-    (void)MtdSync(A, SyncCheck, &c);
+    was = UnderrunLooks(D);
+    (void)MwSynchronize(A, SyncCheck, &c);
+    if ((UnderrunLooks(D) ^ was) > was)
+        RecSums(A, D);
     if (c.Why == 0)
         c.Why = MtdIoCheck(A, D);
     if (c.Why != 0)
@@ -1385,32 +1488,54 @@ static BOOLEAN SyncResume(PVOID Context)
 
 /* Leaving D0: the last picture into the framebuffer and OVL there, the
  * interrupt off, no register touched until D0 again. In D0 again: the
- * layer must read the framebuffer as it was found, or copying it is. */
+ * display asked back from the firmware and the loader, who drew the
+ * progress of a hibernation (DxgkDdiSetPowerState); the layer must read the
+ * framebuffer as it was found, every block clocked, or copying it is, and
+ * still no register touched while one is not. The source is invisible, so
+ * the picture black, until dxgkrnl has the first frame and says otherwise
+ * ("PnP start operation", Plug and Play (PnP) in WDDM 1.2 and later); the
+ * panel lights after this (adapter.c MwSetPowerState). */
 static void Power(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN On)
 {
+    DXGK_DISPLAY_INFORMATION fb;
+    NTSTATUS st;
     ULONG why = 0;
+    BOOLEAN clocked;
 
     if (!On) {
         if (D->Paused)
             return;
+        ExAcquireFastMutex(&A->CopyLock);       /* after a copy or a switch under way */
         if (D->Mode != MTD_MODE_COPY)
             ToFb(A, D, TRUE);
-        (void)MtdSync(A, SyncPause, D);
+        (void)MwSynchronize(A, SyncPause, D);
+        ExReleaseFastMutex(&A->CopyLock);
         MwMt6789Rec(A, MT_STEP_SCAN_POWER, STATUS_SUCCESS, 0, (ULONG)D->Mode, D->IrqProbe, D->Why);
         return;
     }
     if (!D->Paused)
         return;
-    if (D->Mode != MTD_MODE_COPY) {
+    RtlZeroMemory(&fb, sizeof(fb));
+    st = A->Dxgk.DxgkCbAcquirePostDisplayOwnership(A->Dxgk.DeviceHandle, &fb);
+    MwLog(A, L"AcquirePostDisplayD0", (ULONG)st);
+    clocked = AllClocked(D);
+    if (!clocked || (NT_SUCCESS(st) && fb.Width != 0 &&
+                     (fb.PhysicAddress.QuadPart != A->Fb.PhysicAddress.QuadPart || fb.Pitch != A->Fb.Pitch)))
+        why = MTD_WHY_STATE;
+    ExAcquireFastMutex(&A->CopyLock);
+    A->SourceVisible = FALSE;
+    if (A->FbVa != NULL)
+        RtlZeroMemory(A->FbVa, A->FbSize);
+    ExReleaseFastMutex(&A->CopyLock);
+    if (why == 0 && D->Mode != MTD_MODE_COPY) {
         PUCHAR ovl = D->Ovl;
         ULONG keep = OVL_EN_ON | OVL_EN_BYPASS_SHADOW;
-        if (!Clocked(D, D->OvlIndex == 0 ? MTD_OVL : MTD_OVL2L) ||
-            MtdR(ovl, OVL_L_ADDR(D->Layer)) != A->Fb.PhysicAddress.LowPart ||
+        if (MtdR(ovl, OVL_L_ADDR(D->Layer)) != A->Fb.PhysicAddress.LowPart ||
             (MtdR(ovl, OVL_EN) & keep) != (D->OvlEn & keep) || !(MtdR(ovl, OVL_SRC_CON) & (1u << D->Layer)))
             why = MTD_WHY_STATE;
+        else
+            why = MtdIoPower(A, D);
     }
-    if (why == 0 && D->Mode != MTD_MODE_COPY)
-        why = MtdIoPower(A, D);
     if (why != 0) {
         LONG from = D->Mode;
         D->Mode = MTD_MODE_COPY;
@@ -1424,13 +1549,14 @@ static void Power(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN On)
         D->LockRecorded = FALSE;
         D->Mode = MTD_MODE_BLANK;
     }
-    (void)MtdSync(A, SyncResume, D);
-    if (D->Mode != MTD_MODE_COPY && D->IrqProbe && D->Blk[MTD_DSI] != NULL) {
-        (void)MtdSync(A, SyncIrqOn, D);
-    } else {
-        D->IrqProbe = FALSE;
+    if (clocked) {
+        (void)MwSynchronize(A, SyncResume, D);
+        if (D->Mode != MTD_MODE_COPY && D->IrqProbe && D->Blk[MTD_DSI] != NULL)
+            (void)MwSynchronize(A, SyncIrqOn, D);
+        else
+            D->IrqProbe = FALSE;
+        MtdColorResume(A, D);
     }
-    MtdColorResume(A, D);
     MwMt6789Rec(A, MT_STEP_SCAN_POWER, why == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL, 1, (ULONG)D->Mode,
                 D->IrqProbe, why);
 }
@@ -1452,7 +1578,7 @@ void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
 /* ---- the rest of the scanout.c API ---- */
 
 /* MwScanToFb's callers want the framebuffer on the screen: a blt present
- * to the primary (its picture copied there first), visibility off (the
+ * to the primary (the newest frame copied there first), visibility off (the
  * framebuffer was just cleared), the bugcheck screen (at once, no lock:
  * interrupts are off). */
 void MwScanToFb(MW_ADAPTER *A)
@@ -1508,8 +1634,25 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
     RtlZeroMemory(&c, sizeof(c));
     c.A = A;
     c.D = D;
-    (void)MtdSync(A, SyncRetake, &c);
+    (void)MwSynchronize(A, SyncRetake, &c);
     Wake(A, D);
+    return TRUE;
+}
+
+/* DxgkDdiGetScanLine (command.c): whether OVL is between frames, else the
+ * row it is at (0 in the blank, as D3DRASTER_STATUS has it). FALSE while
+ * its registers are not to be read. */
+BOOLEAN MwScanLine(MW_ADAPTER *A, BOOLEAN *InBlank, UINT *Line)
+{
+    MW_MTDISP *D = A->Mt.Disp;
+    PUCHAR ovl = D != NULL && !D->Paused ? OvlAny(D) : NULL;
+    ULONG row;
+
+    if (ovl == NULL)
+        return FALSE;
+    *InBlank = FsmWaiting(MtdR(ovl, OVL_FLOW_CTRL_DBG));
+    row = OVL_ROW(MtdR(ovl, OVL_ADDCON_DBG));
+    *Line = *InBlank ? 0 : min(row, A->Fb.Height - 1);
     return TRUE;
 }
 
@@ -1660,13 +1803,13 @@ void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
     c.A = A;
     c.D = D;
     c.P = P;
-    (void)MtdSync(A, SyncForget, &c);
+    (void)MwSynchronize(A, SyncForget, &c);
     if (c.Shown) {
-        PUCHAR src = A->FbVa != NULL ? MwAllocKva(P, P->Mdl) : NULL;
+        PUCHAR src = A->FbVa != NULL ? ReadView(P) : NULL;
         if (src != NULL)
             RtlCopyMemory(A->FbVa, src, A->FbSize);
         (void)MtdWaitBlank(A, D, 40000);
-        (void)MtdSync(A, SyncToFb, &c);
+        (void)MwSynchronize(A, SyncToFb, &c);
         if (c.Idx == MTI_NONE) {
             LARGE_INTEGER frame;
             frame.QuadPart = -200000;   /* 20 ms: OVL is done with the pages */
@@ -1708,7 +1851,7 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *Esc)
     RtlZeroMemory(&c, sizeof(c));
     c.A = A;
     c.D = D;
-    (void)MtdSync(A, SyncShownState, &c);
+    (void)MwSynchronize(A, SyncShownState, &c);
     Esc->Status = (D->Mode != MTD_MODE_COPY ? 1u : 0) | (c.Buf != MTS_BUF_FB ? 4u : 0) |
                   (D->Mode == MTD_MODE_FRAMEDONE ? 8u : 0);
     Esc->Mmu0Status = D->Mode == MTD_MODE_FRAMEDONE ? FrameDoneMilliHz(D) : MtsMilliHz(&D->Ph);

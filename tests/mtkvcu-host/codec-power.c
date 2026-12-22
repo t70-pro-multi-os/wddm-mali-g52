@@ -2,6 +2,7 @@
 /* Register model for the driver core. Status changes are synthetic. */
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "codec_power.h"
 #include "mmu_core.h"
 
@@ -33,9 +34,10 @@ struct model {
 	uint32_t ctl[2], a, b, spm_clock, protect, protect_ack, mux, shadow, pll, uv;
 	uint32_t dec_gate[2], enc_gate;
 	uint32_t stuck_clear, missing_on, stuck_off, stuck_sram;
-	int reject_vote, fail_route_enable, fail_route_restore;
+	int reject_vote, fail_route;
 	struct mmu_core mmu;
 	uint32_t larb[CODEC_ENGINES][MMU_CODEC_PORTS_MAX];
+	uint32_t larb_limit;	/* the request limits' registers */
 	struct event trace[256];
 	unsigned count;
 };
@@ -116,6 +118,8 @@ static void write_island(struct model *m, unsigned e, uint32_t value)
 		assert((value & (ISO | CLK_DIS | SRAM_PDN | RESET)) == (ISO | CLK_DIS | SRAM_PDN));
 		m->a &= ~ack;
 		m->b &= ~(ack & ~m->stuck_off);
+		/* The larb's settings go with the power. */
+		memset(m->larb[e], 0, sizeof(m->larb[e]));
 	}
 	m->ctl[e] = value & ~SRAM_ACK;
 	if ((value & SRAM_PDN) && !(m->stuck_sram & ack))
@@ -216,9 +220,12 @@ static uint32_t *larb_port(struct model *m, unsigned block, uint32_t off)
 	const uint32_t axi = engine == CODEC_VDEC ? DEC_AXI : ENC_AXI;
 
 	assert(block == MMU_BLK_LARB4 || block == MMU_BLK_LARB7);
-	assert(off >= LARB_PORT(0) && off < LARB_PORT(ports) && !(off & 3u));
+	assert(!(off & 3u));
 	live(m, engine);
 	assert(!(m->protect & axi));
+	if (off == LARB_CMD_THRT || off == LARB_SW_FLAG || (off >= LARB_OSTDL(0) && off < LARB_OSTDL(ports)))
+		return &m->larb_limit;
+	assert(off >= LARB_PORT(0) && off < LARB_PORT(ports));
 	return &m->larb[engine][(off - LARB_PORT(0)) / 4u];
 }
 
@@ -232,8 +239,10 @@ static void larb_write(void *ctx, unsigned block, uint32_t off, uint32_t value)
 	struct model *m = ctx;
 	uint32_t *port = larb_port(m, block, off);
 
-	if (off == LARB_PORT(5) && ((value & LARB_MMU_EN) ? m->fail_route_enable : m->fail_route_restore))
+	if (off == LARB_PORT(5) && m->fail_route)
 		return;
+	/* A codec may be at a picture: never back to bypass with the power on. */
+	assert((value & LARB_MMU_EN) || !(*port & LARB_MMU_EN) || port == &m->larb_limit);
 	*port = value;
 }
 
@@ -277,6 +286,15 @@ static void off(const struct model *m)
 	assert(m->protect == (DEC_AXI | ENC_AXI) && m->protect_ack == m->protect);
 	assert(m->dec_gate[0] == 0x40 && m->dec_gate[1] == 0x20 && m->enc_gate == 0x240);
 	assert(!mmu_codec_routed(&m->mmu));
+	for (unsigned port = 0; port < MMU_CODEC_PORTS_MAX; port++)
+		assert(!m->larb[CODEC_VDEC][port] && !m->larb[CODEC_VENC][port]);
+}
+
+/* Not verified off: the table and the ports stay as the codec needs them. */
+static void quarantined(const struct model *m, enum codec_engine e)
+{
+	assert(m->mmu.routed[e == CODEC_VDEC ? MMU_CODEC_VDEC : MMU_CODEC_VENC]);
+	assert(m->uv >= (e == CODEC_VDEC ? 550000u : 600000u));
 }
 
 static void both_engines(void)
@@ -317,12 +335,12 @@ static void both_engines(void)
 	i = then(&m, i, ROUTE, CODEC_VENC, 1);
 	assert(codec_power_put(&p, CODEC_VENC, 3, 0) == CODEC_POWER_OK);
 	assert(m.uv == 550000 && (m.mux & DEC_LANE) == 0x400 && !(m.a & ENC_GS));
-	i = then(&m, i, ROUTE, CODEC_VENC, 0);
 	i = then(&m, i, CODEC_INFRA, 0x2d4, BIT(26));
 	i = then(&m, i, CODEC_INFRA, 0x2d4, BIT(27));
 	i = then(&m, i, CODEC_SPM, 0x348, ON | RESET | SRAM_PDN);
 	i = then(&m, i, CODEC_ENC_GATE, 8, 0x111);
 	i = then(&m, i, CODEC_SPM, 0x348, OFF);
+	i = then(&m, i, ROUTE, CODEC_VENC, 0);
 	(void)then(&m, i, VOTE, 0, 550000);
 
 	assert(codec_power_drop(&p, CODEC_VDEC, 4) == CODEC_POWER_OK);
@@ -366,6 +384,7 @@ static void power_failures(void)
 	m.stuck_off = ENC_GS;
 	assert(codec_power_put(&p, CODEC_VENC, 7, 0) == CODEC_POWER_IO);
 	assert(p.faulted && m.uv == 600000 && m.b & ENC_GS && ! (m.a & ENC_GS));
+	quarantined(&m, CODEC_VENC);
 	unsigned before = m.count;
 	assert(codec_power_drain(&p) == CODEC_POWER_IO && m.count == before);
 	assert(codec_power_get(&p, CODEC_VDEC, 1, 0) == CODEC_POWER_IO && m.uv == 600000);
@@ -375,19 +394,17 @@ static void power_failures(void)
 	m.stuck_sram = DEC_GS;
 	assert(codec_power_drain(&p) == CODEC_POWER_IO);
 	assert(p.faulted && m.uv == 550000 && m.a & DEC_GS && (m.protect & DEC_AXI) == DEC_AXI);
+	quarantined(&m, CODEC_VDEC);
+	assert(m.larb[CODEC_VDEC][13] & LARB_MMU_EN);
 
 	p = init(&m);
-	m.fail_route_enable = 1;
+	m.fail_route = 1;
 	assert(codec_power_get(&p, CODEC_VDEC, 1, 0) == CODEC_POWER_IO && !p.faulted);
 	off(&m);
-
-	m.fail_route_enable = 0;
-	assert(codec_power_get(&p, CODEC_VENC, 1, 0) == CODEC_POWER_OK);
-	m.fail_route_restore = 1;
-	assert(codec_power_drain(&p) == CODEC_POWER_IO && p.faulted);
-	assert(mmu_codec_routed(&m.mmu) && (m.protect_ack & ENC_AXI) == ENC_AXI);
-	assert((m.larb[CODEC_VENC][5] & LARB_MMU_EN) != 0);
-	assert(m.uv == 600000 && (m.a & m.b & ENC_GS) == ENC_GS);
+	m.fail_route = 0;
+	assert(codec_power_get(&p, CODEC_VDEC, 1, 0) == CODEC_POWER_OK);
+	assert(codec_power_drain(&p) == CODEC_POWER_OK);
+	off(&m);
 }
 
 int main(void)

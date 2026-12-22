@@ -14,13 +14,12 @@
  *
  * Preemption (setting TimeSlice, off by default). The scheduler asks for it
  * with DxgkDdiPreemptCommand when a context of higher priority (dwm) has
- * work. The INF's EnablePreemption 0 only stops the policy from asking:
- * dxgkrnl still forces a preemption when a context holds the node past its
- * switch deadline (MwPreemptCommand). With TimeSlice 0 such a request is
- * answered once the queue has drained; with TimeSlice set (and
- * EnablePreemption 1 for the policy requests) a request is answered with
- * DMA_PREEMPTED once nothing of the submissions before it is on the GPU:
- * those not started are handed
+ * work. EnablePreemption 0, which only the Rockchip INF sets, stops no more
+ * than this policy: dxgkrnl still forces a preemption when a context holds
+ * the node past its switch deadline (MwPreemptCommand). With TimeSlice 0 a
+ * request is answered once the queue has drained; with TimeSlice set it is
+ * answered with DMA_PREEMPTED once nothing of the submissions before it is
+ * on the GPU: those not started are handed
  * back, a fragment chain that has run for at least TimeSlice ms is
  * soft-stopped (the Job Manager stops it between tiles and JS_TAIL says
  * where it stopped), and a vertex/tiler chain is let finish. The scheduler
@@ -36,6 +35,9 @@
 #include "wddm2.h"
 #include "vsync_calc.h"
 #include "present_calc.h"
+#ifdef MALI_SOC_MT6789
+#include "mtdisp.h"
+#endif
 
 #define MW_DMA_MAGIC            0x4D57444Du /* 'MWDM' in the private data */
 #define MW_DMA_BUFFER_SIZE      (16 * 1024)
@@ -314,7 +316,7 @@ NTSTATUS APIENTRY MwRender(IN_CONST_HANDLE hContext, DXGKARG_RENDER *Arg)
         MwMaxLong(&a->RenderAllocsMax, (LONG)Arg->AllocationListSize);
         MwMaxLong(&a->RenderCmdsMax, (LONG)count);
     }
-    MwVersionRendered();    /* confirms a WddmProbe once DWM is drawing */
+
     return STATUS_SUCCESS;
 }
 
@@ -618,13 +620,36 @@ BOOLEAN MwAllocLeaving(MW_ALLOCATION *Alloc, PMDL Mdl)
 }
 
 /* The CPU view of a resident allocation, or NULL. */
-static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
+static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl, LONG *W, LONG *H, LONG *Pitch)
 {
-    PUCHAR va;
-    if (Alloc == NULL || Mdl == NULL)
+    PUCHAR va = MwAllocKva(Alloc, Mdl);     /* NULL without an allocation too */
+    ULONG bytes, pitch;
+
+    if (va == NULL)
         return NULL;
-    va = MwAllocKva(Alloc, Mdl);
+    /* The size and the pitch are the UMD's word (MW_ALLOCATION_INFO): no
+     * pixel past a row, no row past the pages. */
+    bytes = MmGetMdlByteCount(Alloc->Kva->Mdl);
+    pitch = Alloc->Pitch ? Alloc->Pitch : Alloc->Width * 4;
+    *W = (LONG)min(Alloc->Width, pitch / 4);
+    *H = pitch != 0 ? (LONG)min(Alloc->Height, bytes / pitch) : 0;
+    *Pitch = (LONG)pitch;
     return va;
+}
+
+/* The CPU's caches may be older than what the GPU wrote to memory: the
+ * driver's own view of the pages is a cached one (MwAllocKva), and only an
+ * RK3576's comes cached from VidMm too (MW_ALLOC_CACHED). */
+static BOOLEAN CpuStale(const MW_ADAPTER *A, ULONG Flags)
+{
+    if (Flags & MW_ALLOC_CPU)
+        return FALSE;           /* only the CPU writes it */
+#ifdef MALI_SOC_MT6789
+    UNREFERENCED_PARAMETER(A);
+    return TRUE;                /* GPU0's _CCA is 0, its COHERENCY_ENABLE none */
+#else
+    return A->Csf != NULL || (Flags & MW_ALLOC_CACHED) != 0;
+#endif
 }
 
 static void ClipRect(RECT *R, LONG W, LONG H)
@@ -633,6 +658,27 @@ static void ClipRect(RECT *R, LONG W, LONG H)
     if (R->top < 0) R->top = 0;
     if (R->right > W) R->right = W;
     if (R->bottom > H) R->bottom = H;
+}
+
+/* R, inside the destination already, to what the source has pixels for, and
+ * *Dx, *Dy from there to the source. In 64 bits: dxgkrnl clips a present's
+ * destination (DXGKARG_PRESENT), its source rectangle is the caller's word. */
+static void ClipToSource(RECT *R, const MW_PRESENT_OP *Op, LONG W, LONG H, LONG *Dx, LONG *Dy)
+{
+    LONG64 dx = (LONG64)Op->SrcRect.left - Op->DstRect.left, dy = (LONG64)Op->SrcRect.top - Op->DstRect.top;
+    LONG64 left = max((LONG64)R->left, -dx), top = max((LONG64)R->top, -dy);
+    LONG64 right = min((LONG64)R->right, W - dx), bottom = min((LONG64)R->bottom, H - dy);
+
+    if (left >= right || top >= bottom) {
+        RtlZeroMemory(R, sizeof(*R));
+        return;
+    }
+    R->left = (LONG)left;
+    R->top = (LONG)top;
+    R->right = (LONG)right;
+    R->bottom = (LONG)bottom;
+    *Dx = (LONG)dx;
+    *Dy = (LONG)dy;
 }
 
 /* ---- the present trace (Pt*, docs/G610-M4.md) ----
@@ -897,6 +943,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
 {
     PUCHAR dst, src = NULL;
     LONG dstW, dstH, dstPitch, srcPitch = 0, srcW = 0, srcH = 0;
+    BOOLEAN gpuDst = FALSE;     /* the GPU reads the destination, and may have written it */
     ULONG n = Op->NumRects ? Op->NumRects : 1;
     ULONG64 t0 = MwTick(), longest = 0;
     UINT rot = 0;
@@ -937,28 +984,22 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         dstH = (LONG)lh;
         dstPitch = (LONG)A->Fb.Pitch;
     } else {
-        dst = AllocationVa(Op->Dst, DstMdl);
+        dst = AllocationVa(Op->Dst, DstMdl, &dstW, &dstH, &dstPitch);
         if (dst == NULL) {
             A->PresentSkips++;
             return;
         }
-        dstW = (LONG)Op->Dst->Width;
-        dstH = (LONG)Op->Dst->Height;
-        dstPitch = (LONG)(Op->Dst->Pitch ? Op->Dst->Pitch : Op->Dst->Width * 4);
+        gpuDst = CpuStale(A, Op->Dst->Flags);
     }
     if (Op->Kind == MW_PRESENT_BLT) {
-        src = AllocationVa(Op->Src, SrcMdl);
+        src = AllocationVa(Op->Src, SrcMdl, &srcW, &srcH, &srcPitch);
         if (src == NULL) {
             A->PresentSkips++;
             return;
         }
-        srcW = (LONG)Op->Src->Width;
-        srcH = (LONG)Op->Src->Height;
-        srcPitch = (LONG)(Op->Src->Pitch ? Op->Src->Pitch : Op->Src->Width * 4);
-        /* A cached source the GPU drew into: the CPU's caches hold the
-         * frame before it (cache.asm). The rows this present reads. */
-        if (((Op->Src->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED ||
-             (A->Csf != NULL && !(Op->Src->Flags & MW_ALLOC_CPU))) && srcW > 0 && srcH > 0) {
+        /* A source the GPU drew into: the CPU's caches hold the frame
+         * before it (cache.asm). The rows this present reads. */
+        if (CpuStale(A, Op->Src->Flags) && srcW > 0 && srcH > 0) {
             LONG top = Op->SrcRect.top < 0 ? 0 : Op->SrcRect.top;
             LONG bottom = Op->SrcRect.bottom > srcH ? srcH : Op->SrcRect.bottom;
             if (bottom > top)
@@ -968,16 +1009,11 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
 
     for (ULONG i = 0; i < n; i++) {
         RECT r = Op->NumRects ? Op->Rects[i] : Op->DstRect;
-        LONG dx = Op->SrcRect.left - Op->DstRect.left, dy = Op->SrcRect.top - Op->DstRect.top;
+        LONG dx = 0, dy = 0;
 
         ClipRect(&r, dstW, dstH);
-        if (Op->Kind == MW_PRESENT_BLT) {
-            /* Keep the source side inside the source too. */
-            if (r.left + dx < 0) r.left = -dx;
-            if (r.top + dy < 0) r.top = -dy;
-            if (r.right + dx > srcW) r.right = srcW - dx;
-            if (r.bottom + dy > srcH) r.bottom = srcH - dy;
-        }
+        if (Op->Kind == MW_PRESENT_BLT)
+            ClipToSource(&r, Op, srcW, srcH, &dx, &dy);
         if (r.right <= r.left || r.bottom <= r.top)
             continue;
         if (rot != 0) {
@@ -1003,6 +1039,10 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             (void)PtBefore(A, dst == A->FbVa ? 1 : 2, Op->Src, SrcMdl, src, srcPitch, dst, dstPitch,
                            dst == A->FbVa ? (ULONG64)A->Fb.PhysicAddress.QuadPart : PtPa(Op->Dst, DstMdl),
                            &r, dx, dy);
+        /* What the GPU wrote beside the rectangle shares its first and last
+         * lines: read from memory again. */
+        if (gpuDst)
+            MwDcCleanInvalidate(dst + (SIZE_T)r.top * dstPitch, (SIZE_T)(r.bottom - r.top) * dstPitch);
         for (LONG y = r.top; y < r.bottom; y++) {
             ULONG *d = (ULONG *)(dst + (SIZE_T)y * dstPitch) + r.left;
             if (Op->Kind == MW_PRESENT_BLT) {
@@ -1016,11 +1056,16 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         }
         if (i == 0 && Op->Kind == MW_PRESENT_BLT)
             PtAfter(A, dst, dstPitch, &r);
+        /* To memory, where the GPU reads it. */
+        if (gpuDst)
+            MwDcClean(dst + (SIZE_T)r.top * dstPitch, (SIZE_T)(r.bottom - r.top) * dstPitch);
     }
     if (Op->Kind == MW_PRESENT_BLT)
         A->PresentBlts++;
     else
         A->PresentFills++;
+    if (dst == A->FbVa)
+        A->PresentsShown++;
     if (rot != 0)
         A->RotPresents++;
     MwTickAdd(&A->PresentBltTicks, &longest, t0);
@@ -1164,8 +1209,10 @@ static void Kick(MW_ADAPTER *A)
 
         /* The GPU off between uses (fstate_calc.h): work waits for the
          * power-on, which the DPC asks for; what has no work completes. A
-         * preemption is answered below without it: nothing held has run. */
-        if (A->GpuHeld && A->GpuUp && s->Next < s->Count) {
+         * preemption is answered below without it: nothing held has run.
+         * But not before the reset of a chain that has (FailHead). */
+        if (A->GpuHeld && A->GpuUp && (s->Next < s->Count || s->AfterReset)) {
+            held = s->AfterReset;
             InterlockedExchange(&A->GpuWake, 1);
             A->NeedDpc = TRUE;
             break;
@@ -1282,6 +1329,42 @@ static void MaybeStop(MW_ADAPTER *A)
     A->SoftStops++;
 }
 
+/* The GPU from its reset on, at the interrupt's level. On the MT6789 only
+ * stopped here, its interrupts masked and work held: an ISR must not wait
+ * for a reset, up to half a second (maligpu.c), so the worker does that at
+ * PASSIVE_LEVEL (MwCommandGpuRecover). */
+static void StartOver(MW_ADAPTER *A)
+{
+    A->Gpu.Resets++;
+#ifdef MALI_SOC_MT6789
+    A->GpuHeld = TRUE;
+    MkGpuStop(&A->Gpu);
+    InterlockedExchange(&A->GpuRecover, 1);
+    A->NeedDpc = TRUE;
+#else
+    A->GpuUp = MkGpuBringup(&A->Gpu);
+#endif
+}
+
+/* The head's chain failed. The rest of the submission is dropped (its later
+ * chains depend on it) and the GPU started over: a fault leaves the address
+ * space stopped, and a chain that timed out may still be writing. The fence
+ * is not reported before the reset is done, as panfrost ends such a job
+ * after panfrost_reset (panfrost_job.c, panfrost_job_timedout): VidMm may
+ * hand its memory on from there. */
+static void FailHead(MW_ADAPTER *A)
+{
+    MW_SUBMISSION *s = &A->Queue[A->QHead];
+
+    A->JobsFailed++;
+    /* Above 600 MHz a fault may be the clock: back to 594 MHz first. */
+    MwGpuClkFallback(A);
+    s->Next = s->Count;
+    s->ResumeTail = 0;
+    s->AfterReset = TRUE;
+    StartOver(A);
+}
+
 /* Collect the running chain's outcome. TRUE if it finished, either way, or
  * stopped. */
 static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
@@ -1295,13 +1378,15 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
         return FALSE;
     if (!gpu->Ready) {
         /* The GPU went down under a chain (MwCommandGpuStop): ended and
-         * failed, its registers not touched. */
+         * failed, its registers not touched. In D3 its fence waits for the
+         * power-on, as FailHead's does; a stop completes it. */
         JobEnded(A, MW_PERF_JOB_FAILED, CheckTimeout);
         ChainOff(A);
         A->StopAsked = FALSE;
         A->JobsFailed++;
         A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
         A->Queue[A->QHead].ResumeTail = 0;
+        A->Queue[A->QHead].AfterReset = A->GpuHeld;
         return TRUE;
     }
     bits = MkJobTakeStatus(gpu, slot);
@@ -1354,28 +1439,9 @@ static BOOLEAN Reap(MW_ADAPTER *A, BOOLEAN CheckTimeout)
         A->JobsDone++;
         return TRUE;
     }
-    /* A fault leaves the address space stopped: start the GPU over, and
-     * drop the rest of this submission (its later chains depend on it). */
-    A->JobsFailed++;
-    /* Above 600 MHz a fault may be the clock: back to 594 MHz first. */
-    MwGpuClkFallback(A);
     A->LastFaultStatus = gpu->LastMmuFault;
     A->LastFaultAddress = gpu->LastFaultAddress;
-    A->Queue[A->QHead].Next = A->Queue[A->QHead].Count;
-    A->Queue[A->QHead].ResumeTail = 0;
-    gpu->Resets++;
-#ifdef MALI_SOC_MT6789
-    /* An ISR must not poll GPU reset/core/AS registers for up to 81 ms.
-     * Hold new jobs, mask this GPU's IRQs and let the PASSIVE worker reset
-     * it after the DPC has left interrupt level. */
-    A->GpuHeld = TRUE;
-    MkGpuStop(gpu);
-    InterlockedExchange(&A->GpuRecover, 1);
-    A->NeedDpc = TRUE;
-#else
-    if (!MkGpuBringup(gpu))
-        A->GpuUp = FALSE;
-#endif
+    FailHead(A);
     return TRUE;
 }
 
@@ -1394,7 +1460,6 @@ BOOLEAN MwJobInterrupt(MW_ADAPTER *A)
 typedef struct {
     MW_ADAPTER *A;
     const MW_SUBMISSION *New;
-    NTSTATUS Status;
 } MW_SYNC;
 
 static BOOLEAN SyncSubmit(PVOID Context)
@@ -1402,10 +1467,9 @@ static BOOLEAN SyncSubmit(PVOID Context)
     MW_SYNC *s = (MW_SYNC *)Context;
     MW_ADAPTER *a = s->A;
 
-    if (a->QCount == MW_QUEUE_DEPTH) {
-        s->Status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    a->LastSubmittedFence = s->New->FenceId;
+    if (a->QCount == MW_QUEUE_DEPTH)
         return FALSE;
-    }
     MW_SUBMISSION *q = &a->Queue[(a->QHead + a->QCount) % MW_QUEUE_DEPTH];
     MW_CONTEXT *c = s->New->Ctx;
 
@@ -1436,7 +1500,6 @@ static BOOLEAN SyncSubmit(PVOID Context)
         }
     }
     a->QCount++;
-    a->LastSubmittedFence = s->New->FenceId;
     {
         MW_SUB_REC *r = &a->SubLog[a->SubLogNext++ % MW_SUB_LOG];
         r->Fence = s->New->FenceId;
@@ -1449,7 +1512,6 @@ static BOOLEAN SyncSubmit(PVOID Context)
         a->NeedDpc = FALSE;
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
     }
-    s->Status = STATUS_SUCCESS;
     return TRUE;
 }
 
@@ -1469,11 +1531,14 @@ static BOOLEAN SyncPoll(PVOID Context)
     return a->QCount != 0 || a->PreemptPending;
 }
 
-static BOOLEAN Synchronize(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context)
+BOOLEAN MwSynchronize(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context)
 {
     BOOLEAN ret = FALSE;
-    NTSTATUS st = A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, Routine, Context, 0, &ret);
-    return NT_SUCCESS(st) && ret;
+
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL &&
+        NT_SUCCESS(A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, Routine, Context, 0, &ret)))
+        return ret;
+    return Routine(Context);
 }
 
 /* The fallback for interrupts that never arrive, and the job timeout. */
@@ -1488,7 +1553,7 @@ static VOID PollDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         InterlockedExchange(&a->PollArmed, 0);
         return;
     }
-    if (Synchronize(a, SyncPoll, a)) {
+    if (MwSynchronize(a, SyncPoll, a)) {
         MwArmPoll(a);
         return;
     }
@@ -1616,9 +1681,8 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
      * copy left in the caches would be read again instead of this frame:
      * stale 64-byte blocks where the picture changes (the Start menu on
      * the 4M, 2026-12-16). Out of the caches first, as the blt present
-     * does for a cached source. A primary only the CPU writes has nothing
-     * to lose. */
-    if (A->Csf != NULL && !(P->Flags & MW_ALLOC_CPU) && P->Size != 0) {
+     * does. A primary only the CPU writes has nothing to lose. */
+    if (CpuStale(A, P->Flags) && P->Size != 0) {
         SIZE_T len = P->Size;
         if (P->MdlPages != 0 && len > ((SIZE_T)P->MdlPages << PAGE_SHIFT))
             len = (SIZE_T)P->MdlPages << PAGE_SHIFT;
@@ -1633,7 +1697,7 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
             l.Top = 0;
             l.Right = (long)P->Width;
             l.Bottom = (long)P->Height;
-            if (rp < P->Width * 4 || (SIZE_T)rp * P->Height > P->Size) {
+            if (rp < P->Width * 4 || (SIZE_T)rp * P->Height > MmGetMdlByteCount(P->Kva->Mdl)) {
                 A->FlipCopySkips++;
                 return;
             }
@@ -1651,6 +1715,10 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     w = min(P->Width ? P->Width : sw, sw);
     h = min(P->Height ? P->Height : sh, sh);
     pitch = P->Pitch ? P->Pitch : w * 4;
+    if (pitch < w * 4 || (SIZE_T)pitch * h > MmGetMdlByteCount(P->Kva->Mdl)) {
+        A->FlipCopySkips++;     /* the UMD's word for it, past the pages it has */
+        return;
+    }
     {
         RECT r = {0, 0, (LONG)w, (LONG)h};
         ULONG nz;
@@ -1781,7 +1849,7 @@ static VOID VsyncDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
         MwScanCheck(a);
     a->Vsyncs++;
     /* 2: DSI0's frame-done interrupt reports the vsync (2b). */
-    if (scan != 2 && Synchronize(a, SyncVsync, a))
+    if (scan != 2 && MwSynchronize(a, SyncVsync, a))
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
 
@@ -1944,14 +2012,14 @@ static void PresentsInOrder(MW_ADAPTER *A)
     for (;;) {
         RtlZeroMemory(&t, sizeof(t));
         t.A = A;
-        if (!Synchronize(A, SyncPresentTake, &t) || !t.Got)
+        if (!MwSynchronize(A, SyncPresentTake, &t) || !t.Got)
             return;
         /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
         if (MwHpdFbEnter(A)) {
             DoPresent(A, &t.Op);
             MwHpdFbLeave(A);
         }
-        (void)Synchronize(A, SyncPresentEnd, &t);
+        (void)MwSynchronize(A, SyncPresentEnd, &t);
     }
 }
 
@@ -2061,22 +2129,10 @@ void MwCopyForget(MW_ADAPTER *A, MW_ALLOCATION *Alloc, BOOLEAN Freed)
 
 void MwCommandInit(MW_ADAPTER *A)
 {
-    HANDLE h;
-    OBJECT_ATTRIBUTES oa;
-
-    A->Stopping = FALSE;
     ExInitializeFastMutex(&A->CopyLock);
     KeInitializeSpinLock(&A->LiveLock);
     InitializeListHead(&A->LiveAllocs);
     KeInitializeEvent(&A->CopyEvent, SynchronizationEvent, FALSE);
-    A->CopyStop = FALSE;
-    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, CopyThread, A))) {
-        if (!NT_SUCCESS(ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
-                                                  (PVOID *)&A->CopyThread, NULL)))
-            A->CopyThread = NULL;       /* it runs, idle; the DPC copies */
-        ZwClose(h);
-    }
     KeInitializeTimer(&A->PollTimer);
     KeInitializeDpc(&A->PollDpc, PollDpc, A);
     KeInitializeTimer(&A->VsyncTimer);
@@ -2084,6 +2140,39 @@ void MwCommandInit(MW_ADAPTER *A)
     /* Without it (it cannot fail but for memory) VsyncTimer 1 falls back
      * to the KTIMER. */
     A->VsyncEx = ExAllocateTimer(VsyncExCallback, A, EX_TIMER_HIGH_RESOLUTION);
+}
+
+/* An adapter can be stopped and started again without being removed
+ * (DxgkDdiStopDevice): what MwCommandStop ended begins anew, and nothing
+ * of the queue before is left. No interrupt is connected yet. */
+void MwCommandStart(MW_ADAPTER *A)
+{
+    HANDLE h;
+    OBJECT_ATTRIBUTES oa;
+
+    ChainOff(A);
+    A->QHead = A->QCount = 0;
+    A->NeedDpc = A->StopAsked = A->PreemptPending = A->GpuHeld = FALSE;
+    A->LastSubmittedFence = A->LastCompletedFence = A->LastNotifiedFence = 0;
+    A->CopyFence = 0;
+    A->ResetGen++;
+    A->GpuWake = A->GpuRecover = A->PresentWake = A->CopyBusy = 0;
+    A->Stopping = FALSE;
+    if (A->CopyThread != NULL)
+        return;
+    A->CopyStop = FALSE;
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, CopyThread, A))) {
+        if (!NT_SUCCESS(ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                                  (PVOID *)&A->CopyThread, NULL))) {
+            /* Without its object it cannot be waited for: told to end now.
+             * The DPC copies. */
+            A->CopyThread = NULL;
+            A->CopyStop = TRUE;
+            KeSetEvent(&A->CopyEvent, IO_NO_INCREMENT, FALSE);
+        }
+        ZwClose(h);
+    }
 }
 
 /* RemoveDevice: after MwCommandStop; waits for a callback still running. */
@@ -2104,13 +2193,11 @@ static BOOLEAN SyncGpuStop(PVOID Context)
 /* Before the GPU is powered off, PASSIVE_LEVEL: its interrupts masked and
  * it marked not ready inside the interrupt's lock, so no ISR, poll or
  * submission is still reading its registers, and under MmuLock, so no
- * page-table flush is (FlushRange runs only while it is ready). Without a
- * connected interrupt, directly. */
+ * page-table flush is (FlushRange runs only while it is ready). */
 void MwCommandGpuStop(MW_ADAPTER *A)
 {
     ExAcquireFastMutex(&A->MmuLock);
-    if (!Synchronize(A, SyncGpuStop, A))
-        MkGpuStop(&A->Gpu);
+    (void)MwSynchronize(A, SyncGpuStop, A);
     ExReleaseFastMutex(&A->MmuLock);
 }
 
@@ -2147,8 +2234,7 @@ BOOLEAN MwCommandGpuQuiesce(MW_ADAPTER *A, BOOLEAN Force, PULONG Running, PULONG
     q.A = A;
     q.Force = Force;
     ExAcquireFastMutex(&A->MmuLock);
-    if (!Synchronize(A, SyncQuiesce, &q))
-        (void)SyncQuiesce(&q);
+    (void)MwSynchronize(A, SyncQuiesce, &q);
     ExReleaseFastMutex(&A->MmuLock);
     *Running = q.Running;
     *Queued = q.Queued;
@@ -2160,6 +2246,9 @@ static BOOLEAN SyncRelease(PVOID Context)
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
 
     a->GpuHeld = FALSE;
+    /* Reset, or off: nothing of the failed chain's is left on it. */
+    if (a->QCount != 0)
+        a->Queue[a->QHead].AfterReset = FALSE;
     Kick(a);
     if (a->NeedDpc) {
         a->NeedDpc = FALSE;
@@ -2168,12 +2257,11 @@ static BOOLEAN SyncRelease(PVOID Context)
     return TRUE;
 }
 
-/* After the power-on (or after it failed, GpuUp FALSE): what waits runs,
- * or completes without running. */
+/* After the power-on or a reset (or, the GPU not ready, once neither can be
+ * had): what waits runs, or completes without running. */
 void MwCommandGpuRelease(MW_ADAPTER *A)
 {
-    if (!Synchronize(A, SyncRelease, A))
-        A->GpuHeld = FALSE;
+    (void)MwSynchronize(A, SyncRelease, A);
 }
 
 /* PASSIVE_LEVEL, between MwFsRecoveryBegin/End. No mutex or interrupt lock
@@ -2192,12 +2280,58 @@ void MwCommandGpuRecover(MW_ADAPTER *A)
      * will reinitialize it; never touch powered-off MMIO. */
     if (!A->Mt.Fs.S.D0 || !A->Mt.Fs.S.On)
         return;
+    /* A page-table flush under way when the GPU was stopped ends first:
+     * its address-space commands would run into the reset's. One that
+     * comes later finds the GPU not ready (FlushRange). */
+    ExAcquireFastMutex(&A->MmuLock);
+    ExReleaseFastMutex(&A->MmuLock);
     up = A->Gpu.Regs != NULL && A->Gpu.Powered && MkGpuBringup(&A->Gpu);
-    A->GpuUp = up;
     MwLog(A, L"GpuRecover", up ? 1 : 0);
-    MwCommandGpuRelease(A);
+    /* Not up: still held. MwFsRecoveryEnd takes its power, so that nothing
+     * of it runs on, and powers it on again for what waits. */
+    if (up)
+        MwCommandGpuRelease(A);
 #else
     UNREFERENCED_PARAMETER(A);
+#endif
+}
+
+static BOOLEAN SyncStuck(PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+
+    if (!MkMmuStuck(&a->Gpu))
+        return TRUE;            /* a fault's reset or the power-off came first */
+    if (a->Running) {
+        JobEnded(a, MW_PERF_JOB_FAILED, FALSE);
+        ChainOff(a);
+        a->StopAsked = FALSE;
+        FailHead(a);
+    } else {
+        StartOver(a);
+    }
+    Kick(a);
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/* The address space did not take a command (MkMmuStuck): the GPU may still
+ * translate through what was just unmapped, and only a reset clears that
+ * (panfrost_mmu.c, write_cmd: "AS_ACTIVE bit stuck", panfrost_device_
+ * schedule_reset). Before the caller hands the pages back. */
+void MwCommandGpuReset(MW_ADAPTER *A)
+{
+#ifdef MALI_SOC_MT6789
+    if (!MwFsRecoveryBegin(A))
+        return;                 /* the stop has the GPU, and powers it off */
+#endif
+    (void)MwSynchronize(A, SyncStuck, A);
+#ifdef MALI_SOC_MT6789
+    MwCommandGpuRecover(A);
+    MwFsRecoveryEnd(A);
 #endif
 }
 
@@ -2257,8 +2391,7 @@ static NTSTATUS CsfSubmit(MW_ADAPTER *A, const MW_SUBMISSION *Sub)
     if (NT_SUCCESS(st)) {
         sync.A = A;
         sync.New = Sub;
-        sync.Status = STATUS_SUCCESS;
-        (void)Synchronize(A, SyncCsfSubmitted, &sync);
+        (void)MwSynchronize(A, SyncCsfSubmitted, &sync);
     }
     A->Submits++;
     return st;
@@ -2290,8 +2423,7 @@ static void CsfCompleted(void *Owner, ULONG Fence)
     one.FenceId = Fence;
     sync.A = a;
     sync.New = &one;
-    sync.Status = STATUS_SUCCESS;
-    (void)Synchronize(a, SyncCsfCompleted, &sync);
+    (void)MwSynchronize(a, SyncCsfCompleted, &sync);
 }
 
 static BOOLEAN SyncCsfIdle(PVOID Context)
@@ -2339,7 +2471,7 @@ static void CsfPreempted(void *Owner, ULONG Serial)
 
     p.A = (MW_ADAPTER *)Owner;
     p.Serial = Serial;
-    (void)Synchronize(p.A, SyncCsfPreempted, &p);
+    (void)MwSynchronize(p.A, SyncCsfPreempted, &p);
 }
 
 static void CsfIdle(void *Owner)
@@ -2347,7 +2479,7 @@ static void CsfIdle(void *Owner)
     MW_ADAPTER *a = (MW_ADAPTER *)Owner;
 
     if (a->PreemptPending)
-        (void)Synchronize(a, SyncCsfIdle, a);
+        (void)MwSynchronize(a, SyncCsfIdle, a);
 }
 
 void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
@@ -2429,17 +2561,20 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
 
     sync.A = a;
     sync.New = &sub;
-    sync.Status = STATUS_UNSUCCESSFUL;
-    (void)Synchronize(a, SyncSubmit, &sync);
-    if (NT_SUCCESS(sync.Status) && sub.Count != 0 && !a->Stopping &&
-        InterlockedExchange(&a->PollArmed, 1) == 0)
-        MwArmPoll(a);
+    if (!MwSynchronize(a, SyncSubmit, &sync)) {
+        /* More than MW_QUEUE_DEPTH at once, which dxgkrnl does not submit.
+         * Its fence never completes and a TDR sorts it out; a failure from
+         * here is bugcheck 0x119. */
+        MwLog(a, L"SubmitsDropped", ++a->SubmitsDropped);
+    } else if (sub.Count != 0) {
+        if (!a->Stopping && InterlockedExchange(&a->PollArmed, 1) == 0)
+            MwArmPoll(a);
 #ifdef MALI_SOC_MT6789
-    if (NT_SUCCESS(sync.Status) && sub.Count != 0)
         MwMt6789Work(a);
 #endif
+    }
     a->Submits++;
-    return sync.Status;
+    return STATUS_SUCCESS;
 }
 
 typedef struct {
@@ -2511,9 +2646,9 @@ NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEM
     InterlockedIncrement(&a->PreemptCalls);
     InterlockedExchange64(&a->LastPreemptCallTick, (LONG64)MwTick());
     InterlockedExchange((volatile LONG *)&a->LastPreemptCallFence, (LONG)Arg->PreemptionFenceId);
-    /* EnablePreemption 0 (the INF) does not keep this from being called.
-     * dxgmms2 (22631) has a second path: when it wants another context on
-     * the node and the policy refuses (EnablePreemption 0), it sets a
+    /* EnablePreemption 0 (the Rockchip INF) does not keep this from being
+     * called: dxgmms2 (22631) has a second path. When it wants another context
+     * on the node and the policy refuses (EnablePreemption 0), it sets a
      * deadline (VidSchiSwitchContextWithCheck, node +0x80/+0x88), and if
      * the same context still holds the hardware queue when it passes,
      * VidSchiCheckHwProgress -> VidSchiNeedToForcePreemptNode ->
@@ -2538,10 +2673,10 @@ NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEM
          * it so far is before the cut. */
         if (a->CsfCsg >= 2)
             p.Serial = MwCsfPreempt(a->Csf);
-        (void)Synchronize(a, SyncCsfPreempt, &p);
+        (void)MwSynchronize(a, SyncCsfPreempt, &p);
         return STATUS_SUCCESS;
     }
-    (void)Synchronize(a, SyncPreempt, &p);
+    (void)MwSynchronize(a, SyncPreempt, &p);
     /* The poll timer takes the stop once the slice is up. */
     if (!a->Stopping && a->PreemptPending && InterlockedExchange(&a->PollArmed, 1) == 0)
         MwArmPoll(a);
@@ -2551,7 +2686,7 @@ NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEM
 NTSTATUS APIENTRY MwQueryCurrentFence(IN_CONST_HANDLE hAdapter, DXGKARG_QUERYCURRENTFENCE *Arg)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
-    Arg->CurrentFence = Arg->NodeOrdinal == MW_COPY_NODE ? MwCopyNodeFence() : a->LastCompletedFence;
+    Arg->CurrentFence = Arg->NodeOrdinal == MW_COPY_NODE ? MwCopyNodeFence(a) : a->LastCompletedFence;
     return STATUS_SUCCESS;
 }
 
@@ -2622,7 +2757,7 @@ static void TdrSnap(MW_ADAPTER *a)
     t->LastNotifiedNode = a->LastNotifiedNode;
     {
         ULONG c[2];
-        Mw2xCounters(c, 2);         /* copy-node submits and fence */
+        Mw2xCounters(a, c, 2);      /* copy-node submits and fence */
         t->CopySubmits = c[0];
         t->CopyFence = c[1];
     }
@@ -2637,7 +2772,7 @@ static void TdrSnap(MW_ADAPTER *a)
     t->LastPreemptFence = a->LastPreemptCallFence;
     {
         ULONG c[9];
-        Mw2xCounters(c, 9);
+        Mw2xCounters(a, c, 9);
         t->CopyPreempts = c[8];
     }
     t->Node0Submits = a->Submissions;
@@ -2674,8 +2809,15 @@ static BOOLEAN SyncReset(PVOID Context)
     ChainOff(a);
     /* A TDR above 600 MHz: 594 MHz now, counted for the fault policy. */
     MwGpuClkResetFault(a);
+    /* What dxgkrnl takes for the node's last completed fence from here on
+     * (Microsoft Learn, "TDR changes in Windows 8"): after an adapter-wide
+     * reset the last one submitted, after an engine's the packet aborted,
+     * the head, and it submits what was behind that again. */
+    if (a->TdrNode == 0xFFFFFFFFu)
+        a->LastCompletedFence = a->LastSubmittedFence;
+    else if (a->QCount != 0)
+        a->LastCompletedFence = a->Queue[a->QHead].FenceId;
     a->QHead = a->QCount = 0;
-    a->NeedDpc = FALSE;
     /* A request waiting is part of what the reset recovers from, and a
      * point saved in a context refers to GPU state the reset discards. */
     a->PreemptPending = FALSE;
@@ -2689,17 +2831,9 @@ static BOOLEAN SyncReset(PVOID Context)
         MwMt6789Rec(a, MT_STEP_RPM_TDR, STATUS_SUCCESS, a->HeldResets, a->TdrNode, a->Gpu.Powered, 0);
 #endif
     } else if (a->Gpu.Regs != NULL) {
-        a->Gpu.Resets++;
-#ifdef MALI_SOC_MT6789
-        /* Only bounded masking under the interrupt lock. The reset DDI is
-         * PASSIVE_LEVEL and does the slow bringup after Synchronize returns. */
-        a->GpuHeld = TRUE;
-        MkGpuStop(&a->Gpu);
-        InterlockedExchange(&a->GpuRecover, 1);
-#else
-        a->GpuUp = MkGpuBringup(&a->Gpu);
-#endif
+        StartOver(a);           /* the DDI brings an MT6789's back (MwCommandGpuRecover) */
     }
+    a->NeedDpc = FALSE;
     return TRUE;
 }
 
@@ -2720,7 +2854,7 @@ static BOOLEAN SyncCsfReset(PVOID Context)
 
 static void CsfReset(MW_ADAPTER *A)
 {
-    (void)Synchronize(A, SyncCsfReset, A);
+    (void)MwSynchronize(A, SyncCsfReset, A);
     A->Gpu.Resets++;
     (void)MwCsfReset(A->Csf);
 }
@@ -2750,7 +2884,7 @@ static NTSTATUS CsfResetEngine(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg)
     ULONG aborted = 0;
     NTSTATUS st;
 
-    (void)Synchronize(A, SyncCsfReset, A);
+    (void)MwSynchronize(A, SyncCsfReset, A);
     A->Gpu.Resets++;
     st = MwCsfResetEngine(A->Csf, &aborted);
     if (!NT_SUCCESS(st)) {
@@ -2764,12 +2898,14 @@ static NTSTATUS CsfResetEngine(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg)
     one.FenceId = aborted;
     sync.A = A;
     sync.New = &one;
-    sync.Status = STATUS_SUCCESS;
-    (void)Synchronize(A, SyncCsfEngineDone, &sync);
+    (void)MwSynchronize(A, SyncCsfEngineDone, &sync);
     MwTdrLogQueue(A);
     return STATUS_SUCCESS;
 }
 
+/* When this returns nothing of the GPU's writes or reads memory any more
+ * (Microsoft Learn, DxgkDdiResetFromTimeout): it has been reset, or its
+ * power is off, and then its next use powers it on again. */
 NTSTATUS APIENTRY MwResetFromTimeout(IN_CONST_HANDLE hAdapter)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
@@ -2783,7 +2919,7 @@ NTSTATUS APIENTRY MwResetFromTimeout(IN_CONST_HANDLE hAdapter)
     if (!MwFsRecoveryBegin(a))
         return STATUS_SUCCESS;
 #endif
-    (void)Synchronize(a, SyncReset, a);
+    (void)MwSynchronize(a, SyncReset, a);
 #ifdef MALI_SOC_MT6789
     MwCommandGpuRecover(a);
     MwFsRecoveryEnd(a);
@@ -2881,9 +3017,9 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
     if (Arg->NodeOrdinal == MW_COPY_NODE) {     /* nothing runs there */
         a->TdrNode = Arg->NodeOrdinal;
-        (void)Synchronize(a, SyncTdrSnapOnly, a);
+        (void)MwSynchronize(a, SyncTdrSnapOnly, a);
         MwTdrLogQueue(a);
-        Arg->LastAbortedFenceId = MwCopyNodeFence();
+        Arg->LastAbortedFenceId = MwCopyNodeFence(a);
         return STATUS_SUCCESS;
     }
     a->TdrNode = Arg->NodeOrdinal;
@@ -2893,12 +3029,11 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
         CsfReset(a);
     } else {
 #ifdef MALI_SOC_MT6789
-        if (!MwFsRecoveryBegin(a)) {
-            Arg->LastAbortedFenceId = a->LastCompletedFence;
-            return STATUS_SUCCESS;
-        }
+        /* Not reset: dxgkrnl goes on to the adapter-wide reset. */
+        if (!MwFsRecoveryBegin(a))
+            return STATUS_DEVICE_NOT_READY;
 #endif
-        (void)Synchronize(a, SyncReset, a);
+        (void)MwSynchronize(a, SyncReset, a);
 #ifdef MALI_SOC_MT6789
         MwCommandGpuRecover(a);
         MwFsRecoveryEnd(a);
@@ -2909,10 +3044,28 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
     return STATUS_SUCCESS;
 }
 
+/* Node 0 makes progress: it has nothing to do, or something of its queue
+ * was submitted, started or ended within the time a chain may take. */
+static BOOLEAN SyncMoving(PVOID Context)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    ULONG64 newest = max(a->LastDoneTick, a->LastChainEndTick);
+
+    if (a->QCount == 0)
+        return TRUE;
+    newest = max(newest, a->Queue[a->QHead].SubmitTick);
+    if (a->Running)
+        newest = max(newest, a->JobStartTick);
+    return MsSince(a, newest, MwTick()) <= MW_JOB_TIMEOUT_MS;
+}
+
 NTSTATUS APIENTRY MwQueryEngineStatus(IN_CONST_HANDLE hAdapter, DXGKARG_QUERYENGINESTATUS *Arg)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    Arg->EngineStatus.Responsive = 1;
+    MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
+
+    Arg->EngineStatus.Value = 0;
+    Arg->EngineStatus.Responsive =
+        a->Csf != NULL || Arg->NodeOrdinal == MW_COPY_NODE || MwSynchronize(a, SyncMoving, a);
     return STATUS_SUCCESS;
 }
 
@@ -2934,7 +3087,7 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
 
     if (Type != DXGK_INTERRUPT_CRTC_VSYNC)
-        return STATUS_SUCCESS;
+        return STATUS_NOT_IMPLEMENTED;
     if (a->Hdmi.Switch)
         InterlockedIncrement(Enable ? &a->Hdmi.IntOn : &a->Hdmi.IntOff);
     if (Enable) {
@@ -2950,15 +3103,18 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
         KeCancelTimer(&a->VsyncTimer);
         VsyncExCancel(a);
     }
-    MwLog(a, L"VsyncOn", (ULONG)a->VsyncOn);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY MwGetScanLine(IN_CONST_HANDLE hAdapter, DXGKARG_GETSCANLINE *Arg)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
     Arg->InVerticalBlank = FALSE;
     Arg->ScanLine = 0;
+#ifdef MALI_SOC_MT6789
+    (void)MwScanLine((MW_ADAPTER *)hAdapter, &Arg->InVerticalBlank, &Arg->ScanLine);
+#else
+    UNREFERENCED_PARAMETER(hAdapter);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -3036,7 +3192,7 @@ NTSTATUS MwPerfSnapshot(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
         return STATUS_NO_MEMORY;
     p.A = A;
     p.D = tmp;
-    (void)Synchronize(A, SyncPerf, &p);
+    (void)MwSynchronize(A, SyncPerf, &p);
     for (ULONG i = 0; i < 2; i++) {
         D->SlotJobs[i] = tmp->SlotJobs[i];
         D->SlotTicks[i] = tmp->SlotTicks[i];

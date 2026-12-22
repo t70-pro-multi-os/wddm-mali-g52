@@ -318,10 +318,10 @@ jobs:
   device-round:
     # tools/device-round on a runner with no GPU0: each script parses in
     # PowerShell 7 and in Windows PowerShell 5.1 (the tablet's), and runs
-    # through to its own stop: a-malikm, b-prepare and b-recover stop at
-    # their checks before changing anything (exit 2), b-check collects
-    # what it can and fails on the missing programs (exit 1). No step may
-    # end in a PowerShell error.
+    # through to its own stop: a-malikm stops at its checks before changing
+    # anything (exit 2), b-recover finds no driver to remove (exit 0),
+    # b-check collects what it can and fails on the missing programs (exit
+    # 1). No step may end in a PowerShell error.
     name: device-round scripts (Windows PowerShell 5.1, no tablet)
     runs-on: windows-11-arm
     steps:
@@ -348,23 +348,22 @@ jobs:
           $b = Join-Path $env:RUNNER_TEMP 'bundle'
           New-Item -ItemType Directory -Force $b | Out-Null
           Copy-Item -Recurse tools\device-round $b
-          $want = [ordered]@{ 'a-malikm' = 2; 'b-prepare' = 2; 'b-recover' = 2; 'b-check' = 1 }
+          $want = [ordered]@{ 'a-malikm' = 2; 'b-recover' = 0; 'b-check' = 1 }
           # Every reason a script stops for on a runner, in its summary: a
           # failed check is not hidden by a later one.
           $reasons = @{
             'a-malikm'  = @('no ACPI\HANA678E device', '0 enabled SPM0 MFG power interfaces', 'malikm\malikm.inf')
-            'b-prepare' = @('did not pass m3test and the synced triangle', '0 packages for ACPI\HANA678C', 'no GPU0', '0 enabled SPM0', 'maliwddm\maliwddm.inf')
-            'b-recover' = @('no MtkDisplay package')
+            'b-recover' = @('no maliwddm or malikm is left')
             'b-check'   = @()
           }
           foreach ($n in $want.Keys) {
             Write-Host "===== $n"
             $pa = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$b\device-round\$n.ps1")
-            if ($n -eq 'b-recover' -or $n -eq 'b-prepare') { $pa += '-NoReboot' }
+            if ($n -eq 'b-recover') { $pa += '-NoReboot' }
             Write-Host "powershell $($pa -join ' ')"
             & powershell.exe @pa
             $code = $LASTEXITCODE
-            $prefix = @{ 'a-malikm' = 'A'; 'b-prepare' = 'B1'; 'b-check' = 'B2'; 'b-recover' = 'R' }[$n]
+            $prefix = @{ 'a-malikm' = 'A'; 'b-check' = 'B'; 'b-recover' = 'R' }[$n]
             $dir = Get-ChildItem "$b\results" -Directory -Filter "$prefix-*" | Sort-Object Name | Select-Object -Last 1
             if (-not $dir) { throw "${n}: no results folder" }
             if (-not (Test-Path "$($dir.FullName).zip")) { throw "${n}: no zip of the results" }
@@ -383,7 +382,6 @@ jobs:
               throw 'b-check: the screen step did not find the probation unset'
             }
           }
-          if (Test-Path C:\mali\keep) { throw 'b-prepare or b-recover changed C:\mali\keep on a runner with nothing to keep' }
           # b-check's expected exit 1 is still in LASTEXITCODE.
           exit 0
 
@@ -756,6 +754,17 @@ jobs:
           Copy-Item pkg\maliwddm\* "$rel\driver\"
           Copy-Item wddm-mali-g52-test.cer $rel
           Copy-Item wddm-mali-g52-test.cer pkg\maliwddm\
+          # For tools/build-mt6789-arm64.py --mesa-bundle: the files as they are
+          # here, and the Mesa run that built the user-mode ones; the other
+          # fields are as that tool writes them, for Mu-Silicium's
+          # build-signed-update.py --gpu-drivers.
+          Get-ChildItem pkg\maliwddm -File |
+            ForEach-Object { "$((Get-FileHash $_.FullName).Hash.ToLower())  maliwddm/$($_.Name)" } |
+            Set-Content -Encoding ascii pkg\SHA256SUMS
+          [ordered]@{ commit = $env:GITHUB_SHA; dirty = $false; build = [int]$env:GITHUB_RUN_NUMBER
+            user_mode = "of Mesa run $env:MESA_RUN ($($env:MESA_SHA.Substring(0, 12)))"
+            mesa_run = $env:MESA_RUN; mesa_commit = $env:MESA_SHA } |
+            ConvertTo-Json | Set-Content -Encoding ascii pkg\source.json
           # The WDDM version probe (docs/WDDM2.md, P1).
           Copy-Item tools\windows\wddm-probe.cmd $rel
           # The "RK3576 GPU" performance counters: lodctr on the installed manifest.

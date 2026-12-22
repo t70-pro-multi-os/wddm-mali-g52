@@ -25,45 +25,71 @@
 
 /* ---- the record ---- */
 
-static void RecFlush(MT_REC *R, BOOLEAN Hard)
+static LONG RecNext(const MT_REC *R)
+{
+    return ((const MT_REC_HEADER *)R->Buf)->Next;
+}
+
+/* The ring to the registry, and on to the disk if an entry in it asked for
+ * that. FALSE, and nothing written, inside another thread's sequence, also
+ * one that began or ended while the ring was copied: its end writes. */
+static BOOLEAN RecFlush(MT_REC *R)
 {
     UNICODE_STRING name = RTL_CONSTANT_STRING(MT_REC_VALUE);
+    LONG held, next, due;
+    BOOLEAN whole;
     HANDLE key;
-    LONG next;
 
     (void)KeWaitForSingleObject(&R->Lock, Executive, KernelMode, FALSE, NULL);
-    next = ((MT_REC_HEADER *)R->Buf)->Next;
+    held = InterlockedCompareExchange(&R->Held, 0, 0);
+    due = InterlockedExchange(&R->Due, 0);
+    next = RecNext(R);
     RtlCopyMemory(R->Copy, R->Buf, MT_REC_BYTES);
-    if (NT_SUCCESS(IoOpenDeviceRegistryKey(R->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key))) {
-        (void)ZwSetValueKey(key, &name, 0, REG_BINARY, R->Copy, MT_REC_BYTES);
-        if (Hard)
-            (void)ZwFlushKey(key);
-        ZwClose(key);
+    whole = InterlockedCompareExchange(&R->Held, 0, 0) == held &&
+            ((held & 1) == 0 || R->Holder == KeGetCurrentThread());
+    if (!whole) {
+        if (due)
+            InterlockedExchange(&R->Due, 1);
+    } else {
+        if (NT_SUCCESS(IoOpenDeviceRegistryKey(R->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key))) {
+            (void)ZwSetValueKey(key, &name, 0, REG_BINARY, R->Copy, MT_REC_BYTES);
+            if (due)
+                (void)ZwFlushKey(key);
+            ZwClose(key);
+        }
+        InterlockedExchange(&R->Flushed, next);
     }
-    InterlockedExchange(&R->Flushed, next);
     KeReleaseMutex(&R->Lock, FALSE);
+    return whole;
 }
 
 static IO_WORKITEM_ROUTINE_EX RecWork;
 
 static void RecQueue(MT_REC *R)
 {
-    if (R->Item != NULL && InterlockedCompareExchange(&R->Queued, 1, 0) == 0)
+    if (InterlockedCompareExchange(&R->Queued, 1, 0) != 0)
+        return;
+    if (ExAcquireRundownProtection(&R->Work))
         IoQueueWorkItemEx(R->Item, RecWork, DelayedWorkQueue, R);
+    else
+        InterlockedExchange(&R->Queued, 0);     /* MtRecClose writes what is left */
 }
 
 static VOID RecWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
 {
     MT_REC *r = (MT_REC *)Context;
+    BOOLEAN wrote;
     UNREFERENCED_PARAMETER(IoObject);
     UNREFERENCED_PARAMETER(Item);
 
-    /* Hard: what comes from above PASSIVE_LEVEL is a job's result or a
-     * GPU reset, the entries worth having after a hang. */
-    RecFlush(r, TRUE);
+    wrote = RecFlush(r);
     InterlockedExchange(&r->Queued, 0);
-    if (((MT_REC_HEADER *)r->Buf)->Next != r->Flushed)
+    /* Again for what came meanwhile: after a write anything new, else once
+     * the sequence is over (if it is not, MtRecEnd finds Queued clear). */
+    if (wrote ? RecNext(r) != r->Flushed : (InterlockedCompareExchange(&r->Held, 0, 0) & 1) == 0)
         RecQueue(r);
+    /* Last: MtRecClose frees r once nobody holds this. */
+    ExReleaseRundownProtection(&r->Work);
 }
 
 void MtRecOpen(MT_REC *R, PDEVICE_OBJECT Pdo, PVOID IoObject, UCHAR Writer)
@@ -78,6 +104,7 @@ void MtRecOpen(MT_REC *R, PDEVICE_OBJECT Pdo, PVOID IoObject, UCHAR Writer)
     R->Pdo = Pdo;
     R->Writer = Writer;
     KeInitializeMutex(&R->Lock, 0);
+    ExInitializeRundownProtection(&R->Work);
     R->Buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, MT_REC_BYTES, MT_TAG);
     R->Copy = (PUCHAR)ExAllocatePool2(POOL_FLAG_PAGED, MT_REC_BYTES, MT_TAG);
     R->Item = (PIO_WORKITEM)ExAllocatePool2(POOL_FLAG_NON_PAGED, IoSizeofWorkItem(), MT_TAG);
@@ -118,17 +145,55 @@ void MtRecPut(MT_REC *R, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C,
         return;
     /* At PASSIVE_LEVEL only: a DPC or an interrupt that runs on top of the
      * quiet thread is not its work. */
-    if (R->Quiet != NULL && irql == PASSIVE_LEVEL && NT_SUCCESS(Status) && R->Quiet == KeGetCurrentThread()) {
+    if (R->Quiet != NULL && irql == PASSIVE_LEVEL && (NT_SUCCESS(Status) || R->Mute) &&
+        R->Quiet == KeGetCurrentThread()) {
         InterlockedIncrement(&R->Quieted);
         return;
     }
     (void)MtRecAppend(R->Buf, R->Writer, Step, Status, (ULONG)(KeQueryInterruptTime() / 10000), A, B, C, D);
-    if (irql == PASSIVE_LEVEL)
-        RecFlush(R, MtRecHard(Step, Status));
-    else if (irql <= DISPATCH_LEVEL)
+    /* What comes from above PASSIVE_LEVEL is a job's result or a GPU reset,
+     * worth having after a hang. */
+    if (irql != PASSIVE_LEVEL || MtRecHard(Step, Status))
+        InterlockedExchange(&R->Due, 1);
+    if (irql > DISPATCH_LEVEL)
+        InterlockedExchange(&R->Pending, 1);
+    else if (irql != PASSIVE_LEVEL)
+        RecQueue(R);
+    else if (R->Holder == KeGetCurrentThread())
+        return;                 /* MtRecEnd's */
+    else if (!R->Lazy)
+        (void)RecFlush(R);
+    else if ((Step & MT_STEP_BEGIN) == 0)
+        RecQueue(R);
+}
+
+BOOLEAN MtRecBegin(MT_REC *R, ULONG Step, BOOLEAN Wait, ULONG A, ULONG B)
+{
+    BOOLEAN hold;
+
+    if (R == NULL || R->Buf == NULL)
+        return FALSE;
+    hold = R->Holder != KeGetCurrentThread() && (R->Lazy || !R->Trial);
+    if (hold) {
+        R->Holder = KeGetCurrentThread();
+        InterlockedIncrement(&R->Held);
+    }
+    MtRecPut(R, Step | MT_STEP_BEGIN, STATUS_PENDING, A, B, 0, 0);
+    if (hold && (Wait || !R->Lazy))
+        (void)RecFlush(R);
+    return hold;
+}
+
+void MtRecEnd(MT_REC *R)
+{
+    R->Holder = NULL;
+    InterlockedIncrement(&R->Held);
+    if (RecNext(R) == R->Flushed)
+        return;
+    if (R->Lazy)
         RecQueue(R);
     else
-        InterlockedExchange(&R->Pending, 1);
+        (void)RecFlush(R);
 }
 
 void MtRecHook(void *Owner, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D)
@@ -146,13 +211,10 @@ void MtRecClose(MT_REC *R)
 {
     if (R->Buf == NULL)
         return;
-    /* The work item only writes the registry: it ends. */
-    while (InterlockedCompareExchange(&R->Queued, 0, 0) != 0) {
-        LARGE_INTEGER d;
-        d.QuadPart = -10LL * 10000;
-        KeDelayExecutionThread(KernelMode, FALSE, &d);
-    }
-    RecFlush(R, TRUE);
+    /* No work item is queued after this, and the last has let go of R. */
+    ExWaitForRundownProtectionRelease(&R->Work);
+    InterlockedExchange(&R->Due, 1);
+    (void)RecFlush(R);
     IoUninitializeWorkItem(R->Item);
     ExFreePoolWithTag(R->Item, MT_TAG);
     ExFreePoolWithTag(R->Copy, MT_TAG);
@@ -193,20 +255,24 @@ static NTSTATUS GuardClear(void *Ctx)
     return st;
 }
 
-static BOOLEAN ProbRead(void *Ctx, ULONG *Limit, ULONG *Boots)
+static BOOLEAN ProbRead(void *Ctx, ULONG *Limit, ULONG *Boots, ULONG *Build)
 {
     if (!DwordRead((HANDLE)Ctx, MT_PROBATION_VALUE, Limit))
         return FALSE;
     if (!DwordRead((HANDLE)Ctx, MT_PROBATION_BOOTS, Boots))
         *Boots = 0;
+    if (!DwordRead((HANDLE)Ctx, MT_PROBATION_BUILD, Build))
+        *Build = 0;
     return TRUE;
 }
 
-static NTSTATUS ProbWrite(void *Ctx, ULONG Boots)
+static NTSTATUS ProbWrite(void *Ctx, ULONG Boots, ULONG Build)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(MT_PROBATION_BOOTS);
-    NTSTATUS st = ZwSetValueKey((HANDLE)Ctx, &name, 0, REG_DWORD, &Boots, sizeof(Boots));
+    UNICODE_STRING boots = RTL_CONSTANT_STRING(MT_PROBATION_BOOTS), build = RTL_CONSTANT_STRING(MT_PROBATION_BUILD);
+    NTSTATUS st = ZwSetValueKey((HANDLE)Ctx, &boots, 0, REG_DWORD, &Boots, sizeof(Boots));
 
+    if (NT_SUCCESS(st))
+        st = ZwSetValueKey((HANDLE)Ctx, &build, 0, REG_DWORD, &Build, sizeof(Build));
     if (NT_SUCCESS(st))
         st = ZwFlushKey((HANDLE)Ctx);
     return st;
@@ -232,14 +298,14 @@ NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params)
     io.ProbRead = ProbRead;
     io.ProbWrite = ProbWrite;
     if (R->Buf != NULL) {
-        st = MtGuardRun(&R->Guard, key != NULL ? &io : NULL, MtRecHook, R);
+        st = MtGuardRun(&R->Guard, R->Build, key != NULL ? &io : NULL, MtRecHook, R, &R->Trial);
     } else {
         /* Without memory for the record nothing was read: the guard has
          * nothing to go by, and the override is left alone. The
          * probation counts all the same. */
         MT_PROBATION p;
 
-        MtProbationCount(key != NULL ? &io : NULL, &p);
+        MtProbationCount(key != NULL ? &io : NULL, R->Build, &p);
         st = MtProbationRefuses(&p) ? MT_GUARD_STATUS : STATUS_SUCCESS;
     }
     if (key != NULL)
@@ -301,10 +367,25 @@ static NTSTATUS HPmicWr(void *Ctx, ULONG Addr, USHORT Value)
     return h->Spm.PmicWrite16(h->Spm.Header.Context, h->Token, Addr, Value);
 }
 
+/* At least Us. The rails' enable times, 200 and 240 us and only when a rail
+ * really goes on, as a wait: a stall holds the processor and is for less
+ * than 50 us (Microsoft Learn, KeStallExecutionProcessor). The 100 us and
+ * less of the domains and clocks stay one: they are in every F0, and a wait
+ * ends on a clock tick, up to 15.6 ms away. */
 static void HDelay(void *Ctx, ULONG Us)
 {
+    ULONG64 qpc, now, end = KeQueryInterruptTimePrecise(&qpc) + Us * 10ull;
+    LARGE_INTEGER t;
     UNREFERENCED_PARAMETER(Ctx);
-    KeStallExecutionProcessor(Us);
+
+    if (Us < 200) {
+        KeStallExecutionProcessor(Us);
+        return;
+    }
+    while ((now = KeQueryInterruptTimePrecise(&qpc)) < end) {
+        t.QuadPart = -(LONGLONG)(end - now);
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
 }
 
 static NTSTATUS HHop(void *Ctx, ULONG Pcw)
@@ -464,7 +545,7 @@ static void DvfsStop(MT_HOST *H);
 void MtHostDetach(MT_HOST *H)
 {
     DvfsStop(H);
-    if (H->Leased && H->Power.On)
+    if (H->Leased && (H->Power.On || H->Power.Rails))
         (void)MtHostPowerOff(H);
     if (H->Leased && !H->Poisoned) {
         /* Refused while the lease is entered or poisoned: then the token
@@ -502,25 +583,36 @@ static void GateGive(MT_HOST *H)
     KeReleaseMutex(&H->Gate, FALSE);
 }
 
-static NTSTATUS Run(MT_HOST *H, BOOLEAN On)
+/* What SPM_ENTER's V0 and SPM_LEAVE's V3 say; 2 there is a change of the
+ * operating point (DvfsDo). Idle: off with the rails kept. */
+enum { RUN_OFF, RUN_ON, RUN_IDLE = 3 };
+
+static NTSTATUS Run(MT_HOST *H, ULONG Op)
 {
+    BOOLEAN begun;
     NTSTATUS st;
 
     if (!H->Leased || H->Poisoned) {
-        MtRecPut(H->Rec, MT_STEP_SPM_ENTER, STATUS_DEVICE_NOT_READY, H->Leased, H->Poisoned, 0, 0);
+        MtRecPut(H->Rec, MT_STEP_SPM_ENTER, STATUS_DEVICE_NOT_READY, Op, 0, H->Leased, H->Poisoned);
         return STATUS_DEVICE_NOT_READY;
     }
+    /* Inside the lease every other user of SPM and the PMIC waits: nothing
+     * goes to the disk there (MT_REC). */
+    begun = MtRecBegin(H->Rec, MT_STEP_SPM_ENTER, FALSE, Op, 0);
     st = H->Spm.Enter(H->Spm.Header.Context, H->Token);
-    MtRecPut(H->Rec, MT_STEP_SPM_ENTER, st, On, 0, 0, 0);
-    if (!NT_SUCCESS(st))
-        return st;
-    st = On ? MtPowerOn(&H->Power) : MtPowerOff(&H->Power);
-    /* Uncertain: something may still be on that this driver could not
-     * take down safely; the regions go to nobody else until SPM0 restarts. */
-    H->Spm.Leave(H->Spm.Header.Context, H->Token, H->Power.Uncertain);
-    if (H->Power.Uncertain)
-        H->Poisoned = TRUE;
-    MtRecPut(H->Rec, MT_STEP_SPM_LEAVE, st, H->Power.Uncertain, H->Power.FailStep, H->Power.Hz, On);
+    MtRecPut(H->Rec, MT_STEP_SPM_ENTER, st, Op, 0, H->Leased, H->Poisoned);
+    if (NT_SUCCESS(st)) {
+        st = Op == RUN_ON ? MtPowerOn(&H->Power) : MtPowerOff(&H->Power, Op == RUN_IDLE);
+        /* Uncertain: something may still be on that this driver could not
+         * take down safely; the regions go to nobody else until SPM0
+         * restarts. */
+        H->Spm.Leave(H->Spm.Header.Context, H->Token, H->Power.Uncertain);
+        if (H->Power.Uncertain)
+            H->Poisoned = TRUE;
+        MtRecPut(H->Rec, MT_STEP_SPM_LEAVE, st, H->Power.Uncertain, H->Power.FailStep, H->Power.Hz, Op);
+    }
+    if (begun)
+        MtRecEnd(H->Rec);
     return st;
 }
 
@@ -532,22 +624,32 @@ NTSTATUS MtHostPowerOn(MT_HOST *H)
     NTSTATUS st;
 
     GateTake(H);
-    st = Run(H, TRUE);
+    st = Run(H, RUN_ON);
     if (NT_SUCCESS(st))
         DvfsLive(H);
     GateGive(H);
     return st;
 }
 
-NTSTATUS MtHostPowerOff(MT_HOST *H)
+static NTSTATUS RunOff(MT_HOST *H, ULONG Op)
 {
     NTSTATUS st;
 
     GateTake(H);
     DvfsQuiet(H);
-    st = Run(H, FALSE);
+    st = Run(H, Op);
     GateGive(H);
     return st;
+}
+
+NTSTATUS MtHostPowerOff(MT_HOST *H)
+{
+    return RunOff(H, RUN_OFF);
+}
+
+NTSTATUS MtHostPowerIdle(MT_HOST *H)
+{
+    return RunOff(H, RUN_IDLE);
 }
 
 /* ---- DVFS ---- */

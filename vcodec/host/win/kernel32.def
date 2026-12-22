@@ -23,6 +23,7 @@ GetLastError
 GetStdHandle
 GetSystemTimePreciseAsFileTime
 LocalFree
+MoveFileExW
 MultiByteToWideChar
 QueryPerformanceCounter
 QueryPerformanceFrequency

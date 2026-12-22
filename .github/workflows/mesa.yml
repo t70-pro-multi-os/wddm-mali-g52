@@ -364,7 +364,10 @@ jobs:
           # MW_CMD_CYCLE_COUNT on the chains that ask, merged or not. A
           # second build is the shim as the Direct3D UMD and the OpenGL ICD
           # build it (no MALIKM_CLIENT_MINOR): 1.3 with the counter, 1.1
-          # without.
+          # without. Then jobs with more buffers than the lists hold that a
+          # context starts with, renders that fail, and devices of the
+          # runtime: bound only with a GPU and a context, any number at
+          # once, beside the process's own.
           $db = Get-Content build\compile_commands.json -Raw | ConvertFrom-Json
           $e = $db | Where-Object { $_.file -match 'malikm_drm\.c$' } | Select-Object -First 1
           if (-not $e) { throw 'no compile command for malikm_drm.c' }
@@ -403,6 +406,25 @@ jobs:
             }
           }
           foreach ($tag in $codes.Keys) { if ($codes[$tag] -ne 0) { throw "${tag}: $($codes[$tag])" } }
+
+      - name: A device on maliwddm's adapter, with and without its GPU (tests/umd-device)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          # The test is the Direct3D runtime and maliwddm, as the MT6789's
+          # G57, to the driver that was just built. A device is the Mali, or
+          # CreateDevice fails where the GPU did not come up or there is no
+          # context (mesa-patches/0927); on another adapter softpipe stands
+          # in. The second run is Chromium's GPU process by its command line
+          # alone (0928): D3D11.1, 4x multisampling, a redirected present.
+          $dll = (Get-ChildItem build -Recurse -Filter libgallium_d3d10.dll | Select-Object -First 1).FullName
+          cl /nologo /W3 /O2 /EHsc /MD /Iinclude tests\umd-device\device.cpp /Fe:device.exe
+          if ($LASTEXITCODE) { throw 'tests/umd-device build failed' }
+          $env:GALLIUM_DRIVER = 'panfrost'
+          .\device.exe $dll
+          if ($LASTEXITCODE) { throw "tests/umd-device failed ($LASTEXITCODE)" }
+          .\device.exe $dll '--type=gpu-process'
+          if ($LASTEXITCODE) { throw "tests/umd-device as a GPU process failed ($LASTEXITCODE)" }
 
       - name: Smoke test (softpipe, then GALLIUM_DRIVER=panfrost)
         shell: pwsh
@@ -553,18 +575,18 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: |
-          # The same triangle and present as above, with the emulated malikm
-          # reporting the T70 Pro's G57 (GPU_ID 0x9093, Valhall v9): Panfrost
-          # compiles v9 shaders and builds v9 job chains on Windows. Nothing
-          # runs them; what counts is that jobs are submitted, without a
-          # crash, a hang or a fall back to softpipe.
+          # The same triangle, present and copies as above, with the emulated
+          # malikm reporting the T70 Pro's G57 (GPU_ID 0x9093, Valhall v9):
+          # Panfrost compiles v9 shaders and builds v9 job chains on Windows.
+          # Nothing runs them; what counts is that jobs are submitted,
+          # without a crash, a hang or a fall back to softpipe.
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '2'
           $env:MALIKM_FAKE_GPU = 'g57'
           $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
           $res = @{}
-          foreach ($t in @(@('g57-triangle', 'triangle.exe'), @('g57-present', 'present.exe'))) {
-            $p = Start-Process -FilePath (Resolve-Path "out\$($t[1])").Path -ArgumentList "`"$dll`"" -NoNewWindow -PassThru `
+          foreach ($t in @(@('g57-triangle', 'triangle.exe', ''), @('g57-present', 'present.exe', ''), @('g57-copy', 'copytest.exe', 'nocheck'))) {
+            $p = Start-Process -FilePath (Resolve-Path "out\$($t[1])").Path -ArgumentList "`"$dll`" $($t[2])" -NoNewWindow -PassThru `
                    -RedirectStandardOutput "$($t[0]).out" -RedirectStandardError "$($t[0]).err"
             if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; $res[$t[0]] = 'hang' } else { $res[$t[0]] = $p.ExitCode }
             Write-Host "$($t[0]): $($res[$t[0]])"
@@ -576,6 +598,8 @@ jobs:
           if ($all -notmatch 'malikm-fake: submit') { throw 'no job was submitted on the G57' }
           if ($res['g57-triangle'] -ne 0 -and $res['g57-triangle'] -ne 2) { throw "triangle.exe died on the G57 ($($res['g57-triangle']))" }
           if ($res['g57-present'] -ne 0) { throw "present.exe failed on the G57 ($($res['g57-present']))" }
+          if ($res['g57-copy'] -ne 0) { throw "copytest.exe failed on the G57 ($($res['g57-copy']))" }
+          if (-not (Select-String -Path g57-copy.out -Pattern '^done' -Quiet)) { throw 'copytest.exe did not finish on the G57' }
 
       - name: The D3D11 path's waits and layouts on the G57 with timed jobs (tests/d3d11-path)
         timeout-minutes: 10
@@ -861,9 +885,10 @@ jobs:
         shell: pwsh
         run: |
           # 0080: with UmdReportFL11 (D3D10UMD_UMDFL11 stands in for it without
-          # a KMD), msedge.exe/chrome.exe started with --type=gpu-process get
-          # the D3D11.1 interface at 11_0 and shader model 5; every other
-          # process, and that one without the switch, gets what it had.
+          # a KMD), a process started with --type=gpu-process, which is
+          # Chromium's GPU process whatever the program is called (0928),
+          # gets the D3D11.1 interface at 11_0 and shader model 5; every
+          # other process, a browser's too, gets what it had.
           $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
           New-Item -ItemType Directory -Force fl | Out-Null
           cl /nologo /W3 /O2 /EHsc /MD tools\windows\fl11test.cpp /Fe:fl\fl11test.exe
@@ -892,12 +917,15 @@ jobs:
           $env:D3D10UMD_UMDFL11 = '0'
           $r['zero'] = Run-Fl 'zero' 'msedge.exe' "`"$dll`" --type=gpu-process"
           $env:D3D10UMD_UMDFL11 = '1'
-          # On, but not the GPU process: by name, and by --type.
-          $r['name'] = Run-Fl 'name' 'fl11test.exe' "`"$dll`" --type=gpu-process"
+          # On, but not the GPU process: no --type, and another one.
+          $r['plain'] = Run-Fl 'plain' 'fl11test.exe' "`"$dll`""
           $r['browser'] = Run-Fl 'browser' 'msedge.exe' "`"$dll`""
           $r['renderer'] = Run-Fl 'renderer' 'msedge.exe' "`"$dll`" --type=renderer"
-          # On, the GPU process: shader model 5 on softpipe, pixels checked.
+          # On, the GPU process, Edge's and that of a program the driver has
+          # no name for (an Electron application): shader model 5 on softpipe,
+          # pixels checked.
           $r['gpu'] = Run-Fl 'gpu' 'msedge.exe' "`"$dll`" --type=gpu-process"
+          $r['electron'] = Run-Fl 'electron' 'fl11test.exe' "`"$dll`" --type=gpu-process"
           # For the record only: the same with the WDDM 1.1 and 1.0 answers.
           $env:D3D10UMD_KMT_WDDM = '1105'
           $r['wddm11'] = Run-Fl 'wddm11' 'msedge.exe' "`"$dll`" --type=gpu-process"
@@ -939,13 +967,16 @@ jobs:
           $r['mf'] = Run-Fl 'mf' 'chrome.exe' "`"$dll`" --mf --fl11 --type=gpu-process"
           Remove-Item Env:D3D10UMD_VDEC_FAKE, Env:D3D10UMD_UMDVIDEO
 
-          # The same SM5 shaders through Panfrost on the emulated G52: the
-          # TGSI from shader model 5 must get through tgsi_to_nir and the
-          # Bifrost compiler. Nothing runs the jobs: pixels are not checked.
+          # The same SM5 shaders through Panfrost on the emulated G52, then
+          # the MT6789's G57: the TGSI from shader model 5 must get through
+          # tgsi_to_nir and the Bifrost and Valhall compilers. Nothing runs
+          # the jobs: pixels are not checked.
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '2'
           $r['panfrost'] = Run-Fl 'panfrost' 'msedge.exe' "`"$dll`" --type=gpu-process"
-          Remove-Item Env:MALIKM_FAKE, Env:D3D10UMD_UMDFL11, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
+          $env:MALIKM_FAKE_GPU = 'g57'
+          $r['g57'] = Run-Fl 'g57' 'msedge.exe' "`"$dll`" --type=gpu-process"
+          Remove-Item Env:MALIKM_FAKE_GPU, Env:MALIKM_FAKE, Env:D3D10UMD_UMDFL11, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
 
           Get-ChildItem C:\mali\log | ForEach-Object {
             Copy-Item $_.FullName "fl-umdlog-$($_.Name)"
@@ -956,10 +987,12 @@ jobs:
 
           $t = @{}
           foreach ($k in $r.Keys) { $t[$k] = (Get-Content "fl-$k.txt" -ErrorAction SilentlyContinue) -join "`n" }
-          foreach ($k in 'off', 'zero', 'name', 'browser', 'renderer') {
+          foreach ($k in 'off', 'zero', 'plain', 'browser', 'renderer') {
             if ($r[$k] -ne 2 -or $t[$k] -notmatch 'feature level 10_1') { throw "${k}: expected feature level 10_1, exit 2 ($($r[$k]))" }
           }
-          if ($r['gpu'] -ne 0 -or $t['gpu'] -notmatch 'feature level 11_0' -or $t['gpu'] -notmatch '(?m)^PASS') { throw "the GPU process at 11_0 failed ($($r['gpu']))" }
+          foreach ($k in 'gpu', 'electron') {
+            if ($r[$k] -ne 0 -or $t[$k] -notmatch 'feature level 11_0' -or $t[$k] -notmatch '(?m)^PASS') { throw "${k}: the GPU process at 11_0 failed ($($r[$k]))" }
+          }
           if ($t['chromium'] -notmatch 'feature level 11_0 \(D3D11VideoDecoder needs 11_0\)') { throw 'the Chromium probe did not get 11_0' }
           if ($t['codecs1'] -notmatch 'ID3D11VideoDevice: yes' -or $t['codecs1'] -notmatch 'decoder profiles: 1') { throw 'UmdVideo 0x102 did not give the GPU process a video device with H.264 (0105)' }
           # 0081 lists H.264, HEVC, VP9 and AV1; at 11_0 the probe must keep all four.
@@ -975,8 +1008,11 @@ jobs:
             if ($sec -notmatch 'R8G8 \(chroma\) view of slice \d+ \(ANGLE''s EGL image of plane 1\): 0x00000000') { throw "no chroma plane view for $($c[0])" }
           }
           if ($t['chromium'] -notmatch "H.264 VLD no FGT\s+Chromium's size probe: up to 4096x2304") { throw 'Chromium would list H.264 at its 1920x1088 default (size probe)' }
-          if ($r['panfrost'] -eq 'hang' -or [int]$r['panfrost'] -lt 0 -or [int]$r['panfrost'] -gt 1) { throw "Panfrost on shader model 5: $($r['panfrost'])" }
-          if ($t['panfrost'] -notmatch 'feature level 11_0') { throw 'Panfrost: not at 11_0' }
+          foreach ($k in 'panfrost', 'g57') {
+            if ($r[$k] -eq 'hang' -or [int]$r[$k] -lt 0 -or [int]$r[$k] -gt 1) { throw "${k}: Panfrost on shader model 5: $($r[$k])" }
+            if ($t[$k] -notmatch 'feature level 11_0') { throw "${k}: Panfrost: not at 11_0" }
+            if (Select-String -Path "fl-$k.err" -Pattern 'using softpipe' -Quiet) { throw "${k}: fell back to softpipe" }
+          }
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1036,13 +1072,16 @@ jobs:
           $r['video'] = Run-Ind 'video' 'mpv.exe' "`"$dll`""
           Remove-Item Env:D3D10UMD_UMDVIDEO
           $r['d3d10'] = Run-Ind 'd3d10' 'indirecttest.exe' "`"$dll`""
-          # Panfrost on the emulated G52 at 11_0: the path through
-          # util_draw_indirect; nothing runs the jobs, pixels not checked.
+          # Panfrost on the emulated G52 and the MT6789's G57 at 11_0: the
+          # path through util_draw_indirect; nothing runs the jobs, pixels
+          # not checked.
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '2'
           $env:D3D10UMD_UMDFL11 = '1'
           $r['panfrost'] = Run-Ind 'panfrost' 'msedge.exe' "`"$dll`" nocheck --type=gpu-process"
-          Remove-Item Env:MALIKM_FAKE, Env:D3D10UMD_UMDFL11, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
+          $env:MALIKM_FAKE_GPU = 'g57'
+          $r['g57'] = Run-Ind 'g57' 'msedge.exe' "`"$dll`" nocheck --type=gpu-process"
+          Remove-Item Env:MALIKM_FAKE_GPU, Env:MALIKM_FAKE, Env:D3D10UMD_UMDFL11, Env:D3D10UMD_UMDDDI, Env:GALLIUM_DRIVER, Env:D3D10UMD_KMT_WDDM
           Remove-Item -Recurse -Force C:\mali\log
 
           $t = @{}; $u = @{}
@@ -1056,7 +1095,7 @@ jobs:
           # that one failure is still the test's fault.
           if ($r['warp'] -gt 1 -or ($r['warp'] -eq 1 -and $t['warp'] -notmatch 'FAIL DrawInstancedIndirect, rewritten between draws')) { throw "indirecttest on WARP failed ($($r['warp'])): the test's expectations are wrong" }
           if ($r['warp'] -ne 0) { Write-Warning "indirecttest on WARP: $($r['warp']) failure (WARP's own, see above)" }
-          foreach ($k in 'fl11', 'fl11cpu', 'panfrost') {
+          foreach ($k in 'fl11', 'fl11cpu', 'panfrost', 'g57') {
             if ($r[$k] -ne 0 -or $t[$k] -notmatch '(?m)^done') { throw "indirecttest ${k} failed ($($r[$k]))" }
             if ($t[$k] -notmatch 'feature level 11_0') { throw "indirecttest ${k}: not at 11_0" }
             if ($u[$k] -notmatch 'DrawInstancedIndirect: arguments at offset') { throw "indirecttest ${k}: the UMD's DrawInstancedIndirect was not reached" }
@@ -1085,9 +1124,11 @@ jobs:
           # a device, and on the TaishanPi 3M refused it (0x887A0020) in
           # msedge.exe, where the UMD gives multisample answers, but not in
           # other processes. Here the runtime on the runner checks Panfrost's
-          # answers for the emulated G52, through the software driver path:
-          # D3D10UMD_UMDDDI and D3D10UMD_UMDMSAA stand in for maliwddm's
-          # UmdDdi and UmdMsaa (mesa-patches/0067).
+          # answers for the emulated G52 and the MT6789's G57, through the
+          # software driver path: D3D10UMD_UMDDDI and D3D10UMD_UMDMSAA stand
+          # in for maliwddm's UmdDdi and UmdMsaa (mesa-patches/0067).
+          # electron: a program the driver has no name for, started as
+          # Chromium starts its GPU process (0928).
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '2'
           $env:D3D10UMD_UMDDDI = '101'
@@ -1099,13 +1140,18 @@ jobs:
           Copy-Item out\d3dprobe.exe out\plainprobe.exe
           $dll = (Resolve-Path out\libgallium_d3d10.dll).Path
           $codes = @{}
-          foreach ($exe in 'msedge', 'plainprobe') {
-            $p = Start-Process -FilePath (Resolve-Path out\$exe.exe).Path -ArgumentList "`"$dll`"" -NoNewWindow -PassThru `
-                   -RedirectStandardOutput "d3dprobe-$exe.txt" -RedirectStandardError "d3dprobe-$exe.err"
-            if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; $codes[$exe] = 'hang' } else { $codes[$exe] = $p.ExitCode }
-            Write-Host "===== $exe.exe: exit $($codes[$exe])"
-            Get-Content "d3dprobe-$exe.txt" -ErrorAction SilentlyContinue
+          foreach ($gpu in 'g52', 'g57') {
+            $env:MALIKM_FAKE_GPU = $gpu
+            foreach ($t in @(@('msedge', 'msedge', ''), @('electron', 'plainprobe', '--type=gpu-process'), @('plain', 'plainprobe', ''))) {
+              $tag = "$gpu-$($t[0])"
+              $p = Start-Process -FilePath (Resolve-Path "out\$($t[1]).exe").Path -ArgumentList "`"$dll`" $($t[2])" -NoNewWindow -PassThru `
+                     -RedirectStandardOutput "d3dprobe-$tag.txt" -RedirectStandardError "d3dprobe-$tag.err"
+              if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; $codes[$tag] = 'hang' } else { $codes[$tag] = $p.ExitCode }
+              Write-Host "===== ${tag}: exit $($codes[$tag])"
+              Get-Content "d3dprobe-$tag.txt" -ErrorAction SilentlyContinue
+            }
           }
+          Remove-Item Env:MALIKM_FAKE_GPU
           # The reference: what the runner's own adapters (WARP, the basic
           # render driver) answer, printed only; the UMD is not loaded here.
           Copy-Item out\d3dprobe.exe out\warpref.exe
@@ -1119,19 +1165,20 @@ jobs:
             Copy-Item $_.FullName "umdlog-$($_.Name)"
             Get-Content $_.FullName | Select-String 'caps:|OpenAdapter|CreateDevice' | Select-Object -First 400 | ForEach-Object { $_.Line }
           }
-          $edge = (Get-Content d3dprobe-msedge.txt -ErrorAction SilentlyContinue) -join "`n"
-          if ($codes['plainprobe'] -ne 0) { throw "the device without multisample answers was refused ($($codes['plainprobe']))" }
-          if ($codes['msedge'] -ne 0) { throw "the device with the multisample answers (msedge.exe) was refused ($($codes['msedge']))" }
-          if ($edge -notmatch 'feature level 10_1') { throw 'msedge.exe did not get feature level 10_1' }
-          if ($edge -notmatch 'MSAA consistency: 0 disagreement') { throw 'msedge.exe: the multisample answers disagree' }
-          # Chromium's steps after CreateDevice (d3dprobe "edge path"): the
-          # device must not be removed by any of them.
-          foreach ($exe in 'msedge', 'plainprobe') {
-            $t = (Get-Content "d3dprobe-$exe.txt" -ErrorAction SilentlyContinue) -join "`n"
-            if ($t -notmatch 'edge path: device alive') { throw "${exe}.exe: the device was removed on the edge path" }
+          foreach ($tag in $codes.Keys | Sort-Object) {
+            $t = (Get-Content "d3dprobe-$tag.txt" -ErrorAction SilentlyContinue) -join "`n"
+            if ($codes[$tag] -ne 0) { throw "${tag}: the device was refused ($($codes[$tag]))" }
+            # Chromium's steps after CreateDevice (d3dprobe "edge path"): the
+            # device must not be removed by any of them.
+            if ($t -notmatch 'edge path: device alive') { throw "${tag}: the device was removed on the edge path" }
+            if ($tag -like '*-plain') { continue }
+            # The multisample answers, in a browser alone.
+            if ($t -notmatch 'feature level 10_1') { throw "${tag}: not at feature level 10_1" }
+            if ($t -notmatch 'MSAA consistency: 0 disagreement') { throw "${tag}: the multisample answers disagree" }
+            foreach ($f in '28 R8G8B8A8_UNORM', '87 B8G8R8A8_UNORM') {
+              if ($t -notmatch "(?m)^ +$f .* ms-rt.* q 1 0 1 0") { throw "${tag}: $f is not a multisample render target at 1x and 4x" }
+            }
           }
-          if ($edge -notmatch '(?m)^ +28 R8G8B8A8_UNORM .* ms-rt.* q 1 0 1 0') { throw 'msedge.exe: R8G8B8A8_UNORM is not a multisample render target at 1x and 4x' }
-          if ($edge -notmatch '(?m)^ +87 B8G8R8A8_UNORM .* ms-rt.* q 1 0 1 0') { throw 'msedge.exe: B8G8R8A8_UNORM is not a multisample render target at 1x and 4x' }
 
       - name: The UMD log from a low-integrity process (Edge's GPU process)
         timeout-minutes: 10
@@ -1649,22 +1696,28 @@ jobs:
           # so the pixels are arbitrary (exit code 1).
           $env:GALLIUM_DRIVER = 'panfrost'
           $env:MALIKM_FAKE = '1'
-          $k = Run-Gl 'fake' '--expect Panfrost --timers'
-          Remove-Item Env:MALIKM_FAKE, Env:GALLIUM_DRIVER
-          $kout = (Get-Content fake.out -ErrorAction SilentlyContinue) -join "`n"
-          $kerr = (Get-Content fake.err -ErrorAction SilentlyContinue) -join "`n"
+          $kc = @{ 'fake' = Run-Gl 'fake' '--expect Panfrost --timers' }
+          # The same as the MT6789's G57: GLSL to NIR to Valhall.
+          $env:MALIKM_FAKE_GPU = 'g57'
+          $kc['fake-g57'] = Run-Gl 'fake-g57' '--expect Panfrost --timers'
+          Remove-Item Env:MALIKM_FAKE_GPU, Env:MALIKM_FAKE, Env:GALLIUM_DRIVER
 
           if ($s -ne 0) { throw "gltri on softpipe failed ($s)" }
           if ($f -ne 0) { throw "gltri with the default driver order failed ($f)" }
           if ($ferr -notmatch 'Panfrost found no Mali device') { throw 'Panfrost was not tried first' }
-          if ($k -eq 'hang') { throw 'gltri on Panfrost hung' }
-          if ($k -ne 0 -and $k -ne 1) { throw "gltri on Panfrost failed ($k)" }
-          if ($kerr -match 'using softpipe') { throw 'Panfrost fell back to softpipe' }
-          if ($kerr -notmatch 'malikm-fake: submit') { throw 'Panfrost submitted no job' }
-          # GL_ARB_timer_query on the emulated kernel driver's timestamps
-          # (uAPI 1.3): glQueryCounter's job runs the GPU's cycle counter.
-          if ($kerr -notmatch 'malikm-fake: the first job that runs the cycle counter') { throw 'no job of the OpenGL ICD asked for the cycle counter' }
-          if ($kout -notmatch '(?m)^presents: ') { throw 'gltri on Panfrost did not get through its presents' }
+          foreach ($tag in 'fake', 'fake-g57') {
+            $k = $kc[$tag]
+            $kout = (Get-Content "$tag.out" -ErrorAction SilentlyContinue) -join "`n"
+            $kerr = (Get-Content "$tag.err" -ErrorAction SilentlyContinue) -join "`n"
+            if ($k -eq 'hang') { throw "${tag}: gltri on Panfrost hung" }
+            if ($k -ne 0 -and $k -ne 1) { throw "${tag}: gltri on Panfrost failed ($k)" }
+            if ($kerr -match 'using softpipe') { throw "${tag}: Panfrost fell back to softpipe" }
+            if ($kerr -notmatch 'malikm-fake: submit') { throw "${tag}: Panfrost submitted no job" }
+            # GL_ARB_timer_query on the emulated kernel driver's timestamps
+            # (uAPI 1.3): glQueryCounter's job runs the GPU's cycle counter.
+            if ($kerr -notmatch 'malikm-fake: the first job that runs the cycle counter') { throw "${tag}: no job of the OpenGL ICD asked for the cycle counter" }
+            if ($kout -notmatch '(?m)^presents: ') { throw "${tag}: gltri on Panfrost did not get through its presents" }
+          }
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1673,7 +1726,7 @@ jobs:
           path: |
             soft.*
             fallback.*
-            fake.*
+            fake*.*
             *-hang.txt
             *-crash.txt
             build.log

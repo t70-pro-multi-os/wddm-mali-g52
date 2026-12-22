@@ -62,8 +62,8 @@
 typedef struct MTK_VDEC_QUERY_OUT {
     unsigned int Version;
     unsigned int Codecs;
-    unsigned int MaxWidth[3];
-    unsigned int MaxHeight[3];
+    unsigned int MaxWidth[3];          /* by the codec's bit in Codecs: */
+    unsigned int MaxHeight[3];         /* mtk_vdec_fits */
 } MTK_VDEC_QUERY_OUT;
 
 typedef struct MTK_VDEC_OPEN_IN {
@@ -122,6 +122,15 @@ typedef char mtk_vdec_kmd_layout[
     sizeof(MTK_VDEC_OPEN_IN) == 32 && sizeof(MTK_VDEC_SUBMIT_IN) == 24 &&
     sizeof(MTK_VDEC_QUERY_OUT) == 32 && sizeof(MTK_VDEC_STATUS_OUT) == 136 && sizeof(MTK_VDEC_COPY_IN) == 32 &&
     sizeof(MTK_VDEC_COPY_OUT) == 72 && sizeof(MTK_VDEC_RESET_IN) == 8 ? 1 : -1];
+
+/* A picture within a codec's limits, either way up: the stock decoder
+ * takes 1440x2560 where it takes 2560x1440, and the stock system offers
+ * both (media_codecs_c2.xml, can-swap-width-height). */
+static inline int mtk_vdec_fits(const MTK_VDEC_QUERY_OUT *caps, unsigned bit, unsigned width, unsigned height)
+{
+    return (width <= caps->MaxWidth[bit] && height <= caps->MaxHeight[bit]) ||
+           (width <= caps->MaxHeight[bit] && height <= caps->MaxWidth[bit]);
+}
 
 /* The calls a session may make, and their sizes. */
 static inline int mtk_vdec_kmd_sizes(unsigned ioctl, unsigned *in_size, unsigned *out_size)

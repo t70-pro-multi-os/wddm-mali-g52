@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "gce_core.h"
+#include "vdec_mmio.h"
 
 /* MT6789 GCE encodings from the stock CMDQ packet helper. */
 enum {
@@ -10,20 +11,11 @@ enum {
 enum { GCE_ARG_A_REG = 4, GCE_ARG_B_REG = 2, GCE_ARG_C_REG = 1 };
 enum { GCE_ADDR = 0, GCE_VALUE = 1, GCE_POLL_VALUE = 2, GCE_POLL_MASK = 3, GCE_LOGIC_AND = 11 };
 
-struct address_window {
-	uint32_t start, bytes;
-	int write;
-};
-
-/* These are codec engines in the effective DT. Larb configuration and
- * clock or reset controllers remain under the power and IOMMU drivers. */
-static const struct address_window decode_windows[] = {
-	{0x16000000, 0x1000, 1}, {0x16020000, 0x1000, 1}, {0x16021000, 0x1000, 1},
-	{0x16023000, 0x1000, 1}, {0x16025000, 0x4000, 1}, {0x1602f000, 0x1000, 0},
-};
-static const struct address_window encode_windows[] = {
-	{0x17020000, 0x2000, 1},
-};
+/* The decoder's registers are the CPU's (vdec_mmio.h), the encoder's its
+ * core's in the effective DT. Larb configuration and clock or reset
+ * controllers remain under the power and IOMMU drivers. */
+#define VENC_REG_BASE 0x17020000u
+#define VENC_REG_BYTES 0x2000u
 
 /* The VCU ABI supplies a logical enum index. Resolve only names that
  * have a hardware event in the MT6789 VCU node. */
@@ -54,18 +46,18 @@ int vcu_gce_thread(uint32_t codec, uint32_t core)
 	return VCU_GCE_INVALID;
 }
 
-static int codec_reg(uint32_t codec, uint64_t addr, int write)
+static int codec_reg(uint32_t codec, uint64_t addr)
 {
-	const struct address_window *windows = codec == VCU_VDEC ? decode_windows : encode_windows;
-	const unsigned count = codec == VCU_VDEC ? sizeof(decode_windows) / sizeof(*windows) :
-						    sizeof(encode_windows) / sizeof(*windows);
+	if (codec == VCU_VDEC)
+		return addr >= MTKVCU_VDEC_REG_BASE && addr - MTKVCU_VDEC_REG_BASE < MTKVCU_VDEC_REG_BYTES &&
+		       vcu_vdec_mmio_page((uint32_t)(addr - MTKVCU_VDEC_REG_BASE)) >= 0;
+	return !(addr & 3) && addr >= VENC_REG_BASE && addr - VENC_REG_BASE < VENC_REG_BYTES;
+}
 
-	if (addr & 3)
-		return 0;
-	for (unsigned i = 0; i < count; i++)
-		if (addr >= windows[i].start && addr - windows[i].start <= windows[i].bytes - 4)
-			return !write || windows[i].write;
-	return 0;
+static int codec_write(uint32_t codec, uint64_t addr, uint32_t value)
+{
+	return codec_reg(codec, addr) &&
+	       (codec != VCU_VDEC || vcu_vdec_mmio_write((uint32_t)(addr - MTKVCU_VDEC_REG_BASE), value) >= 0);
 }
 
 static int scratch(vcu_gce_owned_fn owns, void *ctx, uint64_t addr)
@@ -133,12 +125,12 @@ static int one_op(struct emitter *e, const struct mtkvcu_gce_op *o, uint32_t cod
 		return VCU_GCE_INVALID;
 	switch (o->opcode) {
 	case CMD_READ:
-		if (!codec_reg(codec, addr, 0))
+		if (!codec_reg(codec, addr))
 			return VCU_GCE_DENIED;
 		read_addr(e, addr, GCE_VALUE);
 		break;
 	case CMD_WRITE:
-		if (!codec_reg(codec, addr, 1))
+		if (!codec_write(codec, addr, value))
 			return VCU_GCE_DENIED;
 		assign(e, GCE_ADDR, (uint32_t)(addr >> 16));
 		if (masked)
@@ -148,7 +140,7 @@ static int one_op(struct emitter *e, const struct mtkvcu_gce_op *o, uint32_t cod
 	case CMD_POLL_REG: {
 		unsigned gpr = core == 0 ? 10 : 11;
 
-		if (!codec_reg(codec, addr, 0))
+		if (!codec_reg(codec, addr))
 			return VCU_GCE_DENIED;
 		if (masked)
 			emit(e, GCE_MASK, 0, 0, 0, ~o->mask);
@@ -165,7 +157,7 @@ static int one_op(struct emitter *e, const struct mtkvcu_gce_op *o, uint32_t cod
 		break;
 	}
 	case CMD_MEM_MV:
-		if ((!codec_reg(codec, addr, 0) && !scratch(owns, context, addr)) ||
+		if ((!codec_reg(codec, addr) && !scratch(owns, context, addr)) ||
 		    !scratch(owns, context, o->data))
 			return VCU_GCE_DENIED;
 		read_addr(e, addr, GCE_VALUE);
@@ -173,7 +165,7 @@ static int one_op(struct emitter *e, const struct mtkvcu_gce_op *o, uint32_t cod
 		emit(e, GCE_WRITE, GCE_ADDR, GCE_ARG_B_REG, low_address(o->data), (uint32_t)GCE_VALUE << 16);
 		break;
 	case CMD_POLL_ADDR:
-		if (!codec_reg(codec, addr, 0) && !scratch(owns, context, addr))
+		if (!codec_reg(codec, addr) && !scratch(owns, context, addr))
 			return VCU_GCE_DENIED;
 		read_poll(e, addr, value, o->mask);
 		break;

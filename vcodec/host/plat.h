@@ -15,6 +15,7 @@
 #define PLAT_R 1
 #define PLAT_W 2
 #define PLAT_X 4
+#define PLAT_WC 8	/* plat_map only: past the caches, for memory a device shares */
 
 #define PLAT_PAGE 4096u
 
@@ -85,6 +86,7 @@ int64_t plat_write(intptr_t h, const void *buf, size_t n);
 int64_t plat_seek(intptr_t h, int64_t off, int whence);
 int plat_close(intptr_t h);
 int64_t plat_file_size(intptr_t h);
+int plat_rename(const char *from, const char *to);	/* over what is there */
 
 /* mtkvcu.sys's service interface (vcodec/include/mtkvcu_ioctl.h): the
  * first device that has it, opened as the codec service; plat_close closes

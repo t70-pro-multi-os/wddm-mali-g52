@@ -208,17 +208,30 @@ static void TestPhase(double Hz, mts_s64 Nominal, const char *What)
         CHECK(bad == 0, "%s: %u predicted blanks off", What, bad);
     }
 
-    /* Ten seconds without a tick (the vsync off): learned again from the
-     * next samples, the period kept. */
-    t += 1e8;
-    r = Drive(&ph, &p, &t, 200, 3000, 20);
-    mhz = MtsMilliHz(&ph);
-    CHECK(r.UnlockedAt >= 0 && r.UnlockedAt < 10 && r.RelockedAt > r.UnlockedAt && r.RelockedAt < 40,
-          "%s: after a gap learning at tick %d, locked again at %d", What, r.UnlockedAt, r.RelockedAt);
-    CHECK(r.Samples >= 20, "%s: after a gap only %u samples", What, r.Samples);
-    CHECK(mhz + 3 >= want && mhz <= want + 3, "%s: after a gap %u mHz", What, mhz);
-    CHECK(r.Missed == 0, "%s: after a gap %u ticks outside the blank", What, r.Missed);
-    CHECK(fabs(PhaseOff(&ph, &p, t)) <= 2, "%s: after a gap row 0 %.1f lines off", What, PhaseOff(&ph, &p, t));
+    /* Without a tick (the vsync off), the last time with the panel stopped for
+     * a third of a frame: the lock and every tick's aim are kept if the
+     * period still says where row 0 is, as at the T70's rate over seconds; if
+     * not, learned again from the next samples, the period kept. */
+    for (int g = 0; g < 4; g++) {
+        static const double gap[4] = { 1e8, 3e8, 3.6e10, 1e8 };     /* 10 s, 30 s, an hour, 10 s */
+        double off;
+
+        t += gap[g];
+        p.Zero0 += g == 3 ? p.Frame / 3 : 0;
+        off = fabs(PhaseOff(&ph, &p, t));
+        r = Drive(&ph, &p, &t, 200, 3000, 20);
+        mhz = MtsMilliHz(&ph);
+        CHECK(off < 2 || g > 1 || fabs(Hz - 60) > 0.1, "%s: gap %d: row 0 predicted %.1f lines off", What, g, off);
+        if (off < 2)
+            CHECK(r.UnlockedAt < 0 && r.Missed == 0, "%s: gap %d: learning at tick %d, %u ticks outside the blank",
+                  What, g, r.UnlockedAt, r.Missed);
+        else if (off > 6)
+            CHECK(r.UnlockedAt >= 0 && r.UnlockedAt < 10 && r.RelockedAt > r.UnlockedAt && r.RelockedAt < 40,
+                  "%s: gap %d: learning at tick %d, locked again at %d", What, g, r.UnlockedAt, r.RelockedAt);
+        CHECK(r.Samples >= 20, "%s: gap %d: only %u samples", What, g, r.Samples);
+        CHECK(mhz + 3 >= want && mhz <= want + 3, "%s: gap %d: %u mHz", What, g, mhz);
+        CHECK(fabs(PhaseOff(&ph, &p, t)) <= 2, "%s: gap %d: row 0 %.1f lines off", What, g, PhaseOff(&ph, &p, t));
+    }
 
     /* The panel's phase jumps by a third of a frame (D3 and back): the
      * phase is learned again and nothing is aimed wrong for long. */
@@ -259,6 +272,17 @@ static void TestPhaseEdges(void)
     CHECK(ph.Total > ph.Active, "a total no larger than the picture");
     ph.FrameQ8 = (mts_s64)166589 << 8;
     CHECK(MtsMilliHz(&ph) == 60028, "166589 x 100 ns is 60.028 Hz, got %u", MtsMilliHz(&ph));
+
+    /* Row 0 where a period measured over ten frames puts it: 4174 frames on
+     * the frames in between are counted for sure, 4176 on not. */
+    for (int far = 0; far < 2; far++) {
+        MtsPhaseInit(&ph, ACTIVE, TOTAL, 166589);
+        ph.Samples = ph.Locked = 1;
+        ph.FrameFrames = 10;
+        (void)MtsPhaseSample(&ph, (far ? 4176 : 4174) * 166589ll + MtsRowTime(&ph, 0, 700), 700);
+        CHECK(ph.Locked == !far && ph.Anchor == (far ? 4176 : 4174) * 166589ll, "%d frames on: locked %u",
+              far ? 4176 : 4174, ph.Locked);
+    }
 }
 
 static void TestAim(void)
@@ -308,11 +332,13 @@ static void TestFlipScenarios(void)
     CHECK(MtsPickBack(&f) == MTS_NO_BACK, "a second copy while one is written");
     CHECK(MtsFilled(&f, i, 0x1000, 1, 11) == 1 && f.Pending.Buf == MTS_BUF_BACK && f.Pending.Pa == BackPa[0],
           "filled is pending");
+    CHECK(MtsNewest(&f) == &f.Pending, "a frame that waits is the newest");
     CHECK(MtsLatch(&f, 0, &pa) == MTS_LATCH_DEFER && f.Shown.Buf == MTS_BUF_FB && f.Deferred == 1,
           "outside the blank: deferred");
     CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE && pa == BackPa[0] && f.Shown.Seq == 1 &&
               f.Shown.FlipAddr == 0x1000 && f.Shown.Tick == 11 && f.Pending.Buf == MTS_BUF_NONE,
           "in the blank: written");
+    CHECK(MtsNewest(&f) == &f.Shown, "and none waiting, the one shown");
 
     i = MtsPickBack(&f);
     CHECK(i == 1, "not the one shown: %u", i);
@@ -329,8 +355,13 @@ static void TestFlipScenarios(void)
     MtsFlipsInit(&f, FB, BackPa, 2, 0);
     (void)MtsFilled(&f, MtsPickBack(&f), 0x1000, 1, 0);
     (void)MtsLatch(&f, 1, &pa);
-    (void)MtsFilled(&f, MtsPickBack(&f), 0x2000, 2, 0);
+    CHECK(MtsFreeBack(&f) == 1 && f.Filling == MTS_NO_BACK, "looked for, not taken");
+    i = MtsPickBack(&f);
+    CHECK(i == 1 && MtsFreeBack(&f) == MTS_NO_BACK, "one copy at a time");
+    (void)MtsFilled(&f, i, 0x2000, 2, 0);
+    CHECK(MtsFreeBack(&f) == MTS_NO_BACK && f.NoBack == 0, "none to wake the copy thread for");
     CHECK(MtsPickBack(&f) == MTS_NO_BACK && f.NoBack == 1, "two buffers, both in use");
+    CHECK(MtsLatch(&f, 1, &pa) == MTS_LATCH_WRITE && MtsFreeBack(&f) == 0, "the blank frees one");
 
     /* A copy of an older flip finishing after a newer one was queued in
      * place is dropped. */
@@ -449,7 +480,7 @@ static void TestFlipRandom(void)
             MtsToFb(&f);
         }
         /* After every event. */
-        if (f.Filling != filling)
+        if (f.Filling != filling || MtsOlder(MtsNewest(&f)->Seq, f.Shown.Seq))
             bad++;
         if (filling != MTS_NO_BACK && (MtsIsBack(f.Shown.Buf, filling) || MtsIsBack(f.Pending.Buf, filling)))
             aliased++;
@@ -1181,6 +1212,13 @@ static void TestFlipWhy(void)
           "a primary, a shared buffer marked for direct flip");
     CHECK(!MtsFlippable(0) && !MtsFlippable(0x1) && !MtsFlippable(0x4 | 0x8) && !MtsFlippable(0x1 | 0x4),
           "nothing else");
+    /* What a copy reads from memory and not from the CPU's caches: the
+     * whole buffer, within its pages; nothing of one only the CPU writes. */
+    CHECK(MtsStaleBytes(0x2, bytes, 3063) == bytes && MtsStaleBytes(0x10 | 0x1, bytes, 4000) == bytes &&
+          MtsStaleBytes(0x2, bytes, 0) == bytes, "all of what the GPU drew");
+    CHECK(MtsStaleBytes(0x2, bytes, 3062) == (mts_u64)3062 << 12 &&
+          MtsStaleBytes(0x2, ~0ull, 0x100000u) == 1ull << 32, "not past its pages");
+    CHECK(MtsStaleBytes(0x8, bytes, 3063) == 0 && MtsStaleBytes(0x2 | 0x8, bytes, 0) == 0, "the CPU's own");
 }
 
 /* DWM's primaries and an application's, all of the framebuffer's shape,

@@ -6,8 +6,8 @@ Checks: every step, IOMMU event, lease event, decode event and devinfo
 kind mtkvcu defines has the decoder's name, and VCU_START's range bits are mtkvcu's
 ranges; a ring written the way RecOpen and RecWrite write it (two starts:
 one that serves LK's devinfo, takes the IOMMU, serves the display,
-refuses a decoder and stops, one without DVIN that finds a table in use and ends without a
-stop) decodes to the values written; a reg export of
+refuses a decoder and stops, one without DVIN that finds a table in use, refuses a
+register and ends without a stop) decodes to the values written; a reg export of
 VCU0's key decodes to the same text; an offline hive is searched under
 both GPU0's and VCU0's keys (regipy stood in for by a stub).
 """
@@ -36,6 +36,8 @@ STATUS_DEVICE_BUSY = 0x80000011
 STATUS_NOT_FOUND = 0xC0000225
 STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
 STATUS_DEVICE_NOT_READY = 0xC00000A3
+STATUS_ACCESS_DENIED = 0xC0000022
+STATUS_DEVICE_HARDWARE_ERROR = 0xC0000483
 VCU_KEY = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67C8\0\Device Parameters"
 
 fails = 0
@@ -86,10 +88,13 @@ def ring(steps, io, lease, kinds, dec):
     disp = 0x100
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT"] | disp, 0, 0x110, 0x2 | 0x60 << 16)
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT_PORTS"] | disp, 0, 0, 0)
-    w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_TAKEN"] | disp, 0x7F810000, 0, 256)
+    w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_SMI"], 0xB | 0x4F1 << 16, 0x4514, 0xE100E10)
+    w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_TAKEN"] | disp, 0x7F810000, 0x7F810000, 256)
     w.write(steps["VCU_LEASE"], STATUS_SUCCESS, lease["LEASE_ACQUIRE"], 0x10000000, 0x7E000000, 0xC00000)
     w.write(steps["VCU_SERVICE"], STATUS_SUCCESS, 4321, 1)
-    w.write(steps["VCU_MAP"], STATUS_SUCCESS, 0x1000000, 0x400000)
+    w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_RESTORED"], 0x7F810000, 1, 2)
+    w.write(steps["VCU_IOMMU"], STATUS_DEVICE_HARDWARE_ERROR, io["IO_EV_PAUSE"], 3, 0x40000, 0x10200000)
+    w.write(steps["VCU_MAP"], STATUS_SUCCESS, 0x1000000, 0x400000, 5)
     w.write(steps["VCU_HELLO"], STATUS_SUCCESS, struct.unpack("<I", b"V3.1")[0], 0x1F, 0x3, 1)
     w.write(steps["VCU_DECODE"], STATUS_DEVICE_NOT_READY, dec["VDEC_EV_OPEN"], 1, 1920 | 1088 << 16, 1)
     w.write(steps["VCU_CODEC_POWER"], STATUS_DEVICE_NOT_READY, 3, 0, 0, 600000)
@@ -105,6 +110,7 @@ def ring(steps, io, lease, kinds, dec):
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT"] | disp, 0x5F000000, 0x110, 0x2)
     w.write(steps["VCU_IOMMU"], STATUS_SUCCESS, io["IO_EV_BOOT_PORTS"] | disp, 1 | 1 << 16, 0, 0)
     w.write(steps["VCU_IOMMU"], STATUS_DEVICE_BUSY, io["IO_EV_RUNNING"] | disp, 0x5F000000, 3, 0)
+    w.write(steps["VCU_DECODE"], STATUS_ACCESS_DENIED, dec["VDEC_EV_REFUSED"], 0x25010, 2, 0x7)
     return bytes(w.data)
 
 
@@ -181,7 +187,7 @@ def main():
             val, name, rec.step_name(val)))
     check(rec.VCU_START == steps.get("VCU_START") and rec.VCU_STOP == steps.get("VCU_STOP"), "start and stop")
     io = enum_values(src, "IO_EV_")
-    check(len(io) == 8 and all(v in rec.VCU_IOMMU_EVENT for v in io.values()),
+    check(len(io) == 10 and all(v in rec.VCU_IOMMU_EVENT for v in io.values()),
           "IOMMU events %s, decoder %s" % (sorted(io.values()), sorted(rec.VCU_IOMMU_EVENT)))
     check(re.search(r"#define IO_DISP_ASSUMED 0x100u", src) is not None, "IO_DISP_ASSUMED is bit 8")
     lease = enum_values(src, "LEASE_")
@@ -197,12 +203,12 @@ def main():
     check(len(kinds) == 3 and all(v in rec.VCU_DEVINFO_KIND for v in kinds.values()),
           "devinfo kinds %s, decoder %s" % (kinds, sorted(rec.VCU_DEVINFO_KIND)))
     dec = enum_values(src, "VDEC_EV_")
-    check(len(dec) == 1 and all(v in rec.VCU_DECODE_EVENT for v in dec.values()),
+    check(len(dec) == 2 and all(v in rec.VCU_DECODE_EVENT for v in dec.values()),
           "decode events %s, decoder %s" % (dec, sorted(rec.VCU_DECODE_EVENT)))
     data = ring(steps, io, lease, kinds, dec)
     r = rec.Ring(data)
     runs = r.starts()
-    check(r.next == 22 and r.session == 2 and len(runs) == 2, "Next %d, Session %d, %d starts" % (
+    check(r.next == 26 and r.session == 2 and len(runs) == 2, "Next %d, Session %d, %d starts" % (
         r.next, r.session, len(runs)))
 
     tmp = tempfile.mkdtemp(prefix="vcu-record-")
@@ -211,33 +217,37 @@ def main():
         open(raw, "wb").write(data)
         code, out = run(raw)
         check(code == 0, "exit %d on the raw value" % code)
-        for want in ("22 entries written since the ring was made (Next), 2 starts (Session); 22 kept",
-                     "start (session byte 1), mtkvcu: 16 entries",
-                     "failed: seq 11 VCU_DECODE STATUS_DEVICE_NOT_READY",
+        for want in ("26 entries written since the ring was made (Next), 2 starts (Session); 26 kept",
+                     "start (session byte 1), mtkvcu: 19 entries",
+                     "failed: seq 14 VCU_DECODE STATUS_DEVICE_NOT_READY",
                      "1 (a decoder asked for); codec 1 (H.264); 1920x1088; requests 1",
-                     "failed: seq 12 VCU_CODEC_POWER STATUS_DEVICE_NOT_READY",
+                     "failed: seq 15 VCU_CODEC_POWER STATUS_DEVICE_NOT_READY",
                      "drain; both engines; instance 0; Vcore vote 600000 µV",
                      "ranges 0x000007FF (VDEC VDEC_FMT larb7 VENC_SYS VENC SMI IOMMU GCE larb0 larb1 VENC_CLK); "
                      "memory ranges 11; interrupts 4; at no known address 0",
                      "  ends at VCU_STOP",
-                     "start (session byte 2), mtkvcu: 6 entries",
-                     "failed: seq 19 VCU_DEVINFO STATUS_OBJECT_NAME_NOT_FOUND",
+                     "start (session byte 2), mtkvcu: 7 entries",
+                     "failed: seq 22 VCU_DEVINFO STATUS_OBJECT_NAME_NOT_FOUND",
                      "1 (served); bytes 884; count 220; word 3 0x000000C0",
                      "0 (none: no DVIN or an empty buffer, no file); bytes 0",
                      "failed: seq 2 VCU_SPM_LEASE STATUS_NOT_FOUND",
-                     "  ends at VCU_IOMMU, without a stop",
+                     "  ends at VCU_DECODE, without a stop",
                      "ranges 0x000003FF (VDEC VDEC_FMT larb7 VENC_SYS VENC SMI IOMMU GCE larb0 larb1); "
                      "memory ranges 10; interrupts 3; at no known address 0",
                      "no codec lease on SPM0",
                      "0 (as found), DISP taken to be on; PT_BASE 0x00000000; CTRL 0x00000110; "
                      "INT_CONTROL0 0x2, INT_MAIN_CONTROL 0x60",
                      "1 (OVL ports as found), DISP taken to be on; larb0 port 1 0x0 (bypass); port 2 0x0 (bypass)",
-                     "2 (taken), DISP taken to be on; PT_BASE written 0x7F810000; "
-                     "table address bits 63..32 0x0; second levels 256",
+                     "2 (taken), DISP taken to be on; PT_BASE written 0x7F810000; read back 0x7F810000; "
+                     "second levels 256",
+                     "9 (SMI common as found); 0x100 0xB; 0x300 0x4F1; 0x220 0x00004514; 0x234 0x0E100E10",
+                     "4 (restored); PT_BASE read back 0x7F810000; for the display's ports; table gone 2 times",
+                     "8 (interrupts off for 10 s); pauses 3; last FAULT_ST1 0x00040000; "
+                     "last fault address 0x10200000",
                      "display lease acquired; window 0x10000000; framebuffer 0x7E000000; "
                      "framebuffer bytes 0xC00000",
                      "process 4321; attached",
-                     "offset 0x1000000; length 0x400000",
+                     "offset 0x1000000; length 0x400000; maps 5",
                      'firmware 0x312E3356 ("V3.1"); decoder capability 0x0000001F',
                      "process 4321; gone; messages sent 52; timeouts 1",
                      "display lease released; maps 3, unmaps 2; invalidations 5, timeouts 0; "
@@ -246,7 +256,8 @@ def main():
                      "messages sent 52; timeouts 1; hellos 1",
                      "larb0 port 1 0x1 (translates); port 2 0x1 (translates)",
                      "3 (a table in use: left alone, no lease), DISP taken to be on; PT_BASE 0x5F000000; "
-                     "translating: larb0 port 1, larb0 port 2"):
+                     "translating: larb0 port 1, larb0 port 2",
+                     "2 (a register refused); offset 0x25010; write; value 0x00000007"):
             check(want in out, "not in the output: " + want)
         check("step 0xE" not in out, "a step without a name")
         # mtkvcu has no start guard: no verdict for its record.

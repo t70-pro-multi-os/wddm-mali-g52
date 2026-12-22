@@ -1074,9 +1074,9 @@ void MtdIoFallback(MW_ADAPTER *A, MW_MTDISP *D)
 }
 
 /* MwScanPower, back in D0 with OVL on the framebuffer (PASSIVE_LEVEL,
- * IoLock held): the owner restores the IOMMU and OVL's ports at the
- * power-on; the setting is asked for again all the same, as both read the
- * framebuffer alike. A why to fall back with, or none. */
+ * IoLock held): DISP's power took the IOMMU's table and OVL's ports. The
+ * owner puts them back at its own power-on or, if that is still to come,
+ * in this call. A why to fall back with, or none. */
 ULONG MtdIoPower(MW_ADAPTER *A, MW_MTDISP *D)
 {
     NTSTATUS st;

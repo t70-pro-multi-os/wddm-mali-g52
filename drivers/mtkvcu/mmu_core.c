@@ -7,7 +7,8 @@
  * and ARM_MTK_EXT, and mtk-smi.c.
  *
  * Callers serialize everything here except mmu_disp_ports, mmu_disp_faults
- * and mmu_isr, which may run at any time against the rest.
+ * and mmu_isr, which may run at any time against the rest (mmu_isr not
+ * against mmu_isr_resume).
  */
 #include "mmu_core.h"
 
@@ -117,7 +118,29 @@ int mmu_verdict(const struct mmu_boot *b)
 	return MMU_VERDICT_OWN;
 }
 
-static void program(struct mmu_core *m)
+/* mtk_iommu_bk0_intr_en: on, with a new count, or off. */
+static void isr_enable(struct mmu_core *m, int on)
+{
+	m->isr_counting = 0;
+	m->isr_paused = !on;
+	WR(m, MMU_BLK_IOMMU, MMU_INT_CONTROL0, on ? MMU_INT_CONTROL0_EN : 0);
+	WR(m, MMU_BLK_IOMMU, MMU_INT_MAIN_CONTROL, on ? MMU_INT_MAIN_EN : 0);
+}
+
+/* PT_BASE read back as our table. The first level is on a 64 KiB boundary;
+ * the bits below read as the IOMMU likes (0x4 with no table on the tablet). */
+static int taken(const struct mmu_core *m)
+{
+	return !((m->pt_live ^ mmu_ttbr(m->l1_pa)) & ~(MMU_L1_BYTES - 1u));
+}
+
+/* DISP kept its power since program(). */
+static int running(struct mmu_core *m)
+{
+	return taken(m) && RD(m, MMU_BLK_IOMMU, MMU_PT_BASE) == m->pt_live;
+}
+
+static int program(struct mmu_core *m)
 {
 	uint32_t v;
 
@@ -128,12 +151,17 @@ static void program(struct mmu_core *m)
 	WR(m, MMU_BLK_IOMMU, MMU_WR_LEN_CTRL, v);
 	v = RD(m, MMU_BLK_IOMMU, MMU_MISC_CTRL) & ~(MMU_MISC_STD_AXI | MMU_MISC_IN_ORDER_WR);
 	WR(m, MMU_BLK_IOMMU, MMU_MISC_CTRL, v);
-	WR(m, MMU_BLK_IOMMU, MMU_INT_CONTROL0, MMU_INT_CONTROL0_EN);
-	WR(m, MMU_BLK_IOMMU, MMU_INT_MAIN_CONTROL, MMU_INT_MAIN_EN);
+	isr_enable(m, 1);
 	WR(m, MMU_BLK_IOMMU, MMU_IVRP_PADDR, (uint32_t)m->prot_pa);
 	m->ops->sync(m->ctx);
 	WR(m, MMU_BLK_IOMMU, MMU_PT_BASE, mmu_ttbr(m->l1_pa));
+	m->pt_live = RD(m, MMU_BLK_IOMMU, MMU_PT_BASE);
 	(void)mmu_flush_all(m);
+	ASET(&m->codec_fault, 0);
+	if (taken(m))
+		return MMU_OK;
+	isr_enable(m, 0);
+	return MMU_E_IO;
 }
 
 /* A port's word as the lease wants it: bank 0 (the display's domain). */
@@ -165,6 +193,7 @@ static int table_range(uint64_t pa, uint64_t bytes, uint32_t alignment)
 int mmu_take(struct mmu_core *m, const struct mmu_boot *b)
 {
 	unsigned i;
+	int r;
 
 	if (m->owned)
 		return MMU_E_STATE;
@@ -176,21 +205,33 @@ int mmu_take(struct mmu_core *m, const struct mmu_boot *b)
 		return MMU_E_RANGE;
 	for (i = 0; i < 4; i++)
 		m->port_base[i] = b->port[i] & ~(LARB_MMU_EN | LARB_BANK_MASK);
-	program(m);
-	ASET(&m->codec_fault, 0);
-	m->owned = 1;
-	return MMU_OK;
+	r = program(m);
+	ASET(&m->codec_stale, 0);
+	m->owned = r == MMU_OK;
+	if (r)
+		WR(m, MMU_BLK_IOMMU, MMU_PT_BASE, 0);
+	return r;
 }
 
 int mmu_restore(struct mmu_core *m)
 {
 	uint32_t o;
+	int r;
 
 	if (!m->owned)
 		return MMU_E_STATE;
 	if (mmu_codec_routed(m))
 		return MMU_E_BUSY;
-	program(m);
+	if (running(m)) {
+		/* The display may be translating: only what sleep left behind. */
+		isr_enable(m, 1);
+		mmu_codec_recover(m);
+	} else {
+		m->losses++;
+		r = program(m);
+		if (r)
+			return r;
+	}
 	for (o = 0; o < MMU_DISP_OVLS; o++)
 		apply_ovl(m, o);
 	return MMU_OK;
@@ -207,10 +248,10 @@ int mmu_drop(struct mmu_core *m)
 	ASET(&m->disp.ports, 0);
 	for (i = 0; i < 4; i++)
 		write_port(m, i, 0);
-	WR(m, MMU_BLK_IOMMU, MMU_INT_CONTROL0, 0);
-	WR(m, MMU_BLK_IOMMU, MMU_INT_MAIN_CONTROL, 0);
+	isr_enable(m, 0);
 	WR(m, MMU_BLK_IOMMU, MMU_PT_BASE, 0);
 	(void)mmu_flush_all(m);
+	m->pt_live = 0;
 	m->owned = 0;
 	return MMU_OK;
 }
@@ -252,17 +293,15 @@ int mmu_flush_range(struct mmu_core *m, uint64_t iova, uint64_t bytes)
 	return MMU_E_TIMEOUT;
 }
 
-int mmu_isr(struct mmu_core *m)
+int mmu_isr(struct mmu_core *m, uint64_t now_ms)
 {
 	uint32_t st0, st1, va = 0, id = 0;
 	uint64_t iova;
 
 	if (!m->owned)
-		return 0;
+		return MMU_ISR_NONE;
 	st0 = RD(m, MMU_BLK_IOMMU, MMU_FAULT_ST0);
 	st1 = RD(m, MMU_BLK_IOMMU, MMU_FAULT_ST1);
-	if (!st0 && !st1)
-		return 0;
 	for (unsigned unit = 0; unit < 2; unit++) {
 		if (!(st1 & (1u << (7 * unit))))
 			continue;
@@ -276,12 +315,29 @@ int mmu_isr(struct mmu_core *m)
 			AINC(&m->disp.faults);
 		}
 	}
-	m->faults++;
-	m->last_st1 = st1;
-	m->last_va = va;
-	m->last_id = id;
+	if (st0 || st1) {
+		m->faults++;
+		m->last_st1 = st1;
+		m->last_va = va;
+		m->last_id = id;
+	}
+	/* The line is level triggered and only the IOMMU's: clear it whatever
+	 * the status said, and count it (mtk_iommu.c:1667-1674). */
 	WR(m, MMU_BLK_IOMMU, MMU_INT_CONTROL0, RD(m, MMU_BLK_IOMMU, MMU_INT_CONTROL0) | MMU_INT_CLR);
-	return 1;
+	if (!m->isr_counting || now_ms - m->isr_first_ms > MMU_ISR_WINDOW_MS) {
+		m->isr_counting = 1;
+		m->isr_first_ms = now_ms;
+		return MMU_ISR_HANDLED;
+	}
+	isr_enable(m, 0);
+	m->isr_pauses++;
+	return MMU_ISR_PAUSED;
+}
+
+void mmu_isr_resume(struct mmu_core *m)
+{
+	if (m->owned && m->isr_paused)
+		isr_enable(m, 1);
 }
 
 /* ---- tables ---- */
@@ -378,70 +434,75 @@ static void clear_range(struct mmu_core *m, uint64_t iova, uint32_t pages)
 
 /* The effective MT6789 DT gives VDEC ports 0–11 and VDEC_FMT ports
  * 12–13 on larb4, and VENC ports 0–12 on larb7. They share the 4–8 GiB
- * domain on the multimedia IOMMU. No caller specifies a port or a bank. */
+ * domain on the multimedia IOMMU. No caller specifies a port or a bank.
+ * The limits are mtk_smi_larb_mt6789_bwl's (mtk-smi.c:1104). */
 static const struct {
 	unsigned block, ports;
+	uint8_t ostdl[MMU_CODEC_PORTS_MAX];
 } codec_larb[MMU_CODEC_ENGINES] = {
-	{ MMU_BLK_LARB4, MMU_CODEC_PORTS_MAX },
-	{ MMU_BLK_LARB7, 13 },
+	{ MMU_BLK_LARB4, MMU_CODEC_PORTS_MAX, { 0x28, 1, 0xc, 1, 1, 1, 1, 1, 1, 2, 0x18, 1, 2, 2 } },
+	{ MMU_BLK_LARB7, 13, { 1, 3, 1, 1, 1, 3, 2, 0xd, 7, 5, 3, 1, 5 } },
 };
 
 int mmu_codec_faulted(const struct mmu_core *m)
 {
-	return AGET(&m->codec_fault) != 0;
+	return AGET(&m->codec_fault) || AGET(&m->codec_stale);
 }
 
 int mmu_codec_routed(const struct mmu_core *m)
 {
-	return m->routes[MMU_CODEC_VDEC].active || m->routes[MMU_CODEC_VENC].active;
+	return m->routed[MMU_CODEC_VDEC] || m->routed[MMU_CODEC_VENC];
+}
+
+void mmu_codec_recover(struct mmu_core *m)
+{
+	if (!m->owned || mmu_codec_routed(m) || !AGET(&m->codec_fault))
+		return;
+	(void)mmu_flush_all(m);
+	ASET(&m->codec_fault, 0);
 }
 
 #define CODEC_ROUTE_MASK (LARB_MMU_EN | LARB_BANK_MASK)
+#define CODEC_ROUTE (LARB_MMU_EN | LARB_BANK_SEL(MMU_CODEC_BANK))
 
-static int codec_port(struct mmu_core *m, unsigned block, unsigned port, uint32_t route)
+static int codec_port(struct mmu_core *m, unsigned block, unsigned port)
 {
 	uint32_t off = LARB_PORT(port), live = RD(m, block, off);
 
 	if (live == 0xffffffffu)
 		return MMU_E_IO;
-	if ((live & CODEC_ROUTE_MASK) == route)
+	if ((live & CODEC_ROUTE_MASK) == CODEC_ROUTE)
 		return MMU_OK;
-	WR(m, block, off, (live & ~CODEC_ROUTE_MASK) | route);
+	WR(m, block, off, (live & ~CODEC_ROUTE_MASK) | CODEC_ROUTE);
 	live = RD(m, block, off);
-	return live != 0xffffffffu && (live & CODEC_ROUTE_MASK) == route ? MMU_OK : MMU_E_IO;
+	return live != 0xffffffffu && (live & CODEC_ROUTE_MASK) == CODEC_ROUTE ? MMU_OK : MMU_E_IO;
 }
 
 int mmu_codec_route(struct mmu_core *m, enum mmu_codec_engine engine, int enable)
 {
 	if ((unsigned)engine >= MMU_CODEC_ENGINES)
 		return MMU_E_RANGE;
-	struct mmu_codec_route *route = &m->routes[engine];
 	const unsigned block = codec_larb[engine].block, count = codec_larb[engine].ports;
 
-	if (!enable && !route->active)
+	if (!enable) {
+		m->routed[engine] = 0;
 		return MMU_OK;
-	if (!m->owned || (enable && mmu_codec_faulted(m)))
-		return MMU_E_STATE;
-	if (enable) {
-		if (route->active)
-			return MMU_E_BUSY;
-		for (unsigned port = 0; port < count; port++) {
-			uint32_t live = RD(m, block, LARB_PORT(port));
-
-			if (live == 0xffffffffu)
-				return MMU_E_IO;
-			route->saved[port] = (uint16_t)(live & CODEC_ROUTE_MASK);
-		}
-		route->active = 1;
-		for (unsigned port = 0; port < count; port++)
-			if (codec_port(m, block, port, LARB_MMU_EN | LARB_BANK_SEL(MMU_CODEC_BANK)) != MMU_OK)
-				return MMU_E_IO;
-	} else {
-		for (unsigned port = count; port > 0; port--)
-			if (codec_port(m, block, port - 1, route->saved[port - 1]) != MMU_OK)
-				return MMU_E_IO;
-		route->active = 0;
 	}
+	if (!m->owned || mmu_codec_faulted(m))
+		return MMU_E_STATE;
+	if (m->routed[engine])
+		return MMU_E_BUSY;
+	m->routed[engine] = 1;
+	for (unsigned port = 0; port < count; port++)
+		if (codec_port(m, block, port) != MMU_OK)
+			return MMU_E_IO;
+	/* The rest of the stock resume, in its order (mtk-smi.c:902-942). */
+	for (unsigned port = 0; port < count; port++)
+		WR(m, block, LARB_OSTDL(port), codec_larb[engine].ostdl[port]);
+	WR(m, block, LARB_CMD_THRT, LARB_CMD_THRT_MT6789);
+	WR(m, block, LARB_SW_FLAG, 1);
+	for (unsigned port = 0; port < count; port++)
+		WR(m, block, LARB_PORT(port), RD(m, block, LARB_PORT(port)) | LARB_BW_THRT);
 	return MMU_OK;
 }
 
@@ -456,7 +517,7 @@ static int codec_window_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pa
 
 	if (address)
 		*address = 0;
-	if (!m->owned || mmu_codec_faulted(m))
+	if (!m->owned || AGET(&m->codec_stale))
 		return MMU_E_STATE;
 	count = window_bytes / MMU_PAGE;
 	if (!pfn || !address || !pages || pages > count)
@@ -481,7 +542,7 @@ static int codec_window_map(struct mmu_core *m, const uint64_t *pfn, uint32_t pa
 		*pte(m, va + (uint64_t)i * MMU_PAGE) = mmu_pte_page(pfn[i] * MMU_PAGE);
 	r = mmu_flush_range(m, va, bytes);
 	if (r)
-		ASET(&m->codec_fault, 1);
+		ASET(&m->codec_stale, 1);
 	else
 		*address = va;
 	return r;
@@ -493,7 +554,7 @@ static int codec_window_unmap(struct mmu_core *m, uint64_t address, uint32_t pag
 	uint64_t bytes = (uint64_t)pages * MMU_PAGE;
 	int r;
 
-	if (!m->owned || mmu_codec_faulted(m))
+	if (!m->owned || AGET(&m->codec_stale))
 		return MMU_E_STATE;
 	if (!pages || bytes > window_bytes || (address & (MMU_PAGE - 1)) || address < base ||
 	    address - base > window_bytes - bytes)
@@ -507,7 +568,7 @@ static int codec_window_unmap(struct mmu_core *m, uint64_t address, uint32_t pag
 	clear_range(m, address, pages);
 	r = mmu_flush_range(m, address, bytes);
 	if (r)
-		ASET(&m->codec_fault, 1);
+		ASET(&m->codec_stale, 1);
 	return r;
 }
 
@@ -654,6 +715,8 @@ int mmu_disp_ports(struct mmu_core *m, uint64_t token, uint32_t ovl, int transla
 		return MMU_E_STATE;
 	if (ovl >= MMU_DISP_OVLS)
 		return MMU_E_RANGE;
+	if (translate && !running(m))
+		return MMU_E_LOST;
 	if (translate)
 		AOR(&m->disp.ports, 1u << ovl);
 	else

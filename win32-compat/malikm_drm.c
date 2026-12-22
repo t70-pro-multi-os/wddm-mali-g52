@@ -921,8 +921,8 @@ drmFreeDevices(drmDevicePtr devices[], int count)
 #define SYNC_FDS 4096
 static uint64_t sync_seq[SYNC_FDS];        /* seq + 1; 0 = unknown */
 static uint8_t prime_fds[SYNC_FDS];        /* 1: an fd drmPrimeHandleToFD gave out (malikm_panthor.c) */
-static uint8_t prime_dev[SYNC_FDS];        /* its BO's device (wdevs index) */
-static uint8_t sync_dev[SYNC_FDS];         /* a sync file's device, for the poll hook */
+static uint32_t prime_dev[SYNC_FDS];       /* its BO's device (wdevs index) */
+static uint32_t sync_dev[SYNC_FDS];        /* a sync file's device, for the poll hook */
 static SRWLOCK sync_lock = SRWLOCK_INIT;
 
 int
@@ -1175,7 +1175,7 @@ static MW_ESCAPE_GPU_INFO_DATA wgpu;
 static uint64_t wcycle_chains, wts_reads, wts_carried;
 static LUID wluid;              /* the adapter's, for Vulkan's deviceLUID */
 static uint64_t wseq;
-static int wddm = -1;
+static int wddm;                /* a device is open on maliwddm: 0's or the runtime's */
 static SRWLOCK wddm_lock = SRWLOCK_INIT;
 
 /* wddm_lock, timed: a long wait here is another thread's wait for the GPU
@@ -1439,10 +1439,10 @@ struct wstate {
    struct wring ring;
 };
 
-#define WDEV_MAX 64
 #define WDEV_FDS 8
-static struct wdev {
+struct wdev {
    int used;
+   unsigned index;              /* its place in wdevs */
    HANDLE rt_device;            /* the runtime's device handle; NULL for 0 */
    int fds[WDEV_FDS];
    int nfds;
@@ -1452,8 +1452,17 @@ static struct wdev {
    D3DKMT_HANDLE rq;
    volatile UINT64 *rq_fence;
    int rq_state;
-} wdevs[WDEV_MAX] = {{1}};
-static struct wdev *wactive = &wdevs[0];
+   UINT list_asked;             /* the longest lists asked for and not given (w_room) */
+   uint64_t sdone;              /* syncobjs that keep their state: known complete (s_done) */
+};
+/* A process may have any number of devices ("a driver cannot hardcode a
+ * maximum device limit", PFND3D10DDI_CREATEDEVICE): the table grows, a device
+ * stays where it was put, and a place is used again once its device is gone. */
+static struct wdev wdev0 = {1};
+static struct wdev *wdev_first[1] = {&wdev0};
+static struct wdev **wdevs = wdev_first;
+static unsigned wdev_n = 1;
+static struct wdev *wactive = &wdev0;
 static __declspec(thread) struct wdev *wbinding;
 
 static void
@@ -1512,10 +1521,10 @@ wselect_fd(int fd)
 {
    struct wdev *d = wbinding, *found = NULL;
 
-   for (int i = 0; i < WDEV_MAX && !found; i++)
-      for (int k = 0; wdevs[i].used && k < wdevs[i].nfds; k++)
-         if (wdevs[i].fds[k] == fd)
-            found = &wdevs[i];
+   for (unsigned i = 0; i < wdev_n && !found; i++)
+      for (int k = 0; wdevs[i]->used && k < wdevs[i]->nfds; k++)
+         if (wdevs[i]->fds[k] == fd)
+            found = wdevs[i];
    if (d && d->used && found != d) {
       /* Inside this device's CreateDevice: the fd is its screen's. A device
        * that had the number before has closed it. */
@@ -1530,7 +1539,7 @@ wselect_fd(int fd)
    }
    if (!found) {
       static volatile LONG said = 0;
-      found = &wdevs[0];
+      found = wdevs[0];
       if (ddi.on || wactive != found) {
          if (InterlockedIncrement(&said) <= 20)
             DebugPrintf("shim: fd %d belongs to no runtime device\n", fd);
@@ -1543,9 +1552,9 @@ wselect_fd(int fd)
 static int
 wselect_rt(void *hRTDevice)
 {
-   for (int i = 1; i < WDEV_MAX; i++) {
-      if (wdevs[i].used && wdevs[i].rt_device == (HANDLE)hRTDevice) {
-         wselect(&wdevs[i]);
+   for (unsigned i = 1; i < wdev_n; i++) {
+      if (wdevs[i]->used && wdevs[i]->rt_device == (HANDLE)hRTDevice) {
+         wselect(wdevs[i]);
          /* The runtime's own calls (presents, primaries, shared surfaces)
           * come after every chain this device has: a kept one goes now. */
          wmerge_flush();
@@ -1595,17 +1604,14 @@ kmt_escape(D3DKMT_HANDLE device, void *data, UINT size)
 static int
 wddm_on(void)
 {
-   return wddm > 0;
+   return wddm;
 }
 
 /* Find the adapter that answers MW_ESCAPE_GPU_INFO, open a device and a
- * context on it. 0 on success. */
+ * context on it: device 0's. 0 on success. */
 static int
-wddm_init(void)
+wddm_open(void)
 {
-   if (wddm >= 0)
-      return wddm > 0 ? 0 : -1;
-   wddm = 0;
    const char *off = getenv("MALIKM_WDDM");
    if (off && *off == '0')
       return -1;
@@ -1660,11 +1666,29 @@ wddm_init(void)
    walloc_size = ctx.AllocationListSize;
    wpatch = ctx.pPatchLocationList;
    wpatch_size = ctx.PatchLocationListSize;
-   wddm = 1;
    if (trace_on())
       fprintf(stderr, "malikm-wddm: adapter 0x%x device 0x%x context 0x%x, %u allocation slots\n",
               wadapter, wdevice, wcontext, walloc_size);
    return 0;
+}
+
+/* The device behind a new fd: the one this thread is binding to the
+ * runtime, or device 0, which is opened once. 0 on success. */
+static int
+wddm_init(void)
+{
+   static int own = -1;
+
+   if (wbinding)
+      return 0;
+   wlock(__func__);
+   if (own < 0) {
+      wselect(wdevs[0]);
+      own = wddm_open() == 0;
+      wddm |= own;
+   }
+   wunlock();
+   return own ? 0 : -1;
 }
 
 /* ---- the kernel calls, by D3DKMT or by the runtime's callbacks ---- */
@@ -1963,19 +1987,46 @@ w_unlock(D3DKMT_HANDLE h)
    kmt.Unlock(&u);
 }
 
+/* The buffers for the next render, as this one handed them back. One that
+ * failed may have changed them too: MSDN has the driver take the pointers
+ * after any call (D3DKMT_RENDER) and check the sizes whether or not it
+ * succeeded (pfnRenderCb). A call that gave none leaves the old ones. */
+static void
+w_take(void *cmd, UINT cmd_size, D3DDDI_ALLOCATIONLIST *list, UINT list_size,
+       D3DDDI_PATCHLOCATIONLIST *patch, UINT patch_size)
+{
+   if (cmd) {
+      wcmd = cmd;
+      wcmd_size = cmd_size;
+   }
+   if (list) {
+      walloc = list;
+      walloc_size = list_size;
+   }
+   if (patch) {
+      wpatch = patch;
+      wpatch_size = patch_size;
+   }
+}
+
 /* Render what is in the command buffer and allocation list; on return the
- * buffers are the new ones the runtime handed back. */
+ * buffers are the new ones the runtime handed back. lists: ask for the next
+ * allocation and patch lists to hold this many (0: as they are). */
 static NTSTATUS
-w_render_inner(UINT commandLength, UINT allocations)
+w_render_inner(UINT commandLength, UINT allocations, UINT lists)
 {
    if (ddi.on) {
       D3DDDICB_RENDER r = {0};
       r.hContext = ddi.context;
       r.CommandLength = commandLength;
       r.NumAllocations = allocations;
+      r.Flags.ResizeAllocationList = r.Flags.ResizePatchLocationList = lists != 0;
+      r.NewAllocationListSize = r.NewPatchLocationListSize = lists;
       cb_begin("Render", allocations);
       cb_flight_b = commandLength;
       HRESULT rhr = cb_end("Render", ddi.cb.pfnRenderCb(ddi.device, &r), allocations, commandLength);
+      w_take(r.pNewCommandBuffer, r.NewCommandBufferSize, r.pNewAllocationList,
+             r.NewAllocationListSize, r.pNewPatchLocationList, r.NewPatchLocationListSize);
       if (rhr < 0) {
          /* A failed submission is where a device the runtime removes would
           * show first (Edge's GPU process, 2026-11-22): always in the log. */
@@ -1985,12 +2036,6 @@ w_render_inner(UINT commandLength, UINT allocations)
                         (unsigned long)rhr, commandLength, allocations);
          return (NTSTATUS)0xC0000001;
       }
-      wcmd = r.pNewCommandBuffer;
-      wcmd_size = r.NewCommandBufferSize;
-      walloc = r.pNewAllocationList;
-      walloc_size = r.NewAllocationListSize;
-      wpatch = r.pNewPatchLocationList;
-      wpatch_size = r.NewPatchLocationListSize;
 
       /* A CPU event the scheduler sets when the context gets here. */
       HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -2020,15 +2065,13 @@ w_render_inner(UINT commandLength, UINT allocations)
    r.hContext = wcontext;
    r.CommandLength = commandLength;
    r.AllocationCount = allocations;
+   r.Flags.ResizeAllocationList = r.Flags.ResizePatchLocationList = lists != 0;
+   r.NewAllocationListSize = r.NewPatchLocationListSize = lists;
    NTSTATUS st = kmt.Render(&r);
+   w_take(r.pNewCommandBuffer, r.NewCommandBufferSize, r.pNewAllocationList,
+          r.NewAllocationListSize, r.pNewPatchLocationList, r.NewPatchLocationListSize);
    if (st < 0)
       return st;
-   wcmd = r.pNewCommandBuffer;
-   wcmd_size = r.NewCommandBufferSize;
-   walloc = r.pNewAllocationList;
-   walloc_size = r.NewAllocationListSize;
-   wpatch = r.pNewPatchLocationList;
-   wpatch_size = r.NewPatchLocationListSize;
 
    /* As above, through D3DKMT (an OpenGL or Vulkan process): without the
     * event every "is this BO busy" and every fence wait became a
@@ -2113,16 +2156,62 @@ wumd_report(int force)
 }
 
 static NTSTATUS
-w_render(UINT commandLength, UINT allocations)
+w_render(UINT commandLength, UINT allocations, UINT lists)
 {
    unsigned long long t0 = malikm_perf_now();
-   NTSTATUS st = w_render_inner(commandLength, allocations);
+   NTSTATUS st = w_render_inner(commandLength, allocations, lists);
    malikm_perf_add(6 /* submit */, t0);
    /* m5test perf: renders, the allocation-list entries they carried (in
     * the bytes column) and the CPU time in pfnRenderCb, by process. */
    mali_count_add(MW_UMD_SUBMIT, allocations, t0);
    wumd_report(0);
    return st;
+}
+
+/*
+ * Room in the lists of the next render: at WDDM 1.x for every live buffer
+ * (VidMm maps what the list names, see wsubmit), at 2.x, where a buffer is
+ * resident from its creation, for the ones the jobs name. The lists
+ * start with the KMD's 256 entries (MwCreateContext). A driver that runs out
+ * asks for longer ones with a render, and gets them, or not, with the buffers
+ * that one hands back (pfnRenderCb, "Remarks"); the patch list grows with the
+ * allocation list, since the KMD patches every allocation
+ * (PatchEveryAllocation). Asked for with the coming render once the lists are
+ * half full: the answer is what to give w_render. A render that would not fit
+ * now is preceded by one with no commands, which dxgkrnl completes without
+ * the KMD (docs/WDDM2.md 16.9, variant B). What was refused is not asked for
+ * again until more is needed.
+ */
+static UINT
+w_room(uint32_t named)
+{
+   uint32_t n = named;
+   UINT ask = 512;
+
+   if (wneeds_residency <= 0) {
+      n = 0;
+      for (uint32_t i = 0; i < wbo_cap; i++)
+         n += wbo[i].h && !wbo[i].released;
+   }
+   if (walloc_size >= wactive->list_asked)
+      wactive->list_asked = 0;
+   if (n <= walloc_size / 2)
+      return 0;
+   while (ask / 2 < n)
+      ask *= 2;
+   if (ask > wactive->list_asked) {
+      wactive->list_asked = ask;
+      if (n <= walloc_size)
+         return ask;
+      (void)w_render(0, 0, ask);
+   }
+   if (n > walloc_size) {
+      static volatile LONG said = 0;
+      if (InterlockedIncrement(&said) <= 20)
+         DebugPrintf("submit: %u buffers, but the runtime's list holds %u (%u asked for): a job"
+                     " that uses one left out faults\n", n, walloc_size, wactive->list_asked);
+   }
+   return 0;
 }
 
 /* Everything the KMD was given has completed: its fences agree and nothing
@@ -2244,11 +2333,15 @@ static int
 wsubmit(const struct wchain *c, unsigned chains)
 {
    static uint64_t mark;
-   uint32_t n = 0, named, shared_named = 0;
+   uint32_t n = 0, named = 0, shared_named = 0;
    unsigned slow_slot = c[0].slot;
    uint64_t slow_t0;
+   UINT lists;
    NTSTATUS st;
 
+   for (unsigned k = 0; k < chains; k++)
+      named += c[k].n;
+   lists = w_room(named);
    if ((size_t)chains * sizeof(MW_COMMAND) > wcmd_size)
       return -MK_E2BIG;
    mark++;
@@ -2322,7 +2415,7 @@ wsubmit(const struct wchain *c, unsigned chains)
          fprintf(stderr, "malikm-wddm: the first chain that runs the GPU's cycle counter\n");
    }
    slow_t0 = mali_slow_now();
-   st = w_render((UINT)(chains * sizeof(MW_COMMAND)), n);
+   st = w_render((UINT)(chains * sizeof(MW_COMMAND)), n, lists);
    submit_note(slow_slot, named, n, shared_named, st);
    /* cmd is the old command buffer now; the runtime has handed out a new one. */
    MALI_SLOW(slow_t0, "submit", "pfnRenderCb, %s, %u BOs named, %u listed",
@@ -2923,6 +3016,51 @@ out:
    return ret;
 }
 
+/* The runtime's device behind dev is gone, and its allocations with it:
+ * forget what is kept for it. Device 0 is the current one after. Under
+ * wddm_lock. */
+static void
+wdev_forget(struct wdev *dev)
+{
+   const unsigned index = dev->index;
+
+   wselect(dev);
+   /* A chain kept for merging dies with its device. */
+   if (wmerge.pending && wmerge.dev == dev)
+      wmerge.pending = 0;
+   free(wbo);
+   free(wdead);
+   if (ddi.last_event)
+      CloseHandle(ddi.last_event);
+   wring_free();
+   wselect(wdevs[0]);
+   memset(dev, 0, sizeof(*dev));
+   dev->index = index;
+}
+
+/* A place for one more device, or NULL. Under wddm_lock. */
+static struct wdev *
+wdev_new(void)
+{
+   for (unsigned i = 1; i < wdev_n; i++)
+      if (!wdevs[i]->used)
+         return wdevs[i];
+   struct wdev *dev = calloc(1, sizeof(*dev));
+   struct wdev **t = malloc((wdev_n + 1) * sizeof(*t));
+   if (!dev || !t) {
+      free(dev);
+      free(t);
+      return NULL;
+   }
+   memcpy(t, wdevs, wdev_n * sizeof(*t));
+   if (wdevs != wdev_first)
+      free(wdevs);
+   wdevs = t;
+   dev->index = wdev_n;
+   wdevs[wdev_n++] = dev;
+   return dev;
+}
+
 /* The runtime's device and callbacks, from d3d10umd's CreateDevice. 0 if
  * this is maliwddm's adapter and Panfrost now goes through the callbacks. */
 int
@@ -2938,35 +3076,18 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
       return -1;
    }
    wlock(__func__);
-   /* This device's own set of state: a free one, or the one a destroyed
-    * device with the same handle left behind. */
-   struct wdev *dev = NULL;
-   for (int i = 1; i < WDEV_MAX; i++)
-      if (wdevs[i].used && wdevs[i].rt_device == hRTDevice)
-         dev = &wdevs[i];
-   for (int i = 1; i < WDEV_MAX && !dev; i++)
-      if (!wdevs[i].used)
-         dev = &wdevs[i];
+   /* This device's own set of state. One a destroyed device with the same
+    * handle left behind goes first. */
+   for (unsigned i = 1; i < wdev_n; i++)
+      if (wdevs[i]->used && wdevs[i]->rt_device == hRTDevice)
+         wdev_forget(wdevs[i]);
    wbinding = NULL;
+   struct wdev *dev = wdev_new();
    if (!dev) {
       wunlock();
-      DebugPrintf("bind: runtime device %p: no free device slot\n", hRTDevice);
+      DebugPrintf("bind: runtime device %p: no memory\n", hRTDevice);
       return -1;
    }
-   if (dev->used) {
-      /* Left over: its allocations went with the runtime's device. */
-      wselect(dev);
-      /* A chain kept for merging dies with its device. */
-      if (wmerge.pending && wmerge.dev == dev)
-         wmerge.pending = 0;
-      free(wbo);
-      free(wdead);
-      if (ddi.last_event)
-         CloseHandle(ddi.last_event);
-      wring_free();
-      wselect(&wdevs[0]);
-   }
-   memset(dev, 0, sizeof(*dev));
    dev->used = 1;
    dev->rt_device = hRTDevice;
    wselect(dev);
@@ -3001,15 +3122,12 @@ malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks
          ret = 0;
       }
    }
-   if (ret == 0) {
+   if (ret == 0)
       wbinding = dev;
-   } else {
-      wselect(&wdevs[0]);
-      memset(dev, 0, sizeof(*dev));
-   }
+   else
+      wdev_forget(dev);
    wunlock();
-   /* Why a process does or does not get the Mali: without this the only
-    * sign is "screen softpipe" a few lines later. */
+   /* Why a process does or does not get the Mali. */
    DebugPrintf("bind: runtime device %p: %s (GPU info escape 0x%08lx, %u params, valid 0x%llx;"
                " create context 0x%08lx)\n", hRTDevice, ret == 0 ? "bound" : "NOT bound",
                (unsigned long)ehr, (unsigned)g.Count, (unsigned long long)g.Valid,
@@ -3034,8 +3152,8 @@ void
 malikm_unbind_d3dddi(void *hRTDevice)
 {
    wlock(__func__);
-   for (int i = 1; i < WDEV_MAX; i++) {
-      struct wdev *dev = &wdevs[i];
+   for (unsigned i = 1; i < wdev_n; i++) {
+      struct wdev *dev = wdevs[i];
       if (!dev->used || dev->rt_device != (HANDLE)hRTDevice)
          continue;
       wselect(dev);
@@ -3044,16 +3162,7 @@ malikm_unbind_d3dddi(void *hRTDevice)
          live += wbo[k].h != 0;
       DebugPrintf("unbind: runtime device %p, %u buffer(s) still open, %u waiting to be"
                   " destroyed\n", hRTDevice, live, (unsigned)wdead_n);
-      /* A chain kept for merging dies with its device. */
-      if (wmerge.pending && wmerge.dev == dev)
-         wmerge.pending = 0;
-      free(wbo);
-      free(wdead);
-      if (ddi.last_event)
-         CloseHandle(ddi.last_event);
-      wring_free();
-      wselect(&wdevs[0]);
-      memset(dev, 0, sizeof(*dev));
+      wdev_forget(dev);
    }
    if (wbinding && !wbinding->used)
       wbinding = NULL;
@@ -3073,7 +3182,7 @@ wddm_bo_is_resource(int fd, uint32_t handle, unsigned *dev)
 
    wlock(__func__);
    wselect_fd(fd);
-   *dev = (unsigned)(wactive - wdevs);
+   *dev = wactive->index;
    struct wbo *bo = wddm_bo(handle);
    ret = bo && ((bo->rt_resource && !bo->released) || bo->vdec || bo->present);
    wunlock();
@@ -3930,8 +4039,6 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       struct wchain c[2];
       if (!a->jc)
          return -MK_EINVAL;
-      if (a->bo_handle_count > walloc_size || sizeof(MW_COMMAND) > wcmd_size)
-         return -MK_E2BIG;
       /* A fence that becomes this submission's out_sync no longer stands
        * for the submission it was imported for. */
       wfence_forget(a->out_sync);
@@ -4630,12 +4737,11 @@ fake_ioctl(DWORD code, void *buf, DWORD len)
 #define SO_PEND  3
 struct sobj {
    uint8_t st;
-   uint8_t dev;
+   uint32_t dev;
    uint64_t seq;
 };
 static struct sobj *sobjs;
 static uint32_t sobj_cap;
-static uint64_t sdone[WDEV_MAX];
 
 void
 malikm_syncobj_state(int on)
@@ -4759,7 +4865,7 @@ sobj_get(uint32_t h)
 static unsigned
 s_dev(int w)
 {
-   return w ? (unsigned)(wactive - wdevs) : 0;
+   return w ? wactive->index : 0;
 }
 
 static uint64_t
@@ -4797,20 +4903,20 @@ s_done(int w, uint64_t seq)
    if (!w)
       return 1;
    unsigned d = s_dev(w);
-   if (seq <= sdone[d])
+   if (seq <= wdevs[d]->sdone)
       return 1;
    if (wevents()) {
       wring_poll();
-      if (wring.done > sdone[d])
-         sdone[d] = wring.done;
+      if (wring.done > wdevs[d]->sdone)
+         wdevs[d]->sdone = wring.done;
    } else {
       MW_ESCAPE_STATS_DATA st = {0};
       st.Code = MW_ESCAPE_STATS;
       if (w_escape(&st, sizeof(st)) >= 0 && st.LastCompletedFence == st.LastSubmittedFence &&
           !st.Queued && !st.Running)
-         sdone[d] = wseq;
+         wdevs[d]->sdone = wseq;
    }
-   return seq <= sdone[d];
+   return seq <= wdevs[d]->sdone;
 }
 
 static int
@@ -4822,7 +4928,7 @@ s_ready(int w, const struct sobj *o)
       return 0;
    if (w && o->dev != s_dev(w)) {
       struct wdev *was = wactive;
-      wselect(&wdevs[o->dev]);
+      wselect(wdevs[o->dev]);
       int r = s_done(w, o->seq);
       wselect(was);
       return r;
@@ -4837,10 +4943,10 @@ s_idle(int w, unsigned dev)
    if (!w)
       return 0;
    struct wdev *was = wactive;
-   wselect(&wdevs[dev]);
+   wselect(wdevs[dev]);
    int r = wddm_idle("syncobj-wait");
    if (r == 0)
-      sdone[dev] = wseq;
+      wdevs[dev]->sdone = wseq;
    wselect(was);
    return r;
 }
@@ -4861,13 +4967,13 @@ s_wait_event(int w, unsigned dev, uint64_t seq, int64_t ns)
       return -1;
    struct wdev *was = wactive;
    int r = -1;
-   wselect(&wdevs[dev]);
+   wselect(wdevs[dev]);
    if (wevents()) {
       HANDLE ev;
       wring_poll();
-      if (wring.done > sdone[dev])
-         sdone[dev] = wring.done;
-      if (seq <= sdone[dev]) {
+      if (wring.done > wdevs[dev]->sdone)
+         wdevs[dev]->sdone = wring.done;
+      if (seq <= wdevs[dev]->sdone) {
          r = 1;
       } else if ((ev = wring_event_for(seq))) {
          unsigned long long t0 = malikm_perf_now();
@@ -4879,16 +4985,16 @@ s_wait_event(int w, unsigned dev, uint64_t seq, int64_t ns)
             wr = mk_wait_ns(dup, ns);
             wlock("syncobj-wait");
             CloseHandle(dup);
-            wselect(&wdevs[dev]);
+            wselect(wdevs[dev]);
          } else {
             wr = mk_wait_ns(ev, ns);
          }
          malikm_perf_add(7 /* gpu-wait */, t0);
          if (wr == WAIT_OBJECT_0) {
             wring_poll();
-            if (wring.done > sdone[dev])
-               sdone[dev] = wring.done;
-            r = seq <= sdone[dev];
+            if (wring.done > wdevs[dev]->sdone)
+               wdevs[dev]->sdone = wring.done;
+            r = seq <= wdevs[dev]->sdone;
          } else {
             r = 0;
          }

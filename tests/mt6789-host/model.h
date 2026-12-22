@@ -40,6 +40,7 @@ enum {
     STUCK_DA,                   /* a rail's readback is one step off */
     STUCK_MAINPLL,              /* MAINPLL not running, mfg_ref on a MAINPLL parent */
     STUCK_HOP,                  /* a hop says done and leaves the PCW as it was */
+    STUCK_ACP,                  /* the coherency port's disable does not take */
     STUCK_COUNT
 };
 
@@ -49,7 +50,7 @@ typedef struct {
     int Powered[4];
     int Ack[4];
     /* INFRACFG_AO */
-    ULONG ProtA, ProtB, ProtC;
+    ULONG ProtA, ProtB, ProtC, Acp;
     /* TOPCKGEN, APMIXEDSYS */
     ULONG Clk, Main0, Main3, Pll0, Pll1, Pll3;
     /* MFG_TOP */
@@ -62,10 +63,12 @@ typedef struct {
     NTSTATUS FailStatus;
     int FailApplies;            /* the failing access takes effect before it fails */
     int Stuck, StuckArg;
+    int PmicShut;               /* its route not open yet: SPM0 answers STATUS_DEVICE_NOT_READY */
     /* what happened */
     unsigned Violations;
     char FirstViolation[160];
     unsigned long long Us;
+    unsigned PmicOps, PmicWrites, Writes[5];    /* transfers asked for; register writes by MT_R_* */
     unsigned Steps;
     ULONG Step[1024];
     NTSTATUS StepStatus[1024];
@@ -88,11 +91,12 @@ extern UCHAR SocRingWriter;
 extern ULONG SocRingT0;
 
 /* Fresh state: COLD all off as after reset with the firmware leaving
- * nothing; BOOT as the firmware has been seen to leave clocks and rails
- * (mfg_ref ungated, MFGPLL running, both rails on at a table voltage);
- * ON everything on as a start leaves it; PARTIAL MFG0 on and MFG1 half
- * way, rails on. */
-enum { SOC_COLD, SOC_BOOT, SOC_ON, SOC_PARTIAL, SOC_STATES };
+ * nothing; BOOT clocks and rails alone (mfg_ref ungated, MFGPLL running,
+ * both rails on at a table voltage); ON everything on at MT_OPP_FIXED, as
+ * the firmware's GpuPowerDxe hands it over, and as a start leaves it but
+ * for the coherency port; OTHER the same at row 32; PARTIAL MFG0 on and
+ * MFG1 half way, rails on. */
+enum { SOC_COLD, SOC_BOOT, SOC_ON, SOC_OTHER, SOC_PARTIAL, SOC_STATES };
 void SocReset(int State);
 void SocIo(MT_IO *Io);
 int SocAllOff(void);
@@ -101,4 +105,5 @@ int SocAllOnAt(ULONG Opp);
 /* The row the rails hold (both selectors a row's), -1 if none. */
 int SocRailsRow(void);
 /* A bitmask of what is on: domains 0-3, ref 4, mux 5, PLL 6, rails 7-8. */
+#define SOC_RAILS       0x180u
 ULONG SocOnSet(void);

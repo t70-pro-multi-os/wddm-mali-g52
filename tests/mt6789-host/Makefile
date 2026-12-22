@@ -1,11 +1,13 @@
-# The MT6789 power sequence against a model of the SoC, and the MT6789's
-# tables and checks. `make run`; `make record` for the record's decoder.
+# The MT6789 power sequence against a model of the SoC, the MT6789's tables
+# and checks, and its Windows side (mt6789_host.c) on a kernel of host.c's.
+# `make run`; `make record` for the record's decoder.
 CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
-CFLAGS += -std=gnu11 -Wall -Wextra -Werror -Imock -I../../drivers/common -pthread
+CFLAGS += -std=gnu11 -Wall -Wextra -Wno-multichar -Werror -Imock -I../../drivers/common -pthread
 COMMON = ../../drivers/common
 
-SRC = test.c dvfs.c model.c $(COMMON)/mt6789_power.c $(COMMON)/mt6789_calc.c
-DEPS = $(SRC) model.h check.h mock/ntddk.h $(COMMON)/mt6789.h $(COMMON)/malimmu_calc.h
+SRC = test.c dvfs.c host.c model.c $(COMMON)/mt6789_power.c $(COMMON)/mt6789_calc.c $(COMMON)/mt6789_host.c
+DEPS = $(SRC) model.h check.h mock/ntddk.h mock/wdm.h $(COMMON)/mt6789.h $(COMMON)/MfgPowerInterface.h \
+       $(COMMON)/malimmu_calc.h
 
 mt6789-host: $(DEPS)
 	$(CC) $(CFLAGS) -o $@ $(SRC)

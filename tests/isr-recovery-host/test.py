@@ -4,7 +4,8 @@
 
 The hardware state machine is exercised by malikm-host and fstate-host; this
 check ensures a later edit cannot silently put the slow reset back in an ISR
-or a synchronized TDR callback.
+or a synchronized TDR callback, or report a failed chain's fence before its
+GPU is reset.
 """
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -15,23 +16,44 @@ adapter = (root / 'drivers/maliwddm/adapter.c').read_text()
 fstate = (root / 'drivers/maliwddm/fstate_mt6789.c').read_text()
 gpu = (root / 'drivers/common/maligpu.c').read_text()
 
-reap = command.split('static BOOLEAN Reap(', 1)[1].split('BOOLEAN MwJobInterrupt(', 1)[0]
-fault = reap.split('gpu->Resets++;', 1)[1].split('return TRUE;', 1)[0]
-assert fault.index('MkGpuStop(gpu)') < fault.index('InterlockedExchange(&A->GpuRecover, 1)')
-assert fault.index('#else') < fault.index('MkGpuBringup(gpu)'), 'MT6789 reset returned to the ISR'
 
-reset = command.split('static BOOLEAN SyncReset(', 1)[1].split('NTSTATUS APIENTRY MwResetFromTimeout', 1)[0]
-assert reset.index('MkGpuStop(&a->Gpu)') < reset.index('#else') < reset.index('MkGpuBringup(&a->Gpu)')
+def body(source, head):
+    """The function that starts with head, up to its closing brace."""
+    assert source.count('\n' + head) == 1, head
+    return source.split('\n' + head, 1)[1].split('\n}', 1)[0]
+
+
+# The MT6789's GPU is only stopped at the interrupt's level, with work held
+# first, and its reset asked for.
+over = body(command, 'static void StartOver(')
+assert (over.index('A->GpuHeld = TRUE;') < over.index('MkGpuStop(&A->Gpu)') < over.index('InterlockedExchange(&A->GpuRecover, 1)')
+        < over.index('#else') < over.index('MkGpuBringup(&A->Gpu)')), 'MT6789 reset returned to the ISR'
+for name in ('static BOOLEAN Reap(', 'static void FailHead(', 'static BOOLEAN SyncReset(', 'static BOOLEAN SyncStuck(', 'static void Kick('):
+    assert 'MkGpuBringup' not in body(command, name) and 'MkGpuStop' not in body(command, name), name
+
+# A failed chain's fence waits for that reset: the head stays, held, no
+# preemption is answered over it, and only the release lets it go.
+fail = body(command, 'static void FailHead(')
+assert fail.index('s->Next = s->Count;') < fail.index('s->AfterReset = TRUE;') < fail.index('StartOver(A);')
+reap = body(command, 'static BOOLEAN Reap(')
+assert 'FailHead(A);' in reap and 'NotifyCompleted' not in reap + fail
+assert '.AfterReset = A->GpuHeld;' in reap.split('if (!gpu->Ready) {', 1)[1].split('return TRUE;', 1)[0]
+kick = body(command, 'static void Kick(')
+hold = kick.split('if (A->GpuHeld && A->GpuUp && (s->Next < s->Count || s->AfterReset)) {', 1)[1].split('}', 1)[0]
+assert 'held = s->AfterReset;' in hold and 'break;' in hold and kick.index(hold) < kick.index('NotifyCompleted(')
+release = body(command, 'static BOOLEAN SyncRelease(')
+assert release.index('a->GpuHeld = FALSE;') < release.index('.AfterReset = FALSE;') < release.index('Kick(a);')
+
+# dxgkrnl's fences after a reset are set while the queue still says which.
+reset = body(command, 'static BOOLEAN SyncReset(')
+assert (reset.index('a->LastCompletedFence = a->LastSubmittedFence;') < reset.index('a->LastCompletedFence = a->Queue[a->QHead].FenceId;')
+        < reset.index('a->QHead = a->QCount = 0;') < reset.index('StartOver(a);'))
 for entry in ('MwResetFromTimeout', 'MwResetEngine'):
-    body = command.split(f'NTSTATUS APIENTRY {entry}(', 1)[1]
+    text = body(command, f'NTSTATUS APIENTRY {entry}(')
     if entry == 'MwResetEngine':
-        body = body.split('NTSTATUS APIENTRY MwQueryEngineStatus', 1)[0]
-        body = body.rsplit('a->TdrNode = Arg->NodeOrdinal;', 1)[1]
-    else:
-        body = body.split('NTSTATUS APIENTRY MwRestartFromTimeout', 1)[0]
-    assert body.index('MwFsRecoveryBegin(a)') < body.index('Synchronize(a, SyncReset, a)')
-    assert body.index('Synchronize(a, SyncReset, a)') < body.index('MwCommandGpuRecover(a)')
-    assert body.index('MwCommandGpuRecover(a)') < body.index('MwFsRecoveryEnd(a)')
+        text = text.rsplit('a->TdrNode = Arg->NodeOrdinal;', 1)[1]
+    assert (text.index('MwFsRecoveryBegin(a)') < text.index('MwSynchronize(a, SyncReset, a)') < text.index('MwCommandGpuRecover(a)')
+            < text.index('MwFsRecoveryEnd(a)'))
 assert 'MwCommandGpuRecover(a);' in fstate.split('static VOID Worker(', 1)[1].split('void MwFsInit(', 1)[0]
 assert fstate.index('f->Recovering = TRUE;') < fstate.index('KeClearEvent(&f->RecoverIdle)')
 assert fstate.index('f->Recovering = FALSE;') < fstate.index('KeSetEvent(&f->RecoverIdle')
@@ -39,9 +61,18 @@ assert fstate.count('LockReady(f);') >= 3  # worker, D3 and Stop
 start = fstate.split('void MwFsStart(', 1)[1].split('void MwFsStop(', 1)[0]
 assert 'PsCreateSystemThread' in start and 'if (f->Wanted)' not in start
 assert 'MwFsRecoverWake(a);' in adapter.split('static VOID APIENTRY MwDpcRoutine(', 1)[1].split('/* ---- adapter information', 1)[0]
-assert 'Gpu->Ready = ok;' in gpu.split('BOOLEAN MkGpuBringup(', 1)[1].split('NTSTATUS MkGpuInit(', 1)[0]
-recover = command.split('void MwCommandGpuRecover(', 1)[1].split('void MwCommandStop(', 1)[0]
-assert recover.index('if (MwFsStopping(A))') < recover.index('MkGpuBringup(&A->Gpu)')
+# A level the ISR would not claim is never unmasked (MkIsr wants Ready), and
+# only a GPU that came up is.
+irqs = body(gpu, 'static void IrqsOn(')
+assert irqs.index('Gpu->Ready = TRUE;') < irqs.index('_INT_MASK')
+bringup = body(gpu, 'BOOLEAN MkGpuBringup(')
+assert 'IrqsOn(Gpu);' in bringup.split('if (ok) {', 1)[1].split('}', 1)[0] and bringup.count('IrqsOn') == 1
+# The page-table flush under way ends before the reset; only a GPU that is up
+# again is let go here (the rest is MwFsRecoveryEnd's).
+recover = body(command, 'void MwCommandGpuRecover(')
+assert (recover.index('if (MwFsStopping(A))') < recover.index('ExAcquireFastMutex(&A->MmuLock);') < recover.index('MkGpuBringup(&A->Gpu)')
+        < recover.index('if (up)\n        MwCommandGpuRelease(A);'))
+assert recover.count('MwCommandGpuRelease') == 1
 
 
 class Gate:

@@ -182,7 +182,7 @@ static BOOLEAN Apply(MW_ADAPTER *A, MW_MTDISP *D)
         D->DitherSet = FALSE;
     }
     blank = MtdWaitBlank(A, D, 40000);
-    if (!MtdSync(A, SyncColorWrite, &s))
+    if (!MwSynchronize(A, SyncColorWrite, &s))
         return FALSE;
     if (!blank)
         D->ColorUnsynced++;

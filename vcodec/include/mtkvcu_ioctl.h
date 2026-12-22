@@ -42,6 +42,10 @@ struct mtkvcu_call {
 	unsigned char arg[MTKVCU_ARG_MAX];
 };
 
+/* The service's buffers (VCU_MVA_ALLOCATION, VCU_PA_ALLOCATION) at a time:
+ * the stock daemon takes 27 for an H.264 decoder and 24 for an HEVC one. */
+#define MTKVCU_SERVICE_BUFFERS 512u
+
 /* The daemon's shared memory is its library's writable data where it is
  * (the SHMEM_COMMIT mapping over it, see vcodec/host/vcu_fake.c): the
  * driver locks those pages of the caller and reads the messages' data
@@ -52,8 +56,12 @@ struct mtkvcu_shmem {
 	uint64_t len;
 };
 
-/* Legacy register map request. The driver does not map codec MMIO into
- * the service. Use the VDEC register transfer request below. */
+/* A buffer of the driver's in the service's address space: the stock
+ * files map a picture's data by the IO address its message carries. In:
+ * offset, that address (below 4 GiB the codecs' bank is added), and len,
+ * all of it in one live buffer. Out: va, which is there until the driver
+ * frees the buffer or the handle closes; there is no unmap. Never
+ * registers: those take the transfers below. */
 #define IOCTL_MTKVCU_MAP MTKVCU_CTL(0x902)
 struct mtkvcu_map {
 	uint64_t offset;

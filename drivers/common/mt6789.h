@@ -131,11 +131,11 @@ ULONG MtSettleUs(ULONG Rail, ULONG FromUv, ULONG ToUv);
 /* The stock power model (__gpufreq_get_dyn_pgpu): 977 mW at 1100 MHz and
  * 850 mV, scaled by f V^2 with the module's integer steps, in mW. */
 ULONG MtOppPowerMw(ULONG Opp);
-/* The ceiling a power budget gives (__gpufreq_get_idx_by_pgpu): from the
- * slowest row up, the first whose power reaches Mw; Top if none does. */
-ULONG MtOppForPower(ULONG Mw, ULONG Top);
-/* The ceiling for a cooling percentage (Windows' PassiveCooling, 100 no
- * limit): the budget is that share of row Top's power. */
+/* A cooling percentage as MSDN's DEVICE_PASSIVE_COOLING has it: 100 no
+ * limit, 0 the lowest level, 50 the heat halfway between the two, a
+ * threshold not to be exceeded. In mW between row 44's power and row
+ * Top's, and the ceiling it gives: the fastest row within it. */
+ULONG MtOppCapMw(ULONG Percent, ULONG Top);
 ULONG MtOppCapPercent(ULONG Percent, ULONG Top);
 
 /* ---- the governor ----
@@ -241,6 +241,16 @@ NTSTATUS MtDevinfoWord(const UCHAR *Buf, ULONG Len, ULONG Index, ULONG *Value);
  * *Why: the status DVFS_START records. */
 ULONG MtDvfsTopFrom(NTSTATUS St, const UCHAR *Buf, ULONG Len, ULONG Setting, ULONG *Source, NTSTATUS *Why);
 
+/* ---- the GPU as the firmware left it ----
+ * Mu-Silicium's GpuPowerDxe turns the GPU on at MT_OPP_FIXED and, last,
+ * writes down what it then measured: a record of 96 bytes, little endian,
+ * in the board handoff page, which GPU0's GPHD method returns. Uv gets
+ * VGPU and VSRAM_GPU in microvolts when the record is whole, the GPU
+ * answered with its ID, and both rails were read and on; else FALSE and
+ * zeros. */
+#define MT_FWGPU_BYTES          0x60u
+BOOLEAN MtFwGpuRails(const UCHAR *Buf, ULONG Len, ULONG Uv[2]);
+
 /* ---- the firmware framebuffer ---- */
 
 /* The DFBI method's record, 48 bytes, little endian (as the ACPI DISP
@@ -321,7 +331,7 @@ void MtRecAdopt(PUCHAR Buf, ULONG Bytes);
 ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG TimeMs,
                   ULONG A, ULONG B, ULONG C, ULONG D);
 
-#define MT_STEP_BEGIN           0x8000u         /* ORed in: written and flushed before a step that can hang */
+#define MT_STEP_BEGIN           0x8000u         /* ORed in: before a step that can hang; when it is on disk: MT_REC */
 
 /* the start, the lease, the display (V: see docs/MT6789-RECORD.md) */
 #define MT_STEP_START           0x01u
@@ -359,7 +369,9 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_STEP_BG3D_ON         0x2Cu
 #define MT_STEP_MFGTOP_CONFIG   0x2Du
 #define MT_STEP_MFGTOP_DCM      0x2Eu
+#define MT_STEP_ACP_OFF         0x3Cu           /* after MFGTOP_DCM; 0x2F was the last number free up here */
 #define MT_STEP_ON_DONE         0x2Fu
+#define MT_STEP_TAKE_OVER       0x3Du           /* found on as this driver leaves it: kept, from BG3D_ON on */
 
 /* power off, in this order */
 #define MT_STEP_BUS_IDLE        0x30u
@@ -402,12 +414,14 @@ ULONG MtRecAppend(PUCHAR Buf, UCHAR Writer, ULONG Step, NTSTATUS Status, ULONG T
 #define MT_OPP_PART_HOP         4u      /* the frequency hop */
 #define MT_OPP_PART_RATE        5u      /* MFGPLL not at the new rate after it */
 
-/* TRUE for an entry that is flushed to disk before the driver goes on: a
+/* TRUE for an entry that has to reach the disk, not only the registry: a
  * BEGIN, a failure, and the end of each sequence (the power sequences, the
  * GPU's start and stop, a driver start and stop, the guard and the
- * probation's count), so that a record whose newest sequence entry on
- * disk is a BEGIN means a hang there, not a crash elsewhere before the
- * lazy flush. */
+ * probation's count), so that a record whose newest sequence entry on disk
+ * is a BEGIN means a hang there, not a crash elsewhere before the hive's own
+ * lazy flush. The results of the display's first reads go with the next
+ * BEGIN or START_DONE: a hang up to there counts too. When it gets there:
+ * MT_REC. */
 BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status);
 
 /* The GPU's timestamp at a start (maliwddm's MwGpuTimeProbe): over a window
@@ -435,14 +449,20 @@ NTSTATUS MtGpuTimeCheck(BOOLEAN Running, ULONG64 GpuWindow, ULONG64 CntWindow, L
  * the BEGIN itself has left the ring. Mt6789GuardOverride = 1 (REG_DWORD)
  * under the driver's service Parameters key lets one start try anyway; the
  * driver deletes the value, on disk, before that try. A try that does not
- * reach a step of the sequences leaves the guard as it was. */
+ * reach a step of the sequences leaves the guard as it was.
+ *
+ * A hang speaks for the build that hung: a start of another build, both
+ * numbers known, goes on (MT_GUARD_OTHER), and is refused only for a hang
+ * of its own. */
 
 #define MT_GUARD_VALUE          L"Mt6789GuardOverride"
 
-/* The steps of the power sequences (0x20..0x41) and of the GPU's own
- * start and stop (maligpu.h, 0x50..0x60): a BEGIN entry of one marks a step
- * that can hang the SoC, any other entry of one says the sequence came back
- * that far. */
+/* The steps of the power sequences (0x20..0x41, the lease's Enter and
+ * Leave around them), of the GPU's own start and stop (maligpu.h,
+ * 0x50..0x60), of its runtime power (RPM_OFF, RPM_ON) and the display's
+ * first reads (SCAN_MODE, PANEL_PWM, PANEL_DSI): a BEGIN entry of one marks
+ * a step that can hang the SoC, any other entry of one says the sequence
+ * came back that far. */
 BOOLEAN MtStepInSequence(ULONG Step);
 
 typedef struct _MT_GUARD {
@@ -450,6 +470,7 @@ typedef struct _MT_GUARD {
     ULONG Step;                 /* that step, without MT_STEP_BEGIN; else the newest that came back; 0 none */
     ULONG Seq;                  /* its entry's Seq */
     ULONG Who;                  /* its entry's Writer | Session << 8 */
+    ULONG Build;                /* the maliwddm build that hung (START's V[0]); 0 not known */
 } MT_GUARD;
 
 /* The ring as read back, before this start appends to it. Entries being
@@ -457,13 +478,15 @@ typedef struct _MT_GUARD {
  * entries that let a start go on, and those the probation refused. */
 void MtGuardScan(const UCHAR *Buf, MT_GUARD *G);
 
-/* GUARD's V[3]; V[0] to V[2] are MT_GUARD's Step, Seq and Who. */
+/* GUARD's V[3]; V[0] to V[2] are MT_GUARD's Step, Seq and Who, with Build
+ * in bits 31..16 of V[2]. */
 #define MT_GUARD_GO             0u      /* nothing hung: the start goes on */
 #define MT_GUARD_REFUSED        1u      /* a step hung, no override: the start fails */
 #define MT_GUARD_OVERRIDE       2u      /* a step hung, the override was 1 and is deleted: one try */
 #define MT_GUARD_UNCLEARED      3u      /* a step hung, the override could not be deleted: the start fails */
 #define MT_GUARD_STALE          4u      /* nothing hung; an override that was 1 is deleted */
 #define MT_GUARD_PROBATION      5u      /* nothing hung; the probation refuses: the start fails */
+#define MT_GUARD_OTHER          6u      /* a step hung in another build's start: this one goes on */
 
 /* What a refused start fails with. */
 #define MT_GUARD_STATUS         STATUS_DEVICE_HARDWARE_ERROR
@@ -473,21 +496,24 @@ void MtGuardScan(const UCHAR *Buf, MT_GUARD *G);
  * the guard has nothing to go by, and the driver would start the same way
  * at every boot. For a driver's first starts, the device-round scripts set
  * Mt6789Probation = N (REG_DWORD, 1 or more) under its service Parameters
- * key. While it is there, every start counts itself in
- * Mt6789ProbationBoots there, on disk before anything of the GPU's power
- * or the display, and the start that makes the count N (or cannot write
- * it) fails the way a refused one does. With N = 3, the third start comes
- * up on the basic display driver. The scripts delete both values once the
- * screen has been seen to work. Nothing of a probation's refusal is
- * carried: without the values, the next start goes on. */
+ * key. While it is there, every start that found its resources counts
+ * itself in Mt6789ProbationBoots there, on disk before anything of the
+ * GPU's power or the display, and the start that makes the count N (or
+ * cannot write it) fails the way a refused one does. With N = 3, the third
+ * start comes up on the basic display driver. The count is one build's
+ * (Mt6789ProbationBuild): another build counts from 1. The scripts delete
+ * the values once the screen has been seen to work. Nothing of a
+ * probation's refusal is carried: without the values, the next start goes
+ * on. */
 
 #define MT_PROBATION_VALUE      L"Mt6789Probation"
 #define MT_PROBATION_BOOTS      L"Mt6789ProbationBoots"
+#define MT_PROBATION_BUILD      L"Mt6789ProbationBuild"
 
 typedef struct _MT_PROBATION {
     BOOLEAN Set;                /* Mt6789Probation is there, 1 or more */
     ULONG Limit;                /* its value */
-    ULONG Boots;                /* this start's count: the one read, plus one */
+    ULONG Boots;                /* this start's count: the one read, plus one; 1 for another build's */
     NTSTATUS Written;           /* writing that count, flushed */
 } MT_PROBATION;
 
@@ -497,16 +523,18 @@ typedef struct _MT_GUARD_IO {
     BOOLEAN (*Read)(void *Ctx, ULONG *Value);
     /* Delete it, on disk before returning. */
     NTSTATUS (*Clear)(void *Ctx);
-    /* Mt6789Probation and Mt6789ProbationBoots; FALSE when the first is
-     * not there, Boots 0 when the second is not. */
-    BOOLEAN (*ProbRead)(void *Ctx, ULONG *Limit, ULONG *Boots);
-    /* Mt6789ProbationBoots = Boots, on disk before returning. */
-    NTSTATUS (*ProbWrite)(void *Ctx, ULONG Boots);
+    /* Mt6789Probation, Mt6789ProbationBoots and Mt6789ProbationBuild; FALSE
+     * when the first is not there, 0 for one of the others that is not. */
+    BOOLEAN (*ProbRead)(void *Ctx, ULONG *Limit, ULONG *Boots, ULONG *Build);
+    /* Mt6789ProbationBoots = Boots and Mt6789ProbationBuild = Build, on
+     * disk before returning. */
+    NTSTATUS (*ProbWrite)(void *Ctx, ULONG Boots, ULONG Build);
 } MT_GUARD_IO;
 
 /* This start's count, while the probation is set: read, one more, written
- * and flushed. Io NULL, or a limit of 0: not set, nothing written. */
-void MtProbationCount(const MT_GUARD_IO *Io, MT_PROBATION *P);
+ * and flushed. Build: this driver's, 0 unknown (counted as a build of its
+ * own). Io NULL, or a limit of 0: not set, nothing written. */
+void MtProbationCount(const MT_GUARD_IO *Io, ULONG Build, MT_PROBATION *P);
 /* The probation refuses this start: the count reached the limit, or it
  * could not be written. */
 BOOLEAN MtProbationRefuses(const MT_PROBATION *P);
@@ -514,19 +542,22 @@ BOOLEAN MtProbationRefuses(const MT_PROBATION *P);
 /* The verdict for this start: STATUS_SUCCESS to go on, MT_GUARD_STATUS to
  * fail. V gets the GUARD entry's values. Io NULL: no override can be set.
  * Only a value of exactly 1 is an override; it is deleted when it is used,
- * and also when nothing hung, so none is left set for a later hang.
- * Probation: MtProbationRefuses for this start. A start the probation
- * refuses neither uses nor deletes an override; when a step hung, its
- * verdict is MT_GUARD_REFUSED, which carries the step on as always. */
-NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, BOOLEAN Probation, ULONG V[4]);
+ * and also when this start goes on without it, so none is left set for a
+ * later hang. Build: this driver's, 0 unknown. Probation:
+ * MtProbationRefuses for this start. A start the probation refuses neither
+ * uses nor deletes an override; when a step hung, its verdict is
+ * MT_GUARD_REFUSED, which carries the step on as always. */
+NTSTATUS MtGuardDecide(const MT_GUARD *G, ULONG Build, const MT_GUARD_IO *Io, BOOLEAN Probation, ULONG V[4]);
 
 /* A start's guard, in order: the probation's count, on disk first, and
- * its PROBATION entry (V[0] the count, V[1] the limit; the status that of
- * the write); then the verdict and its GUARD entry. Both go through Rec,
- * as an MT_IO's record function. Returns the verdict's status. */
-NTSTATUS MtGuardRun(const MT_GUARD *G, const MT_GUARD_IO *Io,
+ * its PROBATION entry (V[0] the count, V[1] the limit, V[2] the build; the
+ * status that of the write); then the verdict and its GUARD entry. Both go
+ * through Rec, as an MT_IO's record function. *Trial: this start is a try,
+ * under a probation or after a hang, so it records step by step (MT_REC).
+ * Returns the verdict's status. */
+NTSTATUS MtGuardRun(const MT_GUARD *G, ULONG Build, const MT_GUARD_IO *Io,
                     void (*Rec)(void *Ctx, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D),
-                    void *RecCtx);
+                    void *RecCtx, BOOLEAN *Trial);
 
 /* 0x80..0x9F: the panel, from maliwddm (panel_calc.h, docs/MT6789-PANEL.md) */
 #define MT_STEP_PANEL_OPEN      0x80u           /* GPU0's connections and PNLG */
@@ -632,25 +663,40 @@ typedef struct _MT_POWER {
     BOOLEAN OppQuiet;           /* the caller's: a change that succeeds is not recorded */
     ULONG OppPart;              /* MT_OPP_PART_* of the last failure */
     ULONG OppChanges;           /* changes made since the start */
+    /* Off with both rails left on, at row RailsRow (MtPowerOff's KeepRails). */
+    BOOLEAN Rails;
+    ULONG RailsRow;
+    /* The caller's, before the first MtPowerOn: MtFwGpuRails. Zeros, or
+     * once this driver has turned the GPU off, nothing is known of them. */
+    ULONG FwUv[2];
 } MT_POWER;
 
 /* Both run with the MFG power lease entered, at PASSIVE_LEVEL.
  *
- * MtPowerOn: a survey of the registers and the rails; whatever is found on
- * is turned off first (MtPowerOff's sequence). Then the stock order at
- * MT_OPP_FIXED: rail selects, VGPU, VSRAM_GPU, MFG0, MFG1 and its bus
- * protection, the mfg_ref gate, MFG2, MFG3, MFGPLL, the mfg_pll_sel mux,
- * the BG3D gate, MFG_TOP. A step that fails is recorded and everything is
- * turned off again before its status is returned.
+ * MtPowerOn: a survey of the registers and the rails. A GPU found on just
+ * as this function leaves it, which is how the firmware hands it over, is
+ * taken over as the kernel takes a rail that is already on (regulator
+ * core.c): with the rails confirmed by the PMIC or, while the PMIC's route
+ * is not open yet, by FwUv, only the steps from the BG3D gate on run.
+ * Anything else found on is turned off first (MtPowerOff's sequence). Then
+ * the stock order at MT_OPP_FIXED: rail selects, VGPU, VSRAM_GPU, MFG0,
+ * MFG1 and its bus protection, the mfg_ref gate, MFG2, MFG3, MFGPLL, the
+ * mfg_pll_sel mux, the BG3D gate, MFG_TOP, the coherency port. After an
+ * MtPowerOff that kept the rails at this row the PMIC is not asked at all.
+ * A step that fails is recorded and everything is turned off again before
+ * its status is returned.
  *
  * MtPowerOff: from whatever state the registers show, the reverse. It goes
  * on past a gate, mux, PLL or rail step that fails (a rail stays on if the
  * one above it did), and stops where going on could hang the SoC's bus:
  * MFG_TOP's bus not idling, bus protection not taking, a power domain not
  * going off. Then Uncertain is set and the caller gives the lease up as
- * poisoned. Returns the first failure. */
+ * poisoned. KeepRails, between uses: both rails stay on at their voltages
+ * when all above them went off, as Linux's panfrost keeps them on this SoC
+ * (GPU_PM_SUPPLIES_FIRST: "keep them enabled while the driver is bound").
+ * Returns the first failure. */
 NTSTATUS MtPowerOn(MT_POWER *P);
-NTSTATUS MtPowerOff(MT_POWER *P);
+NTSTATUS MtPowerOff(MT_POWER *P, BOOLEAN KeepRails);
 
 /* PASSIVE_LEVEL, with the lease entered if the GPU is On: from row P->Opp
  * to row Target, as the stock __gpufreq_generic_commit_gpu. Going up the
@@ -747,23 +793,44 @@ typedef struct {
 } MTK_MFG_POWER_INTERFACE_V2;
 #endif
 
+/* When an entry goes to the registry. A flush (ZwFlushKey) writes the whole
+ * hive and returns when that is on the disk, tens of ms and up to seconds on
+ * the tablet's card, so nobody else may be made to wait for one:
+ *
+ *   - around a power sequence the ring stays in memory (MtRecBegin): its
+ *     BEGIN is on disk before SPM0's lease is entered, the rest is written
+ *     once after it is left, and nothing in between, so no half of a
+ *     sequence reaches the disk either;
+ *   - on Trial (a probation, a try after a hang) a start and a stop instead
+ *     flush every BEGIN before its step, which then names the step;
+ *   - once the start is done (Lazy) the work item writes: dxgkrnl's power
+ *     calls "must not cause long delays" (Microsoft Learn, "Passing Power
+ *     IRPs"). A BEGIN then waits for its end, so a hang in SetPowerState,
+ *     which the next boot does not repeat, may leave none. */
 typedef struct _MT_REC {
     PUCHAR Buf;                 /* MT_REC_BYTES, non-paged */
     PUCHAR Copy;                /* what is written to the registry, paged */
     PDEVICE_OBJECT Pdo;
-    PIO_WORKITEM Item;          /* flushes appended at DISPATCH_LEVEL */
-    KMUTEX Lock;                /* one flush at a time */
+    PIO_WORKITEM Item;          /* writes for DISPATCH_LEVEL, and with Lazy for everyone */
+    EX_RUNDOWN_REF Work;        /* held while it is queued or runs */
+    KMUTEX Lock;                /* one write at a time */
     volatile LONG Queued;       /* the work item is queued */
     volatile LONG Pending;      /* appended above DISPATCH_LEVEL: MtRecKick queues it */
+    volatile LONG Due;          /* an entry not yet written asks for the disk (MtRecHard) */
     volatile LONG Flushed;      /* Next at the last write to the registry */
+    volatile LONG Held;         /* odd between MtRecBegin and MtRecEnd */
+    PKTHREAD Holder;            /* whose sequence it is */
+    BOOLEAN Lazy, Trial;
     UCHAR Writer;
+    ULONG Build;                /* the caller's, after MtRecOpen: this driver's build, 0 unknown */
     MT_GUARD Guard;             /* MtGuardScan of the ring as read back */
     /* While set, this thread's entries that succeeded, made at
-     * PASSIVE_LEVEL, are left out (and counted): maliwddm's runtime power
-     * after the first transitions of a start, which would otherwise fill
-     * the ring and flush the hive at every one
-     * (docs/MT6789-RUNTIME-POWER.md). */
+     * PASSIVE_LEVEL, and with Mute those that failed too, are left out (and
+     * counted): maliwddm's runtime power after the first transitions of a
+     * start, which would otherwise fill the ring and flush the hive at
+     * every one (docs/MT6789-RUNTIME-POWER.md). */
     PKTHREAD Quiet;
+    BOOLEAN Mute;
     volatile LONG Quieted;
 } MT_REC;
 
@@ -771,10 +838,17 @@ typedef struct _MT_REC {
  * start's session. IoObject is a driver or device object for the work
  * item. Without memory nothing is recorded and nothing fails. */
 void MtRecOpen(MT_REC *R, PDEVICE_OBJECT Pdo, PVOID IoObject, UCHAR Writer);
-/* Any IRQL. Written to the registry at once at PASSIVE_LEVEL (and the hive
- * flushed for a BEGIN entry or a failure), from a work item at
- * DISPATCH_LEVEL, and after MtRecKick above that. */
+/* Any IRQL. Written to the registry at once at PASSIVE_LEVEL (and to disk
+ * for MtRecHard's), from the work item at DISPATCH_LEVEL or with Lazy, and
+ * after MtRecKick above that. */
 void MtRecPut(MT_REC *R, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D);
+/* PASSIVE_LEVEL, one sequence at a time. Step's BEGIN entry, and from here
+ * the ring in memory until MtRecEnd. The BEGIN is on disk before this
+ * returns, but with Lazy only if Wait allows that. FALSE when there is
+ * nothing for MtRecEnd to end: this thread is inside a sequence already, or
+ * this one goes to disk step by step. */
+BOOLEAN MtRecBegin(MT_REC *R, ULONG Step, BOOLEAN Wait, ULONG A, ULONG B);
+void MtRecEnd(MT_REC *R);
 /* The same as an MK_GPU or MT_IO record function: Owner is the MT_REC. */
 void MtRecHook(void *Owner, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D);
 /* DISPATCH_LEVEL or below: writes what was appended above it. */
@@ -784,9 +858,9 @@ void MtRecClose(MT_REC *R);
 /* PASSIVE_LEVEL, right after MtRecOpen and before anything of the GPU's
  * power or the display: the start guard (MtGuardRun) with the override
  * and the probation read from, and written in, the key Params (the
- * service's Parameters key, a full registry path; NULL or empty for none).
- * The GUARD entry is written and flushed. STATUS_SUCCESS to go on,
- * MT_GUARD_STATUS to fail the start. */
+ * service's Parameters key, a full registry path; NULL or empty for none),
+ * for R->Build. Sets R->Trial. The GUARD entry is written and flushed.
+ * STATUS_SUCCESS to go on, MT_GUARD_STATUS to fail the start. */
 NTSTATUS MtGuardStart(MT_REC *R, PUNICODE_STRING Params);
 
 #define MT_DVFS_ENTER_FAILS     8u      /* Enter refused this many times in a row: DVFS off */
@@ -831,12 +905,14 @@ typedef struct _MT_HOST {
 NTSTATUS MtHostAttach(MT_HOST *H, MT_REC *Rec, PHYSICAL_ADDRESS MfgTop);
 /* PASSIVE_LEVEL. DVFS stopped, the lease given back (kept if poisoned),
  * the interface, SPM0 and the mapping let go. The GPU is powered off first
- * if it is on. */
+ * if it, or its rails, are on. */
 void MtHostDetach(MT_HOST *H);
 /* PASSIVE_LEVEL. MtPowerOn and MtPowerOff inside the lease; with DVFS the
- * governor's timer runs while the GPU is on. */
+ * governor's timer runs while the GPU is on. Idle: off between uses, the
+ * rails kept. */
 NTSTATUS MtHostPowerOn(MT_HOST *H);
 NTSTATUS MtHostPowerOff(MT_HOST *H);
+NTSTATUS MtHostPowerIdle(MT_HOST *H);
 
 /* PASSIVE_LEVEL, after MtHostAttach, once: DVFS as Asked (MT_DVFS_*, the
  * Mt6789Dvfs setting), from the fastest row the chip's segment allows,

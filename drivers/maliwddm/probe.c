@@ -9,11 +9,10 @@
  *   - Every DDI wrapper counts its calls in memory (any IRQL, interlocked
  *     only): enters, exits, failures, the sequence number and time of the
  *     last enter. A DDI with more enters than exits is in progress.
- *   - Everything MwLog writes is mirrored to Device Parameters\maliwddm\
- *     Probe<version>, a key the 1.3 fallback boot never writes, and each
- *     value is flushed.
- *   - A watchdog thread wakes every second and writes, to the same key and
- *     flushed: how long it has been running, the last DDI entered, any DDI
+ *   - Everything MwLog writes goes to Device Parameters\maliwddm\
+ *     Probe<version> too, a key the 1.3 fallback boot never writes.
+ *   - A watchdog thread wakes every second and writes, to the same key:
+ *     how long it has been running, the last DDI entered, any DDI
  *     in progress for longer than MW_WD_STUCK_MS ("still in <DDI> after N
  *     ms"), the worst such case seen, per-DDI call counts, the adapter's
  *     submission and fence counters, and the paging operations VidMm asked
@@ -21,14 +20,15 @@
  *   - Optionally (ProbeUart = 1) the watchdog also prints one line a second
  *     to the debug UART, which needs no file system or registry at all.
  *
- * The watchdog runs when WddmProbe is in effect, or on 1.3 with
+ * It writes them when WddmProbe is in effect, or on 1.3 with
  * ProbeWatchdog = 1 (both in Services\maliwddm\Parameters, read in
- * DriverEntry by version.c).
+ * DriverEntry by version.c). The thread runs whatever the version: it is
+ * the one that writes to the disk what the DDIs say ("what waits for the
+ * disk", below).
  *
- * The boot journal (wddm2x build). The watchdog writes once a second from
- * a thread of its own, which a wedged system may never run again, and its
- * key hangs off Device Parameters, which exists only after AddDevice. So,
- * while a probe is in effect, there is also
+ * The boot journal (wddm2x build). The watchdog's key hangs off Device
+ * Parameters, which exists only after AddDevice, and says what is, not what
+ * came before. So, while a probe is in effect, there is also
  *
  *   Services\maliwddm\Probe\Boot<n % 8>     (n = Parameters\ProbeBoots)
  *     E0001, E0002, ...   REG_SZ, "<ms since DriverEntry> <event>"
@@ -38,9 +38,10 @@
  *
  * written from DriverEntry on. An event is "> <ddi>" before a DDI runs,
  * "< <ddi> <status>" after it, and a line of its own for what each QAI was
- * asked and answered. The "> " line is flushed (ZwFlushKey) before the DDI
- * runs, so the last E value on disk names the DDI a hang is in. Only at
- * PASSIVE_LEVEL (the registry), only the first MW_BC_PER_DDI calls of each
+ * asked and answered. A DDI that never returns is the last E value on disk;
+ * one that takes the system with it at once leaves its line in memory
+ * (BcWait, in a kernel dump). Only at
+ * PASSIVE_LEVEL (the text), only the first MW_BC_PER_DDI calls of each
  * DDI (Render would flood it) plus every failure, and at most
  * Mw2JournalMax events per boot (wddm2plan.h: ProbeJournalMax, default 1500
  * for a WddmProbe and 400 for the default 2.x boot, which also stops at
@@ -57,6 +58,101 @@
 #define MW_WD_EVERY_S_LATE  10      /* after the first 5 min, write every 10 s
                                      * unless something changed */
 
+static BOOLEAN ProbeOn(void)
+{
+    return MwWddmProbe != 0 || MwProbeWatchdog != 0;
+}
+
+static void PutDword(HANDLE Key, PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, Name);
+    (void)ZwSetValueKey(Key, &name, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+static void PutString(HANDLE Key, PCWSTR Name, PCWSTR Value)
+{
+    UNICODE_STRING name;
+    size_t len = 0;
+
+    RtlInitUnicodeString(&name, Name);
+    (void)RtlStringCbLengthW(Value, 4096, &len);
+    (void)ZwSetValueKey(Key, &name, 0, REG_SZ, (PVOID)Value, (ULONG)(len + sizeof(WCHAR)));
+}
+
+/* ---- what waits for the disk ----
+ *
+ * ZwFlushKey "does not return until all the changed data ... has been
+ * written to disk", and flushes the whole hive, here SYSTEM's (Microsoft
+ * Learn). Until 2026-12-22 every MwLog value and journal line did that
+ * inside the DDI it came from: 25 to 300 ms a call on the T70 Pro's
+ * microSD card, and at a busy logon a QueryInterface that only refuses an
+ * interface took 17, 139, 282 and 106 s. dxgkrnl bugchecks a DDI that is
+ * away for longer than TdrDdiDelay, 5 s (0x116, "TDR registry keys").
+ *
+ * So values and lines wait here, and the watchdog's thread writes them as
+ * soon as it gets to them, whatever is there at once, with one flush. */
+
+#define MW_LOG_DEPTH        512     /* four TDR snapshots and what is around them */
+#define MW_LOG_NAME         48
+#define MW_BC_BYTES         16384
+
+typedef struct {
+    WCHAR Name[MW_LOG_NAME];
+    ULONG Value;
+} MW_LOG_ENTRY;
+
+static KSPIN_LOCK WaitLock;             /* of all below; nothing is taken inside it */
+static MW_LOG_ENTRY LogWait[MW_LOG_DEPTH];
+static ULONG LogCount, LogLost;
+static CHAR BcWait[MW_BC_BYTES];        /* "<number> <ms> <event>", a 0 after each */
+static ULONG BcUsed;
+static KEVENT WaitEvent;                /* something waits, or the thread is to stop */
+
+/* DriverEntry, before anything is logged. */
+void MwProbeInit(void)
+{
+    KeInitializeSpinLock(&WaitLock);
+    KeInitializeEvent(&WaitEvent, SynchronizationEvent, FALSE);
+}
+
+/* From MwLog: the newest value of a name is the one written. DISPATCH_LEVEL
+ * or below. */
+void MwLogPut(PCWSTR Name, ULONG Value)
+{
+    MW_LOG_ENTRY e = { { 0 }, Value };
+    KIRQL irql;
+    ULONG i;
+
+    (void)RtlStringCchCopyW(e.Name, MW_LOG_NAME, Name);
+    KeAcquireSpinLock(&WaitLock, &irql);
+    for (i = 0; i < LogCount && RtlCompareMemory(LogWait[i].Name, e.Name, sizeof(e.Name)) != sizeof(e.Name); i++)
+        ;
+    if (i < MW_LOG_DEPTH) {
+        LogWait[i] = e;
+        if (i == LogCount)
+            LogCount++;
+    } else {
+        LogLost++;
+    }
+    KeReleaseSpinLock(&WaitLock, irql);
+    KeSetEvent(&WaitEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static BOOLEAN LogTake(MW_LOG_ENTRY *E)
+{
+    KIRQL irql;
+    BOOLEAN got;
+
+    KeAcquireSpinLock(&WaitLock, &irql);
+    got = LogCount != 0;
+    if (got)
+        *E = LogWait[--LogCount];
+    KeReleaseSpinLock(&WaitLock, irql);
+    return got;
+}
+
 /* ---- the boot journal ---- */
 
 #define MW_BC_SLOTS         MW2_JOURNAL_BOOTS
@@ -72,44 +168,64 @@ BOOLEAN MwBcOn(void)
     return BcKey != NULL;
 }
 
-static void BcPutSz(HANDLE Key, PCWSTR Name, PCWSTR Text)
+/* An event, PASSIVE_LEVEL. One that finds no room leaves a gap in the
+ * numbers. */
+static void BcPut(PCSTR Text)
 {
-    UNICODE_STRING name;
+    CHAR line[440];
     size_t len = 0;
+    KIRQL irql;
+    LONG n = InterlockedIncrement(&BcCount);
 
-    RtlInitUnicodeString(&name, Name);
-    (void)RtlStringCbLengthW(Text, 2048, &len);
-    (void)ZwSetValueKey(Key, &name, 0, REG_SZ, (PVOID)Text, (ULONG)(len + sizeof(WCHAR)));
-}
-
-static void BcPutDword(HANDLE Key, PCWSTR Name, ULONG Value)
-{
-    UNICODE_STRING name;
-
-    RtlInitUnicodeString(&name, Name);
-    (void)ZwSetValueKey(Key, &name, 0, REG_DWORD, &Value, sizeof(Value));
-}
-
-static void BcWrite(BOOLEAN Flush, PCSTR Text)
-{
-    WCHAR w[512], vn[16];
-    LONG n;
-    ULONG ms;
-
-    n = InterlockedIncrement(&BcCount);
     if ((ULONG)n > BcMax) {
         InterlockedDecrement(&BcCount);
         return;
     }
-    ms = (ULONG)((KeQueryInterruptTime() - BcStart) / 10000);
-    (void)RtlStringCbPrintfW(w, sizeof(w), L"%u %hs%hs", ms, Text,
+    (void)RtlStringCbPrintfA(line, sizeof(line), "%04d %u %s%s", n,
+                             (ULONG)((KeQueryInterruptTime() - BcStart) / 10000), Text,
                              (ULONG)n == BcMax ? " (journal full)" : "");
-    (void)RtlStringCbPrintfW(vn, sizeof(vn), L"E%04d", n);
-    BcPutSz(BcKey, vn, w);
-    BcPutSz(BcKey, L"Last", w);
-    BcPutDword(BcKey, L"Count", (ULONG)n);
-    if (Flush)
-        (void)ZwFlushKey(BcKey);
+    (void)RtlStringCbLengthA(line, sizeof(line), &len);
+    KeAcquireSpinLock(&WaitLock, &irql);
+    if (len + 1 <= sizeof(BcWait) - BcUsed) {
+        RtlCopyMemory(BcWait + BcUsed, line, len + 1);
+        BcUsed += (ULONG)len + 1;
+    }
+    KeReleaseSpinLock(&WaitLock, irql);
+    KeSetEvent(&WaitEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* The events that wait, into the journal's key: the watchdog's thread, or
+ * MwBcClose when it is gone. TRUE if there were any. */
+static BOOLEAN BcWriteOut(void)
+{
+    static CHAR lines[MW_BC_BYTES];
+    WCHAR text[440], name[16];
+    ULONG used, at = 0;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&WaitLock, &irql);
+    used = BcUsed;
+    RtlCopyMemory(lines, BcWait, used);
+    BcUsed = 0;
+    KeReleaseSpinLock(&WaitLock, irql);
+    if (used == 0 || BcKey == NULL)
+        return FALSE;
+    while (at < used) {
+        PSTR number = lines + at, event;
+
+        while (lines[at] != ' ')
+            at++;
+        lines[at++] = 0;
+        event = lines + at;
+        while (lines[at++] != 0)
+            ;
+        (void)RtlStringCbPrintfW(name, sizeof(name), L"E%hs", number);
+        (void)RtlStringCbPrintfW(text, sizeof(text), L"%hs", event);
+        PutString(BcKey, name, text);
+    }
+    PutString(BcKey, L"Last", text);
+    PutDword(BcKey, L"Count", (ULONG)BcCount);
+    return TRUE;
 }
 
 void MwBc(PCSTR Fmt, ...)
@@ -122,7 +238,7 @@ void MwBc(PCSTR Fmt, ...)
     va_start(ap, Fmt);
     (void)RtlStringCbVPrintfA(text, sizeof(text), Fmt, ap);
     va_end(ap);
-    BcWrite(TRUE, text);
+    BcPut(text);
 }
 
 /* From version.c's DriverEntry part, with a probe in effect. */
@@ -153,29 +269,33 @@ void MwBcInit(PUNICODE_STRING RegistryPath, ULONG BootNumber, ULONG Max)
         ZwClose(boot);
     }
     if (NT_SUCCESS(ZwCreateKey(&boot, KEY_ALL_ACCESS, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
-        BcPutDword(boot, L"BootNumber", BootNumber);
-        BcPutDword(probe, L"LastBoot", BootNumber);
-        BcPutSz(probe, L"LastBootKey", slot);
+        PutDword(boot, L"BootNumber", BootNumber);
+        PutDword(probe, L"LastBoot", BootNumber);
+        PutString(probe, L"LastBootKey", slot);
         (void)ZwFlushKey(probe);
         BcKey = boot;
     }
     ZwClose(probe);
 }
 
-/* No more events this boot (the default 2.x boot, once confirmed). The key
- * stays open: another thread may be writing to it right now. */
+/* No more events this boot (the default 2.x boot, once confirmed). */
 void MwBcEnd(void)
 {
     BcMax = 0;
 }
 
+/* The driver unloads: what came after the watchdog's thread (the end of
+ * RemoveDevice), and no more. */
 void MwBcClose(void)
 {
     HANDLE k = BcKey;
 
+    if (k == NULL)
+        return;
+    if (BcWriteOut())
+        (void)ZwFlushKey(k);
     BcKey = NULL;
-    if (k != NULL)
-        ZwClose(k);
+    ZwClose(k);
 }
 
 /* ---- the ring: events above PASSIVE_LEVEL ---- */
@@ -311,11 +431,10 @@ void MwDdiEnter(MW_DDI_SLOT *S)
     LastSeq = q;
     if (KeGetCurrentIrql() < DISPATCH_LEVEL)
         RecentNote(S, q);
-    /* Flushed before the DDI runs: a hang inside it leaves this line. */
     if (BcKey != NULL && S->Enters <= MW_BC_PER_DDI && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         char t[96];
         (void)RtlStringCbPrintfA(t, sizeof(t), "> %ws #%d seq %d", S->Name, S->Enters, q);
-        BcWrite(TRUE, t);
+        BcPut(t);
     }
 }
 
@@ -325,13 +444,11 @@ NTSTATUS MwDdiExit(MW_DDI_SLOT *S, NTSTATUS St)
     if (!NT_SUCCESS(St))
         InterlockedIncrement(&S->Fails);
     InterlockedIncrement(&S->Exits);
-    /* Not flushed: the next "> " line or the watchdog flushes it. A failure
-     * is flushed at once. */
     if (BcKey != NULL && (S->Enters <= MW_BC_PER_DDI || !NT_SUCCESS(St)) &&
         KeGetCurrentIrql() == PASSIVE_LEVEL) {
         char t[96];
         (void)RtlStringCbPrintfA(t, sizeof(t), "< %ws 0x%08x", S->Name, (ULONG)St);
-        BcWrite(!NT_SUCCESS(St), t);
+        BcPut(t);
     }
     return St;
 }
@@ -344,14 +461,27 @@ void MwProbePagingOp(ULONG Op, BOOLEAN Refused)
         InterlockedIncrement(&PagingRefused[i]);
 }
 
-/* ---- the probe key ---- */
+/* ---- the keys ---- */
+
+/* Device Parameters\maliwddm: a subkey of its own, so that a test run can
+ * delete the previous run's trace (and malidod's) in one step. */
+static NTSTATUS OpenTrace(MW_ADAPTER *A, HANDLE *Sub)
+{
+    HANDLE dev;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"maliwddm");
+    OBJECT_ATTRIBUTES oa;
+    NTSTATUS st;
+
+    st = IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, dev, NULL);
+    st = ZwCreateKey(Sub, KEY_WRITE, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+    ZwClose(dev);
+    return st;
+}
 
 static WCHAR ProbeKeyName[16];
-
-static BOOLEAN ProbeOn(void)
-{
-    return MwWddmProbe != 0 || MwProbeWatchdog != 0;
-}
 
 static NTSTATUS OpenProbeKey(HANDLE Sub, ACCESS_MASK Access, HANDLE *Key)
 {
@@ -366,33 +496,12 @@ static NTSTATUS OpenProbeKey(HANDLE Sub, ACCESS_MASK Access, HANDLE *Key)
     return ZwCreateKey(Key, Access, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
 }
 
-/* From MwLog, with Device Parameters\maliwddm open: the same value again,
- * under Probe<version>, flushed. */
-void MwProbeMirror(HANDLE Sub, PUNICODE_STRING Name, ULONG Value)
+/* Device Parameters\maliwddm\Probe<version>, for the watchdog. */
+static NTSTATUS OpenForWatchdog(MW_ADAPTER *A, ACCESS_MASK Access, HANDLE *Key)
 {
-    HANDLE key;
+    HANDLE sub;
+    NTSTATUS st = OpenTrace(A, &sub);
 
-    if (!ProbeOn() || !NT_SUCCESS(OpenProbeKey(Sub, KEY_WRITE, &key)))
-        return;
-    (void)ZwSetValueKey(key, Name, 0, REG_DWORD, &Value, sizeof(Value));
-    (void)ZwFlushKey(key);
-    ZwClose(key);
-}
-
-/* Open Device Parameters\maliwddm\Probe<version> for the watchdog. */
-static NTSTATUS OpenForWatchdogEx(MW_ADAPTER *A, ACCESS_MASK Access, HANDLE *Key)
-{
-    HANDLE dev, sub;
-    UNICODE_STRING subName = RTL_CONSTANT_STRING(L"maliwddm");
-    OBJECT_ATTRIBUTES oa;
-    NTSTATUS st;
-
-    st = IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &dev);
-    if (!NT_SUCCESS(st))
-        return st;
-    InitializeObjectAttributes(&oa, &subName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, dev, NULL);
-    st = ZwCreateKey(&sub, KEY_WRITE, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
-    ZwClose(dev);
     if (!NT_SUCCESS(st))
         return st;
     st = OpenProbeKey(sub, Access, Key);
@@ -400,9 +509,34 @@ static NTSTATUS OpenForWatchdogEx(MW_ADAPTER *A, ACCESS_MASK Access, HANDLE *Key
     return st;
 }
 
-static NTSTATUS OpenForWatchdog(MW_ADAPTER *A, HANDLE *Key)
+/* What waits for the disk, onto it: the watchdog's thread. To disk at once,
+ * because a bugcheck loses registry writes still in memory and the last
+ * value before one is the one that matters; once, because every key here is
+ * in one hive. */
+static void WriteOut(MW_ADAPTER *A)
 {
-    return OpenForWatchdogEx(A, KEY_WRITE, Key);
+    MW_LOG_ENTRY e;
+    HANDLE sub, probe = NULL;
+    BOOLEAN lines = BcWriteOut();
+
+    if (!LogTake(&e) || !NT_SUCCESS(OpenTrace(A, &sub))) {
+        if (lines)
+            (void)ZwFlushKey(BcKey);
+        return;
+    }
+    if (ProbeOn() && !NT_SUCCESS(OpenProbeKey(sub, KEY_WRITE, &probe)))
+        probe = NULL;
+    do {
+        PutDword(sub, e.Name, e.Value);
+        if (probe != NULL)
+            PutDword(probe, e.Name, e.Value);
+    } while (LogTake(&e));
+    if (LogLost != 0)
+        PutDword(sub, L"LogLost", LogLost);
+    (void)ZwFlushKey(sub);
+    if (probe != NULL)
+        ZwClose(probe);
+    ZwClose(sub);
 }
 
 /* Before this boot's watchdog writes anything: the last boot's values of
@@ -419,7 +553,7 @@ static void KeepLastBoot(MW_ADAPTER *A)
     ULONG size = 4096, got;
     PKEY_VALUE_PARTIAL_INFORMATION v;
 
-    if (!NT_SUCCESS(OpenForWatchdogEx(A, KEY_READ | KEY_WRITE, &key)))
+    if (!NT_SUCCESS(OpenForWatchdog(A, KEY_READ | KEY_WRITE, &key)))
         return;
     v = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, size, MW_TAG);
     if (v != NULL) {
@@ -436,24 +570,7 @@ static void KeepLastBoot(MW_ADAPTER *A)
         }
         ExFreePoolWithTag(v, MW_TAG);
     }
-    (void)ZwFlushKey(key);
     ZwClose(key);
-}
-
-static void PutDword(HANDLE Key, PCWSTR Name, ULONG Value)
-{
-    UNICODE_STRING name;
-    RtlInitUnicodeString(&name, Name);
-    (void)ZwSetValueKey(Key, &name, 0, REG_DWORD, &Value, sizeof(Value));
-}
-
-static void PutString(HANDLE Key, PCWSTR Name, PCWSTR Value)
-{
-    UNICODE_STRING name;
-    size_t len = 0;
-    RtlInitUnicodeString(&name, Name);
-    (void)RtlStringCbLengthW(Value, 4096, &len);
-    (void)ZwSetValueKey(Key, &name, 0, REG_SZ, (PVOID)Value, (ULONG)(len + sizeof(WCHAR)));
 }
 
 /* ---- the debug UART (opt-in) ----
@@ -484,8 +601,8 @@ static void UartPuts(const char *S)
 /* ---- the watchdog ---- */
 
 typedef struct {
-    MW_ADAPTER *A;
-    KEVENT Stop;
+    MW_ADAPTER *A;              /* NULL: no thread */
+    volatile LONG Stop;         /* set, then WaitEvent */
     PVOID Thread;
     /* What was last written, so unchanged values are not written again. */
     LONG Enters[MW_DDI_MAX];
@@ -496,7 +613,7 @@ typedef struct {
     BOOLEAN WasStuck, WasStall;
 } MW_WATCHDOG;
 
-static MW_WATCHDOG *Wd;
+static MW_WATCHDOG Wd;
 
 static ULONG MsSince(MW_ADAPTER *A, LONG64 Tick)
 {
@@ -601,25 +718,23 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
     /* wddm2x.c: copy-node submits and fence, processes, root page tables
      * set, virtual submits (all, node 0), PTEs written, page-table updates
      * refused. */
-    Mw2xCounters(&counters[12], 8);
+    Mw2xCounters(A, &counters[12], 8);
     if (RtlCompareMemory(counters, W->Counters, sizeof(counters)) != sizeof(counters))
         changed = TRUE;
 
     if (BcKey != NULL)
         RingDump();
     /* The one-shot fallback's confirm (version.c), at PASSIVE_LEVEL here. */
-    MwVersionConfirmCheck(A->Renders, A->Flips + A->Presents, Seconds, stuck, (ULONG)A->TdrCount);
+    MwVersionConfirmCheck(A, stuck);
     if (stall && !W->WasStall)
         MwBc("watchdog %us: %ws; last DDIs: %ws", Seconds, stallText, RecentFormat(A));
     if (stuck && !W->WasStuck)
         MwBc("watchdog %us: %ws", Seconds, text);
     else if (!stuck && W->WasStuck)
         MwBc("watchdog %us: no longer stuck", Seconds);
-    if (BcKey != NULL && (Seconds % 10) == 0)
-        (void)ZwFlushKey(BcKey);
 
-    write = Seconds <= 300 || (Seconds % MW_WD_EVERY_S_LATE) == 0 || changed || stuck != W->WasStuck;
-    if (write && NT_SUCCESS(OpenForWatchdog(A, &key))) {
+    write = ProbeOn() && (Seconds <= 300 || (Seconds % MW_WD_EVERY_S_LATE) == 0 || changed || stuck != W->WasStuck);
+    if (write && NT_SUCCESS(OpenForWatchdog(A, KEY_WRITE, &key))) {
         static const PCWSTR cname[MW_WD_COUNTERS] = {
             L"Wd_Renders", L"Wd_Submits", L"Wd_LastSubmittedFence", L"Wd_LastCompletedFence",
             L"Wd_Irqs", L"Wd_JobsDone", L"Wd_JobsFailed", L"Wd_Vsyncs", L"Wd_Flips",
@@ -677,7 +792,12 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
                     PutDword(key, name, (ULONG)PagingRefused[i]);
             }
         }
-        (void)ZwFlushKey(key);
+        /* To disk at once while the boot is unproven, and when a hang
+         * begins or ends. The rest Windows writes by itself, as it does
+         * every key: a flush of the hive a second, for as long as the
+         * system runs, is disk traffic of its own. */
+        if (MwVersionPending() || MwProbeWatchdog != 0 || stuck != W->WasStuck || stall != W->WasStall)
+            (void)ZwFlushKey(key);
         ZwClose(key);
     }
 
@@ -707,14 +827,26 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
 static VOID WatchdogThread(PVOID Context)
 {
     MW_WATCHDOG *w = (MW_WATCHDOG *)Context;
-    LARGE_INTEGER period;
+    ULONG64 next = KeQueryInterruptTime() + MW_WD_PERIOD_MS * 10000ull;
     ULONG seconds = 0;
+    BOOLEAN stop;
 
-    period.QuadPart = -10000LL * MW_WD_PERIOD_MS;
+    if (ProbeOn())
+        KeepLastBoot(w->A);
     UartPuts("mw: watchdog up\n");
-    while (KeWaitForSingleObject(&w->Stop, Executive, KernelMode, FALSE, &period) == STATUS_TIMEOUT)
-        WatchdogTick(w, ++seconds);
-    WatchdogTick(w, ++seconds);     /* a last snapshot at StopDevice/RemoveDevice */
+    do {
+        ULONG64 now = KeQueryInterruptTime();
+        LARGE_INTEGER left;
+
+        left.QuadPart = now < next ? -(LONGLONG)(next - now) : 0;
+        (void)KeWaitForSingleObject(&WaitEvent, Executive, KernelMode, FALSE, &left);
+        stop = w->Stop != 0;        /* a last snapshot at RemoveDevice */
+        if (stop || KeQueryInterruptTime() >= next) {
+            WatchdogTick(w, ++seconds);
+            next = KeQueryInterruptTime() + MW_WD_PERIOD_MS * 10000ull;
+        }
+        WriteOut(w->A);
+    } while (!stop);
     UartPuts("mw: watchdog stopped\n");
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -723,12 +855,11 @@ static VOID WatchdogThread(PVOID Context)
  * caught too. */
 void MwProbeStart(MW_ADAPTER *A)
 {
+    OBJECT_ATTRIBUTES oa;
     HANDLE h;
-    MW_WATCHDOG *w;
 
-    if (!ProbeOn() || Wd != NULL)
+    if (Wd.A != NULL)
         return;
-    KeepLastBoot(A);
     if (MwProbeUart != 0 && Uart == NULL) {
         ULONG64 base = MwProbeUartBase;
         if (base == 0 && A->Gpu.Soc != NULL)
@@ -739,34 +870,29 @@ void MwProbeStart(MW_ADAPTER *A)
             Uart = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x100, PAGE_READWRITE | PAGE_NOCACHE);
         }
     }
-    w = (MW_WATCHDOG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*w), MW_TAG);
-    if (w == NULL)
-        return;
-    w->A = A;
-    KeInitializeEvent(&w->Stop, NotificationEvent, FALSE);
-    if (!NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, WatchdogThread, w))) {
-        ExFreePoolWithTag(w, MW_TAG);
+    RtlZeroMemory(&Wd, sizeof(Wd));
+    Wd.A = A;
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, WatchdogThread, &Wd))) {
+        Wd.A = NULL;
         return;
     }
-    (void)ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, NULL, KernelMode, &w->Thread, NULL);
+    (void)ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &Wd.Thread, NULL);
     ZwClose(h);
-    Wd = w;
 }
 
-/* From RemoveDevice. */
+/* From RemoveDevice: everything said until now is on disk after it. */
 void MwProbeStop(MW_ADAPTER *A)
 {
-    MW_WATCHDOG *w = Wd;
-
-    if (w == NULL || w->A != A)
+    if (Wd.A != A)
         return;
-    KeSetEvent(&w->Stop, IO_NO_INCREMENT, FALSE);
-    if (w->Thread != NULL) {
-        (void)KeWaitForSingleObject(w->Thread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(w->Thread);
+    InterlockedExchange(&Wd.Stop, 1);
+    KeSetEvent(&WaitEvent, IO_NO_INCREMENT, FALSE);
+    if (Wd.Thread != NULL) {
+        (void)KeWaitForSingleObject(Wd.Thread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Wd.Thread);
     }
-    Wd = NULL;
-    ExFreePoolWithTag(w, MW_TAG);
+    Wd.A = NULL;
     if (Uart != NULL) {
         MmUnmapIoSpace((PVOID)Uart, 0x100);
         Uart = NULL;

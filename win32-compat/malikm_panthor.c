@@ -1182,7 +1182,7 @@ struct ptw_point {
 struct ptw_so {
    uint8_t used;
    uint8_t bin;                /* binary payload: 0 none, 1 signalled, 2 pending on bseq */
-   uint8_t dev;                /* the device whose wseq bseq and the points count in */
+   uint32_t dev;               /* the device whose wseq bseq and the points count in */
    uint64_t bseq;
    uint64_t done;              /* timeline: every point up to this has signalled */
    uint32_t npend, cap;
@@ -1225,9 +1225,9 @@ ptw_seq_done(unsigned dev, uint64_t seq)
 
    if (!seq)
       return 1;
-   if (dev == (unsigned)(wactive - wdevs))
+   if (dev == wactive->index)
       return s_done(1, seq);
-   wselect(&wdevs[dev]);
+   wselect(wdevs[dev]);
    r = s_done(1, seq);
    wselect(was);
    return r;
@@ -1284,13 +1284,13 @@ ptw_seq_of(const struct ptw_so *o, uint64_t point)
 static int
 ptw_attach(struct ptw_so *o, uint64_t point, uint64_t seq)
 {
-   unsigned dev = (unsigned)(wactive - wdevs);
+   unsigned dev = wactive->index;
 
    if (seq && o->dev != dev && (o->bin == 2 || o->npend)) {
       /* Points of two devices in one syncobj: the older ones first. */
       ptw_refresh(o);
    }
-   o->dev = (uint8_t)dev;
+   o->dev = dev;
    if (!point) {
       o->bin = seq ? 2 : 1;
       o->bseq = seq;
@@ -1421,7 +1421,7 @@ ptw_so_new(int signalled, uint32_t *handle)
    memset(&ptw_sos[i], 0, sizeof(ptw_sos[i]));
    ptw_sos[i].used = 1;
    ptw_sos[i].bin = signalled ? 1 : 0;
-   ptw_sos[i].dev = (uint8_t)(wactive - wdevs);
+   ptw_sos[i].dev = wactive->index;
    *handle = i + 1;
    return 0;
 }
@@ -1458,7 +1458,7 @@ ptw_signal_ops(uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *a, 
 static int
 ptw_wait_ops(uint8_t *b, uint32_t len, const struct drm_panthor_obj_array *a)
 {
-   unsigned dev = (unsigned)(wactive - wdevs);
+   unsigned dev = wactive->index;
 
    if (!a->count)
       return 0;
@@ -1524,8 +1524,10 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
 {
    static uint64_t mark;
    uint32_t nalloc = 0;
+   UINT lists;
    NTSTATUS st;
 
+   lists = w_room(0);
    if ((size_t)n * sizeof(MW_CSF_COMMAND) > wcmd_size)
       return -MK_E2BIG;
    mark++;
@@ -1540,7 +1542,7 @@ ptw_render(const MW_CSF_COMMAND *cmds, uint32_t n)
       nalloc++;
    }
    memcpy(wcmd, cmds, n * sizeof(MW_CSF_COMMAND));
-   st = w_render((UINT)(n * sizeof(MW_CSF_COMMAND)), nalloc);
+   st = w_render((UINT)(n * sizeof(MW_CSF_COMMAND)), nalloc, lists);
    if (st < 0) {
       if (trace_on())
          fprintf(stderr, "malikm-wddm: panthor render failed 0x%08lx\n", (unsigned long)st);
@@ -1649,7 +1651,7 @@ ptw_scan(uint32_t g, uint64_t addr, uint32_t size)
 static int
 ptw_prologue(uint32_t g, MW_CSF_COMMAND *c)
 {
-   unsigned dev = (unsigned)(wactive - wdevs);
+   unsigned dev = wactive->index;
 
    if (!ptw_groups[g].has_heap && !ptw_groups[g].has_exc)
       return 0;
@@ -1713,7 +1715,7 @@ ptw_prologue(uint32_t g, MW_CSF_COMMAND *c)
 static void
 ptw_group_free(uint32_t g)
 {
-   if (ptw_groups[g].pro_bo && ptw_groups[g].pro_dev == (unsigned)(wactive - wdevs)) {
+   if (ptw_groups[g].pro_bo && ptw_groups[g].pro_dev == wactive->index) {
       struct drm_gem_close gc = {ptw_groups[g].pro_bo, 0};
       (void)wddm_drm(MALIKM_NR_GEM_CLOSE, (uint8_t *)&gc, sizeof(gc));
    }
@@ -2063,7 +2065,7 @@ pt_wddm_drm_one(uint32_t nr, uint8_t *b, uint32_t size, uint32_t len)
          seq = 0;
       } else if (ptw_submitted(src, a->src_point)) {
          seq = ptw_seq_of(src, a->src_point);
-         if (src->dev != (unsigned)(wactive - wdevs)) {
+         if (src->dev != wactive->index) {
             /* Kept in the other device's count: wait for it instead. */
             int r = ptw_wait_one(src, a->src_point, 0, 0, 1);
             if (r < 0)
@@ -2178,7 +2180,7 @@ prime_fd_new(unsigned dev)
    AcquireSRWLockExclusive(&sync_lock);
    if (p < SYNC_FDS) {
       prime_fds[p] = 1;
-      prime_dev[p] = (uint8_t)dev;
+      prime_dev[p] = dev;
       sync_seq[p] = 0;
    }
    ReleaseSRWLockExclusive(&sync_lock);
@@ -2252,11 +2254,11 @@ dmabuf_ioctl(int fd, unsigned long request, void *arg)
    }
    if (nr == MK_DMA_BUF_IMPORT_SYNC_FILE_NR)
       return 0;        /* the submit's fence: dxgkrnl orders who comes next */
-   if (wddm_on() && dev < WDEV_MAX) {
+   if (wddm_on()) {
       wlock(__func__);
-      if (wdevs[dev].used) {
+      if (dev < wdev_n && wdevs[dev]->used) {
          struct wdev *was = wactive;
-         wselect(&wdevs[dev]);
+         wselect(wdevs[dev]);
          seq = wseq;
          wselect(was);
       }
@@ -2268,7 +2270,7 @@ dmabuf_ioctl(int fd, unsigned long request, void *arg)
    AcquireSRWLockExclusive(&sync_lock);
    if (sfd < SYNC_FDS) {
       prime_fds[sfd] = 0;
-      sync_dev[sfd] = (uint8_t)dev;
+      sync_dev[sfd] = dev;
       /* seq + 1, as drmSyncobjExportSyncFile files it; 0 (unknown) imports
        * as "everything so far". */
       sync_seq[sfd] = seq ? seq + 1 : 0;

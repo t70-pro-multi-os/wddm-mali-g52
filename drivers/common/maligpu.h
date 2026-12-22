@@ -64,6 +64,7 @@
 #define GPU_STATUS              0x034
 #define GPU_FAULT_STATUS        0x03C
 #define GPU_FAULT_ADDRESS_LO    0x040
+#define GPU_FAULT_ADDRESS_HI    0x044
 #define GPU_AFBC_FEATURES       0x04C
 #define GPU_CYCLE_COUNT_LO      0x090
 #define GPU_CYCLE_COUNT_HI      0x094
@@ -94,26 +95,40 @@
 #define TILER_PWRTRANS_LO       0x210
 #define L2_PWRTRANS_LO          0x220
 #define GPU_COHERENCY_FEATURES  0x300
+#define GPU_COHERENCY_ENABLE    0x304
 #define GPU_THREAD_TLS_ALLOC    0x310
 #define GPU_STACK_PRESENT_LO    0xE00
 #define GPU_STACK_PRESENT_HI    0xE04
 #define GPU_JM_CONFIG           0xF00
 #define GPU_SHADER_CONFIG       0xF04
 #define GPU_TILER_CONFIG        0xF08
+#define GPU_L2_MMU_CONFIG       0xF0C
 
-/* GPU_SHADER_CONFIG bits Linux panfrost sets on a G57: TLS hashing
- * (HW_FEATURE_TLS_HASHING) and the varying algorithm for TTRX_2968/3162. */
-#define SC_TLS_HASH_ENABLE      (1u << 17)
+/* What the stock kbase (r54, mali_avalon/a16w_jm) sets up on a G57, tNAx in
+ * its tables. SHADER_CONFIG: the varying algorithm for TTRX_2968/3162; the
+ * G57 has no TLS hashing (mali_base_hwconfig_features.h). L2_MMU_CONFIG: the
+ * limits of outstanding reads (bits 12:7) and writes (17:13), 0 for none
+ * (mali_kbase_l2_mmu_config.c). COHERENCY_ENABLE: none, the device tree
+ * names no system-coherency. */
 #define SC_VAR_ALGORITHM        (1u << 29)
+#define L2_MMU_CONFIG_LIMITS    0x0003FF80u
+#define GPU_COHERENCY_NONE      31u
+
+/* The shader cores of a G57 MC2, stacks 0 and 2, which MFG2 and MFG3 power:
+ * gpufreq_mt6789.h GPU_SHADER_PRESENT_2, which the stock kbase takes for
+ * SHADER_PRESENT where the two differ (kbase_gpuprops_init). */
+#define MT6789_SHADER_CORES     0x5u
 
 #define GPU_CMD_SOFT_RESET      0x01
 #define GPU_CMD_HARD_RESET      0x02
 #define GPU_CMD_CYCLE_COUNT_START 0x05    /* the cycle counter, and the system timestamp's propagation */
 #define GPU_CMD_CYCLE_COUNT_STOP 0x06
+#define GPU_CMD_CLEAN_INV_CACHES 0x08
 #define GPU_STATUS_CYCLE_COUNT_ACTIVE (1u << 6)
 #define GPU_IRQ_FAULT           (1u << 0)
 #define GPU_IRQ_MULTIPLE_FAULT  (1u << 7)
 #define GPU_IRQ_RESET_COMPLETED (1u << 8)
+#define GPU_IRQ_CLEAN_CACHES_COMPLETED (1u << 17)
 
 #define JM_IDVS_GROUP_SIZE_SHIFT 16
 #define JM_DEFAULT_IDVS_GROUP_SIZE 0xF
@@ -223,9 +238,11 @@ typedef void (*MK_REC_FN)(void *Owner, ULONG Step, NTSTATUS Status, ULONG A, ULO
 #define MK_STEP_GPU_FEATURES    0x53u   /* L2, CORE and MMU features; AS | JS << 16 present */
 #define MK_STEP_GPU_CORES       0x54u   /* L2, SHADER and TILER ready; the one that did not come up */
 #define MK_STEP_GPU_AS          0x55u   /* TRANSTAB, TRANSCFG, MEMATTR low and high words */
+#define MK_STEP_GPU_CONFIG      0x56u   /* SHADER, TILER, L2_MMU and JM_CONFIG as read after the reset */
 #define MK_STEP_GPU_READY       0x57u
-#define MK_STEP_GPU_OFF         0x58u   /* SHADER, TILER, L2 ready after; the one that did not go */
+#define MK_STEP_GPU_OFF         0x58u   /* SHADER, TILER, L2 ready after; what failed: 1 the cores, 3 an L2 clean */
 #define MK_STEP_GPU_AGAIN       0x59u   /* MkGpuBringup after a fault: its result, Resets */
+#define MK_STEP_GPU_FAULT       0x5Au   /* GPU_FAULT_STATUS, its address low and high, GPU_INT_STAT */
 #define MK_STEP_FIRST_JOB       0x60u   /* slot, done/error bits, JS_STATUS, MMU fault status */
 
 typedef struct _MK_GPU {
@@ -235,6 +252,7 @@ typedef struct _MK_GPU {
     volatile ULONG *Regs;
     SIZE_T RegsLength;
     BOOLEAN Ready;              /* powered and AS0 live: registers may be touched */
+    BOOLEAN AsStuck;            /* an AS0 command never ended: no more of them until a reset */
     GPU_FEATURES F;
 
     /* AS0's page tables: L0, one L1, up to four L2 (one per GB), L3 on demand.
@@ -248,8 +266,8 @@ typedef struct _MK_GPU {
     /* What the ISR collected, for whoever waits on jobs. */
     volatile LONG JobIrqStatus; /* JOB_INT_STAT bits */
     volatile LONG MmuIrqStatus;
-    ULONG Irqs, Resets, LastMmuFault;
-    ULONG64 LastFaultAddress;
+    ULONG Irqs, Resets, LastMmuFault, LastGpuFault;
+    ULONG64 LastFaultAddress, LastGpuFaultAddress;
 
     MK_LOG_FN Log;
     void *LogOwner;
@@ -271,8 +289,11 @@ typedef struct _MK_GPU {
 #define MkStoreBarrier() __dsb(_ARM64_BARRIER_SY)
 
 /* Power-up from cold; Bringup again after a fault (reset, power, AS0, masks).
+ * Both end by marking the GPU ready and then opening its interrupts. On the
+ * MT6789 both sleep while the reset runs: APC_LEVEL or below. Upstream's
+ * builds call Bringup at interrupt level.
  * MkGpuStop masks the interrupts and marks the GPU not ready (any IRQL);
- * MkGpuCoresOff then powers the shader cores, the tiler and the L2 down,
+ * MkGpuCoresOff then cleans the L2 and powers the shader cores down,
  * PASSIVE_LEVEL, before the driver takes the GPU's power domains away. */
 NTSTATUS MkGpuInit(MK_GPU *Gpu);
 BOOLEAN MkGpuBringup(MK_GPU *Gpu);
@@ -283,13 +304,21 @@ NTSTATUS MkGpuCoresOff(MK_GPU *Gpu);
 void MkGpuNoteJob(MK_GPU *Gpu, ULONG Slot, ULONG Bits);
 
 /* Page tables and addresses. MkVaAlloc keeps executable ranges inside one
- * 16 MB window (the shader program counter is 24 bits). */
+ * 16 MB window (the shader program counter is 24 bits). MkMmuReserve makes
+ * the tables a range needs, after which mapping it cannot fail.
+ * MkMmuDummyPages gives a range VidMm unmapped its dummy page, read/write
+ * and no-execute (DxgkDdiBuildPagingBuffer, "Unmap aperture segment").
+ * MkMmuStuck: the address space takes no command any more, only a reset helps
+ * (panfrost_mmu.c wait_ready schedules one). */
 NTSTATUS MkMmuInit(MK_GPU *Gpu);
 void MkMmuFree(MK_GPU *Gpu);
 BOOLEAN MkVaAlloc(MK_GPU *Gpu, ULONG Pages, BOOLEAN Exec, ULONG64 *Va);
 void MkVaFree(MK_GPU *Gpu, ULONG64 Va, ULONG Pages);
+BOOLEAN MkMmuReserve(MK_GPU *Gpu, ULONG64 Va, ULONG Pages);
 NTSTATUS MkMmuMapPages(MK_GPU *Gpu, ULONG64 Va, const PFN_NUMBER *Pfn, ULONG Pages, BOOLEAN NoExec);
 void MkMmuUnmapPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages);
+void MkMmuDummyPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages, PFN_NUMBER Dummy);
+#define MkMmuStuck(g)   ((g)->Ready && (g)->AsStuck)
 
 /* Jobs: start a chain on a slot without waiting; collect its done (bit
  * slot) and error (bit 16 + slot) status, from the ISR or the raw register. */

@@ -166,7 +166,8 @@ static void ConWrite(int N, ULONG V)
     if (!(old & 0x100) && (now & 0x100)) {
         if (N == 1 && !Mfg1Protected())
             Bad("MFG1 SRAM down with its bus unprotected");
-        if (!Stuck(STUCK_SRAM_UNACK, N))
+        /* Without power nothing of the domain answers. */
+        if (Soc.Powered[N] && !Stuck(STUCK_SRAM_UNACK, N))
             Soc.Ack[N] = 1;
     }
     if (N == 1 && (old & 1) && !(now & 1) && !Mfg1Protected())
@@ -220,6 +221,7 @@ static ULONG InfraRead(ULONG Off, int *Ok)
     case 0x228: return ProtSta(0) | 0x1;
     case 0x258: return ProtSta(1) | 0x2;
     case 0x724: return ProtSta(2) | 0x100;
+    case 0x290: return Soc.Acp;
     }
     *Ok = 0;
     return 0;
@@ -234,6 +236,12 @@ static void InfraWrite(ULONG Off, ULONG V, int *Ok)
     case 0x2AC: ProtSet(&Soc.ProtB, V, 1); return;
     case 0x714: ProtSet(&Soc.ProtC, V, 0); return;
     case 0x718: ProtSet(&Soc.ProtC, V, 1); return;
+    case 0x290:
+        if ((V ^ Soc.Acp) & ~0x200u || !(V & 0x200))
+            Bad("INFRA 0x290: 0x%x over 0x%x", V, Soc.Acp);
+        if (!Stuck(STUCK_ACP, 0))
+            Soc.Acp = V;
+        return;
     }
     *Ok = 0;
 }
@@ -401,6 +409,8 @@ static NTSTATUS Wr(void *Ctx, ULONG Region, ULONG Off, ULONG Value)
         Bad("write out of contract: region %u 0x%x", Region, Off);
         return STATUS_ACCESS_DENIED;
     }
+    if (Region < ARRAYSIZE(Soc.Writes))
+        Soc.Writes[Region]++;
     switch (Region) {
     case MT_R_SPM: SpmWrite(Off, Value, &ok); break;
     case MT_R_INFRA: InfraWrite(Off, Value, &ok); break;
@@ -421,8 +431,11 @@ static const USHORT EnReg[2] = { 0x1508, 0x1BC8 }, StaReg[2] = { 0x1520, 0x1BE4 
 static NTSTATUS PmicRd(void *Ctx, ULONG A, USHORT *V)
 {
     (void)Ctx;
+    Soc.PmicOps++;
     if (Fail())
         return Soc.FailStatus;
+    if (Soc.PmicShut)
+        return STATUS_DEVICE_NOT_READY;
     for (int r = 0; r < 2; r++) {
         if (A == EnReg[r]) { *V = Soc.En[r]; return STATUS_SUCCESS; }
         if (A == StaReg[r]) { *V = (USHORT)(Soc.On[r] | 0x8000); return STATUS_SUCCESS; }
@@ -456,9 +469,13 @@ static NTSTATUS PmicWr(void *Ctx, ULONG A, USHORT V)
 {
     NTSTATUS ok;
     (void)Ctx;
+    Soc.PmicOps++;
+    Soc.PmicWrites++;
     ok = Fail() ? Soc.FailStatus : STATUS_SUCCESS;
     if (!NT_SUCCESS(ok) && !Soc.FailApplies)
         return ok;
+    if (Soc.PmicShut)
+        return STATUS_DEVICE_NOT_READY;
     for (int r = 0; r < 2; r++) {
         if (A == EnReg[r]) {
             if ((V & ~1u) != (Soc.En[r] & ~1u)) {
@@ -574,6 +591,7 @@ void SocReset(int State)
     Soc.ProtA = 0x600000;
     Soc.ProtB = 0x200000;
     Soc.ProtC = 0xE0;
+    Soc.Acp = 0x5;                              /* other bits in the same register */
     Soc.Clk = REF_PDN | 0x01000000u;            /* another clock's bit in the same register */
     Soc.Main0 = 0xFF800001u;
     Soc.Main3 = 1;
@@ -593,12 +611,14 @@ void SocReset(int State)
         Soc.En[0] |= 1;
         Soc.En[1] |= 1;
         Soc.On[0] = Soc.On[1] = 1;
-    } else if (State == SOC_ON || State == SOC_PARTIAL) {
+    } else if (State == SOC_ON || State == SOC_OTHER || State == SOC_PARTIAL) {
+        const MT_OPP *o = &MtOpp[State == SOC_OTHER ? 32 : MT_OPP_FIXED];
+
         Soc.En[0] |= 1;
         Soc.En[1] |= 1;
         Soc.On[0] = Soc.On[1] = 1;
-        Soc.Sel[0] = 0x0180 | 28;
-        Soc.Sel[1] = 0x8000 | 40;
+        Soc.Sel[0] = (USHORT)(0x0180 | (o->VgpuUv - 500000u) / 6250u);
+        Soc.Sel[1] = (USHORT)(0x8000 | (o->VsramUv - 500000u) / 6250u);
         Soc.Con[0] = CON_ON;
         Soc.Powered[0] = 1;
         Soc.Ack[0] = 0;
@@ -616,7 +636,7 @@ void SocReset(int State)
             Soc.Clk |= PLL_SEL;
             Soc.Pll0 |= 1;
             Soc.Pll3 = 1;
-            Soc.Pll1 = 0x020F0000;
+            Soc.Pll1 = MtPllCon1(o->Khz, o->Posdiv);
             Soc.Top[0] = 0;
         }
     }
@@ -666,7 +686,8 @@ int SocAllOnAt(ULONG Opp)
     return TopClocked() && Soc.On[0] && Soc.On[1] && (Soc.Sel[0] & 0x7F) == sel[0] &&
            (Soc.Sel[1] & 0x7F) == sel[1] &&
            (Soc.Pll1 & 0x073FFFFFu) == MtPllCon1(MtOpp[Opp].Khz, MtOpp[Opp].Posdiv) && !(Soc.Top[0] & 1) &&
-           Soc.Top[0x130 / 4] == 3 && !(Soc.ProtA & 0x600000) && !(Soc.ProtB & 0x200000) && !(Soc.ProtC & 0xE0);
+           Soc.Top[0x130 / 4] == 3 && !(Soc.ProtA & 0x600000) && !(Soc.ProtB & 0x200000) && !(Soc.ProtC & 0xE0) &&
+           (Soc.Acp & 0x200);
 }
 
 int SocAllOn(void)

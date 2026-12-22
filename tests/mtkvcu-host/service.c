@@ -9,6 +9,7 @@
 #include "vcu_driver.h"
 #include "vcu_uapi.h"
 #include "mtkvcu_ioctl.h"
+#include "mmu_core.h"
 
 static unsigned count;
 static struct vfs_dev devices[2];
@@ -19,6 +20,11 @@ static uint8_t dma[8192];
 _Alignas(PLAT_PAGE) static uint8_t pa_page[PLAT_PAGE];
 static unsigned releases;
 static unsigned pa_releases;
+/* A picture's buffer, which the driver made and maps on request. */
+#define NATIVE_IOVA (MMU_VDEC_BASE + 0x40000)
+_Alignas(PLAT_PAGE) static uint8_t native[3 * PLAT_PAGE];
+static unsigned map_calls, flush_alls;
+static int map_result, map_short_reply, map_no_va;
 static unsigned gce_calls;
 static uint32_t gce_expected_count = 2;
 static int gce_ioctl_result;
@@ -67,14 +73,18 @@ void vfs_add_dev(const struct vfs_dev *d)
 	devices[count++] = *d;
 }
 
+/* What the codecs or GCE read is write-combined; the messages' memory is not. */
 void *plat_map(size_t size, int prot)
 {
-	if (size == sizeof(dma) && prot == (PLAT_R | PLAT_W))
+	if (size == sizeof(memory)) {
+		assert(prot == (PLAT_R | PLAT_W));
+		return memory;
+	}
+	assert(prot == (PLAT_R | PLAT_W | PLAT_WC));
+	if (size == sizeof(dma))
 		return dma;
-	if (size == sizeof(pa_page) && prot == (PLAT_R | PLAT_W))
-		return pa_page;
-	assert(size == sizeof(memory) && prot == (PLAT_R | PLAT_W));
-	return memory;
+	assert(size == sizeof(pa_page));
+	return pa_page;
 }
 
 int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t len, void *out, uint32_t size, uint32_t *got)
@@ -132,11 +142,33 @@ int plat_vcu_ioctl(intptr_t h, uint32_t code, const void *in, uint32_t len, void
 		*got = size - reg_short_reply;
 		return 0;
 	}
+	if (code == IOCTL_MTKVCU_MAP) {
+		struct mtkvcu_map m;
+
+		assert(in && in == out && got && len == sizeof(m) && size == len);
+		memcpy(&m, in, sizeof(m));
+		assert(m.len && !m.va);
+		++map_calls;
+		if (map_result)
+			return map_result;
+		m.offset = mmu_codec_address(m.offset);
+		if (!mmu_codec_inside(NATIVE_IOVA, sizeof(native), m.offset, m.len))
+			return -E_INVAL;
+		if (!map_no_va)
+			m.va = (uintptr_t)native + (m.offset - NATIVE_IOVA);
+		memcpy(out, &m, sizeof(m));
+		*got = size - map_short_reply;
+		return 0;
+	}
 	struct mtkvcu_call *c = out;
 	assert(code == IOCTL_MTKVCU_CALL && in == out && len == sizeof(*c) && size == len);
 	*got = size - short_result;
 	if (short_result)
 		return 0;
+	if (c->cmd == VCU_CACHE_FLUSH_ALL) {
+		++flush_alls;
+		return 0;
+	}
 	if (c->cmd == VCU_MVA_ALLOCATION || c->cmd == VCU_MVA_FREE) {
 		struct mem_obj m;
 		memcpy(&m, c->arg, sizeof(m));
@@ -308,28 +340,52 @@ int main(void)
 	struct mem_obj pa = { .len = 0x800 };
 	assert(d->ioctl(NULL, VCU_PA_ALLOCATION, &pa) == 0);
 	assert(pa.va == (uintptr_t)pa_page && pa.pa == 0x12345000 && !pa.iova && pa.len == 0x800);
-	select.map_type = MAP_TYPE_SHMEM_MM_PA;
+	/* The library maps the page by its plain address and sets no type for it. */
+	assert(d->mmap(NULL, NULL, PLAT_PAGE, 3, pa.pa) == pa_page && !map_calls);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE + 1, 3, pa.pa) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, pa.pa + PLAT_PAGE) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, m.iova) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, pa_page, PLAT_PAGE, 3, pa.pa) == -E_INVAL);
 	assert(d->ioctl(NULL, VCU_SET_MMAP_TYPE, &select) == 0);
-	assert(d->mmap(NULL, NULL, 128, 3, pa.pa + 64) == pa_page + 64);
-	assert(d->mmap(NULL, NULL, 128, 3, MAP_SHMEM_PA_BASE + pa.pa + 64) == pa_page + 64);
-	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, pa.pa + PLAT_PAGE) == -E_INVAL);
-	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, m.iova) == -E_INVAL);
-	assert((intptr_t)d->mmap(NULL, pa_page, 1, 3, pa.pa) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, pa.pa) == -E_INVAL);
+	/* Its free carries the address in iova too, and the page's length. */
+	struct mem_obj gone = { .iova = pa.pa, .len = PLAT_PAGE, .pa = pa.pa, .va = pa.va };
 	short_result = 1;
-	assert(d->ioctl(NULL, VCU_PA_FREE, &pa) == -E_IO && pa_releases == 0);
+	assert(d->ioctl(NULL, VCU_PA_FREE, &gone) == -E_IO && pa_releases == 0);
 	short_result = 0;
-	assert(d->mmap(NULL, NULL, 1, 3, pa.pa) == pa_page);
-	assert(!d->ioctl(NULL, VCU_PA_FREE, &pa) && !pa.pa && !pa.iova && pa_releases == 1);
-	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, 0x12345000) == -E_INVAL);
-	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, MAP_SHMEM_PA_BASE + 0x12345000) == -E_INVAL);
-	assert(d->ioctl(NULL, VCU_SET_MMAP_TYPE, &(struct map_obj){ .map_type = MAP_TYPE_SHMEM_MM }) == 0);
+	assert(!d->ioctl(NULL, VCU_PA_FREE, &gone) && !gone.pa && !gone.iova && pa_releases == 1);
+	assert(d->ioctl(NULL, VCU_PA_FREE, &gone) == -E_INVAL);
+	assert(d->ioctl(NULL, VCU_PA_FREE, &pa) == -E_INVAL && pa_releases == 1);
+	map_calls = 0;
 	assert(d->mmap(NULL, NULL, 4096, 3, 0x20000000) == dma);
-	assert(d->mmap(NULL, NULL, 4096, 3, m.iova + 4096) == dma + 4096);
+	assert(d->mmap(NULL, NULL, 4096, 3, m.iova + 4096) == dma + 4096 && !map_calls);
 	assert((intptr_t)d->mmap(NULL, NULL, 4097, 3, m.iova + 4096) == -E_INVAL);
-	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, 0x16000000) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, 1, 3, 0x16000000) == -E_INVAL && map_calls == 2);
+	/* A picture's buffer, by its whole address and without the bank. */
+	assert(d->mmap(NULL, NULL, sizeof(native), 3, NATIVE_IOVA) == native);
+	assert(d->mmap(NULL, NULL, PLAT_PAGE, 3, (uint32_t)NATIVE_IOVA + 2 * PLAT_PAGE) == native + 2 * PLAT_PAGE);
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, NATIVE_IOVA + sizeof(native)) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, NULL, sizeof(native), 3, NATIVE_IOVA + PLAT_PAGE) == -E_INVAL);
+	assert((intptr_t)d->mmap(NULL, native, PLAT_PAGE, 3, NATIVE_IOVA) == -E_INVAL && map_calls == 6);
+	map_short_reply = 1;
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, NATIVE_IOVA) == -E_IO);
+	map_short_reply = 0;
+	map_no_va = 1;
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, NATIVE_IOVA) == -E_IO);
+	map_no_va = 0;
+	map_result = -E_ACCES;
+	assert((intptr_t)d->mmap(NULL, NULL, PLAT_PAGE, 3, NATIVE_IOVA) == -E_ACCES);
+	map_result = 0;
 	select.map_type = MAP_TYPE_NONE;
 	assert(!d->ioctl(NULL, VCU_SET_MMAP_TYPE, &select));
-	assert(d->mmap(NULL, NULL, 4096, 3, MAP_SHMEM_MM_BASE + m.iova) == dma);
+	assert(d->mmap(NULL, NULL, PLAT_PAGE, 3, MAP_SHMEM_MM_CACHEABLE_BASE + NATIVE_IOVA) == native);
+	assert(!d->munmap(NULL, native, PLAT_PAGE));
+	map_calls = 0;
+	assert(d->mmap(NULL, NULL, 4096, 3, MAP_SHMEM_MM_BASE + m.iova) == dma && !map_calls);
+	assert(!d->ioctl(NULL, VCU_CACHE_FLUSH_ALL, NULL) && flush_alls == 1);
+	assert(d->ioctl(NULL, VCU_CACHE_FLUSH_BUFF, NULL) == -E_INVAL);
+	/* The driver is given the whole address, the bank or not in the request. */
+	m.iova = m.pa = 0x20000000;
 	assert(!d->ioctl(NULL, VCU_MVA_FREE, &m) && !m.iova && releases == 1);
 	assert((intptr_t)d->mmap(NULL, NULL, 4096, 3, MAP_SHMEM_MM_BASE + 0x120000000ull) == -E_INVAL);
 	struct share_obj obj = {0};
@@ -343,6 +399,6 @@ int main(void)
 	for (unsigned i = 0; i < 2; ++i)
 		assert(!pthread_join(t[i], NULL));
 	assert(!pthread_barrier_destroy(&waiting));
-	puts("VCU driver transport: shared memory, GCE snapshots, VDEC register negotiation and simultaneous IPI receivers passed");
+	puts("VCU driver transport: shared memory, the stock library's buffer and page requests, GCE snapshots, VDEC register negotiation and simultaneous IPI receivers passed");
 	return 0;
 }

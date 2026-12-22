@@ -247,13 +247,117 @@ static void cycle_counter(void)
     CHECK(!sim_cycle_on && g->CycleRefs == 0, "off again");
 }
 
+/* The configuration registers after a bring-up, with sim_cfg's values left
+ * in them by the reset: the stock kbase on the G57 (kbase_set_sc_quirks,
+ * kbase_set_mmu_quirks, kbase_set_gpu_quirks, kbase_pm_cache_snoop_enable's
+ * coherency mode), panfrost_gpu_init_quirks on the G52. */
+static void check_config(const char *When)
+{
+    const ULONG jm = sim_regs[GPU_JM_CONFIG / 4], sc = sim_regs[GPU_SHADER_CONFIG / 4];
+    const ULONG tiler = sim_regs[GPU_TILER_CONFIG / 4], mmu = sim_regs[GPU_L2_MMU_CONFIG / 4];
+    const ULONG snoop = sim_regs[GPU_COHERENCY_ENABLE / 4];
+
+#ifdef MALI_SOC_MT6789
+    CHECK(jm == 0x000F0010 && sc == 0x20000400 && tiler == 0x7 && mmu == 0xFFFC007F && snoop == 31,
+#else
+    CHECK(jm == 0x000F0000 && sc == 0x400 && tiler == 0x7 && mmu == 0xFFFFFFFF && snoop == 0,
+#endif
+          "%s: JM 0x%x SHADER 0x%x TILER 0x%x L2_MMU 0x%x COHERENCY %u", When, jm, sc, tiler, mmu, snoop);
+}
+
+/* What the driver does when the GPU does not do its part: a reset that
+ * takes its time or never ends, an address-space command that never ends,
+ * a GPU fault, no memory for a page table. With the worker idle. */
+static void gpu_trouble(void)
+{
+    MK_GPU *g = &dev.Gpu;
+    ULONG64 va, leaf = 0;
+    PFN_NUMBER *pfn = calloc(1024, sizeof(*pfn));
+    void *page = aligned_alloc(PAGE_SIZE, PAGE_SIZE), *dummy = aligned_alloc(PAGE_SIZE, PAGE_SIZE);
+    unsigned cmds, flushes, hard = sim.hard_resets;
+
+    CHECK(MkGpuBringup(g), "bringup");
+    check_config("after a recovery");
+
+#ifdef MALI_SOC_MT6789
+    /* kbase waits 500 ms for a reset: 20 ms is a soft reset that works. */
+    sim_reset_ms[0] = 20;
+    CHECK(MkGpuBringup(g) && g->Ready && sim.hard_resets == hard, "a soft reset of 20 ms: %u hard", sim.hard_resets - hard);
+    sim_reset_ms[0] = -1;
+    CHECK(MkGpuBringup(g) && g->Ready && sim.hard_resets == ++hard, "the hard reset works where the soft does not");
+#endif
+    sim_reset_ms[0] = sim_reset_ms[1] = -1;
+    CHECK(!MkGpuBringup(g) && !g->Ready && sim.hard_resets == ++hard, "a reset that never ends: ready %d", g->Ready);
+    CHECK(sim_regs[GPU_INT_MASK / 4] == 0 && sim_regs[JOB_INT_MASK / 4] == 0 && sim_regs[MMU_INT_MASK / 4] == 0,
+          "an interrupt open on a GPU that is not back");
+    sim_reset_ms[0] = sim_reset_ms[1] = 0;
+    CHECK(MkGpuBringup(g) && g->Ready, "and back");
+
+    /* A map that crosses into three L3 tables (2 MB each). MkMmuReserve
+     * makes them, or says it cannot; after it a map needs no memory. */
+    for (ULONG i = 0; i < 1024; i++)
+        pfn[i] = (uintptr_t)page >> PAGE_SHIFT;
+    CHECK(MkVaAlloc(g, 0x40000, FALSE, &va), "1 GB of addresses");
+    MkVaFree(g, va, 0x40000);
+    va = ((va + 0x3FFFFFFF) & ~0x3FFFFFFFull) - 0x1000;     /* no table yet from here */
+    mock_no_contiguous = 1;
+    CHECK(!MkMmuReserve(g, va, 1024), "reserved without memory");
+    mock_no_contiguous = 0;
+    CHECK(MkMmuReserve(g, va, 1024), "reserve");
+    mock_no_contiguous = 1;
+    CHECK(MkMmuMapPages(g, va, pfn, 1024, TRUE) == STATUS_SUCCESS, "a map after its reserve");
+    mock_no_contiguous = 0;
+    CHECK(sim_translate(va, 1, NULL) == page && sim_translate(va + 1023 * 0x1000ull, 1, NULL) == page, "mapped");
+
+    /* What VidMm unmaps reads and writes its dummy page, never executes it. */
+    MkMmuDummyPages(g, va, 1024, (uintptr_t)dummy >> PAGE_SHIFT);
+    CHECK(sim_translate(va, 1, &leaf) == dummy && (leaf & MK_PTE_XN) &&
+          sim_translate(va + 1023 * 0x1000ull, 1, NULL) == dummy, "dummy page: leaf 0x%llx", (unsigned long long)leaf);
+    MkMmuUnmapPages(g, va, 1024);
+    CHECK(sim_translate(va, 0, NULL) == NULL, "unmapped");
+
+    /* An AS0 command that never ends (panfrost_mmu.c wait_ready): nothing
+     * is written over it, the flag asks for a reset, which clears it. */
+    sim_as_stuck = 1;
+    cmds = sim.as_commands;
+    flushes = sim.flushes;
+    CHECK(!MkMmuStuck(g), "stuck before anything");
+    MkMmuUnmapPages(g, va, 1);
+    CHECK(MkMmuStuck(g) && sim.as_commands == cmds + 1 && sim.flushes == flushes, "%u commands, %u flushes",
+          sim.as_commands - cmds, sim.flushes - flushes);
+    MkMmuUnmapPages(g, va, 1);
+    CHECK(sim.as_commands == cmds + 1, "a command over a stuck one");
+    CHECK(!MkGpuBringup(g) && !g->Ready && !MkMmuStuck(g), "ready with AS0 stuck");
+    sim_as_stuck = 0;
+    CHECK(MkGpuBringup(g) && !MkMmuStuck(g), "unstuck by a reset");
+    MkMmuUnmapPages(g, va, 1);
+    CHECK(sim.flushes == flushes + 1 && !MkMmuStuck(g), "flushing again");
+
+    /* A GPU fault (panfrost_gpu_irq_handler): recorded, and masked until the
+     * next bring-up. */
+    nrec = 0;
+    sim_gpu_fault(0x88, 0x1234567890ull);
+    CHECK(MkIsr(g), "the fault is ours");
+    CHECK(nrec == 1 && rec[0].step == MK_STEP_GPU_FAULT && rec[0].v[0] == 0x88 && rec[0].v[1] == 0x34567890 &&
+          rec[0].v[2] == 0x12 && rec[0].v[3] == GPU_IRQ_FAULT, "fault record: %u, step 0x%x", nrec, rec[0].step);
+    CHECK(g->LastGpuFault == 0x88 && g->LastGpuFaultAddress == 0x1234567890ull, "fault kept");
+    sim_gpu_fault(0x88, 0);
+    CHECK(!MkIsr(g) && nrec == 1, "a masked fault");
+    CHECK(MkGpuBringup(g) && !MkIsr(g) && sim_regs[GPU_INT_MASK / 4] == (GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT),
+          "open again");
+    free(pfn);
+    free(page);
+    free(dummy);
+}
+
 /* Run the complete host suite for one SoC GPU or the MT6789 compile-time
  * fixture. */
 static void suite(const MK_SOC *soc)
 {
     int r;
-    ULONG shaders = soc == NULL || soc->Id != MK_SOC_RK3566 ? 0x7 : 0x1;
+    ULONG present = soc == NULL || soc->Id != MK_SOC_RK3566 ? 0x7 : 0x1, shaders = SIM_CORES(present);
     int maps0, reads0;
+    unsigned steps;
 
     printf("== %ls (%ls)\n", soc ? soc->Name : L"MT6789", soc ? soc->Hid : L"HANA678E");
     memset(&dev, 0, sizeof(dev));
@@ -266,6 +370,7 @@ static void suite(const MK_SOC *soc)
     dev.Gpu.Soc = soc;
     dev.Gpu.Regs = sim_regs;
     dev.Gpu.RegsLength = sizeof(sim_regs);
+    sim_ready = &dev.Gpu.Ready;
     ExInitializeFastMutex(&dev.Lock);
     KeInitializeSpinLock(&dev.QueueLock);
     InitializeListHead(&dev.Queue);
@@ -309,17 +414,30 @@ static void suite(const MK_SOC *soc)
 #endif
     CHECK(dev.Gpu.Ready, "not ready");
     check_as0();
+    check_config("after the start");
     {
         static const ULONG want[] = {
             MK_STEP_GPU_ID | MK_STEP_BEGIN, MK_STEP_GPU_ID, MK_STEP_GPU_RESET, MK_STEP_GPU_PRESENT,
-            MK_STEP_GPU_FEATURES, MK_STEP_GPU_CORES, MK_STEP_GPU_AS, MK_STEP_GPU_READY,
+            MK_STEP_GPU_FEATURES,
+#ifdef MALI_SOC_MT6789
+            MK_STEP_GPU_CONFIG,
+#endif
+            MK_STEP_GPU_CORES, MK_STEP_GPU_AS, MK_STEP_GPU_READY,
         };
-        int same = nrec == sizeof(want) / sizeof(want[0]);
+        int same;
+
+        steps = sizeof(want) / sizeof(want[0]);
+        same = nrec == steps;
         for (unsigned i = 0; same && i < nrec; i++)
             same = rec[i].step == want[i] && rec[i].st == STATUS_SUCCESS;
         CHECK(same, "start record: %u steps", nrec);
-        CHECK(rec[1].v[0] == SIM_GPU_ID && rec[2].v[0] == 1 && rec[3].v[0] == shaders && rec[5].v[3] == 0,
+        CHECK(rec[1].v[0] == SIM_GPU_ID && rec[2].v[0] == 1 && rec[3].v[0] == present && rec[steps - 3].v[3] == 0,
               "record values");
+#ifdef MALI_SOC_MT6789
+        CHECK(rec[5].v[0] == 0x400 && rec[5].v[1] == 0x7 && rec[5].v[2] == 0xFFFFFFFF && rec[5].v[3] == 0x10,
+              "the configuration as the reset left it");
+#endif
+        CHECK(rec[steps - 3].v[1] == shaders, "cores on 0x%x", rec[steps - 3].v[1]);
     }
     CHECK(MkWorkerStart(&dev) == STATUS_SUCCESS, "WorkerStart");
     CHECK(sim.as_updates == 1, "AS0 programmed %u times", sim.as_updates);
@@ -355,8 +473,8 @@ static void suite(const MK_SOC *soc)
         CHECK(cpu[0] == 1, "exception status %u", cpu[0]);
     }
     CHECK(sim.jobs[0] == 1 && sim.jobs[1] == 1, "slots %u %u (FS must go to 0)", sim.jobs[0], sim.jobs[1]);
-    CHECK(nrec == 9 && rec[8].step == MK_STEP_FIRST_JOB && rec[8].st == STATUS_SUCCESS && rec[8].v[0] == 1 &&
-          rec[8].v[1] == 2, "first job record: %u entries", nrec);
+    CHECK(nrec == steps + 1 && rec[steps].step == MK_STEP_FIRST_JOB && rec[steps].st == STATUS_SUCCESS &&
+          rec[steps].v[0] == 1 && rec[steps].v[1] == 2, "first job record: %u entries", nrec);
 
     MK_WAIT_BO wb = {bo, 0, 0};
     CHECK(drm(MALIKM_NR_PANFROST_WAIT_BO, &wb, sizeof(wb), NULL, 0) == 0, "WAIT_BO idle");
@@ -556,13 +674,18 @@ static void suite(const MK_SOC *soc)
     MkFileCleanup(&dev, &file);
     MkWorkerStop(&dev);
     CHECK(IsListEmpty(&dev.Zombies), "zombies left after cleanup and idle");
+    gpu_trouble();
     MkGpuStop(&dev.Gpu);
 #ifdef MALI_SOC_MT6789
-    /* The cores go off top down before the driver takes the power away. */
+    /* The L2 cleaned with the shader cores on (TTRX_921) and again once they
+     * are off; it stays on until the driver takes the power away
+     * (GPU2017_1336). With the L2 off already, no clean. */
     CHECK(MkGpuCoresOff(&dev.Gpu) == STATUS_SUCCESS, "CoresOff");
-    CHECK(sim_regs[SHADER_READY_LO / 4] == 0 && sim_regs[TILER_READY_LO / 4] == 0 && sim_regs[L2_READY_LO / 4] == 0,
-          "cores still ready");
-    CHECK(sim.bad_power_off == 0, "L2 off before its cores");
+    CHECK(sim_regs[SHADER_READY_LO / 4] == 0 && sim.cleans == 2 && sim.cleans_cores_on == 1 && sim.l2_offs == 0,
+          "shader ready 0x%x, %u cleans, %u with the cores on, L2 off %u", sim_regs[SHADER_READY_LO / 4], sim.cleans,
+          sim.cleans_cores_on, sim.l2_offs);
+    sim_regs[L2_READY_LO / 4] = 0;
+    CHECK(MkGpuCoresOff(&dev.Gpu) == STATUS_SUCCESS && sim.cleans == 2, "a clean of an L2 that is off");
 #endif
     MkMmuFree(&dev.Gpu);
 
@@ -570,6 +693,7 @@ static void suite(const MK_SOC *soc)
     CHECK(sim.flush_without_lock == 0, "FLUSH_PT without LOCK %u", sim.flush_without_lock);
     CHECK(sim.started_while_locked == 0, "job started with AS locked %u", sim.started_while_locked);
     CHECK(sim.started_unpowered == 0, "job started unpowered %u", sim.started_unpowered);
+    CHECK(sim.unmasked_unready == 0, "%u interrupt masks opened before the ISR takes them", sim.unmasked_unready);
 
     /* Nothing of the other SoC was ever mapped: on the RK3566 no 0x27xxxxxx
      * page (DRAM there), on the RK3576 no 0xFDxxxxxx one. */

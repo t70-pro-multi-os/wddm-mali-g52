@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The MT6789's display, maliwddm's side: scanout_mt6789.c and
- * color_mt6789.c (docs/MT6789-DISPLAY.md has the whole, with sources).
- * Private to those two files.
+ * The MT6789's display, maliwddm's side: scanout_mt6789.c, color_mt6789.c
+ * and iommu_mt6789.c (docs/MT6789-DISPLAY.md has the whole, with sources),
+ * and what display.c, command.c and panel_mt6789.c ask of them.
  */
 #pragma once
 
@@ -53,12 +53,15 @@
 #define OVL0_2L_LAYERS          2u
 
 /* RDMA0 0x14007000 */
+#define RDMA_INT_STATUS         0x004           /* a bit is cleared by writing 0 to it */
+#define RDMA_INT_UNDERRUN       ((1u << 3) | (1u << 4))     /* the frame's end too early, the FIFO empty */
 #define RDMA_GLOBAL_CON         0x010           /* bit 0 on, bit 1 memory mode (0: direct link from OVL) */
 
 /* DSI0 0x14013000 */
 #define DSI_INTEN               0x008
 #define DSI_INTSTA              0x00C           /* a bit is cleared by writing 0 to it */
 #define DSI_INT_FRAME_DONE      (1u << 4)
+#define DSI_INT_UNDERRUN        (1u << 12)
 #define DSI_MODE_CTRL           0x014           /* bits 1:0, 0 command mode */
 #define DSI_VSA_NL              0x020
 #define DSI_VBP_NL              0x024
@@ -147,7 +150,8 @@ typedef struct _MW_MTDISP {
     volatile LONG Mode;                 /* MTD_MODE_* */
     ULONG Why;                          /* MTD_WHY_*: why the mode is not higher */
     ULONG Setting;                      /* ScanOut */
-    BOOLEAN Paused;                     /* out of D0: OVL reads the framebuffer, no register is touched */
+    BOOLEAN Paused;                     /* out of D0, or not clocked in it: OVL reads the framebuffer, no
+                                         * register is touched */
     BOOLEAN Bugcheck;
     volatile LONG WantFallback;         /* MTD_WHY_*: the copy thread is to go to copying */
 
@@ -165,7 +169,8 @@ typedef struct _MW_MTDISP {
     BOOLEAN SampleNext;                 /* the next tick is aimed inside the picture, to sample the phase */
     BOOLEAN LockRecorded;
     ULONG DeferStreak, LateLatch, Spins, SpinUs;
-    ULONG ReadbackBad, UnderflowChecks, Underflows;
+    ULONG ReadbackBad, UnderflowChecks;
+    ULONG Underflows, RdmaUnderruns, DsiUnderruns;  /* looks that found OVL's, RDMA0's, DSI0's */
 
     /* 2b: DSI0's frame done */
     BOOLEAN DsiIrqOn;                   /* FRAME_DONE enabled by this driver */
@@ -253,11 +258,20 @@ typedef struct _MW_MTDISP {
 #define MTD_COLOR_WHY_CLOCKS    4       /* a colour block's clock is gated */
 
 /* scanout_mt6789.c, for color_mt6789.c and iommu_mt6789.c */
-BOOLEAN MtdSync(MW_ADAPTER *A, PKSYNCHRONIZE_ROUTINE Routine, PVOID Context);
+#define MtdSync MwSynchronize   /* iommu_mt6789.c's name for it */
 BOOLEAN MtdWaitBlank(MW_ADAPTER *A, MW_MTDISP *D, ULONG MaxUs);
 void MtdToFb(MW_ADAPTER *A, MW_MTDISP *D);
 ULONG64 MtdNow(void);
 BOOLEAN MtdInBlank(MW_MTDISP *D);
+
+/* scanout_mt6789.c, for panel_mt6789.c: whether DSI0 may be read or written
+ * (MMSYS passes its clock); any IRQL. For command.c: DxgkDdiGetScanLine's
+ * answer, FALSE without one. */
+BOOLEAN MtdDsiClocked(MW_ADAPTER *A);
+BOOLEAN MwScanLine(MW_ADAPTER *A, BOOLEAN *InBlank, UINT *Line);
+/* panel_mt6789.c, for display.c: the bugcheck screen's light. FALSE if the
+ * panel is dark and one register write cannot light it. Any IRQL. */
+BOOLEAN MwPanelBugcheck(MW_ADAPTER *A);
 
 /* iommu_mt6789.c */
 void MtdIoInit(MW_ADAPTER *A, MW_MTDISP *D);

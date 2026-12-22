@@ -4,10 +4,10 @@
  *
  *   fl11test <umd.dll | hw> [--type=gpu-process]
  *
- * The UMD gives 11_0 only to msedge.exe, chrome.exe or msedgewebview2.exe
- * started with --type=gpu-process, so this is run as a copy named
- * msedge.exe with that argument (which is otherwise ignored here), and as
- * itself or without it to see that nothing else changes.
+ * The UMD gives 11_0 only to a process started with --type=gpu-process,
+ * whatever it is called, so this is run with that argument (which is
+ * otherwise ignored here), and without it or with another --type to see
+ * that nothing else changes.
  *
  * Creates a device asking for 11_0, 10_1, 10_0 and prints what it got.
  * Below 11_0: exit 2. At 11_0:

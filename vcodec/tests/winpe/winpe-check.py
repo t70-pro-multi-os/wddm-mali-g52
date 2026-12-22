@@ -65,9 +65,18 @@ wpeutil.exe shutdown
 WINPESHL = '[LaunchApps]\n%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\VcuTest.cmd\n'
 CHECKS = ('tpidr', 'load', 'query-cap')
 SCM_EXE = 'scm-check.exe'
-SCM_PASS = 'RESULT SCM lifecycle passed'
+# The probe's own service, then the app registered as Setup does it.
+SCM_PASS = {'scm': 'RESULT SCM lifecycle passed', 'register': None, 'restart': 'RESULT SCM restart passed'}
 SCM_CMD = r'''"%T%\scm-check.exe" > "%OUT%\scm.log" 2>&1
 echo scm !errorlevel! >> "%OUT%\rc.txt"
+set "APP=%ProgramFiles%\MtkVcodec"
+xcopy.exe "%T%\stock" "%APP%\stock\" /e /q >nul
+copy "%T%\vcuhost.exe" "%APP%\MtkVcodec.exe" >nul
+"%APP%\MtkVcodec.exe" /register /quiet > "%OUT%\register.log" 2>&1
+echo register !errorlevel! >> "%OUT%\rc.txt"
+"%T%\scm-check.exe" > "%OUT%\restart.log" 2>&1
+echo restart !errorlevel! >> "%OUT%\rc.txt"
+copy "%APP%\vcuhost.log*" "%OUT%" >nul
 '''
 SESSIONS = {"h264": 1, "hevc": 2, "vp9": 5}
 
@@ -259,19 +268,23 @@ def results(a):
     script = (work / 'VcuTest.cmd').read_text()
     sessions = '--check-session' in script
     scm = SCM_EXE in script
-    for c in (*CHECKS, *(SESSIONS if sessions else ()), *(('scm',) if scm else ())):
+    for c in (*CHECKS, *(SESSIONS if sessions else ()), *(SCM_PASS if scm else ())):
         log = out / f'{c}.log'
         lines = log.read_text(errors='replace').splitlines() if log.is_file() else []
         print(f'--- {c}: exit {rc.get(c, "missing")}')
         for line in lines:
-            if 'RESULT' in line or ' F ' in line or 'crash' in line:
+            if 'RESULT' in line or ' F ' in line or 'crash' in line or c == 'register':
                 print('   ', line)
         ok &= rc.get(c) == '0'
         if c in SESSIONS:
             marker = f"RESULT codec {SESSIONS[c]} INIT acknowledged, DEINIT 0, locks 0, IRQ waits 0"
             ok &= any(marker in line for line in lines)
-        if c == 'scm':
-            ok &= SCM_PASS in lines and any(line.strip() == 'end' for line in rc_lines)
+        if SCM_PASS.get(c):
+            ok &= SCM_PASS[c] in lines and any(line.strip() == 'end' for line in rc_lines)
+        if c == 'restart':
+            # What the ended run logged, kept over the start after it.
+            old = out / 'vcuhost.log.old'
+            ok &= old.is_file() and 'waiting for mtkvcu' in old.read_text(errors='replace')
     print('PASS' if ok else 'FAIL')
     return 0 if ok else 1
 

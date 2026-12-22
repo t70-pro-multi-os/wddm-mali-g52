@@ -74,6 +74,15 @@ ULONG64 KeQueryInterruptTime(void)
     return (ULONG64)t.tv_sec * 10000000ull + (ULONG64)t.tv_nsec / 100;
 }
 
+NTSTATUS KeDelayExecutionThread(int mode, BOOLEAN alertable, PLARGE_INTEGER interval)
+{
+    int64_t ns = -interval->QuadPart * 100;     /* relative only, as the driver uses */
+    struct timespec t = {ns / 1000000000, ns % 1000000000};
+    (void)mode; (void)alertable;
+    nanosleep(&t, NULL);
+    return STATUS_SUCCESS;
+}
+
 /* A thread is an object that becomes signalled when its routine returns. */
 struct mock_thread {
     MOCK_OBJ obj;
@@ -143,11 +152,12 @@ PVOID ExAllocatePool2(ULONG flags, SIZE_T size, ULONG tag)
 void ExFreePoolWithTag(PVOID p, ULONG tag) { (void)tag; free(p); }
 void ExFreePool(PVOID p) { free(p); }
 
+int mock_no_contiguous;
 PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T n, PHYSICAL_ADDRESS lo, PHYSICAL_ADDRESS hi,
                                              PHYSICAL_ADDRESS b, MEMORY_CACHING_TYPE c)
 {
     (void)lo; (void)hi; (void)b; (void)c;
-    void *p = aligned_alloc(PAGE_SIZE, ROUND_TO_PAGES(n));
+    void *p = mock_no_contiguous ? NULL : aligned_alloc(PAGE_SIZE, ROUND_TO_PAGES(n));
     if (p)
         memset(p, 0xA5, n);   /* not zeroed, like the real one */
     return p;

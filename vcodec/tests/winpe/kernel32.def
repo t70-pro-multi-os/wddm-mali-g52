@@ -14,5 +14,6 @@ MoveFileExW
 OpenProcess
 ReadFile
 Sleep
+TerminateProcess
 WaitForSingleObject
 WriteFile

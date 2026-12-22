@@ -102,36 +102,19 @@ static void TraceClearStale(MW_ADAPTER *A)
     MwLog(A, L"TdrCount", 0);
 }
 
+/* Name = Value in Device Parameters\maliwddm, soon: written and flushed by
+ * the watchdog's thread (probe.c), never by the caller. */
 void MwLog(MW_ADAPTER *A, PCWSTR Name, ULONG Value)
 {
-    HANDLE key, sub;
-    UNICODE_STRING name, subName = RTL_CONSTANT_STRING(L"maliwddm");
-    OBJECT_ATTRIBUTES oa;
-
     if (MwKdPrintOn)
         DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL, "maliwddm: %ws = 0x%08x\n", Name, Value);
-    if (A == NULL || A->Pdo == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (A == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL)
         return;
     /* The GPU's runtime power after its first transitions (fstate_mt6789.c):
-     * a hive flush per value at every power-on would cost more than it. */
+     * a flush of the hive at every power-on would cost more than it. */
     if (A->LogQuiet != NULL && A->LogQuiet == KeGetCurrentThread())
         return;
-    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(A->Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, &key)))
-        return;
-    /* A subkey of Device Parameters of its own, so a test run can delete
-     * the previous run's trace (and malidod's) in one step. */
-    InitializeObjectAttributes(&oa, &subName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, key, NULL);
-    if (NT_SUCCESS(ZwCreateKey(&sub, KEY_WRITE, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
-        RtlInitUnicodeString(&name, Name);
-        (void)ZwSetValueKey(sub, &name, 0, REG_DWORD, &Value, sizeof(Value));
-        /* To disk now: a bugcheck loses registry writes still in memory,
-         * and the last value before one is the one that matters. */
-        (void)ZwFlushKey(sub);
-        /* In probe mode, again under Probe<version> (probe.c). */
-        MwProbeMirror(sub, &name, Value);
-        ZwClose(sub);
-    }
-    ZwClose(key);
+    MwLogPut(Name, Value);
 }
 
 /* The CI run that built this image (0 for a local build): WDK builds are
@@ -146,10 +129,9 @@ void MwLogHook(void *Owner, PCWSTR Name, ULONG Value)
 }
 
 /* Seen_<ddi> on a DDI's first call, Fail_<ddi> on any failure; Name is
- * "Fail_<ddi>". Only at PASSIVE_LEVEL, where the registry can be written. */
-/* Enter_<ddi> = call order, written BEFORE a DDI's first call runs, so a
- * DDI that never returns (a bugcheck inside it) is still on record. Name is
- * "Enter_<ddi>". */
+ * "Fail_<ddi>". Only at PASSIVE_LEVEL, for the text. */
+/* Enter_<ddi> = call order, said before a DDI's first call runs, so a DDI
+ * that never returns is still on record. Name is "Enter_<ddi>". */
 void MwEnter(MW_ADAPTER *A, PCWSTR Name)
 {
     if (A == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -410,8 +392,8 @@ static PUCHAR TsadcMapIfRunning(MW_ADAPTER *A)
 static BOOLEAN SyncThermDrop(PVOID Context);
 static BOOLEAN SyncThermRestore(PVOID Context);
 
-/* The registry trace of the guard and of TDRs (MwLog needs PASSIVE_LEVEL),
- * from a work item queued when something changed. */
+/* The registry trace of the guard and of TDRs (its names need
+ * PASSIVE_LEVEL), from a work item queued when something changed. */
 static VOID ClkLogWork(PVOID IoObject, PVOID Context, PIO_WORKITEM Item)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
@@ -1362,15 +1344,69 @@ static NTSTATUS StartCsf(MW_ADAPTER *A)
 }
 #endif
 
-static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_INFO StartInfo,
-                                       IN_PDXGKRNL_INTERFACE Dxgk, OUT_PULONG Sources, OUT_PULONG Children)
+static void StopGpu(MW_ADAPTER *A);
+
+#ifdef MALI_SOC_MT6789
+/* A start that fails, before the display is taken or while it is: the GPU
+ * off, the lease given back, the record closed. */
+static NTSTATUS StartFailed(MW_ADAPTER *A, PCWSTR Name, NTSTATUS St)
 {
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    (void)MwRet(A, Name, St);
+    MwFsStop(A);
+    StopGpu(A);
+    MwMt6789Close(A);
+    return St;
+}
+
+/* The whole GPU, before anything of the display's: GPU0's resources, the
+ * start guard, SPM0's lease, the power, the reset, the runtime power's worker.
+ * Without any one of them the start fails and the screen stays as the
+ * firmware set it, for Basic Display (Microsoft Learn, "Plug and Play (PnP)
+ * in WDDM 1.2 and later": a start that fails leaves "the display in the same
+ * mode that was set by the UEFI GOP"). Taken over without the GPU it would
+ * be black for good: DWM's frames are drawn on it, or not at all. */
+static NTSTATUS StartGpu(MW_ADAPTER *A)
+{
+    NTSTATUS st = MwMt6789Open(A);
+
+    if (!NT_SUCCESS(st))
+        return StartFailed(A, A->Mt.Refused ? L"Fail_Guard" : L"Fail_Resources", st);
+    st = MwMt6789PowerReady(A);
+    if (!NT_SUCCESS(st))
+        return StartFailed(A, L"Fail_SpmDependency", st);
+    st = MapGpu(A);
+    if (NT_SUCCESS(st))
+        st = MkMmuInit(&A->Gpu);
+    if (NT_SUCCESS(st))
+        st = MwMt6789GpuOn(A);
+    if (NT_SUCCESS(st)) {
+        /* First: MkGpuInit unmasks the interrupts, and a level nobody
+         * claims would storm (MwInterruptRoutine). */
+        A->GpuUp = TRUE;
+        st = MkGpuInit(&A->Gpu);
+    }
+    MwLog(A, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
+    if (NT_SUCCESS(st)) {
+        /* The GPU's timestamp against the generic timer, into the record. */
+        MwMt6789GpuTime(A);
+        /* The GPU off between uses and outside D0 from here, and its resets
+         * (fstate_mt6789.c). */
+        MwFsStart(A);
+        if (!A->Mt.Fs.Worker)
+            st = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return NT_SUCCESS(st) ? st : StartFailed(A, L"Fail_Gpu", st);
+}
+#endif
+
+static NTSTATUS StartAdapter(MW_ADAPTER *a, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk, PULONG Sources,
+                             PULONG Children)
+{
     NTSTATUS st;
-    UNREFERENCED_PARAMETER(StartInfo);
 
     a->Dxgk = *Dxgk;
     a->Stopped = FALSE;
+    MwCommandStart(a);
     /* PHYSICALADAPTERCAPS hands this handle back to dxgkrnl (wddm2x.c). */
     MwBc("StartDevice: dxgkrnl DeviceHandle %p, interface version 0x%x", Dxgk->DeviceHandle, Dxgk->Version);
     {
@@ -1378,6 +1414,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
         (void)KeQueryPerformanceCounter(&hz);
         a->PerfHz = (ULONG64)hz.QuadPart;
     }
+    TraceClearStale(a);
     MwLog(a, L"Build", MW_BUILD);
     MwLog(a, L"RenderOnly", MW_RENDER_ONLY);
     MwLog(a, L"WddmVersion", MwWddmVersion);
@@ -1392,69 +1429,39 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     MwLog(a, L"AdapterLuidLow", StartInfo->AdapterLuid.LowPart);
     MwLog(a, L"AdapterLuidHigh", (ULONG)StartInfo->AdapterLuid.HighPart);
     MwKdPrintOn = MwSetting(a, L"KdPrint", 0) != 0;
-    TraceClearStale(a);
     MwCommandSettings(a);
     MwLog(a, L"TimeSlice", a->Slice);
     MwLog(a, L"PreemptAnswer", a->PreemptAnswer);
 #ifdef MALI_SOC_MT6789
-    /* The start guard, then GPU0's resources by address. A guard that
-     * refuses, or no Mali or MFG_TOP range, fails the start here, before
-     * the display is taken over (mt6789.c). */
-    st = MwMt6789Open(a);
+    /* No version of this build has got through a boot (version.c): Basic
+     * Display keeps the screen the firmware set, and nothing is touched. */
+    if (MwWddmProbeResult == MW_PROBE_REFUSED)
+        return MwRet(a, L"Fail_VersionRefused", STATUS_DEVICE_HARDWARE_ERROR);
+    st = StartGpu(a);
     if (!NT_SUCCESS(st))
-        return MwRet(a, a->Mt.Refused ? L"Fail_Guard" : L"Fail_Resources", st);
-#if !MW_RENDER_ONLY
-    st = MwPanelCheckAcpi(a);
-    if (!NT_SUCCESS(st))
-        return MwRet(a, L"Fail_PanelAcpi", st);
-#endif
-    st = MwMt6789PowerReady(a);
-    if (!NT_SUCCESS(st)) {
-        (void)MwRet(a, L"Fail_SpmDependency", st);
-        MwMt6789Close(a);
         return st;
-    }
 #endif
 #if !MW_RENDER_ONLY
     st = MwDisplayStart(a);
-    if (!NT_SUCCESS(st)) {
+    if (!NT_SUCCESS(st))
 #ifdef MALI_SOC_MT6789
-        (void)MwRet(a, L"Fail_StartDisplay", st);
-        MwMt6789Close(a);
-        return st;
+        return StartFailed(a, L"Fail_StartDisplay", st);
 #else
         return MwRet(a, L"Fail_StartDisplay", st);
 #endif
-    }
 #endif
 
+#ifndef MALI_SOC_MT6789
     /* The GPU is optional to starting: without it the adapter still
      * displays, and submissions complete without running. On a CSF Mali
      * MkMmuInit is for the VA allocator alone (memory.c). */
     st = MapGpu(a);
     if (NT_SUCCESS(st))
         st = MkMmuInit(&a->Gpu);
-#ifdef MALI_SOC_MT6789
-    /* The firmware leaves the GPU off: powered here, and off again if it
-     * does not come up. */
-    if (NT_SUCCESS(st))
-        st = MwMt6789GpuOn(a);
-    if (NT_SUCCESS(st))
-        st = MkGpuInit(&a->Gpu);
-    if (!NT_SUCCESS(st))
-        MwMt6789GpuOff(a);
-#else
     if (NT_SUCCESS(st))
         st = MwSocHas(a, MK_SOC_CAP_CSF) ? StartCsf(a) : MkGpuInit(&a->Gpu);
-#endif
     a->GpuUp = NT_SUCCESS(st);
     MwLog(a, L"GpuUp", NT_SUCCESS(st) ? 1 : (ULONG)st);
-#ifdef MALI_SOC_MT6789
-    /* The GPU's timestamp against the generic timer, into the record. */
-    if (a->GpuUp)
-        MwMt6789GpuTime(a);
-    /* The GPU off between uses and outside D0 from here (fstate_mt6789.c). */
-    MwFsStart(a);
 #endif
 #if !MW_RENDER_ONLY
     /* Before the children are asked for: the backlight decides whether the
@@ -1510,6 +1517,18 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_INFO StartInfo,
+                                       IN_PDXGKRNL_INTERFACE Dxgk, OUT_PULONG Sources, OUT_PULONG Children)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    NTSTATUS st;
+
+    MwVersionStarting();
+    st = StartAdapter(a, StartInfo, Dxgk, Sources, Children);
+    MwVersionStarted(a, st);
+    return st;
+}
+
 static void StopGpu(MW_ADAPTER *A)
 {
 #ifdef MALI_SOC_MT6789
@@ -1537,10 +1556,8 @@ static void StopGpu(MW_ADAPTER *A)
         KeFlushQueuedDpcs();
     }
     /* The trace's work item, if one is queued, ends before the adapter's
-     * state goes: RemoveDevice frees the adapter it writes from. It only
-     * writes the registry, but each value is a flush to disk, some twenty
-     * of them, and eighty more for each TDR: far more than the 200 rounds
-     * this used to wait. Still bounded, by the clock. */
+     * state goes: RemoveDevice frees the adapter it reads from. It waits
+     * for nothing (MwLog), but for its turn. Bounded, by the clock. */
     for (ULONG64 end = KeQueryInterruptTime() + 30ull * 10000000;
          A->ClkLogQueued != 0 && KeQueryInterruptTime() < end;) {
         LARGE_INTEGER d;
@@ -1577,7 +1594,7 @@ static void StopGpu(MW_ADAPTER *A)
     }
 }
 
-/* Everything StartDevice (and AddDevice's copy thread) set going, stopped:
+/* Everything StartDevice set going, stopped:
  * from StopDevice, and from StopDeviceAndReleasePostDisplayOwnership, which
  * dxgkrnl calls INSTEAD of StopDevice when it gives the screen to Basic
  * Display, including after its own part of an adapter start has failed
@@ -1628,8 +1645,8 @@ static NTSTATUS APIENTRY MwStopDevice(IN_CONST_PVOID Context)
     return STATUS_SUCCESS;
 }
 
-/* RemoveDevice may come without either stop: after AddDevice alone (the
- * copy thread already runs), or after a StartDevice that failed. Nothing
+/* RemoveDevice may come without either stop: after AddDevice alone, or
+ * after a StartDevice that failed (the copy thread already runs). Nothing
  * of ours may still run, wait or be queued in the adapter when it is
  * freed: the copy and HPD threads, the poll, vsync and backlight timers
  * and their DPCs. Each of these stops is safe to repeat and safe on an
@@ -1849,9 +1866,20 @@ static NTSTATUS DriverCaps(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     caps->HighestAcceptableAddress.QuadPart = (1LL << 40) - 1;   /* the Mali sees 40 bits */
     caps->MaxAllocationListSlotId = 256;   /* Render patches every allocation, SlotId = index */
     caps->SchedulingCaps.MultiEngineAware = 1;
-    /* Preemption is off system-wide (the INF sets EnablePreemption 0), as
-     * viogpu3d does; DMA-buffer-boundary preemption comes later. */
+    /* Every preemption request is answered (command.c MwPreemptCommand). The
+     * Rockchip INF keeps the policy from asking, as viogpu3d's does. */
     caps->SchedulingCaps.PreemptionAware = 1;
+#ifdef MALI_SOC_MT6789
+    /* The vsync interrupt really goes off and on with ControlInterrupt
+     * (command.c), and a flip meanwhile is shown at once (scanout_mt6789.c):
+     * dxgkrnl may turn it off on an idle desktop (Microsoft Learn,
+     * DXGK_VIDSCHCAPS). */
+    caps->SchedulingCaps.VSyncPowerSaveAware = 1;
+    /* Mandatory for a full driver since WDDM 1.2 ("TDR changes in Windows
+     * 8"): ResetEngine, QueryEngineStatus, QueryDependentEngineGroup. */
+    if (FITS(size, DXGK_DRIVERCAPS, SupportPerEngineTDR))
+        caps->SupportPerEngineTDR = TRUE;
+#endif
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
     /* The four caps WDDM 1.2's table marks mandatory for a render-only
      * driver. Without them, every render-only start failed with
@@ -3116,6 +3144,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DRIVER_INITIALIZATION_DATA init = {0};
 
     MwDriverObject = DriverObject;     /* the guard's work item (ClkLogWork) */
+    MwProbeInit();
 
     /* WDDM 1.3 unless the WddmProbe setting asks for another (version.c). */
     MwVersionInit(RegistryPath);

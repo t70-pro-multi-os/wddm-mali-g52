@@ -4,7 +4,6 @@
 # The bundle the scripts run from (README.md here):
 #   <bundle>\device-round\   these scripts
 #   <bundle>\malikm\         the signed malikm package
-#   <bundle>\maliwddm\       the signed maliwddm package
 #   <bundle>\tools\          the test programs
 #   <bundle>\results\        made here: one folder per run, and its zip
 #
@@ -16,16 +15,12 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Bundle = Split-Path $PSScriptRoot -Parent
 $ToolDir = Join-Path $Bundle 'tools'
-$GpuId = 'ACPI\HANA678E'       # GPU0: malikm or maliwddm
-$DispId = 'ACPI\HANA678C'      # DISP: Mu-Silicium MtkDisplay
+$GpuId = 'ACPI\HANA678E'       # GPU0: maliwddm, malikm or Mu-Silicium's MtkDisplay
 # SPM0's MFG power interface (drivers/common/MfgPowerInterface.h).
 $SpmInterface = '{50e6e1fd-4b2c-4ffc-ae53-518e156830d5}'
 # The UMD writes <exe>-<pid>.txt here while the folder exists and has no
 # file named "off" in it (mesa-patches/0021, 0048).
 $UmdLog = 'C:\mali\log'
-# The copy of MtkDisplay's package that b-recover.ps1 puts back. On the
-# Windows volume, so WinPE can reach it too.
-$Keep = 'C:\mali\keep'
 
 $script:Out = $null
 $script:LogPath = $null
@@ -245,6 +240,13 @@ function Get-GpuLine {
   }) -join '; '
 }
 
+# pnputil /disable-device or /enable-device on GPU0.
+function Switch-Gpu([ValidateSet('disable', 'enable')][string]$To) {
+  foreach ($d in @(Get-GpuInstances | Where-Object { $_.Present })) {
+    & pnputil.exe "/$To-device" $d.InstanceId 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
+  }
+}
+
 # Waits until GPU0 has started or reports a problem, up to Seconds.
 function Wait-Gpu([int]$Seconds = 30) {
   $until = (Get-Date).AddSeconds($Seconds)
@@ -301,26 +303,30 @@ function Get-GpuResources {
   return $out
 }
 
-# What GPU0 must have for either driver (docs/MT6789.md, "GPU0 in ACPI").
+# GPU0's ranges (docs/MT6789.md, "GPU0 in ACPI"): malikm needs the first two,
+# maliwddm all of them (MT_HAVE_DISPLAY_ALL, drivers/common/mt6789.h).
 $GpuNeeds = @(
-  @{ Name = 'Mali'; Start = 0x13000000; Length = 0x4000; Must = $true },
-  @{ Name = 'MFG_TOP'; Start = 0x13FBF000; Length = 0x1000; Must = $true },
-  @{ Name = 'OVL0'; Start = 0x14005000; Length = 0x2000; Must = $false },
-  @{ Name = 'DSI0'; Start = 0x14013000; Length = 0x1000; Must = $false },
-  @{ Name = 'DISP_PWM0'; Start = 0x1100E000; Length = 0x1000; Must = $false })
+  @{ Name = 'Mali'; Start = 0x13000000; Length = 0x4000; Display = $false },
+  @{ Name = 'MFG_TOP'; Start = 0x13FBF000; Length = 0x1000; Display = $false },
+  @{ Name = 'MMSYS'; Start = 0x14000000; Length = 0x1000; Display = $true },
+  @{ Name = 'OVL0'; Start = 0x14005000; Length = 0x2000; Display = $true },
+  @{ Name = 'RDMA0'; Start = 0x14007000; Length = 0x1000; Display = $true },
+  @{ Name = 'COLOR0 to DITHER0'; Start = 0x14009000; Length = 0x7000; Display = $true },
+  @{ Name = 'DSI0'; Start = 0x14013000; Length = 0x1000; Display = $true },
+  @{ Name = 'DISP_PWM0'; Start = 0x1100E000; Length = 0x1000; Display = $true })
 
-# Writes gpu0-resources.txt; returns the names of the ranges that must be
-# there and are not ('' when none). An empty list (no BootConfig, no
-# driver) is reported, not failed.
-function Test-GpuResources {
+# Writes gpu0-resources.txt; returns the names of the ranges the driver needs
+# and GPU0 has not ('' when none). Display: maliwddm's needs, else malikm's.
+# An empty list (no BootConfig, no driver) is reported, not failed.
+function Test-GpuResources([switch]$Display) {
   $res = @(Get-GpuResources)
   $lines = @($res | ForEach-Object { '{0,-10} {1,-9} 0x{2:X8} 0x{3:X}' -f $_.From, $_.Kind, $_.Start, $_.Length })
   $missing = @()
   if ($res.Count) {
     foreach ($n in $GpuNeeds) {
       $hit = $res | Where-Object { $_.Kind -eq 'memory' -and $_.Start -eq $n.Start -and $_.Length -ge $n.Length }
-      $lines += '{0,-10} 0x{1:X8} 0x{2:X}: {3}' -f $n.Name, $n.Start, $n.Length, $(if ($hit) { 'present' } else { 'MISSING' })
-      if (-not $hit -and $n.Must) { $missing += $n.Name }
+      $lines += '{0,-17} 0x{1:X8} 0x{2:X}: {3}' -f $n.Name, $n.Start, $n.Length, $(if ($hit) { 'present' } else { 'MISSING' })
+      if (-not $hit -and ($Display -or -not $n.Display)) { $missing += $n.Name }
     }
     $irq = @($res | Where-Object { $_.Kind -eq 'interrupt' } | ForEach-Object { $_.Start })
     $lines += "interrupts: $($irq -join ', ') (the firmware gives GSIV 428, 429, 430)"
@@ -346,10 +352,10 @@ function Get-SpmInterfaces {
 
 # ---- driver packages ----
 
-# Every third-party driver package that is ours or binds GPU0 or DISP:
-# oemN, its original name, DriverVer, CatalogFile, class, the ACPI IDs it
-# lists and its folder in the driver store. Read from the registry and the
-# INF files, so the language of Windows does not matter.
+# Every third-party driver package that is ours or binds GPU0: oemN, its
+# original name, DriverVer, CatalogFile, class, the ACPI IDs it lists and its
+# folder in the driver store. Read from the registry and the INF files, so the
+# language of Windows does not matter.
 function Get-DriverInfo([IO.FileInfo]$f) {
   $store = Join-Path $env:windir 'System32\DriverStore\FileRepository'
   $text = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
@@ -359,12 +365,13 @@ function Get-DriverInfo([IO.FileInfo]$f) {
   $ids = Get-RegValue $db ''
   $active = Get-RegValue $db 'Active'
   if ($active) { $pkg = $active } elseif ($ids) { $pkg = @($ids)[-1] }
-  # A package is <original name>_<architecture>_<hash>.
-  $orig = if ($pkg) { $pkg -replace '_(arm64|amd64|x86|arm|ia64)_[0-9a-f]+$', '' } else { '?' }
   $hw = @([regex]::Matches($text, '(?i)ACPI\\[A-Z0-9_&]+') | ForEach-Object { $_.Value.ToUpper() } | Sort-Object -Unique)
   $dv = [regex]::Match($text, '(?im)^\s*DriverVer\s*=\s*([^;\r\n]+)').Groups[1].Value.Trim()
   $cat = [regex]::Match($text, '(?im)^\s*CatalogFile(\.[A-Za-z0-9]+)?\s*=\s*([^;\r\n]+)').Groups[2].Value.Trim()
   $cls = [regex]::Match($text, '(?im)^\s*Class\s*=\s*([^;\r\n]+)').Groups[1].Value.Trim()
+  # A package is <original name>_<architecture>_<hash>; ours name their
+  # catalogs after the INF.
+  $orig = if ($pkg) { $pkg -replace '_(arm64|amd64|x86|arm|ia64)_[0-9a-f]+$', '' } else { $cat -replace '\.cat$', '.inf' }
   [pscustomobject]@{
     Oem = $f.Name; Original = $orig; DriverVer = $dv; CatalogFile = $cat; Class = $cls
     Ids = ($hw -join ' '); Folder = $(if ($pkg) { Join-Path $store $pkg } else { '' })
@@ -379,12 +386,11 @@ function Get-BoundInf([string]$Pattern) {
 
 function Get-OurDrivers {
   $names = '^(mtkmali.*|malikm|maliwddm|malivop|mtkdisplay.*)\.inf$'
-  $bound = @(Get-BoundInf "$GpuId\*") + @(Get-BoundInf "$DispId\*")
+  $bound = @(Get-BoundInf "$GpuId\*")
   foreach ($f in @(Get-ChildItem (Join-Path $env:windir 'INF\oem*.inf') -ErrorAction SilentlyContinue)) {
     $x = Get-DriverInfo $f
     if (-not $x) { continue }
-    $ours = $x.Original -match $names -or $bound -contains $f.Name -or
-            ($x.Ids -split ' ' | Where-Object { $_ -eq $GpuId -or $_ -eq $DispId })
+    $ours = $x.Original -match $names -or $bound -contains $f.Name -or ($x.Ids -split ' ') -contains $GpuId
     if ($ours) { $x }
   }
 }
@@ -393,7 +399,7 @@ function Save-Drivers([string]$File) {
   $d = @(Get-OurDrivers)
   Save-Output $File { if ($d.Count) { $d | Format-List } else { 'none' } }
   foreach ($x in $d) { Write-Log "  $($x.Oem) $($x.Original) DriverVer $($x.DriverVer), CatalogFile $($x.CatalogFile), $($x.Ids)" }
-  if (-not $d.Count) { Write-Log '  no driver package of ours, and none for GPU0 or DISP' }
+  if (-not $d.Count) { Write-Log '  no driver package of ours, and none for GPU0' }
   return $d
 }
 

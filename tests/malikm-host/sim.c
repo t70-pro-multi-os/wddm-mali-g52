@@ -21,7 +21,11 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t held = PTHREAD_COND_INITIALIZER;
 static int hold, holding;
 static ULONG job_raw, mmu_raw, gpu_raw;
-static int as_locked;
+static int as_locked, as_active;
+static ULONG64 reset_at;                       /* 0: none under way */
+ULONG sim_cfg[4];
+int sim_reset_ms[2], sim_as_stuck;
+BOOLEAN *sim_ready;
 ULONG sim_tile_budget;
 int sim_cycle_on;
 ULONG64 sim_ts, sim_ts_step = 1;
@@ -51,6 +55,14 @@ void sim_reset(void)
     sim_cycle_on = 0;
     sim_ts = 0;
     sim_ts_step = 1;
+    as_locked = as_active = sim_as_stuck = 0;
+    reset_at = 0;
+    sim_reset_ms[0] = sim_reset_ms[1] = 0;
+    sim_ready = NULL;
+    sim_cfg[0] = 0x10;                         /* made up, to see what the driver keeps */
+    sim_cfg[1] = 0x400;
+    sim_cfg[2] = 0x7;
+    sim_cfg[3] = 0xFFFFFFFF;
 #ifndef SIM_GPU_ID
 #define SIM_GPU_ID 0x74021000u  /* Mali-G52 r1p0 (RK3576); the G57 build sets 0x90930010 */
 #endif
@@ -235,7 +247,7 @@ static void start_slot(unsigned slot)
     sim.jobs[slot]++;
     if ((cfg & 0xf) != 0 || !(cfg & (3u << 8)) || !(cfg & (3u << 12)))
         sim.bad_config++;                      /* AS0 and both cache flushes */
-    if (R(base + JS_AFFINITY_NEXT_LO) != R(GPU_SHADER_PRESENT_LO))
+    if (R(base + JS_AFFINITY_NEXT_LO) != SIM_CORES(R(GPU_SHADER_PRESENT_LO)))
         sim.bad_config++;
     if (as_locked)
         sim.started_while_locked++;
@@ -308,6 +320,16 @@ int sim_wait_held(unsigned seconds)
     return h;
 }
 
+void sim_gpu_fault(ULONG status, ULONG64 address)
+{
+    pthread_mutex_lock(&lock);
+    R(GPU_FAULT_STATUS) = status;
+    R(GPU_FAULT_ADDRESS_LO) = (ULONG)address;
+    R(GPU_FAULT_ADDRESS_HI) = (ULONG)(address >> 32);
+    gpu_raw |= GPU_IRQ_FAULT;
+    pthread_mutex_unlock(&lock);
+}
+
 void sim_run(unsigned slot, ULONG tiles)
 {
     pthread_mutex_lock(&lock);
@@ -326,13 +348,19 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *p)
     pthread_mutex_lock(&lock);
     ULONG v;
     switch (off) {
-    case GPU_INT_RAWSTAT: v = gpu_raw; break;
+    case GPU_INT_RAWSTAT:
+        if (reset_at != 0 && KeQueryInterruptTime() >= reset_at) {
+            gpu_raw |= GPU_IRQ_RESET_COMPLETED;
+            reset_at = 0;
+        }
+        v = gpu_raw;
+        break;
     case GPU_INT_STAT:    v = gpu_raw & R(GPU_INT_MASK); break;
     case JOB_INT_RAWSTAT: v = job_raw; break;
     case JOB_INT_STAT:    v = job_raw & R(JOB_INT_MASK); break;
     case MMU_INT_RAWSTAT: v = mmu_raw; break;
     case MMU_INT_STAT:    v = mmu_raw & R(MMU_INT_MASK); break;
-    case AS0 + AS_STATUS: v = 0; break;
+    case AS0 + AS_STATUS: v = as_active ? AS_STATUS_ACTIVE : 0; break;
     case GPU_STATUS:      v = sim_cycle_on ? GPU_STATUS_CYCLE_COUNT_ACTIVE : 0; break;
     case GPU_TIMESTAMP_LO:
     case GPU_TIMESTAMP_HI:
@@ -362,12 +390,25 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     switch (off) {
     case GPU_CMD:
         if (v == GPU_CMD_SOFT_RESET || v == GPU_CMD_HARD_RESET) {
-            gpu_raw |= GPU_IRQ_RESET_COMPLETED;
+            int ms = sim_reset_ms[v == GPU_CMD_HARD_RESET];
+
+            if (ms == 0)
+                gpu_raw |= GPU_IRQ_RESET_COMPLETED;
+            reset_at = ms > 0 ? KeQueryInterruptTime() + (ULONG64)ms * 10000 : 0;
             job_raw = mmu_raw = 0;
+            as_locked = as_active = 0;
             memset(slot_state, 0, sizeof(slot_state));
             R(L2_READY_LO) = R(SHADER_READY_LO) = R(TILER_READY_LO) = 0;
+            R(GPU_INT_MASK) = R(JOB_INT_MASK) = R(MMU_INT_MASK) = R(GPU_COHERENCY_ENABLE) = 0;
+            for (unsigned i = 0; i < 4; i++)
+                sim_regs[GPU_JM_CONFIG / 4 + i] = sim_cfg[i];
             sim_cycle_on = 0;
             sim.resets++;
+            sim.hard_resets += v == GPU_CMD_HARD_RESET;
+        } else if (v == GPU_CMD_CLEAN_INV_CACHES) {
+            gpu_raw |= GPU_IRQ_CLEAN_CACHES_COMPLETED;
+            sim.cleans++;
+            sim.cleans_cores_on += R(SHADER_READY_LO) != 0;
         } else if (v == GPU_CMD_CYCLE_COUNT_START) {
             sim_cycle_on = 1;
             sim.cycle_starts++;
@@ -379,6 +420,13 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     case GPU_INT_CLEAR: gpu_raw &= ~v; break;
     case JOB_INT_CLEAR: job_raw &= ~v; break;
     case MMU_INT_CLEAR: mmu_raw &= ~v; break;
+    case GPU_INT_MASK:
+    case JOB_INT_MASK:
+    case MMU_INT_MASK:
+        sim_regs[off / 4] = v;
+        if (v != 0 && sim_ready != NULL && !*sim_ready)
+            sim.unmasked_unready++;
+        break;
     case L2_PWRON_LO:     R(L2_READY_LO) |= v; break;
     case SHADER_PWRON_LO: R(SHADER_READY_LO) |= v; break;
     case TILER_PWRON_LO:  R(TILER_READY_LO) |= v; break;
@@ -387,6 +435,7 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     case SHADER_PWROFF_LO: R(SHADER_READY_LO) &= ~v; break;
     case TILER_PWROFF_LO:  R(TILER_READY_LO) &= ~v; break;
     case L2_PWROFF_LO:
+        sim.l2_offs++;
         if (R(SHADER_READY_LO) || R(TILER_READY_LO)) {
             R(L2_PWRTRANS_LO) |= v;
             sim.bad_power_off++;
@@ -395,6 +444,8 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
         }
         break;
     case AS0 + AS_COMMAND:
+        sim.as_commands++;
+        as_active = sim_as_stuck;
         if (v == AS_COMMAND_UPDATE)
             sim.as_updates++;
         else if (v == AS_COMMAND_LOCK)

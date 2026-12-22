@@ -488,6 +488,14 @@ int host_main(int argc, char **argv, char **envp)
 		}
 	}
 	if (log) {
+		if (managed) {
+			/* Windows starts a daemon that ended again: keep what
+			 * that one said. */
+			char old[1024];
+
+			rt_snprintf(old, sizeof(old), "%s.old", log);
+			(void)plat_rename(log, old);
+		}
 		rt_log_file = plat_open(log, PLAT_O_WRONLY | PLAT_O_CREAT | PLAT_O_TRUNC);
 		if (rt_log_file < 0) {
 			rt_log_file = -1;

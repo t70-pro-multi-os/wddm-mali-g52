@@ -28,8 +28,10 @@
  *     a device for.
  *
  * The UMD gives its multisample answers only to some process names
- * (msedge.exe, chrome.exe, msedgewebview2.exe, d3dprobe.exe): run this
- * binary under such a name and under another one to see both sets.
+ * (msedge.exe, chrome.exe, msedgewebview2.exe, d3dprobe.exe) and to a
+ * process started with --type=gpu-process: run this binary under such a
+ * name, or as d3dprobe <dll> --type=gpu-process, and under another name to
+ * see both sets.
  *
  *   d3dprobe            every adapter DXGI lists, then the default device
  *   d3dprobe <dll>      only <dll>, as a D3D_DRIVER_TYPE_SOFTWARE driver

@@ -183,10 +183,13 @@ MTS_INLINE int MtsPhaseSample(MTS_PHASE *P, mts_s64 T, mts_u32 Row)
         P->Good = 0;
         goto check_reset;
     }
-    if (k > 240) {
-        /* A long gap (the vsync was off): start again from here, keeping
-         * the period if it was learned (only the agreement is counted
-         * again). */
+    r = d - ((k * P->FrameQ8) >> 8);
+    if (k > 240 && !(P->Locked && MtsAbs(r) <= tol && k * 4 < P->FrameFrames * P->Total)) {
+        /* A long gap (the vsync was off), and row 0 is not where the period
+         * puts it, or the gap's frames cannot be counted: the period's own
+         * error, a line at each end of the frames it was measured over, may
+         * add up to half a frame. Start again from here, keeping the period
+         * if it was learned (only the agreement is counted again). */
         MtsPhaseRebase(P, zero);
         P->Good = P->Locked || P->Good >= 2 ? 2 : 0;
         if (P->Good == 0)
@@ -195,7 +198,6 @@ MTS_INLINE int MtsPhaseSample(MTS_PHASE *P, mts_s64 T, mts_u32 Row)
         P->Locked = 0;
         return 1;
     }
-    r = d - ((k * P->FrameQ8) >> 8);
     P->LastResidual = r;
     if (!P->Locked && P->Good < 2) {
         /* Learning the period: frames apart by k, the period is d / k,
@@ -362,22 +364,26 @@ MTS_INLINE int MtsIsBack(mts_u32 Buf, mts_u32 I)
 }
 
 /* A back buffer to copy the next frame into: not the one OVL reads, not
- * the one it is to read next, not one being written. Marks it as being
- * written. MTS_NO_BACK if there is none (the copy waits for a blank). */
+ * the one it is to read next, none while one is being written. MTS_NO_BACK
+ * if there is none (the copy waits for a blank). */
+MTS_INLINE mts_u32 MtsFreeBack(const MTS_FLIPS *F)
+{
+    for (mts_u32 i = 0; i < F->Backs && F->Filling == MTS_NO_BACK; i++)
+        if (!MtsIsBack(F->Shown.Buf, i) && !MtsIsBack(F->Pending.Buf, i))
+            return i;
+    return MTS_NO_BACK;
+}
+
+/* The same, and marked as being written. */
 MTS_INLINE mts_u32 MtsPickBack(MTS_FLIPS *F)
 {
-    if (F->Filling != MTS_NO_BACK) {
+    mts_u32 i = MtsFreeBack(F);
+
+    if (i == MTS_NO_BACK)
         F->NoBack++;
-        return MTS_NO_BACK;
-    }
-    for (mts_u32 i = 0; i < F->Backs; i++) {
-        if (MtsIsBack(F->Shown.Buf, i) || MtsIsBack(F->Pending.Buf, i))
-            continue;
+    else
         F->Filling = i;
-        return i;
-    }
-    F->NoBack++;
-    return MTS_NO_BACK;
+    return i;
 }
 
 /* Whether flip sequence A is older than B (sequence numbers wrap). */
@@ -461,6 +467,12 @@ MTS_INLINE int MtsLatch(MTS_FLIPS *F, int InBlank, mts_u64 *Pa)
     return MTS_LATCH_WRITE;
 }
 
+/* The newest frame: the one waiting for the blank, else the one shown. */
+MTS_INLINE const MTS_FRAME *MtsNewest(const MTS_FLIPS *F)
+{
+    return F->Pending.Buf != MTS_BUF_NONE ? &F->Pending : &F->Shown;
+}
+
 /* A primary is losing its pages. Its pending frame is dropped; returns 1
  * if OVL reads it now, and the caller must move OVL elsewhere before the
  * pages go. */
@@ -485,9 +497,10 @@ MTS_INLINE void MtsShownGone(MTS_FLIPS *F)
     F->Shown.Owner = 0;
 }
 
-/* OVL reads the framebuffer again (fallback, stop, bugcheck, a change of
- * the ports), which the caller has given the picture of the flip shown
- * (its Seq is kept). A frame waiting is dropped. */
+/* OVL reads the framebuffer again (a blt to the primary, fallback, stop,
+ * bugcheck, a change of the ports), which the caller has given the newest
+ * frame's picture (MtsNewest; the Seq of the one shown is kept). A frame
+ * waiting is dropped. */
 MTS_INLINE void MtsToFb(MTS_FLIPS *F)
 {
     F->Pending.Buf = MTS_BUF_NONE;
@@ -559,11 +572,26 @@ MTS_INLINE int MtsFrameCopy(unsigned Deg, unsigned char *Dst, long DstPitch, uns
  * and so worth an address OVL can read when it is mapped: a primary, or a
  * buffer the UMD marked as one DWM may flip to directly. */
 #define MTS_ALLOC_PRIMARY       0x2u    /* MW_ALLOC_PRIMARY */
+#define MTS_ALLOC_CPU           0x8u    /* MW_ALLOC_CPU */
 #define MTS_ALLOC_SCANOUT       0x10u   /* MW_ALLOC_SCANOUT */
 
 MTS_INLINE int MtsFlippable(mts_u32 Flags)
 {
     return (Flags & (MTS_ALLOC_PRIMARY | MTS_ALLOC_SCANOUT)) != 0;
+}
+
+/* The bytes of such an allocation's kernel view, which is cached, that
+ * leave the CPU's caches before a copy reads them: all of it, as far as its
+ * Pages (0: not known) reach. The GPU is not coherent with those caches
+ * (_CCA 0), so they may still hold what was there before it drew. None if
+ * only the CPU writes it. */
+MTS_INLINE mts_u64 MtsStaleBytes(mts_u32 Flags, mts_u64 Size, mts_u32 Pages)
+{
+    mts_u64 held = (mts_u64)Pages << 12;
+
+    if (Flags & MTS_ALLOC_CPU)
+        return 0;
+    return Pages != 0 && Size > held ? held : Size;
 }
 
 /* Pfn[0..Pages): one run? */

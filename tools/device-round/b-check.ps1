@@ -1,12 +1,13 @@
-# b-check.ps1 - round B, after the reboot b-prepare.ps1 started: what
-# maliwddm and dxgkrnl made of GPU0, then the WDDM checks.
+# b-check.ps1 - round B, after the restart that put the graphics set in
+# (README.md): what maliwddm and dxgkrnl made of GPU0, then the WDDM checks.
 #
 #   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\b-check.ps1 [-Force] [-NoPrompt]
 #
-# Steps, each logged to results\B2-<time>\round.log before it runs:
-#   state      the boot (and an unexpected shutdown before it), GPU0 and
-#              DISP with their problem codes, every display adapter, the
-#              current mode, the monitor, dxdiag, the display class keys
+# Steps, each logged to results\B-<time>\round.log before it runs:
+#   state      the boot (and an unexpected shutdown before it), GPU0 with its
+#              problem code and the ranges the firmware gives it, every
+#              display adapter, the current mode, the monitor, dxdiag, the
+#              display class keys
 #   record     Mt6789Record and maliwddm's trace values; the UMD's logs of
 #              every process since the boot (dwm.exe, LogonUI.exe)
 #   m5-wddm-check  m5test: one job through the D3DKMT calls alone; then
@@ -30,10 +31,9 @@
 param([switch]$Force, [switch]$NoPrompt)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
-Open-Round 'B2' | Out-Null
+Open-Round 'B' | Out-Null
 $mesa = Join-Path $ToolDir 'mesa'
 $arm = Join-Path $ToolDir 'arm64'
-$bin = Join-Path $Bundle 'results\bin'
 $script:bad = 0
 $script:info = 0
 $script:m5ok = $false
@@ -60,10 +60,9 @@ Step 'GPU0' {
   Save-Output 'gpu0.txt' { Get-DeviceReport "$GpuId\*" | Format-List }
   Get-GpuLine
 }
-Step 'DISP (MtkDisplay is out: no driver expected)' {
-  $r = @(Get-DeviceReport "$DispId\*" | Where-Object { $_.Present })
-  Save-Output 'disp.txt' { $r | Format-List }
-  ($r | ForEach-Object { "$($_.InstanceId): $($_.Status), problem $(Prop $_ 'ProblemCode'), $(Prop $_ 'DriverInfPath')" }) -join '; '
+Step 'GPU0 resources' {
+  $m = Test-GpuResources -Display
+  if ($m) { "missing ${m}: maliwddm fails before it takes the display (this boot image has no complete GPU0)" } else { 'ok, or not readable' }
 }
 Step 'display adapters' {
   Save-Output 'display-devices.txt' { Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | ForEach-Object { Get-DeviceReport $_.InstanceId } | Format-List }
@@ -132,15 +131,9 @@ if ($script:m5ok -or $Force) {
   Step 'copytest hw' { Result 'copytest' (Run-Tool 'copytest' (Join-Path $mesa 'copytest.exe') 'hw' -Timeout 180) }
   Step 'gsso hw (no geometry shaders expected)' { Result 'gsso' (Run-Tool 'gsso' (Join-Path $mesa 'gsso.exe') 'hw nogs' -Timeout 300) }
   foreach ($t in 'fl11test', 'indirecttest') {
-    $d = Join-Path $bin $t
-    New-Item -ItemType Directory -Force $d | Out-Null
-    if (Test-Path (Join-Path $arm "$t.exe")) { Copy-Item -Force (Join-Path $arm "$t.exe") (Join-Path $d 'msedge.exe') }
-  }
-  Step 'fl11test hw as msedge.exe --type=gpu-process' {
-    Result 'fl11test' (Run-Tool 'fl11test' (Join-Path $bin 'fl11test\msedge.exe') 'hw --type=gpu-process' -Timeout 180) -Info
-  }
-  Step 'indirecttest hw as msedge.exe --type=gpu-process' {
-    Result 'indirecttest' (Run-Tool 'indirecttest' (Join-Path $bin 'indirecttest\msedge.exe') 'hw --type=gpu-process' -Timeout 180) -Info
+    Step "$t hw --type=gpu-process" {
+      Result $t (Run-Tool $t (Join-Path $arm "$t.exe") 'hw --type=gpu-process' -Timeout 180) -Info
+    }
   }
   Step 'gltri (OpenGL through the adapter''s ICD)' {
     Result 'gltri' (Run-Tool 'gltri' (Join-Path $arm 'gltri.exe') 'system' -Timeout 120) -Info
@@ -197,7 +190,7 @@ Step 'the screen and the probation' {
   "screen seen: $($r -join '; ')"
 }
 Step 'driver packages' { $d = @(Save-Drivers 'drivers.txt'); "$($d.Count) package(s)" }
-Step 'events since the boot, setupapi, dumps' { Save-Logs 'B2' (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.AddMinutes(-1); 'saved' }
+Step 'events since the boot, setupapi, dumps' { Save-Logs 'B' (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.AddMinutes(-1); 'saved' }
 # dwm.exe keeps its log open until the next boot; new processes stop logging.
 Stop-UmdLog
 

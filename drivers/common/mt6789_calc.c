@@ -251,23 +251,20 @@ ULONG MtOppPowerMw(ULONG Opp)
     return (ULONG)(977u * f * v * v / (100u * 100u * 100u));
 }
 
-ULONG MtOppForPower(ULONG Mw, ULONG Top)
+ULONG MtOppCapMw(ULONG Percent, ULONG Top)
 {
-    if (Top > MT_OPP_FIXED)
-        Top = MT_OPP_FIXED;
-    for (ULONG i = MT_OPP_FIXED; i > Top; i--)
-        if (MtOppPowerMw(i) >= Mw)
-            return i;
-    return Top;
+    const ULONG low = MtOppPowerMw(MT_OPP_FIXED);
+
+    return low + (MtOppPowerMw(Top < MT_OPP_FIXED ? Top : MT_OPP_FIXED) - low) * (Percent < 100 ? Percent : 100u) / 100u;
 }
 
 ULONG MtOppCapPercent(ULONG Percent, ULONG Top)
 {
-    if (Top > MT_OPP_FIXED)
-        Top = MT_OPP_FIXED;
-    if (Percent >= 100)
-        return Top;
-    return MtOppForPower(MtOppPowerMw(Top) * Percent / 100u, Top);
+    const ULONG mw = MtOppCapMw(Percent, Top);
+
+    while (Top < MT_OPP_FIXED && MtOppPowerMw(Top) > mw)
+        Top++;
+    return Top < MT_OPP_FIXED ? Top : MT_OPP_FIXED;
 }
 
 /* ---- the governor ---- */
@@ -390,6 +387,24 @@ BOOLEAN MtLoadBusy(MT_LOAD *L, ULONG64 Now, ULONG64 *Busy)
 /* ---- the firmware framebuffer ---- */
 
 #define MT_FB_MAX_BYTES         (64u * 1024u * 1024u)
+
+BOOLEAN MtFwGpuRails(const UCHAR *Buf, ULONG Len, ULONG Uv[2])
+{
+    ULONG w[MT_FWGPU_BYTES / 4];
+    const ULONG *rail = &w[0x44 / 4];
+
+    Uv[0] = Uv[1] = 0;
+    if (Buf == NULL || Len != sizeof(w))
+        return FALSE;
+    RtlCopyMemory(w, Buf, sizeof(w));
+    /* "T70G", version 1 with the power-on built in, result 1 (GpuPowerDxe.c
+     * REC_*, RES_POWERED); a rail's word: bit 31 on, 30 read, uV below. */
+    if (w[0] != 0x47303754u || w[1] != 0x101u || w[2] != 1 || rail[0] >> 30 != 3 || rail[1] >> 30 != 3)
+        return FALSE;
+    Uv[0] = rail[0] & 0xFFFFFFu;
+    Uv[1] = rail[1] & 0xFFFFFFu;
+    return TRUE;
+}
 
 BOOLEAN MtDfbiValid(const MT_DFBI *D)
 {
@@ -521,6 +536,8 @@ BOOLEAN MtRecHard(ULONG Step, NTSTATUS Status)
     case MT_STEP_STOP:
     case MT_STEP_GUARD:
     case MT_STEP_PROBATION:
+    case MT_STEP_RPM_OFF:
+    case MT_STEP_RPM_ON:
     case 0x57u:                 /* MK_STEP_GPU_READY: the GPU's start came back */
     case 0x58u:                 /* MK_STEP_GPU_OFF: its cores went down */
         return TRUE;
@@ -535,7 +552,26 @@ BOOLEAN MtStepInSequence(ULONG Step)
 {
     ULONG s = Step & ~MT_STEP_BEGIN;
 
-    return (s >= MT_STEP_RAIL_SELECT && s <= MT_STEP_CLEAR) || (s >= 0x50u && s <= 0x60u);
+    return (s >= MT_STEP_RAIL_SELECT && s <= MT_STEP_CLEAR) || (s >= 0x50u && s <= 0x60u) ||
+           s == MT_STEP_SPM_ENTER || s == MT_STEP_SPM_LEAVE || s == MT_STEP_SCAN_MODE || s == MT_STEP_PANEL_PWM ||
+           s == MT_STEP_PANEL_DSI || s == MT_STEP_RPM_OFF || s == MT_STEP_RPM_ON;
+}
+
+/* The build that wrote entry Seq (its Who): V[0] of its session's START, at
+ * or before it. 0 when that has left the ring, and for malikm, whose START
+ * has something else there. */
+static ULONG StartBuild(const MT_REC_HEADER *H, ULONG Oldest, ULONG Seq, ULONG Who)
+{
+    const MT_REC_ENTRY *e = (const MT_REC_ENTRY *)(H + 1);
+
+    if ((UCHAR)Who != 'W' || Seq > (ULONG)H->Next)
+        return 0;
+    for (; Seq >= Oldest; Seq--) {
+        const MT_REC_ENTRY *x = &e[(Seq - 1) % MT_REC_CAPACITY];
+        if (x->Seq == Seq && x->Step == MT_STEP_START && ((ULONG)x->Writer | (ULONG)x->Session << 8) == (USHORT)Who)
+            return (USHORT)x->V[0];
+    }
+    return 0;
 }
 
 void MtGuardScan(const UCHAR *Buf, MT_GUARD *G)
@@ -562,7 +598,10 @@ void MtGuardScan(const UCHAR *Buf, MT_GUARD *G)
             G->Hung = TRUE;
             G->Step = x->V[0];
             G->Seq = x->V[1];
-            G->Who = x->V[2];
+            G->Who = (USHORT)x->V[2];
+            G->Build = x->V[2] >> 16;
+            if (G->Build == 0)
+                G->Build = StartBuild(h, oldest, G->Seq, G->Who);
             return;
         }
         if (!MtStepInSequence(step))
@@ -571,22 +610,25 @@ void MtGuardScan(const UCHAR *Buf, MT_GUARD *G)
         G->Step = step;
         G->Seq = seq;
         G->Who = (ULONG)x->Writer | (ULONG)x->Session << 8;
+        G->Build = StartBuild(h, oldest, seq, G->Who);
         return;
     }
 }
 
-void MtProbationCount(const MT_GUARD_IO *Io, MT_PROBATION *P)
+void MtProbationCount(const MT_GUARD_IO *Io, ULONG Build, MT_PROBATION *P)
 {
-    ULONG limit = 0, boots = 0;
+    ULONG limit = 0, boots = 0, build = 0;
 
     RtlZeroMemory(P, sizeof(*P));
-    if (Io == NULL || Io->ProbRead == NULL || Io->ProbWrite == NULL || !Io->ProbRead(Io->Ctx, &limit, &boots) ||
-        limit == 0)
+    if (Io == NULL || Io->ProbRead == NULL || Io->ProbWrite == NULL ||
+        !Io->ProbRead(Io->Ctx, &limit, &boots, &build) || limit == 0)
         return;
+    if (build != Build)
+        boots = 0;
     P->Set = TRUE;
     P->Limit = limit;
     P->Boots = boots == 0xFFFFFFFFu ? boots : boots + 1;
-    P->Written = Io->ProbWrite(Io->Ctx, P->Boots);
+    P->Written = Io->ProbWrite(Io->Ctx, P->Boots, Build);
 }
 
 BOOLEAN MtProbationRefuses(const MT_PROBATION *P)
@@ -594,14 +636,14 @@ BOOLEAN MtProbationRefuses(const MT_PROBATION *P)
     return P->Set && (!NT_SUCCESS(P->Written) || P->Boots >= P->Limit);
 }
 
-NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, BOOLEAN Probation, ULONG V[4])
+NTSTATUS MtGuardDecide(const MT_GUARD *G, ULONG Build, const MT_GUARD_IO *Io, BOOLEAN Probation, ULONG V[4])
 {
     ULONG value = 0;
     BOOLEAN set = Io != NULL && Io->Read(Io->Ctx, &value) && value == 1;
 
     V[0] = G->Step;
     V[1] = G->Seq;
-    V[2] = G->Who;
+    V[2] = G->Who | G->Build << 16;
     if (!G->Hung) {
         /* The override is left for a start the probation lets go on. */
         if (Probation) {
@@ -609,6 +651,13 @@ NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, BOOLEAN Probati
             return MT_GUARD_STATUS;
         }
         V[3] = set && NT_SUCCESS(Io->Clear(Io->Ctx)) ? MT_GUARD_STALE : MT_GUARD_GO;
+        return STATUS_SUCCESS;
+    }
+    /* Another build's hang says nothing of this one. */
+    if ((USHORT)Build != 0 && G->Build != 0 && (USHORT)Build != G->Build && !Probation) {
+        if (set)
+            (void)Io->Clear(Io->Ctx);
+        V[3] = MT_GUARD_OTHER;
         return STATUS_SUCCESS;
     }
     /* A hang's refusal, also when the probation refuses too: the GUARD
@@ -628,9 +677,9 @@ NTSTATUS MtGuardDecide(const MT_GUARD *G, const MT_GUARD_IO *Io, BOOLEAN Probati
     return STATUS_SUCCESS;
 }
 
-NTSTATUS MtGuardRun(const MT_GUARD *G, const MT_GUARD_IO *Io,
+NTSTATUS MtGuardRun(const MT_GUARD *G, ULONG Build, const MT_GUARD_IO *Io,
                     void (*Rec)(void *Ctx, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D),
-                    void *RecCtx)
+                    void *RecCtx, BOOLEAN *Trial)
 {
     MT_PROBATION p;
     ULONG v[4];
@@ -639,10 +688,11 @@ NTSTATUS MtGuardRun(const MT_GUARD *G, const MT_GUARD_IO *Io,
     /* The count is on disk before the verdict, and so before anything of
      * the GPU's power or the display: a start that hangs or leaves the
      * panel dark has been counted. */
-    MtProbationCount(Io, &p);
+    MtProbationCount(Io, Build, &p);
     if (p.Set)
-        Rec(RecCtx, MT_STEP_PROBATION, p.Written, p.Boots, p.Limit, 0, 0);
-    st = MtGuardDecide(G, Io, MtProbationRefuses(&p), v);
+        Rec(RecCtx, MT_STEP_PROBATION, p.Written, p.Boots, p.Limit, Build, 0);
+    st = MtGuardDecide(G, Build, Io, MtProbationRefuses(&p), v);
     Rec(RecCtx, MT_STEP_GUARD, st, v[0], v[1], v[2], v[3]);
+    *Trial = p.Set || v[3] == MT_GUARD_OVERRIDE || v[3] == MT_GUARD_OTHER;
     return st;
 }

@@ -51,6 +51,9 @@ static __inline unsigned Mw2DefaultFor(int Rk3588)
 #define MW2_RESULT_ARM_FAILED   5   /* the arming could not be written and read back: 1.3 */
 #define MW2_RESULT_STAYED_BACK  6   /* the default fell back earlier with this build: 1.3 until
                                      * the package changes or wddm-probe resets it */
+#define MW2_RESULT_REFUSED      7   /* 1.3 failed with this build too: every start is refused, and
+                                     * Basic Display keeps the screen, until the package changes or
+                                     * wddm-probe resets it */
 
 typedef struct {
     unsigned Want;          /* Parameters\WddmProbe (0 = none: the default) */
@@ -66,6 +69,11 @@ typedef struct {
      * WddmProbeSoftMisses). Only read when Armed says it never confirmed. */
     unsigned Stage;
     unsigned HardMisses, SoftMisses;
+    /* 1.3 is armed and counted as the default is: below it there is only
+     * Basic Display (the MT6789, whose one screen this driver takes).
+     * RefusedBuild: Parameters\WddmProbeRefusedBuild. */
+    unsigned CountLast;
+    unsigned RefusedBuild;
 } MW2_BOOT_IN;
 
 typedef struct {
@@ -73,7 +81,9 @@ typedef struct {
     unsigned Wanted;        /* the version wanted: WddmProbe, or the default */
     unsigned FallBack;      /* WddmProbeArmed = 0, WddmProbeFellBack = Wanted, WddmProbeFellBackBuild =
                              * Build; and delete WddmProbe if it was set */
-    unsigned Arm;           /* write WddmProbeArmed = Wanted, flush, read it back */
+    unsigned Arm;           /* the version on trial (0 none): WddmProbeArmed = Arm, flushed, read back,
+                             * but for Keep, which only judges it */
+    unsigned Refuse;        /* WddmProbeArmed = 0, WddmProbeRefusedBuild = Build */
     /* The last armed boot, when it never confirmed (MW2_CLASS_*), the miss
      * counts to write back (WddmProbeHardMisses, WddmProbeSoftMisses), and
      * with FallBack why (WddmProbeFellBackReason, MW2_REASON_*). */
@@ -82,10 +92,10 @@ typedef struct {
     unsigned Reason;
 } MW2_BOOT_OUT;
 
-/* How far an armed 2.x boot got (version.c writes WddmProbeStage, flushed,
- * at each step). A power cut or a reset leaves the last one written. */
+/* How far an armed boot got (version.c writes WddmProbeStage, flushed, at
+ * each step). A power cut or a reset leaves the last one written. */
 #define MW2_STAGE_ARMED         1u  /* DriverEntry armed it */
-#define MW2_STAGE_STARTED       2u  /* the adapter started (the watchdog's first second) */
+#define MW2_STAGE_STARTED       2u  /* StartDevice succeeded */
 #define MW2_STAGE_PRESENTED     3u  /* DWM presented: MW2_STAGE_PRESENTS flips or presents */
 #define MW2_STAGE_TDR_STORM     15u /* MW2_TDR_STORM TDRs before the confirm */
 #define MW2_STAGE_PRESENTS      10u
@@ -127,6 +137,32 @@ static __inline unsigned Mw2Wanted(unsigned Want, unsigned Default)
     return Want != 0 ? Want : Default;
 }
 
+/* The last boot armed Level and never confirmed: one more miss in a row, of
+ * the kind its stage says. Nonzero at the limit, or at once with OneShot:
+ * why is in Out->Reason, and the counts start again. They do as well after
+ * another version's boot. */
+static __inline unsigned Mw2Missed(const MW2_BOOT_IN *In, unsigned Level, unsigned OneShot, MW2_BOOT_OUT *Out)
+{
+    if (In->Armed == 0)
+        return 0;
+    if (In->Armed != Level) {
+        Out->HardMisses = Out->SoftMisses = 0;
+        return 0;
+    }
+    Out->Class = Mw2ClassOf(In->Stage);
+    if (Out->Class == MW2_CLASS_UNCONFIRMED)
+        Out->SoftMisses++;
+    else
+        Out->HardMisses++;
+    if (!OneShot && Out->HardMisses < MW2_HARD_LIMIT && Out->HardMisses + Out->SoftMisses < MW2_MISS_LIMIT)
+        return 0;
+    Out->Reason = OneShot ? MW2_REASON_PROBE :
+                  Out->HardMisses < MW2_HARD_LIMIT ? MW2_REASON_UNCONFIRMED :
+                  Out->Class == MW2_CLASS_TDR_STORM ? MW2_REASON_TDR_STORM : MW2_REASON_NO_PRESENT;
+    Out->HardMisses = Out->SoftMisses = 0;
+    return 1;
+}
+
 /* The first half: what the registry says. A 2.x version is armed before it
  * is used, every boot. A boot that never confirms leaves WddmProbeArmed set
  * and its stage (how far it got) behind.
@@ -142,7 +178,15 @@ static __inline unsigned Mw2Wanted(unsigned Want, unsigned Default)
  * MW2_MISS_LIMIT unconfirmed boots of any kind in a row; a confirmed boot
  * clears both counts. The fallback is sticky per build as before: a new
  * package (another MW_BUILD) tries it once more; `wddm-probe set` and
- * `wddm-probe default` clear it. */
+ * `wddm-probe default` clear it.
+ *
+ * With CountLast every boot at 1.3, however it came to it, is armed and
+ * counted the same way, and at the limit the starts are refused, as sticky
+ * as the fallback: a driver that leaves the only screen dark at every
+ * version ends with Basic Display.
+ *
+ * A start that failed cleared WddmProbeArmed (version.c): no miss, whatever
+ * the reason, and the counts stay as they were. */
 static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
 {
     unsigned want = Mw2Wanted(In->Want, In->Default);
@@ -151,55 +195,44 @@ static __inline void Mw2BootDecide(const MW2_BOOT_IN *In, MW2_BOOT_OUT *Out)
     Out->Wanted = want;
     Out->FallBack = 0;
     Out->Arm = 0;
+    Out->Refuse = 0;
     Out->Class = MW2_CLASS_NONE;
     Out->HardMisses = In->HardMisses;
     Out->SoftMisses = In->SoftMisses;
     Out->Reason = MW2_REASON_NONE;
-    if (want == 0 || want == MW2_WDDM_1_3)
-        return;
-    if (!In->Known) {
+    if (want == 0 || want == MW2_WDDM_1_3) {
+        /* NONE */
+    } else if (!In->Known) {
         Out->Result = MW2_RESULT_UNKNOWN;
-        return;
-    }
-    if (In->Want == 0 && In->FellBack == want && In->FellBackBuild == In->Build && !In->Keep) {
+    } else if (In->Want == 0 && In->FellBack == want && In->FellBackBuild == In->Build && !In->Keep) {
         Out->Result = MW2_RESULT_STAYED_BACK;
+    } else if (!In->Keep && Mw2Missed(In, want, In->Want != 0, Out)) {
+        Out->Result = MW2_RESULT_FELL_BACK;
+        Out->FallBack = 1;
+    } else {
+        Out->Result = MW2_RESULT_ACTIVE;
+        Out->Arm = want;
         return;
     }
-    if (In->Armed == want && !In->Keep) {
-        Out->Class = Mw2ClassOf(In->Stage);
-        if (In->Want != 0) {
-            Out->Result = MW2_RESULT_FELL_BACK;
-            Out->FallBack = 1;
-            Out->Reason = MW2_REASON_PROBE;
-            Out->HardMisses = Out->SoftMisses = 0;
-            return;
-        }
-        if (Out->Class == MW2_CLASS_UNCONFIRMED) {
-            Out->SoftMisses = In->SoftMisses + 1;
-        } else {
-            Out->HardMisses = In->HardMisses + 1;
-        }
-        if (Out->HardMisses >= MW2_HARD_LIMIT || Out->HardMisses + Out->SoftMisses >= MW2_MISS_LIMIT) {
-            Out->Result = MW2_RESULT_FELL_BACK;
-            Out->FallBack = 1;
-            Out->Reason = Out->HardMisses >= MW2_HARD_LIMIT ?
-                          (Out->Class == MW2_CLASS_TDR_STORM ? MW2_REASON_TDR_STORM : MW2_REASON_NO_PRESENT) :
-                          MW2_REASON_UNCONFIRMED;
-            Out->HardMisses = Out->SoftMisses = 0;
-            return;
-        }
-        /* Not enough to fall back: 2.x once more, armed again. */
+    /* At 1.3. */
+    if (!In->CountLast || In->Keep)
+        return;
+    if (In->RefusedBuild == In->Build) {
+        Out->Result = MW2_RESULT_REFUSED;
+    } else if (Mw2Missed(In, MW2_WDDM_1_3, 0, Out)) {
+        Out->Result = MW2_RESULT_REFUSED;
+        Out->Refuse = 1;
+    } else {
+        Out->Arm = MW2_WDDM_1_3;
     }
-    Out->Result = MW2_RESULT_ACTIVE;
-    Out->Arm = !In->Keep;
 }
 
-/* The second half: with Arm set, the version goes ahead only if the arming
- * reached the registry (read back equal). An unarmed 2.x boot that hangs
- * would hang again on every boot after it. */
-static __inline unsigned Mw2BootArmed(unsigned Result, unsigned Arm, unsigned ReadBack, unsigned Want)
+/* The second half: a 2.x version goes ahead only if the arming reached the
+ * registry (read back equal). An unarmed 2.x boot that hangs would hang
+ * again on every boot after it. */
+static __inline unsigned Mw2BootArmed(unsigned Result, unsigned Keep, unsigned ReadBack, unsigned Arm)
 {
-    if (Result == MW2_RESULT_ACTIVE && Arm && ReadBack != Want)
+    if (Result == MW2_RESULT_ACTIVE && !Keep && ReadBack != Arm)
         return MW2_RESULT_ARM_FAILED;
     return Result;
 }
@@ -218,9 +251,11 @@ static __inline unsigned Mw2JournalMax(unsigned Want, unsigned Configured)
     return max > MW2_JOURNAL_PROBE ? MW2_JOURNAL_PROBE : max;
 }
 
-/* When a 2.x boot counts as good (the watchdog, probe.c, at PASSIVE_LEVEL):
- * DWM has drawn and presented, the adapter has been up for a while, no
- * DDI is stuck and no TDR storm. Until 2026-11-24 it took 300 renders and
+/* When an armed boot counts as good (the watchdog, probe.c, at
+ * PASSIVE_LEVEL): since StartDevice succeeded DWM has drawn, the GPU has
+ * finished work, frames have reached the screen (a flip or a present the
+ * driver dropped is none), some time has passed, no DDI is stuck and there
+ * is no TDR storm. Until 2026-11-24 it took 300 renders and
  * 120 s on the desktop, and a power cut in those two minutes looked like a
  * hang; now it is seconds after the first frames, LogonUI included (a
  * static LogonUI presents rarely, hence few presents asked for). */
@@ -228,14 +263,15 @@ static __inline unsigned Mw2JournalMax(unsigned Want, unsigned Configured)
 #define MW2_CONFIRM_PRESENTS    MW2_STAGE_PRESENTS
 #define MW2_CONFIRM_SECONDS     20u
 
-static __inline unsigned Mw2Confirm(unsigned Renders, unsigned Presents, unsigned Seconds, unsigned Stuck,
-                                    unsigned Tdrs)
+static __inline unsigned Mw2Confirm(unsigned Renders, unsigned Jobs, unsigned Presents, unsigned Seconds,
+                                    unsigned Stuck, unsigned Tdrs)
 {
-    return Renders >= MW2_CONFIRM_RENDERS && Presents >= MW2_CONFIRM_PRESENTS &&
+    return Renders >= MW2_CONFIRM_RENDERS && Jobs != 0 && Presents >= MW2_CONFIRM_PRESENTS &&
            Seconds >= MW2_CONFIRM_SECONDS && !Stuck && Tdrs < MW2_TDR_STORM;
 }
 
-/* The stage to record now for an armed boot (0: nothing new). */
+/* The stage to record now for an armed boot whose StartDevice succeeded
+ * (0: nothing new). */
 static __inline unsigned Mw2StageNow(unsigned Recorded, unsigned Presents, unsigned Tdrs)
 {
     if (Recorded == MW2_STAGE_TDR_STORM)

@@ -147,11 +147,15 @@ static void check_per_node(void)
 
 /* ---- the fallback over boots ---- */
 
-/* How a 2.x boot ends. */
+/* How a boot ends. */
 #define B_OK        0   /* confirms */
 #define B_NOFRAME   1   /* hangs, bugchecks or is cut before any frame */
 #define B_TDRS      2   /* frames, then a TDR storm */
 #define B_CUT       3   /* frames, then a power cut or reset before the confirm */
+#define B_FAILED    4   /* StartDevice fails: a resource missing, the start guard, no GPU */
+#define B_NOGPU     5   /* frames, and no job the GPU finishes */
+#define B_DARK      6   /* draws, and no frame reaches the screen; cut after a minute */
+#define BASIC       0   /* boot(): the starts are refused, Basic Display has the screen */
 
 typedef struct {
     unsigned Want, Armed, Keep, FellBack, FellBackBuild, Confirmed;
@@ -160,6 +164,8 @@ typedef struct {
     unsigned Build;             /* MW_BUILD of the installed package */
     unsigned Default;           /* MW2_WDDM_DEFAULT */
     unsigned LastFallbackReason;
+    unsigned CountLast;         /* the MT6789's build */
+    unsigned RefusedBuild;
 } REG;
 
 static unsigned known(unsigned v)
@@ -167,19 +173,23 @@ static unsigned known(unsigned v)
     return v == MW2_WDDM_2_0 || v == 0x2100u;
 }
 
-/* The watchdog over one boot, second by second (probe.c and version.c):
- * the stage written as it goes, the confirm when it comes. */
-static void run(REG *r, int how)
+/* The watchdog over one boot at Level, second by second from the start that
+ * succeeded (probe.c and version.c): the stage written as it goes, the
+ * confirm when it comes. */
+static void run(REG *r, unsigned level, int how)
 {
-    unsigned renders = 0, presents = 0, tdrs = 0, stage = MW2_STAGE_ARMED, confirmed = 0;
+    unsigned renders = 0, jobs = 0, presents = 0, tdrs = 0, stage = MW2_STAGE_ARMED, confirmed = 0;
 
-    for (unsigned t = 1; t <= 300 && !confirmed; t++) {
+    if (how == B_FAILED && !r->RegistryBroken)
+        r->Armed = 0;                           /* MwVersionStarted, and that is all */
+    for (unsigned t = 1; t <= 60 && !confirmed; t++) {
         unsigned next;
-        if (how == B_NOFRAME)
+        if (how == B_NOFRAME || how == B_FAILED)
             break;                              /* no tick ever: hung in StartDevice */
         if (t >= 3) {
             renders += 30;
-            presents += 5;
+            jobs += how != B_NOGPU ? 30 : 0;
+            presents += how != B_DARK ? 5 : 0;
         }
         if (how == B_TDRS && t >= 5)
             tdrs = t - 4;
@@ -191,13 +201,13 @@ static void run(REG *r, int how)
             if (!r->RegistryBroken)
                 r->Stage = stage;
         }
-        if (Mw2Confirm(renders, presents, t, 0, tdrs)) {
+        if (Mw2Confirm(renders, jobs, presents, t, 0, tdrs)) {
             CHECK(how == B_OK, "only a good boot confirms (how %d)", how);
             CHECK(t >= MW2_CONFIRM_SECONDS && t <= MW2_CONFIRM_SECONDS + 5, "confirm at %u s", t);
             confirmed = 1;
             if (!r->RegistryBroken) {
                 r->Armed = 0;
-                r->Confirmed = Mw2Wanted(r->Want, r->Default);
+                r->Confirmed = level;
                 r->Hard = r->Soft = 0;
             }
         }
@@ -207,13 +217,14 @@ static void run(REG *r, int how)
 }
 
 /* One boot as DriverEntry (version.c) sees it, then the boot itself.
- * Returns the version it ran. */
+ * Returns the version it ran, or BASIC. */
 static unsigned boot(REG *r, int how)
 {
     MW2_BOOT_IN in = { r->Want, r->Default, known(Mw2Wanted(r->Want, r->Default)), r->Armed, r->Keep,
-                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft };
+                       r->FellBack, r->FellBackBuild, r->Build, r->Stage, r->Hard, r->Soft,
+                       r->CountLast, r->RefusedBuild };
     MW2_BOOT_OUT out;
-    unsigned result;
+    unsigned result, level;
 
     Mw2BootDecide(&in, &out);
     CHECK(out.Wanted == Mw2Wanted(r->Want, r->Default), "Wanted is WddmProbe or the default");
@@ -233,15 +244,26 @@ static unsigned boot(REG *r, int how)
             r->Want = 0;
         r->Armed = 0;
     }
-    if (out.Arm && !r->RegistryBroken) {
-        r->Stage = MW2_STAGE_ARMED;
-        r->Armed = out.Wanted;
+    if (out.Refuse && !r->RegistryBroken) {
+        CHECK(out.Result == MW2_RESULT_REFUSED && out.Reason != MW2_REASON_NONE, "a refusal has a reason");
+        r->RefusedBuild = r->Build;
+        r->Armed = 0;
     }
-    result = Mw2BootArmed(out.Result, out.Arm, r->Armed, out.Wanted);
-    if (result != MW2_RESULT_ACTIVE)
-        return MW2_WDDM_1_3;
-    run(r, how);
-    return out.Wanted;
+    if (out.Arm && !r->Keep && !r->RegistryBroken) {
+        r->Stage = MW2_STAGE_ARMED;
+        r->Armed = out.Arm;
+    }
+    result = out.Arm ? Mw2BootArmed(out.Result, r->Keep, r->Armed, out.Arm) : out.Result;
+    if (result == MW2_RESULT_REFUSED) {
+        CHECK(!out.Arm && r->CountLast && !r->Keep, "refused: nothing on trial, and only where 1.3 is counted");
+        return BASIC;
+    }
+    level = result == MW2_RESULT_ACTIVE ? out.Wanted : MW2_WDDM_1_3;
+    if (out.Arm && result != MW2_RESULT_ARM_FAILED) {
+        CHECK(out.Arm == level, "the version on trial is the one that runs");
+        run(r, level, how);
+    }
+    return level;
 }
 
 static void reg_init(REG *r, unsigned want)
@@ -250,7 +272,7 @@ static void reg_init(REG *r, unsigned want)
     r->Want = want;
     r->Default = MW2_WDDM_DEFAULT;
     r->Build = 371;
-    r->FellBackBuild = 0xFFFFFFFFu;     /* version.c's default when the value is absent */
+    r->FellBackBuild = r->RefusedBuild = 0xFFFFFFFFu;   /* version.c's default when a value is absent */
 }
 
 /* `wddm-probe set` and `wddm-probe default` delete these. */
@@ -258,7 +280,7 @@ static void reg_reset(REG *r)
 {
     r->Armed = 0;
     r->FellBack = 0;
-    r->FellBackBuild = 0xFFFFFFFFu;
+    r->FellBackBuild = r->RefusedBuild = 0xFFFFFFFFu;
     r->Confirmed = 0;
     r->Keep = 0;
     r->Stage = r->Hard = r->Soft = r->Reason = r->LastMiss = 0;
@@ -272,12 +294,13 @@ static void check_stage_confirm(void)
     CHECK(Mw2StageNow(MW2_STAGE_PRESENTED, 500, 2) == 0, "two TDRs: nothing new");
     CHECK(Mw2StageNow(MW2_STAGE_PRESENTED, 500, 3) == MW2_STAGE_TDR_STORM, "three: a storm");
     CHECK(Mw2StageNow(MW2_STAGE_TDR_STORM, 500, 0) == 0, "a storm stays");
-    CHECK(!Mw2Confirm(1000, 100, 19, 0, 0), "not before 20 s");
-    CHECK(!Mw2Confirm(59, 100, 60, 0, 0), "not before 60 renders");
-    CHECK(!Mw2Confirm(1000, 9, 60, 0, 0), "not before 10 presents");
-    CHECK(!Mw2Confirm(1000, 100, 60, 1, 0), "not while stuck");
-    CHECK(!Mw2Confirm(1000, 100, 60, 0, 3), "not after a TDR storm");
-    CHECK(Mw2Confirm(60, 10, 20, 0, 2), "60 renders, 10 presents, 20 s, two TDRs: good");
+    CHECK(!Mw2Confirm(1000, 1000, 100, 19, 0, 0), "not before 20 s");
+    CHECK(!Mw2Confirm(59, 1000, 100, 60, 0, 0), "not before 60 renders");
+    CHECK(!Mw2Confirm(1000, 0, 100, 60, 0, 0), "not before the GPU has finished a job");
+    CHECK(!Mw2Confirm(1000, 1000, 9, 60, 0, 0), "not before 10 presents");
+    CHECK(!Mw2Confirm(1000, 1000, 100, 60, 1, 0), "not while stuck");
+    CHECK(!Mw2Confirm(1000, 1000, 100, 60, 0, 3), "not after a TDR storm");
+    CHECK(Mw2Confirm(60, 1, 10, 20, 0, 2), "60 renders, a job, 10 presents, 20 s, two TDRs: good");
     CHECK(Mw2ClassOf(MW2_STAGE_ARMED) == MW2_CLASS_NO_PRESENT && Mw2ClassOf(MW2_STAGE_STARTED) == MW2_CLASS_NO_PRESENT,
           "armed or started only: no frame");
     CHECK(Mw2ClassOf(MW2_STAGE_PRESENTED) == MW2_CLASS_UNCONFIRMED, "presented: unconfirmed");
@@ -377,7 +400,7 @@ static void check_fallback(void)
     for (int i = 0; i < 3; i++)
         CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_1_3 && r.Armed == 0 && r.FellBack == 0, "0x1300: 1.3, untouched");
     {
-        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
+        MW2_BOOT_IN in = { MW2_WDDM_1_3, MW2_WDDM_DEFAULT, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xFFFFFFFFu };
         MW2_BOOT_OUT out;
         Mw2BootDecide(&in, &out);
         CHECK(out.Result == MW2_RESULT_NONE && !out.Arm && !out.FallBack, "0x1300: result NONE, no arming");
@@ -403,6 +426,109 @@ static void check_fallback(void)
     CHECK(Mw2JournalMax(MW2_WDDM_2_0, 0xFFFFFFFFu) == MW2_JOURNAL_PROBE, "a probe: 1500 events");
     CHECK(Mw2JournalMax(0, 100000u) == MW2_JOURNAL_PROBE, "ProbeJournalMax cannot raise it past 1500");
     CHECK(Mw2JournalMax(0, 0) == 0, "ProbeJournalMax 0: no journal");
+}
+
+/* Starts that fail count nothing, and 1.3 is counted where CountLast says so
+ * (the MT6789). */
+static void check_starts(void)
+{
+    REG r;
+
+    /* The T70 Pro on 2026-12-22: 78 starts failed for a missing resource,
+     * and build 93 took the two before the last as boots without a frame. */
+    reg_init(&r, 0);
+    r.CountLast = 1;
+    r.Stage = MW2_STAGE_STARTED;
+    r.FellBack = MW2_WDDM_2_0;
+    r.FellBackBuild = r.Build = 93;
+    r.Reason = MW2_REASON_NO_PRESENT;
+    CHECK(boot(&r, B_FAILED) == MW2_WDDM_1_3, "build 93 stays back");
+    r.Build = 94;
+    for (int i = 0; i < 20; i++)
+        CHECK(boot(&r, B_FAILED) == MW2_WDDM_2_0 && r.Armed == 0 && r.Hard == 0 && r.Soft == 0,
+              "start %d of build 94 fails: still 2.0, nothing counted", i);
+    CHECK(boot(&r, B_OK) == MW2_WDDM_2_0 && r.Confirmed == MW2_WDDM_2_0 && r.Armed == 0, "and then it works, at 2.0");
+
+    /* Two starts that never return, a failed one between them or not: 1.3. */
+    for (int between = 0; between < 2; between++) {
+        reg_init(&r, 0);
+        CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0 && r.Armed == MW2_WDDM_2_0, "hung in StartDevice");
+        if (between)
+            CHECK(boot(&r, B_FAILED) == MW2_WDDM_2_0 && r.Hard == 1, "a failed start leaves the count");
+        CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0 && boot(&r, B_OK) == MW2_WDDM_1_3 &&
+              r.Reason == MW2_REASON_NO_PRESENT, "hung twice: 1.3");
+    }
+
+    /* A GPU that finishes nothing, or a screen no frame reaches, is no good
+     * boot, however long it is up. */
+    reg_init(&r, 0);
+    CHECK(boot(&r, B_NOGPU) == MW2_WDDM_2_0 && r.Armed && r.Stage == MW2_STAGE_PRESENTED, "no job done: unconfirmed");
+    CHECK(boot(&r, B_DARK) == MW2_WDDM_2_0 && r.LastMiss == MW2_CLASS_UNCONFIRMED && r.Armed &&
+          r.Stage == MW2_STAGE_STARTED, "no frame on the screen: started only");
+
+    /* 1.3 is the last version: at the same limits the starts are refused,
+     * for this build. */
+    for (int forced = 0; forced < 2; forced++) {
+        static const struct { int how[3]; unsigned miss; } ends[] = {
+            { { B_NOFRAME, B_NOFRAME, -1 }, MW2_CLASS_NO_PRESENT },
+            { { B_TDRS, B_TDRS, -1 }, MW2_CLASS_TDR_STORM },
+            { { B_CUT, B_NOGPU, B_CUT }, MW2_CLASS_UNCONFIRMED },
+        };
+        for (unsigned e = 0; e < sizeof(ends) / sizeof(ends[0]); e++) {
+            reg_init(&r, forced ? MW2_WDDM_1_3 : 0);
+            r.CountLast = 1;
+            if (!forced)
+                CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0 && boot(&r, B_NOFRAME) == MW2_WDDM_2_0, "2.0 hangs twice");
+            CHECK(boot(&r, B_OK) == MW2_WDDM_1_3 && r.Confirmed == MW2_WDDM_1_3 && r.Armed == 0, "1.3 works, confirmed");
+            CHECK(boot(&r, B_FAILED) == MW2_WDDM_1_3 && r.Armed == 0 && r.Hard == 0, "a failed start is no miss at 1.3 either");
+            for (int i = 0; i < 3 && ends[e].how[i] >= 0; i++)
+                CHECK(boot(&r, ends[e].how[i]) == MW2_WDDM_1_3 && r.Armed == MW2_WDDM_1_3, "end %u: boot %d at 1.3", e, i);
+            CHECK(boot(&r, B_OK) == BASIC && r.LastMiss == ends[e].miss && r.RefusedBuild == r.Build && r.Armed == 0 &&
+                  r.Hard == 0 && r.Soft == 0, "end %u: refused", e);
+            for (int i = 0; i < 4; i++)
+                CHECK(boot(&r, B_OK) == BASIC, "sticky for the build");
+            r.Build++;
+            CHECK(boot(&r, B_OK) == (forced ? MW2_WDDM_1_3 : MW2_WDDM_2_0), "a new package starts again");
+            reg_reset(&r);
+            CHECK(boot(&r, B_OK) == (forced ? MW2_WDDM_1_3 : MW2_WDDM_2_0), "and after wddm-probe default");
+        }
+    }
+    /* A probe asked for goes ahead on a refused build, and ends there again. */
+    reg_init(&r, MW2_WDDM_2_0);
+    r.CountLast = 1;
+    r.RefusedBuild = r.Build;
+    CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_2_0 && boot(&r, B_OK) == BASIC && r.FellBack == MW2_WDDM_2_0 && r.Want == 0,
+          "refused, then a probe: once 2.0, then refused");
+    /* Keep: judged, never armed or refused, 1.3 too. */
+    reg_init(&r, MW2_WDDM_1_3);
+    r.CountLast = r.Keep = 1;
+    for (int i = 0; i < 4; i++)
+        CHECK(boot(&r, B_NOFRAME) == MW2_WDDM_1_3 && r.Armed == 0, "Keep at 1.3");
+
+    /* Every pattern of eight boots of five kinds (5^8): the driver is never
+     * tried again with a build that is refused, never more than two failures
+     * or three unconfirmed boots in a row at one version, and never refused
+     * without 1.3 having got to a limit. */
+    for (unsigned pat = 0; pat < 390625; pat++) {
+        unsigned hard = 0, miss = 0, level = MW2_WDDM_2_0, limit = 0, p = pat;
+        reg_init(&r, 0);
+        r.CountLast = 1;
+        for (int i = 0; i < 8; i++, p /= 5) {
+            int how = (int)(p % 5);
+            unsigned v = boot(&r, how);
+            if (v != level) {
+                CHECK(limit && v < level, "pattern %u boot %d: %04x after %04x", pat, i, v, level);
+                level = v;
+                hard = miss = limit = 0;
+            }
+            if (v == BASIC || how == B_FAILED)
+                continue;
+            hard = how == B_OK ? 0 : hard + (how != B_CUT);
+            miss = how == B_OK ? 0 : miss + 1;
+            CHECK(!limit, "pattern %u boot %d: %04x past its limit", pat, i, v);
+            limit = hard >= MW2_HARD_LIMIT || miss >= MW2_MISS_LIMIT;
+        }
+    }
 }
 
 /* ---- what each start-up gives the driver: the plan version.c builds ---- */
@@ -487,6 +613,7 @@ int main(void)
     check_segment_pass();
     check_per_node();
     check_fallback();
+    check_starts();
     /* The RK3588's own default (Mw2DefaultFor): elsewhere the common one;
      * on the RK3588 a version this driver knows, 2.0 until the 2.4 probe
      * confirmed on a 4M. */

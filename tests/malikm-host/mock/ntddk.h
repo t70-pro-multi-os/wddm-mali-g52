@@ -46,6 +46,7 @@ typedef struct { const wchar_t *Buffer; } UNICODE_STRING;
 #define STATUS_INVALID_DEVICE_STATE     ((NTSTATUS)0xC0000184)
 #define STATUS_IO_TIMEOUT               ((NTSTATUS)0xC00000B5)
 #define STATUS_NOT_SUPPORTED            ((NTSTATUS)0xC00000BB)
+
 #define STATUS_BUFFER_TOO_SMALL         ((NTSTATUS)0xC0000023)
 #define UNREFERENCED_PARAMETER(p)       ((void)(p))
 #define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -139,6 +140,7 @@ static inline void ExAcquireFastMutex(FAST_MUTEX *m)
 static inline KIRQL KeGetCurrentIrql(void) { return PASSIVE_LEVEL; }
 ULONG64 KeQueryInterruptTime(void);
 static inline void KeStallExecutionProcessor(ULONG us) { (void)us; }
+NTSTATUS KeDelayExecutionThread(int mode, BOOLEAN alertable, PLARGE_INTEGER interval);
 
 typedef void (*PKSTART_ROUTINE)(PVOID);
 extern void *MockThreadType;
@@ -160,6 +162,7 @@ typedef struct _MDL {
 PVOID ExAllocatePool2(ULONG flags, SIZE_T size, ULONG tag);
 void ExFreePoolWithTag(PVOID p, ULONG tag);
 void ExFreePool(PVOID p);
+extern int mock_no_contiguous;          /* set: the next calls return NULL */
 PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T n, PHYSICAL_ADDRESS lo, PHYSICAL_ADDRESS hi,
                                              PHYSICAL_ADDRESS b, MEMORY_CACHING_TYPE c);
 void MmFreeContiguousMemorySpecifyCache(PVOID p, SIZE_T n, MEMORY_CACHING_TYPE c);

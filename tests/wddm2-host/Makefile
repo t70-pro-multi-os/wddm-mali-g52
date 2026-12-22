@@ -16,7 +16,13 @@ lint:
 	@grep -q 'PagingNodeIndex = (WORD)p->PagingNode' $(SRC)/wddm2x.c || { echo "FAIL: PagingNodeIndex not from MwPlan"; exit 1; }
 	@grep -q 'Mw2SegmentPass(out->NbSegment' $(SRC)/memory.c || { echo "FAIL: QUERYSEGMENT4 pass not from Mw2SegmentPass"; exit 1; }
 	@grep -q 'Mw2BootDecide(&in, &out)' $(SRC)/version.c || { echo "FAIL: the fallback is not wddm2plan.h's"; exit 1; }
-	@grep -q 'MwVersionConfirmCheck(A->Renders' $(SRC)/probe.c || { echo "FAIL: the confirm is not the watchdog's"; exit 1; }
+	@grep -q 'MwVersionConfirmCheck(A, stuck);' $(SRC)/probe.c || { echo "FAIL: the confirm is not the watchdog's"; exit 1; }
+	@# A StartDevice that fails is no miss, and one that hangs is.
+	@sed -n '/^static NTSTATUS APIENTRY MwStartDevice(/,/^}/p' $(SRC)/adapter.c | awk '/MwVersionStarting\(\);/{a=NR} /st = StartAdapter\(/{s=NR} /MwVersionStarted\(a, st\);/{e=NR} END{exit !(a && a < s && s < e)}' || { echo "FAIL: StartDevice is not armed before and judged after"; exit 1; }
+	@# No DDI waits for the registry: MwLog and the journal leave their
+	@# values to the watchdog's thread (probe.c, "what waits for the disk").
+	@! sed -n '/^void MwLog(/,/^}/p' $(SRC)/adapter.c | grep -n 'Zw' || { echo "FAIL: MwLog writes the registry itself"; exit 1; }
+	@! sed -n '/^static void BcPut(/,/^}/p;/^void MwBc(/,/^}/p;/^void MwDdiEnter(/,/^}/p;/^NTSTATUS MwDdiExit(/,/^}/p;/^void MwLogPut(/,/^}/p' $(SRC)/probe.c | grep -n 'Zw\|PutDword\|PutString\|WriteOut' || { echo "FAIL: a DDI writes the journal itself"; exit 1; }
 	@grep -q 'Mw2PerNodeEntries(Info->OutputDataSize' $(SRC)/adapter.c || { echo "FAIL: QAI 10 not answered per node"; exit 1; }
 	@grep -q 'if (MwPlan.PowerDdis) {' $(SRC)/adapter.c || { echo "FAIL: CalibrateGpuClock/SetStablePowerState not registered from MwPlan"; exit 1; }
 	@grep -q 'init.DxgkDdiCalibrateGpuClock = T_CalibrateGpuClock' $(SRC)/adapter.c || { echo "FAIL: CalibrateGpuClock not registered"; exit 1; }

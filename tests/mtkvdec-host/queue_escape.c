@@ -84,8 +84,13 @@ static void test_escape_gate(void)
         { IOCTL_MTK_VDEC_COPY,   sizeof(MTK_VDEC_COPY_IN),   sizeof(MTK_VDEC_COPY_OUT) },
         { IOCTL_MTK_VDEC_RESET,  sizeof(MTK_VDEC_RESET_IN),  sizeof(MTK_VDEC_STATUS_OUT) },
     };
+    const MTK_VDEC_QUERY_OUT caps = { .MaxWidth = { 2560 }, .MaxHeight = { 1440 } };
     VDEC_KMD_CALL call = {0};
 
+    CHECK(mtk_vdec_fits(&caps, 0, 2560, 1440) && mtk_vdec_fits(&caps, 0, 1440, 2560) &&
+          mtk_vdec_fits(&caps, 0, 1080, 1920));
+    CHECK(!mtk_vdec_fits(&caps, 0, 2560, 1456) && !mtk_vdec_fits(&caps, 0, 1456, 2560) &&
+          !mtk_vdec_fits(&caps, 0, 2560, 2560) && !mtk_vdec_fits(&caps, 1, 16, 16));
     CHECK(sizeof(MTK_VDEC_QUERY_OUT) == 32);
     CHECK(MTK_VDEC_ABI_VERSION == 2u);
     CHECK(MTK_VDEC_CAP_H264 == (1u << 0));

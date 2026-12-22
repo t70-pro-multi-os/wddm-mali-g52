@@ -43,9 +43,14 @@ static NTSTATUS IoCoresOff(void *Ctx)
     return MkGpuCoresOff(&((MW_ADAPTER *)Ctx)->Gpu);
 }
 
-static NTSTATUS IoPowerOff(void *Ctx)
+static NTSTATUS IoPowerOff(void *Ctx, BOOLEAN KeepRails)
 {
-    return MwMt6789PowerDown((MW_ADAPTER *)Ctx);
+    MW_ADAPTER *a = (MW_ADAPTER *)Ctx;
+
+    if (!KeepRails)
+        return MwMt6789PowerDown(a);
+    a->Gpu.Powered = FALSE;
+    return MtHostPowerIdle(&a->Mt.Host);
 }
 
 static NTSTATUS IoPowerOn(void *Ctx)
@@ -58,8 +63,8 @@ static NTSTATUS IoInit(void *Ctx)
     MW_ADAPTER *a = (MW_ADAPTER *)Ctx;
     NTSTATUS st = MkGpuInit(&a->Gpu);
 
-    /* The first job after a power-on goes into the record from the DPC,
-     * with a hive flush: once per start and after the detailed ones. */
+    /* The first job after a power-on goes into the record: once per start
+     * and after the detailed ones. */
     if (NT_SUCCESS(st) && a->Mt.Fs.Quiet)
         a->Gpu.JobNoted = TRUE;
     return st;
@@ -67,14 +72,14 @@ static NTSTATUS IoInit(void *Ctx)
 
 static void IoRelease(void *Ctx, BOOLEAN Lost)
 {
-    UNREFERENCED_PARAMETER(Lost);   /* GpuUp is FALSE by then: Kick completes what waits */
+    UNREFERENCED_PARAMETER(Lost);   /* the GPU is not ready then: Kick completes what waits */
     MwCommandGpuRelease((MW_ADAPTER *)Ctx);
 }
 
 static BOOLEAN IoUp(void *Ctx)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Ctx;
-    return a->GpuUp && a->Gpu.Regs != NULL;
+    return a->GpuUp && a->Gpu.Regs != NULL && !a->Mt.Host.Poisoned;
 }
 
 static BOOLEAN IoWaiting(void *Ctx)
@@ -82,17 +87,18 @@ static BOOLEAN IoWaiting(void *Ctx)
     return ((MW_ADAPTER *)Ctx)->QCount != 0;
 }
 
-static void IoLose(void *Ctx)
+static ULONG IoResets(void *Ctx)
 {
-    ((MW_ADAPTER *)Ctx)->GpuUp = FALSE;
+    return ((MW_ADAPTER *)Ctx)->HeldResets;
 }
 
-static void IoQuiet(void *Ctx, BOOLEAN On)
+static void IoQuiet(void *Ctx, ULONG Level)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Ctx;
-    PKTHREAD t = On ? KeGetCurrentThread() : NULL;
+    PKTHREAD t = Level != FS_REC_ALL ? KeGetCurrentThread() : NULL;
 
-    a->Mt.Fs.Quiet = On;
+    a->Mt.Fs.Quiet = t != NULL;
+    a->Mt.Rec.Mute = Level == FS_REC_NONE;
     a->Mt.Rec.Quiet = t;
     a->LogQuiet = t;
 }
@@ -103,9 +109,22 @@ static ULONG64 IoNowUs(void *Ctx)
     return NowUs();
 }
 
+/* A transition in full is one sequence of the record (MT_REC), its BEGIN on
+ * disk first when it is the worker's own: a hang in the first ones has to
+ * stop the next start (docs/MT6789-RECORD.md), and only the F0 waits for
+ * the disk. SetPowerState and a reset wait for no disk. */
 static void IoRec(void *Ctx, ULONG Step, NTSTATUS Status, ULONG A, ULONG B, ULONG C, ULONG D)
 {
-    MwMt6789Rec((MW_ADAPTER *)Ctx, Step, Status, A, B, C, D);
+    MW_ADAPTER *a = (MW_ADAPTER *)Ctx;
+    MT_REC *r = &a->Mt.Rec;
+
+    if ((Step & MT_STEP_BEGIN) && !a->Mt.Fs.Quiet) {
+        (void)MtRecBegin(r, Step & ~MT_STEP_BEGIN, A == FS_WHY_F1 || A == FS_WHY_F0 || A == FS_WHY_SUBMIT, A, B);
+        return;
+    }
+    MwMt6789Rec(a, Step, Status, A, B, C, D);
+    if ((Step == MT_STEP_RPM_OFF || Step == MT_STEP_RPM_ON) && r->Holder == KeGetCurrentThread())
+        MtRecEnd(r);
 }
 
 /* ---- the worker ---- */
@@ -156,11 +175,20 @@ BOOLEAN MwFsRecoveryBegin(MW_ADAPTER *A)
 void MwFsRecoveryEnd(MW_ADAPTER *A)
 {
     MW_FS *f = &A->Mt.Fs;
+    BOOLEAN waits = FALSE;
 
     (void)KeWaitForSingleObject(&f->Lock, Executive, KernelMode, FALSE, NULL);
+    /* The reset did not bring the GPU back (and no newer fault has asked for
+     * another): its power off, and on again for what waits. */
+    if (!A->Gpu.Ready && InterlockedCompareExchange(&A->GpuRecover, 0, 0) == 0 && !MwFsStopping(A)) {
+        FsLost(&f->S);
+        waits = A->QCount != 0;
+    }
     f->Recovering = FALSE;
     KeSetEvent(&f->RecoverIdle, IO_NO_INCREMENT, FALSE);
     KeReleaseMutex(&f->Lock, FALSE);
+    if (waits)
+        MwFsWake(A);
 }
 
 static VOID Worker(PVOID Context)
@@ -199,6 +227,10 @@ static VOID Worker(PVOID Context)
         LockReady(f);
         if (MwFsStopping(a)) {
             KeReleaseMutex(&f->Lock, FALSE);
+            /* The request taken above is MwFsStop's to complete. */
+            KeAcquireSpinLock(&f->AskLock, &irql);
+            f->Asked |= asked;
+            KeReleaseSpinLock(&f->AskLock, irql);
             break;
         }
         wait = FsRun(&f->S, asked, want, at, wake, &complete);
@@ -253,7 +285,7 @@ void MwFsStart(MW_ADAPTER *A)
     io.Release = IoRelease;
     io.Up = IoUp;
     io.Waiting = IoWaiting;
-    io.Lose = IoLose;
+    io.Resets = IoResets;
     io.Quiet = IoQuiet;
     io.NowUs = IoNowUs;
     io.Rec = IoRec;
@@ -360,10 +392,11 @@ void MwFsRecoverWake(MW_ADAPTER *A)
         KeSetEvent(&f->Event, IO_NO_INCREMENT, FALSE);
     KeReleaseSpinLock(&f->AskLock, irql);
     if (!available) {
-        /* No thread to recover on: fail submissions, never wait or reset
-         * at DPC level. During stop its own queue teardown owns the hold. */
+        /* No thread to recover on: what waits completes without running,
+         * and what comes until D3 and D0 have cycled the GPU's power. Never
+         * wait or reset at DPC level. During stop its own queue teardown
+         * owns the hold. */
         InterlockedExchange(&A->GpuRecover, 0);
-        A->GpuUp = FALSE;
         if (!stopping)
             MwCommandGpuRelease(A);
         MwMt6789Rec(A, MT_STEP_RPM_REFUSED, STATUS_DEVICE_NOT_READY, 1, 0, 0, 0);

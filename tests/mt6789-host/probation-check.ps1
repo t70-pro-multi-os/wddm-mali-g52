@@ -56,6 +56,9 @@ try {
   Want 'before the first start' (Get-Probation 'maliwddm') 'probation 0 of 3 starts counted; the next start is 1 of 3'
   Put 'Mt6789ProbationBoots' 1
   Want 'one start' (Get-Probation 'maliwddm') 'probation 1 of 3 starts counted; the next start is 2 of 3'
+  Put 'Mt6789ProbationBuild' 94
+  Want 'one start of a build' (Get-Probation 'maliwddm') 'probation 1 of 3 starts counted for build 94; the next start is 2 of 3'
+  Put 'Mt6789ProbationBuild' 0
   Put 'Mt6789ProbationBoots' 2
   Want 'two starts' (Get-Probation 'maliwddm') 'probation 2 of 3 starts counted; the next start, 3 of 3, is refused'
   Want 'in the summary' (Get-GuardState 'ACPI\MALI0000\0') 'maliwddm probation 2 of 3 starts counted; the next start, 3 of 3, is refused'
@@ -64,12 +67,13 @@ try {
   Put 'Mt6789ProbationBoots' ([int]-1)
   Want 'the top' (Get-Probation 'maliwddm') 'probation 4294967295 of 3 starts counted; the next start, 4294967295 of 3, is refused'
 
-  # Set again, as a new round does: the count starts over.
+  # Set again, as a new round does: the count starts over, of no build.
   Want 'set again' (Set-Probation 'maliwddm' 2) 'maliwddm on probation: Mt6789Probation 2, flushed'
   Want 'set again: the count gone' (Names) 'Mt6789Probation'
 
-  # Deleted: both values, and the key's other values left alone.
+  # Deleted: its three values, and the key's other values left alone.
   Put 'Mt6789ProbationBoots' 1
+  Put 'Mt6789ProbationBuild' 0
   Put 'Mt6789GuardOverride' 1
   Want 'override in the summary' (Get-GuardState 'ACPI\MALI0000\0') 'maliwddm Mt6789GuardOverride 1 still set; maliwddm probation 1 of 2 starts counted; the next start, 2 of 2, is refused'
   Want 'deleted' (Clear-Probation 'maliwddm') 'maliwddm probation deleted'

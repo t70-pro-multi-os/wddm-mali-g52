@@ -13,9 +13,10 @@ struct vdec_mmio_access {
 /* Scalar word accesses observed in the pinned VDEC HAL:
  *   LDR/STR Wt, [Xn, #imm12 * 4]  (direct accesses in H264_HAL_ResetHW)
  *   LDR/STR Wt, [Xn, Wm, UXTW]   (H264/H265 VLD accessors)
+ *   LDR/STR Wt, [Xn, Xm]         (H264_HAL_SetPRefPicListReg)
  *   LDR Wt, [Xn, #simm9]!        (H264_HAL_ResetHW)
  * Reject other encodings and SP as a base. Register 31 as a data operand
- * is WZR, and as an offset operand in the UXTW form is zero.
+ * is WZR, and as an offset operand is zero.
  */
 static inline int vdec_mmio_decode(uint32_t word, const uint64_t x[31],
 				   struct vdec_mmio_access *access)
@@ -38,12 +39,11 @@ static inline int vdec_mmio_decode(uint32_t word, const uint64_t x[31],
 		offset = ((word >> 10) & 0xfffu) * 4u;
 		break;
 	default:
-		if ((word & 0xffe0fc00u) == 0xb8204800u ||
-		    (word & 0xffe0fc00u) == 0xb8604800u) {
+		if ((word & 0xffa0dc00u) == 0xb8204800u) {
 			unsigned rm = (word >> 16) & 31u;
 
 			a.write = !(word & 0x00400000u);
-			offset = rm == 31 ? 0 : (uint32_t)x[rm];
+			offset = rm == 31 ? 0 : word & 0x2000u ? x[rm] : (uint32_t)x[rm];
 		} else if ((word & 0xffe00c00u) == 0xb8400c00u) {
 			unsigned imm9 = (word >> 12) & 0x1ffu;
 

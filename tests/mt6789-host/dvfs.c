@@ -106,19 +106,23 @@ void TestOppTables(void)
           MtSettleUs(1, 750000, 900000) == 26 && MtSettleUs(1, 900000, 750000) == 45 &&
           MtSettleUs(0, 700000, 700000) == 0 && MtSettleUs(1, 750000, 756250) == 8,
           "settle times");
-    /* The cap: the stock power lookup. */
-    CHECK(MtOppForPower(0, MT_OPP_TOP) == MT_OPP_FIXED && MtOppForPower(213, 7) == 44 && MtOppForPower(214, 7) == 43 &&
-          MtOppForPower(5000, 7) == 7 && MtOppForPower(889, 7) == 7 && MtOppForPower(880, 7) == 7,
-          "power lookup");
     CHECK(MtOppTopFor(TRUE, 0x102) == MT_OPP_TOP_T && MtOppTopFor(TRUE, 0x01) == MT_OPP_TOP &&
           MtOppTopFor(TRUE, 0) == MT_OPP_TOP && MtOppTopFor(FALSE, 2) == MT_OPP_TOP,
           "the segment's top row");
-    CHECK(MtOppCapPercent(100, 7) == 7 && MtOppCapPercent(150, 7) == 7 && MtOppCapPercent(100, 0) == 0 &&
-          MtOppCapPercent(0, 7) == 44 && MtOppCapPercent(50, 7) == 29 && MtOppCapPercent(50, 0) == 23,
-          "cap percentages: 50%% of row 7 is %u", MtOppCapPercent(50, 7));
-    for (ULONG p = 0; p <= 100; p++)
-        CHECK(MtOppCapPercent(p, 7) >= 7 && (p == 0 || MtOppCapPercent(p, 7) <= MtOppCapPercent(p - 1, 7)),
-              "cap %u%% not monotonic", p);
+    /* The cap: the fastest row within the share of the way from row 44's
+     * power to the top's. */
+    CHECK(MtOppCapPercent(0, 7) == 44 && MtOppCapMw(50, 7) == (213 + 889) / 2 && MtOppCapPercent(50, 7) == 23 &&
+          MtOppCapPercent(100, 7) == 7 && MtOppCapPercent(150, 7) == 7,
+          "cap percentages: 50%% is row %u", MtOppCapPercent(50, 7));
+    for (ULONG top = 0; top < MT_OPP_COUNT + 2; top++)
+        for (ULONG p = 0; p <= 101; p++) {
+            const ULONG t = top < MT_OPP_FIXED ? top : MT_OPP_FIXED, c = MtOppCapPercent(p, top);
+            const ULONG mwAt = 213 + (mw[t] - 213u) * (p < 100 ? p : 100) / 100;
+
+            CHECK(MtOppCapMw(p, top) == mwAt && c >= t && c <= MT_OPP_FIXED && mw[c] <= mwAt &&
+                      (c == t || mw[c - 1] > mwAt),
+                  "top %u, %u%%: row %u, %u mW", top, p, c, MtOppCapMw(p, top));
+        }
 }
 
 /* ---- the segment, from LK's devinfo ---- */
@@ -423,9 +427,18 @@ void TestOppChanges(void)
                     CHECK(e >= 0 && Soc.StepStatus[e] == STATUS_SUCCESS, "top %u, %u to %u: no record", top, from,
                           to);
                 }
-                /* The next start comes back at the row. */
+                /* The next use comes back at the row, the rails left at it
+                 * and the PMIC not asked; and so does the next start. */
                 if (((from * 7 + to) & 15) == 0) {
-                    CHECK(MtPowerOff(&Q) == STATUS_SUCCESS && SocAllOff(), "top %u, %u to %u: off", top, from, to);
+                    unsigned pmic = Soc.PmicOps;
+
+                    CHECK(MtPowerOff(&Q, TRUE) == STATUS_SUCCESS && Q.Rails && Q.RailsRow == to &&
+                              SocOnSet() == SOC_RAILS,
+                          "top %u, %u to %u: off, rails kept", top, from, to);
+                    CHECK(MtPowerOn(&Q) == STATUS_SUCCESS && SocAllOnAt(to) && Soc.PmicOps == pmic &&
+                              Soc.Violations == 0,
+                          "top %u, %u to %u: on from the kept rails: %s", top, from, to, Soc.FirstViolation);
+                    CHECK(MtPowerOff(&Q, FALSE) == STATUS_SUCCESS && SocAllOff(), "top %u, %u to %u: off", top, from, to);
                     CHECK(MtPowerOn(&Q) == STATUS_SUCCESS && SocAllOnAt(to) && Soc.Violations == 0,
                           "top %u, %u to %u: on again at the row: %s", top, from, to, Soc.FirstViolation);
                 }
@@ -460,7 +473,7 @@ void TestOppChanges(void)
         CHECK(MtPowerSetOpp(&Q, 20, MT_OPP_TOP) == STATUS_INVALID_DEVICE_STATE, "uncertain: refused");
         Q.Uncertain = FALSE;
         /* Off: kept for the next power-on, hop or not. */
-        CHECK(MtPowerOff(&Q) == STATUS_SUCCESS, "off");
+        CHECK(MtPowerOff(&Q, FALSE) == STATUS_SUCCESS, "off");
         {
             unsigned calls = Soc.Calls;
             CHECK(MtPowerSetOpp(&Q, 20, MT_OPP_TOP) == STATUS_SUCCESS && Soc.Calls == calls && Q.OppKept &&
@@ -469,6 +482,18 @@ void TestOppChanges(void)
         }
         CHECK(MtPowerOn(&Q) == STATUS_SUCCESS && SocAllOnAt(20) && Soc.Violations == 0, "on at the kept row: %s",
               Soc.FirstViolation);
+        /* The rails kept at one row and another asked for meanwhile: they
+         * are turned off and on again at that one. */
+        CHECK(MtPowerOff(&Q, TRUE) == STATUS_SUCCESS && Q.Rails && Q.RailsRow == 20 &&
+                  MtPowerSetOpp(&Q, 30, MT_OPP_TOP) == STATUS_SUCCESS && Soc.Evs == 0,
+              "rails kept at row 20, then row 30");
+        CHECK(MtPowerOn(&Q) == STATUS_SUCCESS && LastStep(MT_STEP_CLEAR) >= 0 && SocAllOnAt(30) && !Q.Rails &&
+                  Soc.Violations == 0,
+              "on at row 30: %s", Soc.FirstViolation);
+        CHECK(MtPowerSetOpp(&Q, 20, MT_OPP_TOP) == STATUS_NOT_SUPPORTED && !Q.OppFault, "still no hop");
+        CHECK(MtPowerOff(&Q, FALSE) == STATUS_SUCCESS && MtPowerSetOpp(&Q, 20, MT_OPP_TOP) == STATUS_SUCCESS &&
+                  MtPowerOn(&Q) == STATUS_SUCCESS && SocAllOnAt(20) && Soc.Violations == 0,
+              "back at row 20: %s", Soc.FirstViolation);
         {
             int e = LastStep(MT_STEP_ON_DONE);
             CHECK(e >= 0 && Q.Hz == MtPllHz(Con1(20)), "ON_DONE at the kept row");
@@ -557,7 +582,7 @@ void TestOppFailures(void)
                               Soc.Calls == calls,
                           "%u to %u, access %u: a change after a failure", t[i].From, t[i].To, k);
                 }
-                CHECK(MtPowerOff(&Q) == STATUS_SUCCESS && SocAllOff() && Soc.Violations == 0,
+                CHECK(MtPowerOff(&Q, FALSE) == STATUS_SUCCESS && SocAllOff() && Soc.Violations == 0,
                       "%u to %u, access %u: off 0x%x %s", t[i].From, t[i].To, k, SocOnSet(), Soc.FirstViolation);
                 Q.OppFault = FALSE;     /* the next start's DVFS (MtHostAttach) */
                 CHECK(MtPowerOn(&Q) == STATUS_SUCCESS && SocAllOn() && Soc.Violations == 0,
@@ -650,21 +675,21 @@ void TestDvfs(void)
     DvfsUp(MT_DVFS_ON, MT_OPP_FIXED);
     CHECK(MtDvfsSetOpp(&D, &Q, 6) == STATUS_INVALID_PARAMETER && Q.Opp == MT_OPP_FIXED, "above the top");
     CHECK(MtDvfsSetOpp(&D, &Q, 20) == STATUS_SUCCESS && SocAllOnAt(20) && MtDvfsCurrent(&D, &Q) == 20, "to 20");
-    CHECK(MtDvfsCap(&D, &Q, 50) == STATUS_SUCCESS && D.Cap == 29 && SocAllOnAt(29) && Soc.Violations == 0,
+    CHECK(MtDvfsCap(&D, &Q, 50) == STATUS_SUCCESS && D.Cap == 23 && SocAllOnAt(23) && Soc.Violations == 0,
           "cap 50%%: row %u", Q.Opp);
     e = LastStep(MT_STEP_OPP_CAP);
     CHECK(e >= 0, "cap recorded");
-    CHECK(MtDvfsSetOpp(&D, &Q, 10) == STATUS_SUCCESS && SocAllOnAt(29), "capped set_opp");
-    CHECK(MtDvfsCap(&D, &Q, 100) == STATUS_SUCCESS && D.Cap == MT_OPP_TOP && SocAllOnAt(29), "cap lifted: no change");
+    CHECK(MtDvfsSetOpp(&D, &Q, 10) == STATUS_SUCCESS && SocAllOnAt(23), "capped set_opp");
+    CHECK(MtDvfsCap(&D, &Q, 100) == STATUS_SUCCESS && D.Cap == MT_OPP_TOP && SocAllOnAt(23), "cap lifted: no change");
     CHECK(MtDvfsSetOpp(&D, &Q, 10) == STATUS_SUCCESS && SocAllOnAt(10), "uncapped set_opp");
     CHECK(MtDvfsCap(&D, &Q, 0) == STATUS_SUCCESS && SocAllOnAt(MT_OPP_FIXED), "cap 0%%: the slowest row");
     /* The cap with the GPU off: the row the next start takes. */
     CHECK(MtDvfsCap(&D, &Q, 100) == STATUS_SUCCESS && MtDvfsSetOpp(&D, &Q, 15) == STATUS_SUCCESS, "to 15");
-    CHECK(MtPowerOff(&Q) == STATUS_SUCCESS, "off");
+    CHECK(MtPowerOff(&Q, FALSE) == STATUS_SUCCESS, "off");
     calls = Soc.Calls;
-    CHECK(MtDvfsCap(&D, &Q, 50) == STATUS_SUCCESS && Soc.Calls == calls && Q.Opp == 29 && Q.OppKept,
+    CHECK(MtDvfsCap(&D, &Q, 50) == STATUS_SUCCESS && Soc.Calls == calls && Q.Opp == 23 && Q.OppKept,
           "cap while off");
-    CHECK(MtPowerOn(&Q) == STATUS_SUCCESS && SocAllOnAt(29) && Soc.Violations == 0, "on at the capped row");
+    CHECK(MtPowerOn(&Q) == STATUS_SUCCESS && SocAllOnAt(23) && Soc.Violations == 0, "on at the capped row");
 
     /* Shadow: decided and noted, nothing touched. */
     DvfsUp(MT_DVFS_SHADOW, MT_OPP_FIXED);
@@ -697,7 +722,7 @@ void TestDvfs(void)
     /* Under a cap the governor stops at the ceiling. */
     CHECK(MtDvfsCap(&D, &Q, 50) == STATUS_SUCCESS, "cap 50%%");
     Run(30, 100, NULL);
-    CHECK(Q.Opp == 29 && SocAllOnAt(29), "under the cap: row %u", Q.Opp);
+    CHECK(Q.Opp == 23 && SocAllOnAt(23), "under the cap: row %u", Q.Opp);
     /* Half load settles between the thresholds. */
     CHECK(MtDvfsCap(&D, &Q, 100) == STATUS_SUCCESS, "cap off");
     Run(100, 60, NULL);
@@ -770,7 +795,7 @@ void TestDvfsFile(const char *Path)
     }
     MtDvfsSummary(&D, &Q, 7400, FALSE);
     Run(6, 100, NULL);
-    CHECK(MtDvfsCap(&D, &Q, 50) == STATUS_SUCCESS && Q.Opp == 29, "record: cap");
+    CHECK(MtDvfsCap(&D, &Q, 36) == STATUS_SUCCESS && Q.Opp == 29, "record: cap");
     Run(4, 0, NULL);
     MtDvfsSummary(&D, &Q, 7400 + 61000, FALSE);
     Soc.Stuck = STUCK_HOP;
@@ -779,7 +804,7 @@ void TestDvfsFile(const char *Path)
     CHECK(MtDvfsSetOpp(&D, &Q, 30) == STATUS_NOT_SUPPORTED, "record: refused after it");
     MtDvfsSummary(&D, &Q, 7400 + 62000, TRUE);
     MtDvfsStop(&D, &Q);
-    CHECK(MtPowerOff(&Q) == STATUS_SUCCESS && SocAllOff() && Soc.Violations == 0, "record: off at row %u", Q.Opp);
+    CHECK(MtPowerOff(&Q, FALSE) == STATUS_SUCCESS && SocAllOff() && Soc.Violations == 0, "record: off at row %u", Q.Opp);
     MtRecAppend(Dr, 'W', MT_STEP_STOP, STATUS_SUCCESS, 7400 + 62000, 5210, 1, 0, 0);
     SocRing = NULL;
     f = fopen(Path, "wb");

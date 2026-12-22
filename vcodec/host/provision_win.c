@@ -27,9 +27,20 @@ struct service_status {
 	DWORD type, state, controls, win32_error, service_error, checkpoint, wait_hint;
 };
 
+struct service_action {
+	DWORD type, delay_ms;
+};
+
+struct service_failure {
+	DWORD reset_s;
+	WCHAR *reboot_message, *command;
+	DWORD count;
+	struct service_action *actions;
+};
+
 _Static_assert(sizeof(DWORD) == 4 && sizeof(WCHAR) == 2, "Win32 types");
-_Static_assert(sizeof(struct service_config) == 64 && sizeof(struct service_status) == 28,
-	       "Win32 service structures");
+_Static_assert(sizeof(struct service_config) == 64 && sizeof(struct service_status) == 28 &&
+	       sizeof(struct service_failure) == 40, "Win32 service structures");
 
 #define IMP __declspec(dllimport)
 IMP long SHGetKnownFolderPath(const GUID *, DWORD, void *, WCHAR **);
@@ -45,6 +56,7 @@ IMP SC_HANDLE OpenServiceW(SC_HANDLE, const WCHAR *, DWORD);
 IMP SC_HANDLE CreateServiceW(SC_HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD, DWORD,
 			     const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *);
 IMP BOOL QueryServiceConfigW(SC_HANDLE, struct service_config *, DWORD, DWORD *);
+IMP BOOL ChangeServiceConfig2W(SC_HANDLE, DWORD, void *);
 IMP BOOL QueryServiceStatus(SC_HANDLE, struct service_status *);
 IMP BOOL StartServiceW(SC_HANDLE, DWORD, const WCHAR **);
 IMP BOOL CloseServiceHandle(SC_HANDLE);
@@ -54,6 +66,7 @@ IMP BOOL CloseServiceHandle(SC_HANDLE);
 #define COMMAND_CHARS (PATH_CHARS * 3u + 64u)
 #define SERVICE_CONFIG_BYTES 8192u
 #define START_TIMEOUT_MS 30000u
+#define RESTART_MS 5000u	/* init's pause before it starts the daemon again */
 
 #define FILE_ATTRIBUTE_DIRECTORY 0x10u
 #define FILE_ATTRIBUTE_DEVICE 0x40u
@@ -63,6 +76,7 @@ IMP BOOL CloseServiceHandle(SC_HANDLE);
 #define SC_MANAGER_CONNECT 0x0001u
 #define SC_MANAGER_CREATE_SERVICE 0x0002u
 #define SERVICE_QUERY_CONFIG 0x0001u
+#define SERVICE_CHANGE_CONFIG 0x0002u
 #define SERVICE_QUERY_STATUS 0x0004u
 #define SERVICE_START 0x0010u
 #define SERVICE_WIN32_OWN_PROCESS 0x10u
@@ -72,6 +86,8 @@ IMP BOOL CloseServiceHandle(SC_HANDLE);
 #define SERVICE_START_PENDING 2u
 #define SERVICE_STOP_PENDING 3u
 #define SERVICE_RUNNING 4u
+#define SERVICE_CONFIG_FAILURE_ACTIONS 2u
+#define SC_ACTION_RESTART 1u
 
 #define ERROR_FILE_NOT_FOUND 2u
 #define ERROR_ACCESS_DENIED 5u
@@ -249,6 +265,16 @@ static DWORD check_service(SC_HANDLE service, const WCHAR *command)
 	return 0;
 }
 
+/* A daemon that ends without a stop is started again, as Android's init
+ * does with v3avpud-64b.rc. The last action is repeated. */
+static DWORD keep_service(SC_HANDLE service)
+{
+	struct service_action restart = { SC_ACTION_RESTART, RESTART_MS };
+	struct service_failure failure = { .count = 1, .actions = &restart };
+
+	return ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &failure) ? 0 : GetLastError();
+}
+
 static DWORD start_service(SC_HANDLE service)
 {
 	unsigned long long start = GetTickCount64();
@@ -289,7 +315,7 @@ static DWORD start_service(SC_HANDLE service)
 
 int plat_vcodec_register(int quiet)
 {
-	const DWORD access = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START;
+	const DWORD access = SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START;
 	WCHAR command[COMMAND_CHARS];
 	SC_HANDLE scm, service;
 	DWORD error;
@@ -319,6 +345,9 @@ int plat_vcodec_register(int quiet)
 					"existing service configuration differs" : "read service configuration",
 					error);
 	} else {
+		error = keep_service(service);
+		if (error)
+			result = register_error("set the service's failure actions", error);
 		error = start_service(service);
 		if (error)
 			result = register_error("start service or wait for it to run", error);

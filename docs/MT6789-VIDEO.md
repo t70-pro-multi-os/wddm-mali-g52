@@ -10,13 +10,13 @@ what is done.
 |---|---|
 | Stock codec files from the official firmware (`tools/stock-vcodec/`) | done; CI on a made-up package |
 | The stock daemon on Windows ARM64 (`vcodec/host/`) | loads, starts and answers the decoder's capability query in a Windows ARM64 VM, with /dev/vcu faked in-process |
-| mtkvcu.sys | Service IPI, shared memory, codec sessions and power, the stock DMA routes, interrupt waits and nonsecure GCE. The Windows decoder escape stages access units, follows firmware buffer ownership and copies completed planes. Tablet execution remains pending. |
-| The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | written; tests against a model of the IOMMU and larbs; not run on the tablet |
-| The eFuse words for the stock decoder (section 6) | mtkvcu evaluates VCU0's `DVIN` and vcuhost serves the bytes (tested on the host); the firmware's SSDT and `DVIN` written (section 6), not run on the tablet |
+| mtkvcu.sys | Service IPI, shared memory, codec sessions and power, the stock DMA routes, interrupt waits and nonsecure GCE. The Windows decoder escape stages access units, follows firmware buffer ownership and copies completed planes. On the tablet it starts at every boot; the service has not attached there yet, so no message, codec power-up or decode has run. |
+| The multimedia IOMMU and the display's IOMMU lease (mtkvcu, section 3) | on the tablet mtkvcu takes the IOMMU at every start and leaves the display's ports in bypass; the lease, any translation, faults and the restore after sleep have only run against a model of the IOMMU and larbs |
+| The eFuse words for the stock decoder (section 6) | on the tablet the firmware's `DVIN` gives mtkvcu LK's 884 bytes, which it keeps for vcuhost and takes the decoder's limits from |
 | DXVA decode | Mesa routes H.264 and HEVC Main to the MediaTek escape and uploads linear NV12 or converted MM21 into the DXVA texture. VP9 and 10-bit DXVA output remain pending. The Windows tablet path still requires the stock service to complete its first decode. |
 | H.264/HEVC encoder MFT | mtkvcu's encoder messages (`drivers/mtkvcu/venc_core.c`) written and tested on the host against a made-up H.264 encoder; the MFT designed below, not written |
-| ACPI device for the codec | VCU0 written in Silicium-ACPI as in section 6; not run on the tablet |
-| SPM0 interface for codec power | The clock-aware lease provides MAINPLL readback and gated VDEC and VENC mux selection. MtkSpm 0.1.2.5 adds the scoped GCE and timer clock hold alongside the DVFSRC vote. |
+| ACPI device for the codec | VCU0 in Silicium-ACPI as in section 6; on the tablet all its memory ranges and interrupts arrive |
+| SPM0 interface for codec power | The clock-aware lease provides MAINPLL readback and gated VDEC and VENC mux selection. MtkSpm 0.1.2.5 adds the scoped GCE and timer clock hold alongside the DVFSRC vote. mtkvcu gets the lease on the tablet; it has not powered a codec there. |
 
 ## 1. What the hardware needs
 
@@ -76,8 +76,20 @@ their imports, strings and init scripts only.
 From `vcodec/host` running the stock daemon (section 4): firmware version
 0.2.14; coded formats H.264, HEVC, HEIF, MPEG-2, MPEG-4, H.263, VP8, VP9
 and VC-1; output layouts MM21, MT21 (and their 10-bit and compressed
-forms), NV12 and YV12; limits H.264 1920x1088, HEVC 4096x2176, VP9
-1920x1088, VP8 2048x1088, MPEG-2 and MPEG-4 1920x1088, H.263 1408x1152.
+forms), NV12 and YV12. The limits depend on the eFuse words:
+
+| Format | With the tablet's word 3 | Without the words |
+|---|---|---|
+| H.264, VP9 | 2560x1440 | 1920x1088 |
+| HEVC | 4096x2176 | 4096x2176 |
+| VP8 | 2048x1088 | 2048x1088 |
+| MPEG-2, MPEG-4 | 2048x1088 | 1920x1088 |
+| H.263 | 1408x1152 | 1408x1152 |
+
+Android offers H.264, HEVC and VP9 up to 2560x1440, either way up
+(`media_codecs_c2.xml`, `can-swap-width-height`), and so does mtkvcu
+(`mtk_vdec_fits`): the stock daemon gives the layout of a 1440x2560
+sequence of each, and refuses H.264 and VP9 at 1456x2576.
 The encoder takes NV12, NV21, I420 and YV12 (in one plane or several),
 24-bit and 32-bit RGB, and writes H.264, HEVC, HEIF, MPEG-4 and H.263;
 it gives sizes only for H.264 (Baseline, Main and High up to level 5.0)
@@ -272,9 +284,14 @@ compile time):
 - the first START word is the bytes used and the second word is the
   allocation capacity, as in MediaTek's `vdec_common_if.c`. When the
   reply requires replay, reuse the same bitstream index and DMA backing.
-- free-bitstream and free-frame lists return ownership. An ambiguous IPI
-  stops admission on that service and DMA backing can remain pinned
-  until the IOMMU table is detached.
+- free-bitstream and free-frame lists return ownership;
+- a message the daemon does not acknowledge within 5 s
+  (`IPI_TIMEOUT_MS`) ends the daemon, as in the stock kernel
+  (`vcu_ipi_send`, `mtk_vcu.c:652`): a late acknowledgement could match
+  another message. Windows starts the service again (section 4). The
+  buffers of a picture it left behind stay mapped until the decoder's
+  power is off. Then they are freed, and only then can the next service
+  open mtkvcu;
 - `AP_IPIMSG_DEC_RESET` flushes (both queues) or drains, and
   `AP_IPIMSG_DEC_DEINIT` closes; closing waits for the daemon's requests
   still being answered, and the instance table is never held across a
@@ -348,6 +365,10 @@ The check reads only: the page table base, control, the interrupt
 controls, `FAULT_ST1` and the four OVL ports, all recorded (`VCU_IOMMU`
 events 0 and 1) before any write.
 
+The tablet is case A at every start recorded so far: the base register
+reads 0x4 (no table address), control 0x1000, the interrupts are off and
+the four OVL ports bypass.
+
 ### Taking the IOMMU (`drivers/mtkvcu/mmu_core.c`)
 
 As MediaTek's `mtk_iommu.c` does for the MT6789 (`mt6789_data`) with
@@ -358,7 +379,7 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
   addresses: a 64 KiB first level and 1 KiB second levels;
 - the tables occupy one physically contiguous, write-combined block
   below 4 GiB, matching the stock MT6789 table configuration. It holds
-  the first level, 768 second levels and the fault protection page.
+  the first level, 960 second levels and the fault protection page.
   Leaf entries can resolve physical DMA pages up to 35 bits.
   A barrier makes table writes visible to the walker.
 - bank 0 only (0x14016000, the IOMMU's own page; the stock tree's
@@ -367,12 +388,25 @@ the page table of `io-pgtable-arm-v7s.c` under the MediaTek quirks:
   on Android: the display's IO addresses 0 to 4 GiB (bank 0), the
   codecs' 4 to 8 GiB (bank 1 through the larb's `BANK_SEL`);
 - the IOMMU's interrupt (GSIV 335) records translation faults and
-  clears them. Unlike the Linux driver it does not invalidate the TLB:
-  a range invalidation the display is waiting for must not be
-  interleaved with another. A reported translation fault in the codec
-  domain also prevents new codec power locks and DMA mappings.
-- at every D0 entry after the first, the registers, the table base and
-  the leased ports' setting are written again and the TLB invalidated.
+  clears them. The rest of the stock handler, everything out of the TLB,
+  follows at `PASSIVE_LEVEL` under the table's mutex: a range
+  invalidation the display is waiting for must not be interleaved with
+  another.
+- as in `mtk_iommu_isr_record`, a second interrupt within a second turns
+  the interrupts off for 10 s. A port that faults on every access would
+  otherwise hold a CPU in the handler of a level interrupt. The faults of
+  those 10 s go uncounted.
+- a translation fault in the codecs' domain gives no codec DMA until both
+  codecs are off. Then everything leaves the TLB and the next picture may
+  start. An invalidation that never completed ends codec DMA and changes
+  to the codecs' tables until the IOMMU is given back.
+- the table base is read back after it is written; if it does not hold the
+  table's address, the IOMMU is given back and the start fails.
+- the IOMMU loses its registers with DISP's power. mtkvcu reads the table
+  base at every D0 entry after the first. If it still holds the table, only
+  the interrupts are turned on again, as the display may be translating.
+  If not, the registers, the table base and the leased ports are written
+  again and the TLB invalidated.
 
 ### The display's lease
 
@@ -388,10 +422,15 @@ contract in docs/MT6789-DISPLAY.md ("The IOMMU lease"):
   `Map` never allocates;
 - `Map`, `Unmap` and `Invalidate` under mtkvcu's own mutex; `Ports`
   and `Faults` take no lock (register writes and counters);
+- either driver may be back in D0 first after a sleep, so `Ports` does not
+  let OVL translate without a table: at `APC_LEVEL` or below it puts the
+  table back first, above that it fails and changes nothing;
 - `Release` sets the ports back to bypass, then takes the window's and
   the framebuffer's entries out and invalidates them;
 - while the interface is referenced mtkvcu refuses to be stopped or
-  removed.
+  removed. A shutdown cannot be refused and also ends in D3 for good, with
+  OVL still reading its window: while the lease is held the table and the
+  ports then stay as they are.
 
 `tests/mtkvcu-host` runs `mmu_core.c` against a model of the IOMMU
 (registers, invalidation and its completion, a TLB, the table walker)
@@ -409,20 +448,45 @@ DISP control word before the initial MMIO snapshot and on each return to D0.
 Only older records carry the assumed-power bit. The display continues to own
 its domain. The codec must never cycle DISP under a live screen.
 
+SMI common (0x14002000) carries the display's and the codecs' memory
+traffic. The stock kernel sets it up each time it resumes
+(`mtk_smi_common_resume` in `mtk-smi.c`, with the tables
+`mtk_smi_common_mt6789_bwl` and `_misc`); nothing on Windows does. mtkvcu
+only records what the firmware left (`VCU_IOMMU` event 9), as the registers
+are the live display's.
+
 The service allocates a private buffer, and the kernel pins it and chooses
-a bank 1 IO address in a 64 MiB window. Only owned buffers can be resolved
-by the service's mapping callback. A separate 512 MiB window holds the
+a bank 1 IO address in a 256 MiB window. A separate 512 MiB window holds the
 decoder escape's kernel-owned buffers. A failed invalidation retains the
 pinned pages until the IOMMU detaches its table.
 
-The effective MT6789 DT puts VDEC and VDEC_FMT on larb4 ports 0 through
-13 and VENC on larb7 ports 0 through 12. After power and bus acknowledgments,
-mtkvcu saves those ports' routing fields and sets MMU_EN and BANK_SEL(1).
-It verifies each write and preserves the other fields. The final power
-release restores the saved routing while larb MMIO is still accessible.
-An unverified restoration closes bus protection and retains the power
-vote and DMA table. Command queue execution and frame submission are separate requirements
-for hardware video.
+What the stock daemon asks for per decoder, up to its first picture:
+
+| Format | 1920x1080 | 2560x1440 | Buffers |
+|---|---|---|---|
+| H.264 | 20 MiB | 28 MiB | 27 |
+| HEVC | 11 MiB | 19 MiB | 24 |
+| VP9 | 0.6 MiB | 1.1 MiB | 7 |
+
+When a request is refused, the daemon fails that decoder's sequence header
+and goes on with the others.
+
+The effective MT6789 DT puts VDEC and VDEC_FMT on larb4 ports 0 through 13
+and VENC on larb7 ports 0 through 12. After power and bus acknowledgments,
+mtkvcu sets those ports' MMU_EN and BANK_SEL(1). It verifies each write and
+preserves the other fields. It then writes what the stock driver writes when
+the larb resumes, as the larb lost it with its power: how many requests each
+port may have outstanding (`mtk_smi_larb_mt6789_bwl`), the command throttle
+and the ports' bandwidth throttle.
+
+The ports then translate until the codec's power is off. A codec can still
+be at a picture when its power goes (its daemon died, or the tablet goes to
+sleep), and in bypass its IO addresses would go out as physical ones. So
+nothing sets a live port back to bypass, as nothing does in the stock driver
+(`mtk_smi_larb_suspend`, `mtk-smi.c:4748`): the bus protection closes first
+and the power takes the larb's settings. While the power is not verified
+off, the power vote and the DMA table stay. Command queue execution and
+frame submission are separate requirements for hardware video.
 
 ## 4. Running the stock daemon on Windows (`vcodec/host`)
 
@@ -450,7 +514,29 @@ library for AArch64 Linux and Windows ARM64:
   daemon reads it to find its library's data and maps the shared memory
   over it;
 - `/proc/device-tree/chosen/atag,devinfo` is LK's devinfo as VCU0's
-  `DVIN` gave it (section 6), and is not there when there is none.
+  `DVIN` gave it (section 6), and is not there when there is none. At its
+  first picture the stock library has `libmtk_drvb.so` check all 884 bytes,
+  and ends its own process when they are not LK's (`[DRVB]` lines in the
+  log). Capability queries and INIT do not depend on that.
+
+### Memory
+
+- **Service buffers** (`VCU_MVA_ALLOCATION`, `VCU_PA_ALLOCATION`) are the
+  service's own pages, write-combined as `mtk_vcu.c` maps them, and mtkvcu
+  pins them. The stock files flush only what they asked for as cached, and
+  the allocation does not say which that is. A load or store exclusive
+  faults on such memory: the stock files have no load exclusive of their
+  own, and their locks, which are vcuhost's code, lie in heap memory.
+- **A picture's buffers** are mtkvcu's. The stock files map the bitstream
+  by the IO address the message carries. vcuhost passes an address that is
+  none of its own to mtkvcu (`IOCTL_MTKVCU_MAP`), which maps the whole
+  buffer into the service once and takes the view back before it frees the
+  pages or the service goes.
+- **A page for GCE** is mapped by its plain physical address with no
+  mapping type set, and freed with that address in `iova` as well.
+- **Cache requests** name a range inside a buffer. mtkvcu does the whole
+  buffer that holds it, as `mtk_vcodec_mem.c` does; `VCU_CACHE_FLUSH_ALL`
+  has no payload.
 
 ### Automatic startup in Windows
 
@@ -477,6 +563,11 @@ the PnP VCU interface and writes `mtkvcu transport attached` when it has
 opened the driver. The decoder's own capability query still depends on
 the driver and the real boot data. A stop interrupts the host wait, then
 process exit releases the VCU file so mtkvcu runs its cleanup callback.
+Registration also sets the service's failure action: when the process ends
+without a stop, Windows starts it again after 5 s, as Android's init does
+with the daemon (`v3avpud-64b.rc` has no `oneshot`). An open decoder is
+lost then, and the application has to open a new one. The log of the run
+that ended is kept beside the new one, as `vcuhost.log.old`.
 The direct `--driver` console path is also available for diagnostics
 under LocalSystem when the service is stopped.
 
@@ -486,8 +577,8 @@ under LocalSystem when the service is stopped.
 |---|---|---|
 | `tools/stock-vcodec/test-stock-vcodec.py` | CI (vcodec.yml) | the extractor on a package built from made-up files through every step: EROFS with LZ4, LP metadata, sparse image, archive; wrong hashes write nothing |
 | `vcodec/tests/fakevpud/check.py` | CI, AArch64 Linux and Windows ARM64 runners | a made-up daemon built with clang's Android target and packed relocations runs on vcuhost; its library checks constructors, relocations, printf with doubles, a `va_list` made by Android code, scanf, threads, mutexes, conditions, once, semaphores and realloc from the Android side; its capability answers come back through the shared memory; it reads the devinfo file as the stock decoder does: LK's bytes arrive, and none, an empty buffer or bytes that are not LK's devinfo leave no file; with what `tests/mtkvdec-host` sends for each test stream (`make plans`), mtkvcu's decoder messages (`vdec_core.c`) drive a made-up H.264, HEVC and VP9 decoder (the repository's parsers) in the daemon: each frame holds the picture and the very bytes sent, every picture is on the display list after its decode but hidden VP9 frames, the frames the decoder holds are exactly the next picture's DXVA references (VP9's reference slots; for HEVC they hold those and are among the current picture's and itself), HEVC pictures into a surface the decoder still has go into spare frame buffers and are copied into their surfaces during the same decode, a flush gives every frame back; references the decoder does not hold, a surface it holds (for HEVC, one of the picture's own references), an instance of another codec (also HEVC and VP9 plans on an H.264 instance) and broken plans fail; mtkvcu's encoder messages (`venc_core.c`, driven by `vcuhost --encode`) drive a made-up H.264 encoder (key frames of PCM macroblocks, skipped P frames, an SEI with what it read), synchronous and asynchronous: every frame comes back once and in order, encoded from its own pixels with the configuration it was sent with through forced key frames and changes of bitrate, frame rate, period and QP, an asynchronous encoder's key frames come back in two bitstream buffers, one of them asked for, and both give the same stream; free list entries for buffers mtkvcu did not give are not taken; an unknown profile, a codec the encoder refuses and a bitstream buffer too small fail; on Linux FFmpeg decodes each stream to the pictures sent and reads its profile, level, size and colour description |
-| `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in WinPE from the Windows 11 ARM64 ISO under QEMU. It checks TPIDR_EL0, strict loading, constructors, capability queries and codec instance handshakes. The optional SCM controller starts and stops the service twice while the guest has no VCU device. |
-| `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; vcuhost's `IOCTL_MTKVCU_DEVINFO` client (`vcodec/host/vcu_driver.c`) against mtkvcu's keeping of `DVIN`'s answer and its answer to the ioctl, through `METHOD_BUFFERED`'s copies: LK's bytes and the most mtkvcu keeps arrive whole, none and bad answers give none, a handle that is not the service's and a buffer too small for the bytes are refused; the record's names in the decoder (section 5) |
+| `vcodec/tests/winpe/winpe-check.py` | locally (the disk holds the stock files) | the stock daemon in WinPE from the Windows 11 ARM64 ISO under QEMU. It checks TPIDR_EL0, strict loading, constructors, capability queries and codec instance handshakes. The optional SCM controller starts and stops the service twice while the guest has no VCU device; then the app is registered as Setup does it, its process is ended, and it runs again after 5 s with the first log kept, while a stop holds. |
+| `tests/mtkvcu-host` | CI (vcodec.yml), GCC with AddressSanitizer and UBSan, and Clang | mtkvcu's IOMMU part against a model of the IOMMU and larbs (section 3); the checks on `DVIN`'s answer (`vcu_devinfo.h`) that mtkvcu and vcuhost share; vcuhost's `IOCTL_MTKVCU_DEVINFO` client (`vcodec/host/vcu_driver.c`) against mtkvcu's keeping of `DVIN`'s answer and its answer to the ioctl, through `METHOD_BUFFERED`'s copies: LK's bytes and the most mtkvcu keeps arrive whole, none and bad answers give none, a handle that is not the service's and a buffer too small for the bytes are refused; vcuhost's buffers and mappings (`vcodec/host/vcu_device.c`) with the requests in the form the stock library makes them; codec power, interrupts, GCE packets and the register accesses (section 7); the record's names in the decoder (section 5) |
 
 The parameter sets of section 2 are tested on the host
 (`tests/mtkvdec-host`, CI in vcodec.yml) against the H.264 streams in
@@ -558,10 +649,11 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 | 0xE6 | VCU_HELLO | firmware version, first 4 bytes | decoder capability | encoder capability | hellos since start |
 | 0xE7 | VCU_IPI_TIMEOUT | IPI id | message id | instance | ms waited |
 | 0xE8 | VCU_IRQ | 1 VDEC, 2 VENC | sampled status | wait or interrupt failure | |
-| 0xE9 | VCU_MAP | mmap offset, low | length | | |
+| 0xE9 | VCU_MAP | IO address of the picture's buffer the service maps, low | length | mappings so far; recorded for the first 8 and every 64th | |
 | 0xEA | VCU_LEASE | 1 display lease acquired, 2 released | acquired: window base; released: maps, unmaps << 16 | acquired: framebuffer address, low; released: invalidations, timeouts << 16 | acquired: framebuffer bytes; released: faults, port switches << 16 |
 | 0xEB | VCU_DEVINFO | 0 none (no `DVIN`, or an empty buffer), 1 served, 2 `DVIN` failed or not LK's devinfo; the status is the evaluation's | bytes served | the count (word 0) | word 3, the codec's eFuse word |
 | 0xEC | VCU_DECODE | 1 for OPEN, recorded for the first 8 requests and every 64th thereafter | codec (`enum mtk_codec_type`) | width, height << 16 | OPEN requests so far |
+| | | 2 for the first register access of a service session that the policy refuses (section 7) | offset | 1 read, 2 write | value |
 | 0xED | VCU_CODEC_POWER | failed action (0 get, 1 put, 2 drop instance, 3 drain) | 0 VDEC, 1 VENC (both on drain) | instance ID | retained Vcore request in µV |
 | 0xEE | VCU_GCE | 0 VDEC, 1 VENC | GCE client index | flush order | error result |
 | 0xEF | VCU_STOP | messages sent | timeouts | hellos | buffer cleanup result |
@@ -572,12 +664,14 @@ own Device Parameters key (`ACPI\HANA67C8\<instance>`), writer `V`
 |---|---|---|---|---|
 | 0 | the IOMMU as found, before any write | page table base | control (0x110) | `INT_CONTROL0`, `INT_MAIN_CONTROL` << 16 |
 | 1 | the OVL ports as found | larb0 port 1, port 2 << 16 | larb1 port 0, port 1 << 16 | `FAULT_ST1` |
-| 2 | taken (status: the first invalidation's) | page table base written | table address bits 63 to 32 | second-level tables |
+| 2 | taken (status: whether the base holds the table) | page table base written | page table base read back; mtkvcu 1.0.93.0 and before wrote 0 here | second-level tables |
 | 3 | a table in use, left alone, no lease (case B) | page table base | OVL ports translating, a bit each in event 1's order | |
-| 4 | restored at D0 entry | page table base read back | | |
+| 4 | the table in place again after D3 | page table base read back | 0 at mtkvcu's own D0 entry, 1 earlier, for the display's `Ports` | times since the start that DISP's power had taken the table |
 | 5 | given up at stop | faults | last `FAULT_ST1` | last fault address |
 | 6 | no memory for the tables | bytes asked for | | |
 | 7 | no GSIV 335 among the interrupts: not taken | interrupts | first vector | last vector |
+| 8 | the interrupts turned off for 10 s (section 3); the first 8 times and every 64th | times so far | last `FAULT_ST1` | last fault address |
+| 9 | SMI common as found, before the IOMMU is taken; the stock kernel's values are 0xB, 0x4F1, 0x4514 and 0xE100E10 | `SMI_L1LEN` (0x100), `SMI_DCM` (0x300) << 16 | `SMI_BUS_SEL` (0x220) | `SMI_M4U_TH` (0x234) |
 
 `tools/mt6789-record.py` decodes it with these names, from the raw value,
 a `reg export` of VCU0's key or an offline hive; `tools/device-round`
@@ -670,7 +764,12 @@ the cached byte, word 49 is 0xEEEEEEEE, words 212 to 219 are 0).
   2048x1088, with `vendor.mtk.vcodec.720p` at its default), bit 8 turns
   HEVC off, bit 10 VP9, bit 12 10-bit decoding. When the file cannot be
   read the decoder takes 1920x1088 and keeps HEVC, VP9 and 10-bit.
-  Encoder: bits 8 and 13; its limit is 2560x1440 either way.
+  Encoder: bits 8 and 13; its limit is 2560x1440 either way. mtkvcu
+  takes what it tells the UMD about the decoder from the same bits
+  (`vcu_devinfo_picture`). On the tablet word 3 is 0x40004000: 2560x1440,
+  with HEVC, VP9 and 10-bit.
+- `libmtk_drvb.so` checks all 884 bytes before the first picture
+  (section 4).
 - `libvcodec_oal.so` reads word 20 (byte 0x54, the chip code register at
   0x08000000), from `/sys/bus/platform/drivers/dev_info/dev_info` first.
 
@@ -753,9 +852,9 @@ tests). The codec service takes it with `IOCTL_MTKVCU_DEVINFO`, and
 vcuhost serves it as `/proc/device-tree/chosen/atag,devinfo`
 (`libvcodec_oal.so` falls back to it when the `dev_info` file is absent).
 An empty or invalid `DVIN` result leaves the file absent. Capability
-queries and the instance handshake can still complete. The pinned
-stock library's first-picture validation requires a successful run
-with the actual boot data. `VCU_DEVINFO` records the acquisition result
+queries and the instance handshake can still complete, but no picture:
+the stock library's check needs LK's own bytes, so decoding with the stock
+files only works on the tablet. `VCU_DEVINFO` records the acquisition result
 (section 5). `vcuhost --devinfo-driver` takes them from mtkvcu
 that way, as the service will (as SYSTEM, while no other service holds
 mtkvcu: the handle is the service's, and is closed again), so the stock
@@ -787,6 +886,17 @@ OPP voltage covering the selected rate. The higher request wins if
 both engines are powered. The provider permits a selector change while
 its gate is closed. MAINPLL itself is shared and read-only.
 
+MAINPLL / 10 is 218 MHz, the lowest of the stock decoder's operating
+points (`throughput-min` of `vdec@16000000`). The stock kernel picks the
+operating point from the picture size and the frame rate, 637 cycles for a
+macroblock of H.264, HEVC or VP9 (`throughput-table`,
+`vdvfs_vqos/vcodec_dvfs.c`): 156 MHz for 1920x1080 at 30 pictures a second,
+275 MHz for 2560x1440 at 30, 312 MHz for 1920x1080 at 60. The last two run
+at its 312 MHz point, which is a UNIVPLL output that the lease cannot read
+back yet, so they would be late here. DXVA names no frame rate; for a player
+that names none the stock kernel takes 30 above 1280x720
+(`max-op-rate-table`), which makes 218 MHz its own choice up to 1920x1080.
+
 After the Vcore request succeeds, the driver selects the top clock,
 powers the island, opens its local gates, releases SRAM and clears the
 two bus protections. Shutdown restores protection first and verifies
@@ -795,7 +905,9 @@ be confirmed, the provider retains the vote and quarantines the token.
 
 Codec IPI lock and power messages hold the corresponding instance's
 references. File and daemon cleanup release those references. D0 exit
-closes admissions and drains codec routes and power before releasing DISP.
+lets the decode in progress end (120 ms at most, as the stock kernel waits
+before a sleep, `mtk_vcodec_dec_drv.c:396`), closes admissions and turns the
+codecs off before releasing DISP.
 The final D0 exit detaches the multimedia IOMMU table while DISP is held.
 ReleaseHardware unmaps MMIO. If detachment could not be verified, it
 retains the backing pages until restart. Firmware-owned running islands
@@ -838,7 +950,8 @@ The --check-session operation in that mode stops after INIT and DEINIT.
 The Windows service reserves an inaccessible marker for a VDEC register
 window requested through the stock mmap interface. The ARM64 exception
 handler recognizes the scalar 32-bit loads and stores used by the VDEC
-HAL. It checks the instruction against an executable vendor ELF segment
+HAL, those with a register offset included. It checks the instruction
+against an executable vendor ELF segment
 and checks the effective address against the marker. A typed
 `IOCTL_MTKVCU_VDEC_REG32` carries a VDEC-relative word offset, operation
 and value to mtkvcu. A query on the same interface verifies compatibility
@@ -848,9 +961,17 @@ mtkvcu maps the selected VDEC pages in kernel space from VCU0's translated
 resources. The request must come from the service process that opened the
 file. A transfer requires the active decoder hardware lock and verified
 IOMMU route while the codec is powered. Transfers are serialized with
-power-down and with command-queue admission. The CPU policy protects the
-clock controls, larb routing and the registers involved in the kernel's
-completion and interrupt-acknowledgement protocol.
+power-down and with command-queue admission.
+
+`drivers/mtkvcu/vdec_mmio.h` is the policy, one list of pages for the CPU
+and for GCE packets: the codec node's register resources and the pages at
+0x16022000, 0x16024000 and 0x16029000, which the stock library uses
+besides. Of VDEC_SYS only the two registers it writes are open, with the
+value it writes. The CPU may not write the registers of the kernel's
+completion and interrupt-acknowledgement protocol; HEVC may set the other
+bits of the acknowledgement word. The larb and the gaps are closed. The
+first access refused in a service session is recorded (`VCU_DECODE`
+event 2).
 
 Portable checks cover register-window negotiation, omitted pages, the
 CPU word encodings and the device's admission checks. An ARM64 WinPE
@@ -943,8 +1064,9 @@ loaded, its first H.264 START reports vendor status 0x1004 before the
 utility library's stack protection check terminates the host. The
 native decoder query therefore leaves the profile mask empty when the
 validated boot data has no words, and SUBMIT returns DEVICE_NOT_READY.
-Actual frame execution needs a run with the firmware's boot data and
-the VDEC register resources.
+Made-up bytes of the right shape do not help: the check fails with status
+0x1000 and the library ends the process. Actual frame execution needs a run
+with the firmware's boot data and the VDEC register resources.
 
 ## 9. Only the tablet can show
 
@@ -953,11 +1075,14 @@ the VDEC register resources.
   answers queries but never decodes.
 - Power: that the VDEC and VENC sequences come up under SPM0's lease and
   the parent domain stays on for the display.
-- The IOMMU: that the firmware leaves no table in use (`VCU_IOMMU`
-  events 0 and 1), that taking it does not disturb scanout, and that the
-  display's ports translate through the lease.
-- That the firmware's `DVIN` carries the eFuse words, and whether NV12
-  output is written by the decoder or needs the MM21 pass.
+- The IOMMU. Shown already: the firmware leaves no table in use, and
+  taking the IOMMU with the display's ports in bypass leaves the picture
+  alone. Still open: that the display's ports translate through the lease,
+  any codec DMA, and that the table is in place again after a sleep
+  (`VCU_IOMMU` event 4).
+- That the stock library accepts the words of the firmware's `DVIN` (no
+  `[DRVB]` line at the first picture), and whether NV12 output is written
+  by the decoder or needs the MM21 pass.
 - That the stock daemon's messages and VSI have the layout of the 6.12
   GPL headers `vcu_uapi.h` follows, and that it keeps references and
   gives frames back as the made-up decoder does: an HEVC frame the next
@@ -977,6 +1102,11 @@ the VDEC register resources.
 ## 10. Open questions
 
 - How to request and release a measured DVFSRC floor alongside other clients.
+- The decoder above 218 MHz (section 7): SPM0's codec lease would have to
+  let mtkvcu read UNIVPLL back, and DXVA does not say the frame rate, so
+  the time a picture takes has to be measured first.
+- Whether SMI common needs the stock kernel's settings (section 3). If the
+  recorded values differ, the display's owner has to write them.
 - Validate the original library's first START with the tablet's boot data,
   then verify register access and output on the tablet, including GCE
   and direct codec interrupts.

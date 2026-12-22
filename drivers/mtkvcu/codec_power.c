@@ -203,16 +203,9 @@ static int island_off(struct codec_power *p, enum codec_engine engine)
 	const struct domain *d = &domains[engine];
 	struct codec_island *s = &p->island[engine];
 
-	/* The larb registers need the live island. The caller quiesces
-	 * frame submission before releasing its hardware lock. */
-	if (s->route_pending) {
-		if (power_status(p, d, d->status) || p->ops->route(p->ctx, engine, 0)) {
-			(void)protect(p, d, 1);
-			return -1;
-		}
-		s->route_pending = 0;
-	}
 	if (s->domain_written) {
+		/* The bus first, whatever the codec is still at, as in the
+		 * stock kernel (mtk-scpsys.c:825). Its larb translates on. */
 		if (protect(p, d, 1))
 			return -1;
 		if (s->sram_written &&
@@ -230,9 +223,11 @@ static int island_off(struct codec_power *p, enum codec_engine engine)
 		    ctl_bits(p, d, ON2, 0) || power_status(p, d, 0))
 			return -1;
 	}
+	if (s->routed && p->ops->route(p->ctx, engine, 0))
+		return -1;
 	if (s->mux_changed && top_clock(p, d, s->mux_saved))
 		return -1;
-	s->domain_written = s->sram_written = s->gates_read = s->mux_changed = 0;
+	s->domain_written = s->sram_written = s->gates_read = s->mux_changed = s->routed = 0;
 	return 0;
 }
 
@@ -293,9 +288,8 @@ static int island_on(struct codec_power *p, enum codec_engine engine)
 	s->mux_saved = (mux >> d->shift) & 0x8fu;
 	result = enable_island(p, d, s);
 	if (!result) {
-		/* The larb is accessible after releasing bus protection. Keep
-		 * a journal even when only some port writes completed. */
-		s->route_pending = 1;
+		/* The larb is accessible after releasing bus protection. */
+		s->routed = 1;
 		result = p->ops->route(p->ctx, engine, 1);
 	}
 	if (result) {

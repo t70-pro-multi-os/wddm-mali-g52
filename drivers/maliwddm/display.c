@@ -12,6 +12,9 @@
  */
 #include "maliwddm.h"
 #include "wddm2.h"
+#ifdef MALI_SOC_MT6789
+#include "mtdisp.h"
+#endif
 #include <acpiioct.h>
 
 static UINT BytesPerPixel(D3DDDIFORMAT F)
@@ -395,7 +398,11 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     A->FbVa = (PUCHAR)MmMapIoSpaceEx(pa, A->FbSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (A->FbVa == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    A->SourceVisible = TRUE;
+    /* Invisible, so black, until dxgkrnl has the first frame and says
+     * otherwise ("PnP start operation", Plug and Play (PnP) in WDDM 1.2 and
+     * later). */
+    RtlZeroMemory(A->FbVa, A->FbSize);
+    A->SourceVisible = FALSE;
     A->PathActive = TRUE;
     MwVopPeekStart(A);
     /* HDMI hot-plug (hpd.c): the setting, and at level 3 the framebuffer for
@@ -499,6 +506,11 @@ void MwVopPeekStart(MW_ADAPTER *A)
 
 void MwDisplayStop(MW_ADAPTER *A)
 {
+    /* The next owner starts from black, once MwScanStop has put the
+     * framebuffer on the screen ("PnP stop operation", Plug and Play (PnP)
+     * in WDDM 1.2 and later). */
+    if (A->FbVa != NULL)
+        RtlZeroMemory(A->FbVa, A->FbSize);
     MwVxStop(A);
     MwScanStop(A);
     MwVxFree(A);
@@ -526,8 +538,11 @@ NTSTATUS APIENTRY MwStopDeviceAndReleasePostDisplayOwnership(IN_CONST_PVOID Mini
                                                    PDXGK_DISPLAY_INFORMATION DisplayInfo)
 {
     MW_ADAPTER *dev = (MW_ADAPTER *)MiniportDeviceContext;
-    UNREFERENCED_PARAMETER(TargetId);
     *DisplayInfo = dev->Fb;
+    /* The display that stays on: what dxgkrnl handed over after a boot names
+     * none (D3DDDI_ID_UNINITIALIZED). The child is no ACPI device. */
+    DisplayInfo->TargetId = TargetId;
+    DisplayInfo->AcpiId = 0;
 #ifdef MALI_SOC_MT6789
     MwMt6789DisplayBack(dev, DisplayInfo);
 #endif
@@ -660,8 +675,13 @@ NTSTATUS APIENTRY MwIsSupportedVidPn(IN_CONST_HANDLE hAdapter, DXGKARG_ISSUPPORT
     if (!NT_SUCCESS(st))
         return st;
     st = vidpn->pfnAcquireSourceModeSet(Arg->hDesiredVidPn, 0, &set, &setIf);
-    if (!NT_SUCCESS(st))
+    if (st == STATUS_NO_MEMORY)
         return st;
+    if (!NT_SUCCESS(st)) {
+        /* No path from our source: nothing in it to refuse (bdd_dmm.cxx). */
+        Arg->IsVidPnSupported = TRUE;
+        return STATUS_SUCCESS;
+    }
     st = setIf->pfnAcquirePinnedModeInfo(set, &pinned);
     /* Supported if nothing is pinned yet, or what is pinned is one of ours.
      * A smaller source mode cannot have identity scaling. */
@@ -929,11 +949,14 @@ NTSTATUS APIENTRY MwSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
         }
     }
     /* Invisible means blank: clear the framebuffer once, and show it if
-     * the window was on a primary. HdmiDiag 2 keeps its pattern. */
+     * the window was on a primary. HdmiDiag 2 keeps its pattern. Under
+     * CopyLock, or a copy under way puts its picture back after this. */
     if (!Arg->Visible && dev->FbVa != NULL && !dev->Hdmi.Hold && MwHpdFbEnter(dev)) {
+        ExAcquireFastMutex(&dev->CopyLock);
         RtlZeroMemory(dev->FbVa, dev->FbSize);
         dev->Hdmi.ToFbFrom = 1;
         MwScanToFb(dev);
+        ExReleaseFastMutex(&dev->CopyLock);
         MwHpdFbLeave(dev);
     }
     /* Visible again: the current primary back on the screen if it is
@@ -941,12 +964,16 @@ NTSTATUS APIENTRY MwSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
      * keeps the primary from being freed under it. PASSIVE_LEVEL. */
     if (Arg->Visible) {
         ExAcquireFastMutex(&dev->CopyLock);
-        if (MwScanUsable(dev, dev->ScanAlloc))
+        if (MwScanUsable(dev, dev->ScanAlloc)) {
             MwScanFlip(dev, dev->ScanAlloc);
-        else if (dev->Hdmi.Switch && dev->ScanAlloc != NULL)
-            /* Not scanned out: copy it again at the next vsync, or the
-             * framebuffer cleared above stays black until the next flip. */
+        } else if (dev->ScanAlloc != NULL) {
+            /* Not scanned out: copied again, or the framebuffer cleared
+             * above stays black until the next flip. The copy thread is
+             * woken here: with its vsync off no tick does (command.c). */
             InterlockedExchange(&dev->ShownSeq, dev->FlipSeq - 1);
+            if (dev->CopyThread != NULL && InterlockedCompareExchange(&dev->CopyBusy, 1, 0) == 0)
+                KeSetEvent(&dev->CopyEvent, IO_NO_INCREMENT, FALSE);
+        }
         ExReleaseFastMutex(&dev->CopyLock);
     }
     return STATUS_SUCCESS;
@@ -1058,8 +1085,11 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
         dev->Hdmi.LastUpdPath = upd;
         MwLog(dev, L"Upd_Path", upd);
     }
-    if (MwSrcIn(dev, Arg->VidPnPresentPathInfo.VidPnSourceId) != 0)
-        return STATUS_SUCCESS;          /* the panel's source is the driver's 0 wherever Windows put it */
+    {
+        ULONG src = MwSrcIn(dev, Arg->VidPnPresentPathInfo.VidPnSourceId);
+        if (src != 0)                   /* the panel's source is the driver's 0 wherever Windows put it */
+            return MwDualSrcOk(dev, src) ? STATUS_SUCCESS : STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY;
+    }
     /* HdmiDuplicate: the source's picture follows the primary clone path,
      * which is the second display's (the first path of the clone; "the
      * content in the video present source will always match the
@@ -1078,17 +1108,17 @@ NTSTATUS APIENTRY MwUpdateActiveVidPnPresentPath(IN_CONST_HANDLE hAdapter,
     if (deg == ~0u && r != D3DKMDT_VPPR_UNINITIALIZED && r != D3DKMDT_VPPR_NOTSPECIFIED &&
         r != D3DKMDT_VPPR_UNPINNED) {
         MwLog(dev, L"Fail_UpdatePathRotation", (ULONG)r);
-        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+        return STATUS_GRAPHICS_PATH_CONTENT_GEOMETRY_TRANSFORMATION_NOT_SUPPORTED;
     }
     /* The scaling of a smaller source mode can change here too. */
     if (!dev->Hdmi.Switch && !IsNative(dev, dev->SrcWidth, dev->SrcHeight)) {
         UINT how = SclFromPath(Arg->VidPnPresentPathInfo.ContentTransformation.Scaling);
         if (how == MW_SCL_IDENTITY) {
             MwLog(dev, L"Fail_UpdatePathScaling", how);
-            return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+            return STATUS_GRAPHICS_PATH_CONTENT_GEOMETRY_TRANSFORMATION_NOT_SUPPORTED;
         }
         if (how != MW_SCL_DEFAULT_ && !MwScanScale(dev, dev->SrcWidth, dev->SrcHeight, how))
-            return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+            return STATUS_GRAPHICS_PATH_CONTENT_GEOMETRY_TRANSFORMATION_NOT_SUPPORTED;
     }
 #ifdef MALI_SOC_MT6789
     {
@@ -1166,8 +1196,20 @@ NTSTATUS APIENTRY MwSystemDisplayEnable(IN_CONST_PVOID MiniportDeviceContext,
     UNREFERENCED_PARAMETER(Flags);
     if (dev->FbVa == NULL)
         return STATUS_UNSUCCESSFUL;
+    /* "Cancel all GPU operations" is the first step dxgkrnl's documentation
+     * asks for here. Register writes only: any IRQL, no other processor. */
+    if (dev->Csf == NULL && dev->Gpu.Regs != NULL && dev->Gpu.Ready) {
+        if (dev->Running)
+            MkJobHardStop(&dev->Gpu, dev->RunningSlot);
+        MkGpuStop(&dev->Gpu);
+    }
     dev->Hdmi.ToFbFrom = 7;
     MwScanToFb(dev);            /* the bugcheck screen is drawn in the framebuffer */
+#ifdef MALI_SOC_MT6789
+    /* A dark panel that cannot be lit from here fails the call. */
+    if (!MwPanelBugcheck(dev))
+        return STATUS_UNSUCCESSFUL;
+#endif
     /* Rotated, the screen is the size Windows sees (bdd.cxx does the same),
      * and SystemDisplayWrite turns it. A smaller source mode: its size, in
      * the top left of the framebuffer, which the window scales up as it

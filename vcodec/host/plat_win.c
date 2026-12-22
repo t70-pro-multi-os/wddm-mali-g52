@@ -55,6 +55,7 @@ IMP BOOL ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
 IMP HANDLE CreateFileW(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
 IMP BOOL SetFilePointerEx(HANDLE, LARGE_INTEGER, LARGE_INTEGER *, DWORD);
 IMP BOOL GetFileSizeEx(HANDLE, LARGE_INTEGER *);
+IMP BOOL MoveFileExW(const WCHAR *, const WCHAR *, DWORD);
 IMP DWORD GetLastError(void);
 IMP int MultiByteToWideChar(unsigned, DWORD, const char *, int, WCHAR *, int);
 IMP long SetThreadDescription(HANDLE, const WCHAR *);
@@ -123,7 +124,8 @@ void plat_release(void *p, size_t len)
 
 void *plat_map(size_t len, int prot)
 {
-	return VirtualAlloc(0, len, MEM_RESERVE | MEM_COMMIT, prot_of(prot));
+	return VirtualAlloc(0, len, MEM_RESERVE | MEM_COMMIT,
+			    prot_of(prot) | (prot & PLAT_WC ? 0x400 /* PAGE_WRITECOMBINE */ : 0));
 }
 
 void plat_flush_icache(void *p, size_t len)
@@ -393,6 +395,15 @@ int64_t plat_seek(intptr_t h, int64_t off, int whence)
 int plat_close(intptr_t h)
 {
 	return CloseHandle((HANDLE)h) ? 0 : -9;
+}
+
+int plat_rename(const char *from, const char *to)
+{
+	WCHAR old[1024], new[1024];
+
+	if (widen(from, old, 1024) || widen(to, new, 1024))
+		return -36;
+	return MoveFileExW(old, new, 1 /* MOVEFILE_REPLACE_EXISTING */) ? 0 : -5;
 }
 
 /* mtkvcu's answers as errno: its NTSTATUS comes back as the Win32 error. */

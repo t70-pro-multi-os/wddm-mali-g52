@@ -35,23 +35,29 @@
  * returns once the range is invalidated, or STATUS_IO_TIMEOUT when the
  * IOMMU did not say so (everything is then invalidated, unconfirmed).
  *
- * Ports: any IRQL up to the display's interrupt; register writes only.
- * Ovl 0 is OVL0 (larb0 ports 1 and 2), 1 is OVL0_2L (larb1 ports 0 and 1).
- * Sets or clears F_MMU_EN on both, in the display's domain; idempotent.
+ * Ports: any IRQL up to the display's interrupt. Ovl 0 is OVL0 (larb0
+ * ports 1 and 2), 1 is OVL0_2L (larb1 ports 0 and 1). Sets or clears
+ * F_MMU_EN on both, in the display's domain; idempotent. If DISP was off
+ * and the table with it, a Translate at APC_LEVEL or below puts the table
+ * back first; above that it changes nothing and returns
+ * STATUS_DEVICE_NOT_READY, as every call without a valid lease does.
  *
  * Faults: DISPATCH_LEVEL or below. Translation faults in the display's
  * domain since Acquire, and the last faulting IO address. The IOMMU's
  * interrupt records and clears them; it never resets the IOMMU or
- * switches a port.
+ * switches a port. A second one within a second turns the interrupt off
+ * for 10 s, as in the stock driver: the count stands still, not at zero.
  *
  * Release (PASSIVE_LEVEL): ports still translating go back to bypass,
  * then the window's and the framebuffer's entries go and are invalidated,
  * and the window's tables go back to mtkvcu's pool.
  *
- * Power: the IOMMU and larbs 0 and 1 are in the DISP domain. mtkvcu
- * restores the IOMMU and the leased ports' setting whenever it enters D0;
- * until MtkSpm reports DISP's power-on to it, DISP is taken to be on
- * whenever the panel is (docs/MT6789-VIDEO.md, section 3). */
+ * Power: the IOMMU and larbs 0 and 1 are in the DISP domain, and either
+ * driver may be back in D0 first: mtkvcu puts the table and the leased
+ * ports back when it enters D0, or before that in the display's Ports
+ * call, which the display makes after every power-on, before it scans out
+ * of its window. Over a sleep and a shutdown the lease keeps the table and
+ * the ports as they are (docs/MT6789-VIDEO.md, section 3). */
 static const GUID GUID_DEVINTERFACE_MTK_MM_IOMMU =
     {0x5988b46a,0x2e4c,0x4521,{0xbd,0x61,0x9f,0x38,0x7e,0x29,0xa9,0xce}};
 static const GUID GUID_MTK_MM_IOMMU_DISPLAY_INTERFACE_V1 =

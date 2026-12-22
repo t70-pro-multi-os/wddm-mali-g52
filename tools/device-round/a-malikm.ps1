@@ -5,8 +5,9 @@
 #   powershell -ExecutionPolicy Bypass -File <bundle>\device-round\a-malikm.ps1 [-KeepInstalled] [-Force] [-Probation N]
 #
 # Steps, each logged to results\A-<time>\round.log before it runs:
-#   checks     our driver packages in the store (none of mtkmali*.inf or
-#              maliwddm.inf may be there), GPU0 and its ranges, SPM0
+#   checks     our driver packages in the store (none of mtkmali*.inf,
+#              mtkdisplay.inf or maliwddm.inf may be there), GPU0 and its
+#              ranges, SPM0
 #   install    GPU0 disabled, malikm from <bundle>\malikm installed, put on
 #              probation (Mt6789Probation = N, 3 unless -Probation says
 #              otherwise; 0 for none), GPU0 enabled: its first start is
@@ -40,8 +41,6 @@ $pkg = Join-Path $Bundle 'malikm\malikm.inf'
 $mesa = Join-Path $ToolDir 'mesa'
 $arm = Join-Path $ToolDir 'arm64'
 $dll = Join-Path $mesa 'libgallium_d3d10.dll'
-# Copies of test programs under other names, outside the round's folder.
-$bin = Join-Path $Bundle 'results\bin'
 $script:bad = 0
 $script:info = 0
 $script:up = $false
@@ -52,10 +51,11 @@ $script:triOk = $false
 $script:abort = ''
 Step 'driver packages in the store' {
   $d = @(Save-Drivers 'drivers-before.txt')
-  $old = @($d | Where-Object { $_.Original -match '^mtkmali.*\.inf$' })
+  # MtkDisplay outranks malikm on GPU0 (FeatureScore FA).
+  $old = @($d | Where-Object { $_.Original -match '^mtk(mali.*|display)\.inf$' })
   $wddm = @($d | Where-Object { $_.Original -eq 'maliwddm.inf' })
   if ($old.Count) {
-    Add-Abort "the old GPU packages are still in the store: $(($old | ForEach-Object { "$($_.Oem) $($_.Original)" }) -join ', ')"
+    Add-Abort "other packages for GPU0 are in the store: $(($old | ForEach-Object { "$($_.Oem) $($_.Original)" }) -join ', ')"
   }
   if ($wddm.Count) {
     Add-Abort "maliwddm is installed ($(($wddm | ForEach-Object { $_.Oem }) -join ', ')): run b-recover.ps1 first"
@@ -64,7 +64,6 @@ Step 'driver packages in the store' {
 }
 Step 'GPU0 present' {
   Save-Output 'gpu0-before.txt' { Get-DeviceReport "$GpuId\*" | Format-List }
-  Save-Output 'disp-before.txt' { Get-DeviceReport "$DispId\*" | Format-List }
   if (-not @(Get-GpuInstances | Where-Object { $_.Present }).Count) {
     Add-Abort "no $GpuId device: this firmware has no GPU0"
   }
@@ -111,17 +110,13 @@ Step 'remove an older malikm' { Remove-OurDriver '^malikm\.inf$' }
 Step 'install malikm (GPU0 disabled, put on probation, enabled)' {
   # Disabled first, so that the install does not start it: the probation
   # is set in the service key the install makes, before the first start.
-  foreach ($d in @(Get-GpuInstances | Where-Object { $_.Present })) {
-    & pnputil.exe /disable-device $d.InstanceId 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
-  }
+  Switch-Gpu disable
   Write-Log "  $(Get-GpuLine)"
   $c = Add-Driver $pkg
   $p = if ($Probation) { Set-Probation 'malikm' $Probation } else { 'no probation (-Probation 0)' }
   Write-Log "  $p"
   if ($p -match '^FAIL') { $script:bad++; return "pnputil exit $c; $p; GPU0 left disabled" }
-  foreach ($d in @(Get-GpuInstances | Where-Object { $_.Present })) {
-    & pnputil.exe /enable-device $d.InstanceId 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
-  }
+  Switch-Gpu enable
   "pnputil exit $c; $p"
 }
 Step 'GPU0 started with malikm' {
@@ -221,19 +216,13 @@ if ($script:gpuOk -or $Force) {
     Result 'gsso' (Run-Tool 'gsso' (Join-Path $mesa 'gsso.exe') "`"$dll`" nogs" $sync -Timeout 300)
   }
   # fl11test and indirecttest as Chromium's GPU process (docs/CHROMIUM-VIDEO.md
-  # C1): a copy named msedge.exe, --type=gpu-process, and the UMD told what
-  # maliwddm would tell it (UmdReportFL11, a WDDM 1.3 KMD).
+  # C1): --type=gpu-process, and the UMD told what maliwddm would tell it
+  # (UmdReportFL11, a WDDM 1.3 KMD).
   $fl = @{ GALLIUM_DRIVER = 'panfrost'; PAN_MESA_DEBUG = 'sync'; D3D10UMD_UMDDDI = '101'; D3D10UMD_KMT_WDDM = '1300'; D3D10UMD_UMDFL11 = '1' }
   foreach ($t in 'fl11test', 'indirecttest') {
-    $d = Join-Path $bin $t
-    New-Item -ItemType Directory -Force $d | Out-Null
-    if (Test-Path (Join-Path $arm "$t.exe")) { Copy-Item -Force (Join-Path $arm "$t.exe") (Join-Path $d 'msedge.exe') }
-  }
-  Step 'fl11test as msedge.exe --type=gpu-process, Panfrost' {
-    Result 'fl11test' (Run-Tool 'fl11test' (Join-Path $bin 'fl11test\msedge.exe') "`"$dll`" --type=gpu-process" $fl -Timeout 180)
-  }
-  Step 'indirecttest as msedge.exe --type=gpu-process, Panfrost' {
-    Result 'indirecttest' (Run-Tool 'indirecttest' (Join-Path $bin 'indirecttest\msedge.exe') "`"$dll`" --type=gpu-process" $fl -Timeout 180)
+    Step "$t --type=gpu-process, Panfrost" {
+      Result $t (Run-Tool $t (Join-Path $arm "$t.exe") "`"$dll`" --type=gpu-process" $fl -Timeout 180)
+    }
   }
   # Each architecture with its own build of the DLL: whether an x64
   # (emulated) and an x86 (WOW64) process reach malikm through Panfrost.
@@ -259,9 +248,7 @@ if ($KeepInstalled) {
   }
 } else {
   Step 'disable GPU0 (the driver stops and powers the GPU off)' {
-    foreach ($d in @(Get-GpuInstances | Where-Object { $_.Present })) {
-      & pnputil.exe /disable-device $d.InstanceId 2>&1 | Out-File -Encoding utf8 -Append (Join-Path $script:Out 'pnputil.txt')
-    }
+    Switch-Gpu disable
     Start-Sleep -Seconds 3
     Get-GpuLine
   }

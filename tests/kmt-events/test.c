@@ -25,7 +25,11 @@
  * timestamps. Either way, the timestamps: the frequency and the timestamp
  * through MW_ESCAPE_GPU_TIMESTAMP (carried forward while the KMD cannot
  * read it), and MW_CMD_CYCLE_COUNT on the chains that ask, a vertex/tiler
- * chain kept to be merged with its fragment chain too.
+ * chain kept to be merged with its fragment chain too. Then more buffers than
+ * the lists of a context hold, which grow with a render or do not, and the
+ * buffers a failed render hands back; last, the Direct3D runtime's devices,
+ * which reach the KMD through the runtime's callbacks: those the driver may
+ * not bind, and more of them than any table with an end would take.
  *
  *   test.exe            with completion events and the GPU's timestamps;
  *                       the checks must hold
@@ -40,6 +44,8 @@
 #include <windows.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
+#include <d3d9types.h>   /* d3dumddi.h uses the D3D9 types */
+#include <d3dumddi.h>
 #include <errno.h>
 #include <io.h>
 #include <stdint.h>
@@ -61,6 +67,10 @@ typedef NTSTATUS (APIENTRY *KMT_FN)(void *);
 #define M_NOT_READY ((NTSTATUS)0xC00000A3L)     /* STATUS_DEVICE_NOT_READY */
 
 int malikm_open(void);
+int malikm_bind_d3dddi(HANDLE hRTAdapter, HANDLE hRTDevice, const void *pKTCallbacks,
+                       const void *pDXGIBaseCallbacks);
+void malikm_bind_done(void);
+void malikm_unbind_d3dddi(void *hRTDevice);
 
 /* The shim's log and its slow-call log (src/util/mali_slow.h), which
  * d3d10umd, the OpenGL ICD and panvk otherwise provide. */
@@ -97,12 +107,24 @@ mali_slow_log(uint64_t ticks, const char *op, const char *fmt, ...)
 #define ADAPTER 0x100
 #define DEVICE 0x200
 #define CONTEXT 0x300
-#define MAX_ALLOCS 64
+#define MAX_ALLOCS 1200
 #define MAX_EVENTS 256
+#define LIST_FIRST 256       /* the KMD's, DXGK_CONTEXTINFO */
+#define LIST_MAX 4096
 
-static uint8_t cmdbuf[4096];
-static D3DDDI_ALLOCATIONLIST alist[256];
-static D3DDDI_PATCHLOCATIONLIST plist[256];
+/* A context's buffers: a Render reads one set and hands back the other, its
+ * lists as long as asked for, or with mock_grow 0 as they were at first. */
+static struct {
+   uint8_t cmd[4096];
+   D3DDDI_ALLOCATIONLIST list[LIST_MAX];
+   D3DDDI_PATCHLOCATIONLIST patch[LIST_MAX];
+} bufs[2];
+static int cur;
+static UINT list_n = LIST_FIRST;
+static int mock_grow = 1;
+/* The next Render fails: 1 and hands back other buffers, 2 and none. */
+static int mock_fail;
+static LONG n_empty;         /* Renders without commands */
 
 static struct {
    D3DKMT_HANDLE h;
@@ -153,7 +175,7 @@ static MW_COMMAND last_cmds[8];
 static UINT last_cmd_n;
 
 /* The allocation list of the last Render. */
-static D3DDDI_ALLOCATIONLIST last_list[256];
+static D3DDDI_ALLOCATIONLIST last_list[LIST_MAX];
 static UINT last_list_n;
 
 /* One D3D shared resource, opened as the resource RESOURCE with one
@@ -325,12 +347,12 @@ m_create_context(void *p)
 {
    D3DKMT_CREATECONTEXT *c = p;
    c->hContext = CONTEXT;
-   c->pCommandBuffer = cmdbuf;
-   c->CommandBufferSize = sizeof(cmdbuf);
-   c->pAllocationList = alist;
-   c->AllocationListSize = sizeof(alist) / sizeof(alist[0]);
-   c->pPatchLocationList = plist;
-   c->PatchLocationListSize = sizeof(plist) / sizeof(plist[0]);
+   c->pCommandBuffer = bufs[cur].cmd;
+   c->CommandBufferSize = sizeof(bufs[cur].cmd);
+   c->pAllocationList = bufs[cur].list;
+   c->AllocationListSize = list_n;
+   c->pPatchLocationList = bufs[cur].patch;
+   c->PatchLocationListSize = list_n;
    return 0;
 }
 
@@ -426,28 +448,44 @@ static NTSTATUS APIENTRY
 m_render(void *p)
 {
    D3DKMT_RENDER *r = p;
-   if (r->hContext != CONTEXT || r->CommandLength == 0)
+   const int fail = mock_fail;
+   if (r->hContext != CONTEXT || r->AllocationCount > list_n)
       return M_INVALID;
-   InterlockedIncrement(&n_renders);
-   last_cmd_n = r->CommandLength / sizeof(MW_COMMAND);
-   memcpy(last_cmds, cmdbuf,
-          (last_cmd_n < 8 ? last_cmd_n : 8) * sizeof(MW_COMMAND));
-   for (UINT i = 0; i < last_cmd_n && i < 8; i++)
-      if ((last_cmds[i].Type & MW_CMD_CYCLE_COUNT) && !mock_timestamps)
-         return M_INVALID;   /* a KMD from before the counter refuses it */
-   last_list_n = r->AllocationCount;
-   memcpy(last_list, alist, r->AllocationCount * sizeof(alist[0]));
-   AcquireSRWLockExclusive(&q_lock);
-   submitted++;
-   WakeAllConditionVariable(&q_cv);
-   ReleaseSRWLockExclusive(&q_lock);
-   r->pNewCommandBuffer = cmdbuf;
-   r->NewCommandBufferSize = sizeof(cmdbuf);
-   r->pNewAllocationList = alist;
-   r->NewAllocationListSize = sizeof(alist) / sizeof(alist[0]);
-   r->pNewPatchLocationList = plist;
-   r->NewPatchLocationListSize = sizeof(plist) / sizeof(plist[0]);
-   return 0;
+   mock_fail = 0;
+   if (fail == 2)
+      return M_NO_MEMORY;
+   if (!fail && r->CommandLength == 0) {
+      InterlockedIncrement(&n_empty);      /* dxgkrnl completes it, not the KMD */
+   } else if (!fail) {
+      InterlockedIncrement(&n_renders);
+      last_cmd_n = r->CommandLength / sizeof(MW_COMMAND);
+      memcpy(last_cmds, bufs[cur].cmd,
+             (last_cmd_n < 8 ? last_cmd_n : 8) * sizeof(MW_COMMAND));
+      for (UINT i = 0; i < last_cmd_n && i < 8; i++)
+         if ((last_cmds[i].Type & ~MW_CMD_CYCLE_COUNT) != MW_CMD_JOB || !last_cmds[i].Jc ||
+             ((last_cmds[i].Type & MW_CMD_CYCLE_COUNT) && !mock_timestamps))
+            return M_INVALID;   /* a KMD from before the counter refuses it */
+      last_list_n = r->AllocationCount;
+      memcpy(last_list, bufs[cur].list, r->AllocationCount * sizeof(last_list[0]));
+      AcquireSRWLockExclusive(&q_lock);
+      submitted++;
+      WakeAllConditionVariable(&q_cv);
+      ReleaseSRWLockExclusive(&q_lock);
+   }
+   if (!mock_grow)
+      list_n = LIST_FIRST;
+   else if (r->Flags.ResizeAllocationList && r->Flags.ResizePatchLocationList &&
+            r->NewAllocationListSize <= LIST_MAX)
+      list_n = r->NewAllocationListSize;
+   memset(&bufs[cur], 0, sizeof(bufs[cur]));      /* a later write here is lost */
+   cur ^= 1;
+   r->pNewCommandBuffer = bufs[cur].cmd;
+   r->NewCommandBufferSize = sizeof(bufs[cur].cmd);
+   r->pNewAllocationList = bufs[cur].list;
+   r->NewAllocationListSize = list_n;
+   r->pNewPatchLocationList = bufs[cur].patch;
+   r->NewPatchLocationListSize = list_n;
+   return fail ? M_NO_MEMORY : 0;
 }
 
 static NTSTATUS APIENTRY
@@ -1065,6 +1103,345 @@ cached_phase(uint32_t plain)
 #endif
 }
 
+/* count buffers more than there are, their allocations in h. */
+static void
+more_bos(uint32_t *bo, D3DKMT_HANDLE *h, uint32_t from, uint32_t to)
+{
+   for (uint32_t i = from; i < to; i++) {
+      bo[i] = create_bo();
+      h[i] = last_alloc;
+   }
+}
+
+static uint32_t
+unlisted(const D3DKMT_HANDLE *h, uint32_t n)
+{
+   uint32_t missing = 0;
+   for (uint32_t i = 0; i < n; i++)
+      missing += listed_write(h[i]) < 0;
+   return missing;
+}
+
+static int
+try_submit(uint32_t bo)
+{
+   struct drm_panfrost_submit s = {
+      .jc = 0x1000,
+      .bo_handles = (uintptr_t)&bo,
+      .bo_handle_count = 1,
+      .requirements = PANFROST_JD_REQ_FS,
+   };
+   return drmIoctl(fd, DRM_IOCTL_PANFROST_SUBMIT, &s) ? errno : 0;
+}
+
+/* At WDDM 1.3 VidMm maps for a job what its list names, so every live buffer
+ * must be in it, also past the 256 entries a context starts with: longer
+ * lists are asked for with a render, half full, or with one without commands
+ * when they would not hold the coming one. Where they are not given, the
+ * buffers the job names come first and the question is not repeated. And the
+ * next render uses what the last one handed back, a failed one too. */
+static void
+lists_phase(uint32_t a)
+{
+   enum { SOME = 130, MANY = 300, ALL = 1100 };
+   static uint32_t bo[ALL];
+   static D3DKMT_HANDLE h[ALL];
+   uint32_t sent[4];
+   LONG empty[4], empty0 = n_empty;
+
+   more_bos(bo, h, 0, SOME);
+   submit(bo[SOME - 1], 0);
+   sent[0] = last_list_n;
+   empty[0] = n_empty - empty0;
+   CHECK(!unlisted(h, SOME) && empty[0] == 0 && list_n == 512,
+         "%d buffers: %u not listed, %ld empty render(s), lists of %u", SOME, unlisted(h, SOME),
+         empty[0], list_n);
+   more_bos(bo, h, SOME, MANY);
+   submit(bo[MANY - 1], 0);
+   sent[1] = last_list_n;
+   empty[1] = n_empty - empty0;
+   CHECK(!unlisted(h, MANY) && empty[1] == 0 && list_n == 1024,
+         "%d buffers: %u not listed, %ld empty render(s), lists of %u", MANY, unlisted(h, MANY),
+         empty[1], list_n);
+   more_bos(bo, h, MANY, ALL);
+   submit(bo[ALL - 1], 0);
+   sent[2] = last_list_n;
+   empty[2] = n_empty - empty0;
+   CHECK(!unlisted(h, ALL) && empty[2] == 1 && list_n == 4096,
+         "%d buffers: %u not listed, %ld empty render(s), lists of %u", ALL, unlisted(h, ALL),
+         empty[2], list_n);
+   CHECK(last_list[0].hAllocation == h[ALL - 1], "the buffer the job names is not listed first");
+
+   /* The first of these shrinks the lists again, and VidMm gives no longer
+    * ones. */
+   mock_grow = 0;
+   for (int i = 0; i < 3; i++) {
+      submit(bo[ALL - 1], 0);
+      if (i == 0)
+         continue;
+      sent[3] = last_list_n;
+      empty[3] = n_empty - empty0;
+      CHECK(last_list_n == LIST_FIRST && last_list[0].hAllocation == h[ALL - 1] && empty[3] == 2,
+            "no longer lists: %u listed, the named one %s, %ld empty render(s)", last_list_n,
+            last_list[0].hAllocation == h[ALL - 1] ? "first" : "not first", empty[3]);
+   }
+   mock_grow = 1;
+
+   for (uint32_t i = 0; i < ALL; i++) {
+      struct drm_gem_close c = {.handle = bo[i]};
+      CHECK(drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c) == 0, "GEM_CLOSE failed");
+   }
+
+   /* Renders that fail. */
+   int e1, e2, r1, r2;
+   mock_fail = 1;
+   e1 = try_submit(a);
+   r1 = try_submit(a);
+   mock_fail = 2;
+   e2 = try_submit(a);
+   r2 = try_submit(a);
+   CHECK(e1 == EIO && e2 == EIO, "a failed render answered %d and %d", e1, e2);
+   CHECK(!r1 && !r2, "the render after a failed one answered %d with other buffers, %d without",
+         r1, r2);
+
+   printf("lists: %u, %u and %u buffers listed of %d, %d and %d (and two), %ld empty render(s);"
+          " %u where no longer lists are given; renders after a failed one: %d, %d\n",
+          sent[0], sent[1], sent[2], SOME, MANY, ALL, empty[2], sent[3], r1, r2);
+}
+
+/* ---- the Direct3D runtime's devices ---- */
+
+#define RT_DEVICES 200
+#define RT_ADAPTER ((HANDLE)(uintptr_t)0xa0000)
+#define RT_DEVICE(i) ((HANDLE)(uintptr_t)(0xd0000 + 16 * (i)))
+#define RT_CONTEXT(i) ((HANDLE)(uintptr_t)(0xc0000 + 16 * (i)))
+
+static enum { RT_MALI, RT_SOFTWARE, RT_NO_GPU, RT_NO_CONTEXT } rt_adapter;
+static struct {
+   uint8_t cmd[256];
+   D3DDDI_ALLOCATIONLIST list[16];
+   D3DDDI_PATCHLOCATIONLIST patch[16];
+   uint32_t renders, wrong;
+   D3DKMT_HANDLE listed;
+} rt[RT_DEVICES];
+static int rt_allocated = -1;        /* the device of the last pfnAllocateCb */
+
+static int
+rt_index(HANDLE dev)
+{
+   const uintptr_t i = ((uintptr_t)dev - 0xd0000) / 16;
+   return i < RT_DEVICES && dev == RT_DEVICE(i) ? (int)i : -1;
+}
+
+static HRESULT APIENTRY
+rt_escape(HANDLE adapter, const D3DDDICB_ESCAPE *e)
+{
+   D3DKMT_ESCAPE k = {0};
+   if (adapter != RT_ADAPTER || rt_index(e->hDevice) < 0)
+      return E_INVALIDARG;
+   if (rt_adapter == RT_SOFTWARE)
+      return E_NOTIMPL;                 /* d3d10umd's own D3DKMT stubs */
+   k.pPrivateDriverData = e->pPrivateDriverData;
+   k.PrivateDriverDataSize = e->PrivateDriverDataSize;
+   if (m_escape(&k) < 0)
+      return E_FAIL;
+   if (rt_adapter == RT_NO_GPU && *(uint32_t *)e->pPrivateDriverData == MW_ESCAPE_GPU_INFO)
+      ((MW_ESCAPE_GPU_INFO_DATA *)e->pPrivateDriverData)->Valid = 0;
+   return S_OK;
+}
+
+static HRESULT APIENTRY
+rt_create_context(HANDLE dev, D3DDDICB_CREATECONTEXT *c)
+{
+   const int i = rt_index(dev);
+   if (i < 0 || rt_adapter == RT_NO_CONTEXT)
+      return E_FAIL;
+   memset(&rt[i], 0, sizeof(rt[i]));
+   c->hContext = RT_CONTEXT(i);
+   c->pCommandBuffer = rt[i].cmd;
+   c->CommandBufferSize = sizeof(rt[i].cmd);
+   c->pAllocationList = rt[i].list;
+   c->AllocationListSize = ARRAYSIZE(rt[i].list);
+   c->pPatchLocationList = rt[i].patch;
+   c->PatchLocationListSize = ARRAYSIZE(rt[i].patch);
+   return S_OK;
+}
+
+static HRESULT APIENTRY
+rt_allocate(HANDLE dev, D3DDDICB_ALLOCATE *a)
+{
+   D3DKMT_CREATEALLOCATION ca = {0};
+   rt_allocated = rt_index(dev);
+   ca.NumAllocations = a->NumAllocations;
+   ca.pAllocationInfo = a->pAllocationInfo;
+   return rt_allocated < 0 || m_create_allocation(&ca) < 0 ? E_FAIL : S_OK;
+}
+
+static HRESULT APIENTRY
+rt_deallocate(HANDLE dev, const D3DDDICB_DEALLOCATE *d)
+{
+   for (UINT k = 0; k < d->NumAllocations; k++)
+      free_alloc(d->HandleList[k]);
+   return rt_index(dev) < 0 ? E_FAIL : S_OK;
+}
+
+static HRESULT APIENTRY
+rt_lock(HANDLE dev, D3DDDICB_LOCK *l)
+{
+   D3DKMT_LOCK k = {0};
+   k.hAllocation = l->hAllocation;
+   if (rt_index(dev) < 0 || m_lock(&k) < 0)
+      return E_FAIL;
+   l->pData = k.pData;
+   return S_OK;
+}
+
+static HRESULT APIENTRY
+rt_unlock(HANDLE dev, const D3DDDICB_UNLOCK *u)
+{
+   (void)u;
+   return rt_index(dev) < 0 ? E_FAIL : S_OK;
+}
+
+static HRESULT APIENTRY
+rt_render(HANDLE dev, D3DDDICB_RENDER *r)
+{
+   const int i = rt_index(dev);
+   if (i < 0)
+      return E_FAIL;
+   rt[i].renders++;
+   rt[i].wrong += r->hContext != RT_CONTEXT(i) || r->NumAllocations != 1 ||
+                  ((MW_COMMAND *)rt[i].cmd)->Type != MW_CMD_JOB;
+   rt[i].listed = rt[i].list[0].hAllocation;
+   r->pNewCommandBuffer = rt[i].cmd;
+   r->NewCommandBufferSize = sizeof(rt[i].cmd);
+   r->pNewAllocationList = rt[i].list;
+   r->NewAllocationListSize = ARRAYSIZE(rt[i].list);
+   r->pNewPatchLocationList = rt[i].patch;
+   r->NewPatchLocationListSize = ARRAYSIZE(rt[i].patch);
+   return S_OK;
+}
+
+static HRESULT APIENTRY
+rt_signal2(HANDLE dev, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *s)
+{
+   if (!with_events || rt_index(dev) < 0)
+      return E_FAIL;
+   SetEvent(s->CpuEventHandle);          /* its job is done at once */
+   return S_OK;
+}
+
+static const D3DDDI_DEVICECALLBACKS rt_callbacks = {
+   .pfnEscapeCb = rt_escape,
+   .pfnCreateContextCb = rt_create_context,
+   .pfnAllocateCb = rt_allocate,
+   .pfnDeallocateCb = rt_deallocate,
+   .pfnLockCb = rt_lock,
+   .pfnUnlockCb = rt_unlock,
+   .pfnRenderCb = rt_render,
+   .pfnSignalSynchronizationObject2Cb = rt_signal2,
+};
+
+/* A device of the runtime as d3d10umd's CreateDevice makes it: bound, its
+ * screen's file opened and used on this thread. The file, or -1. */
+static int
+rt_bind(int i, const D3DDDI_DEVICECALLBACKS *cb)
+{
+   uint64_t id;
+   int f;
+
+   if (malikm_bind_d3dddi(RT_ADAPTER, RT_DEVICE(i), cb, NULL))
+      return -1;
+   f = malikm_open();
+   struct drm_panfrost_get_param g = {.param = DRM_PANFROST_PARAM_GPU_PROD_ID};
+   if (f >= 0 && drmIoctl(f, DRM_IOCTL_PANFROST_GET_PARAM, &g)) {
+      _close(f);
+      f = -1;
+   }
+   id = g.value;
+   malikm_bind_done();
+   return f >= 0 && id == 0x9093 ? f : -1;
+}
+
+/* One buffer and one job on a device's file: 1 if both reached the KMD
+ * through that device's callbacks. */
+static int
+rt_draw(int i, int f)
+{
+   struct drm_panfrost_create_bo c = {.size = 4096};
+   const uint32_t renders = rt[i].renders;
+   uint32_t h;
+
+   rt_allocated = -1;
+   if (drmIoctl(f, DRM_IOCTL_PANFROST_CREATE_BO, &c) || rt_allocated != i)
+      return 0;
+   h = last_alloc;
+   struct drm_panfrost_submit s = {
+      .jc = 0x1000,
+      .bo_handles = (uintptr_t)&c.handle,
+      .bo_handle_count = 1,
+      .requirements = PANFROST_JD_REQ_FS,
+   };
+   if (drmIoctl(f, DRM_IOCTL_PANFROST_SUBMIT, &s))
+      return 0;
+   const int ok = rt[i].renders == renders + 1 && !rt[i].wrong && rt[i].listed == h;
+   free_alloc(h);                        /* it goes with the runtime's device */
+   return ok;
+}
+
+/* A device binds where maliwddm runs a GPU and gives a context, and nowhere
+ * else: d3d10umd's CreateDevice then fails (0927). There is no most devices a
+ * process may have, each has its own state, and one that was destroyed, or
+ * that a new one with its handle replaces, leaves its place. */
+static void
+bind_phase(uint32_t a)
+{
+   static int f[RT_DEVICES];
+   D3DDDI_DEVICECALLBACKS cb = rt_callbacks;
+   int refused[4], bound = 0, drew = 0, again = 0;
+
+   cb.pfnRenderCb = NULL;
+   refused[0] = rt_bind(0, &cb);
+   cb.pfnRenderCb = rt_render;
+   rt_adapter = RT_SOFTWARE;
+   refused[1] = rt_bind(0, &cb);
+   rt_adapter = RT_NO_GPU;
+   refused[2] = rt_bind(0, &cb);
+   rt_adapter = RT_NO_CONTEXT;
+   refused[3] = rt_bind(0, &cb);
+   rt_adapter = RT_MALI;
+   for (int i = 0; i < 4; i++)
+      CHECK(refused[i] == -1, "case %d: a device was bound that has no Mali", i);
+   CHECK(try_submit(a) == 0, "the process's own device draws no more after the refused ones");
+
+   for (int i = 0; i < RT_DEVICES; i++)
+      bound += (f[i] = rt_bind(i, &cb)) >= 0;
+   for (int i = RT_DEVICES; i-- > 0;)
+      drew += f[i] >= 0 && rt_draw(i, f[i]);
+   CHECK(bound == RT_DEVICES && drew == RT_DEVICES, "%d of %d devices bound, %d drew", bound,
+         RT_DEVICES, drew);
+   for (int round = 0; round < 2; round++) {
+      for (int i = 0; i < RT_DEVICES; i++) {
+         if (!round)                     /* the second time its handle comes back */
+            malikm_unbind_d3dddi(RT_DEVICE(i));
+         if (f[i] >= 0)
+            _close(f[i]);
+         f[i] = rt_bind(i, &cb);
+         again += f[i] >= 0 && rt_draw(i, f[i]);
+      }
+   }
+   CHECK(again == 2 * RT_DEVICES, "%d of %d devices made again drew", again, 2 * RT_DEVICES);
+   for (int i = 0; i < RT_DEVICES; i++) {
+      malikm_unbind_d3dddi(RT_DEVICE(i));
+      if (f[i] >= 0)
+         _close(f[i]);
+   }
+   CHECK(try_submit(a) == 0, "the process's own device draws no more");
+   printf("the runtime's devices: refused without a callback, on a software runtime, without a"
+          " GPU, without a context; %d of %d bound at once, %d drew, %d of %d made again\n",
+          bound, RT_DEVICES, drew, again, 2 * RT_DEVICES);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1075,11 +1452,19 @@ main(int argc, char **argv)
    mock_timestamps = with_events;
    CreateThread(NULL, 0, gpu_thread, NULL, 0, NULL);
 
+   /* A device the runtime made first does not stand in for the process's
+    * own, which has the D3DKMT functions to find. */
+   const int first = rt_bind(0, &rt_callbacks);
    fd = malikm_open();
    if (fd < 0) {
       printf("FAIL malikm_open: %d (the mock adapter was not taken)\n", fd);
       return 1;
    }
+   CHECK(first >= 0 && rt_draw(0, first), "the runtime's device does not draw beside the"
+         " process's own");
+   malikm_unbind_d3dddi(RT_DEVICE(0));
+   if (first >= 0)
+      _close(first);
    uint32_t a = create_bo(), b = create_bo(), s1 = 0, s2 = 0;
    drmSyncobjCreate(fd, 0, &s1);
    drmSyncobjCreate(fd, 0, &s2);
@@ -1135,6 +1520,8 @@ main(int argc, char **argv)
    timestamp_phase(a, b);
    import_phase(a);
    cached_phase(b);
+   lists_phase(a);
+   bind_phase(a);
 
    if (failures)
       printf("%d check(s) failed\n", failures);
