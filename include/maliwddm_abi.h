@@ -37,6 +37,13 @@ typedef __int32 mw_s32;
                                          * model buffer DWM flips by direct flip): the display
                                          * reads it in place as a primary, given a slot of its
                                          * IOMMU window when mapped (docs/MT6789-DISPLAY.md) */
+/* Bits 8..11 of a primary: its VidPnSourceId + 1, set by maliwddm on the
+ * runtime's shared primary and by the UMD on the primaries it creates
+ * (0: not known, as from an older UMD). Sources of the same size are told
+ * apart by it (hpd.c MwDualSourceOfAlloc). */
+#define MW_ALLOC_SRC_SHIFT      8
+#define MW_ALLOC_SRC_MASK       (0xFu << MW_ALLOC_SRC_SHIFT)
+#define MW_ALLOC_SRC_FLAGS(id)  ((unsigned)(id) < 0xFu ? ((unsigned)(id) + 1u) << MW_ALLOC_SRC_SHIFT : 0u)
 
 typedef struct _MW_ALLOCATION_INFO {
     mw_u32 Version;                     /* MW_ABI_VERSION */
@@ -408,12 +415,19 @@ typedef struct _MW_UMD_ADAPTER_INFO {
 /* UmdVideoZeroCopy 0 (default 1): the decoder's pictures are copied into
  * the application's texture by the CPU, as before zero copy (V3b). */
 #define MW_UMD_VIDEO_NO_ZERO_COPY   (1u << 20)
-/* UmdVideoAsync 1 (default 0): H.264 pictures decoded into the
+/* UmdVideoAsync 1 (default 0, RK3588 1): H.264 and HEVC pictures decoded into the
  * application's texture are queued to a worker thread (video/vdec.c,
  * Mesa patch 0106) instead of waited for one by one. */
 #define MW_UMD_VIDEO_ASYNC          (1u << 21)
 /* MT6789: the decoder is the VCU behind mtkvcu.sys (Mesa patch 0926). */
 #define MW_UMD_VIDEO_MT6789         (1u << 22)
+/* UmdVideo10Bit 1 (default 0; the RK3588 only, never set elsewhere): HEVC
+ * Main 10 and VP9 profile 2 with P010 output on the VDPU381, the NV15
+ * pictures unpacked into P010 by the UMD (video/vdec.c, Mesa patch 0108);
+ * AV1 Main with P010 output on the AV1 decoder, which writes P010 itself
+ * (Mesa patch 0109). Bit 22 upstream, which the MT6789's UMDs already read
+ * as the bit above. */
+#define MW_UMD_VIDEO_10BIT          (1u << 23)
 
 /* MW_UMD_ADAPTER_INFO.Redirect. The files C:\mali\redirect and
  * C:\mali\noredirect still win over it in the UMD. */

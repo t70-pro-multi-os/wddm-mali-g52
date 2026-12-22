@@ -230,6 +230,9 @@ void MwScanStart(MW_ADAPTER *A)
     /* UsbcDp: DP's own framebuffer, entered the same way (hpd.c MwHpdReserve). */
     ULONG64 dpr = A->Hdmi.Dp.ResVa != NULL ? (ULONG64)A->Hdmi.Dp.ResPa.QuadPart : 0;
     SIZE_T dprBytes = A->Hdmi.Dp.ResBytes;
+    /* HwCursor: the cursor buffers (vop2x.c), entered at their own address too. */
+    ULONG64 cur = A->Vx.BufVa != NULL ? (ULONG64)A->Vx.BufPa.QuadPart : 0;
+    SIZE_T curBytes = A->Vx.BufBytes;
     SIZE_T n;
 
     A->ScanReady = FALSE;
@@ -299,6 +302,8 @@ void MwScanStart(MW_ADAPTER *A)
             res = 0;
         if (dpr != 0 && (dpr < dram || dpr + dprBytes > 0x100000000ull))
             dpr = 0;
+        if (cur != 0 && (cur < dram || cur + curBytes > 0x100000000ull))
+            cur = 0;
     }
     A->ScanSlotBytes = (ULONG)((A->FbSize + SCAN_PT_SPAN - 1) & ~((SIZE_T)SCAN_PT_SPAN - 1));
     /* HdmiHpd level 3 (hpd.c): the driver's own framebuffer is entered at its
@@ -347,6 +352,8 @@ void MwScanStart(MW_ADAPTER *A)
                     /* UsbcDp's framebuffer, entered at its own address below. */
                     if (dpr != 0 && dpr < b + span && dpr + dprBytes > b)
                         clash = TRUE;
+                    if (cur != 0 && cur < b + span && cur + curBytes > b)
+                        clash = TRUE;
                     if (!clash)
                         break;
                 }
@@ -363,6 +370,8 @@ void MwScanStart(MW_ADAPTER *A)
             A->ScanTablesTotal += (ULONG)(((res + A->Hdmi.ResBytes - 1) >> 22) - (res >> 22) + 1);
         if (dpr != 0)
             A->ScanTablesTotal += (ULONG)(((dpr + dprBytes - 1) >> 22) - (dpr >> 22) + 1);
+        if (cur != 0)
+            A->ScanTablesTotal += (ULONG)(((cur + curBytes - 1) >> 22) - (cur >> 22) + 1);
         for (ULONG i = 0; i < ids; i++)
             A->ScanTablesTotal += (ULONG)(((idEnd[i] - 1) >> 22) - (idPa[i] >> 22) + 1);
         hi.QuadPart = 0xFFFFFFFFll;
@@ -382,6 +391,9 @@ void MwScanStart(MW_ADAPTER *A)
         for (ULONG64 p = dpr; dpr != 0 && p < dpr + dprBytes; p += PAGE_SIZE)
             if (!Enter(A, (ULONG)p, p))
                 goto fail;
+        for (ULONG64 p = cur; cur != 0 && p < cur + curBytes; p += PAGE_SIZE)
+            if (!Enter(A, (ULONG)p, p))
+                goto fail;
         for (ULONG i = 0; i < ids; i++)
             for (ULONG64 p = idPa[i]; p < idEnd[i]; p += PAGE_SIZE)
                 if (!Enter(A, (ULONG)p, p))
@@ -396,6 +408,7 @@ void MwScanStart(MW_ADAPTER *A)
     for (int i = 0; i < MW_SCAN_SLOTS_MAX; i++)
         A->ScanSlot[i] = NULL;
     A->ScanReady = TRUE;
+    A->Vx.BufMapped = cur != 0;
     A->Scaled = FALSE;
     A->WinVir = A->Fb.Pitch / 4;
     MwLog(A, L"ScanSlotBytes", A->ScanSlotBytes);
@@ -412,7 +425,7 @@ void MwScanStart(MW_ADAPTER *A)
     }
     return;
 fail:
-    MmFreeContiguousMemory(A->ScanTables);
+    MmFreeContiguousMemorySpecifyCache(A->ScanTables, (SIZE_T)SCAN_TABLES * PAGE_SIZE, MmNonCached);
     A->ScanTables = NULL;
 }
 
@@ -439,6 +452,10 @@ void MwScanToFb(MW_ADAPTER *A)
  * turn it (MwFlipDegrees): the window cannot rotate, and the copy does. */
 ULONG MwScanWhy(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
+    /* HdmiDuplicate: every flip of the panel's source is copied, so that
+     * the second display gets its copy too (hpd.c MwHpdCloneCopy). */
+    if (A->Hdmi.Clone)
+        return MW_SCAN_WHY_OFF;
     if (!A->ScanOn || !A->ScanPaging)
         return MW_SCAN_WHY_OFF;
     if (P == NULL || P->ScanIova == 0 || !P->Mapped)
@@ -1006,7 +1023,7 @@ void MwScanStop(MW_ADAPTER *A)
     if (A->VopVa != NULL && !A->ScanPaging) {
         MmUnmapIoSpace(A->VopVa, VOP_SIZE);
         A->VopVa = NULL;
-        MmFreeContiguousMemory(A->ScanTables);
+        MmFreeContiguousMemorySpecifyCache(A->ScanTables, (SIZE_T)SCAN_TABLES * PAGE_SIZE, MmNonCached);
         A->ScanTables = NULL;
     }
     /* If translation would not go off the tables stay: the VOP2 still

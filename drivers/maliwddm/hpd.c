@@ -156,13 +156,20 @@ void MwHpdSettings(MW_ADAPTER *A)
     H->ExtendSetting = MwSetting(A, L"HdmiExtend", (H->R68 || H->R88) ? 1 : 0) != 0;
     if (H->ExtendSetting)
         H->Exclusive = FALSE;
+    /* HdmiDuplicate (RK3588, off until board-tested): Duplicate with the
+     * panel, the second display scaled (the end of this file). */
+    H->DupSetting = H->R88 && MwSetting(A, L"HdmiDuplicate", 0) != 0;
+    MwLog(A, L"Dup_Setting", H->DupSetting);
     H->LastSup = H->LastEnum = 0xFFFFFFFFu;
     /* UsbcDp (dp.c, docs/USBC-DP.md), off by default: on an HDMI boot whose
      * firmware entered DisplayPort Alt Mode, DP on VP1 as a second source;
      * on the RK3588 also a third one next to HdmiExtend's two. Like
      * HdmiExtend it needs the driver's own mode sets (level 3). */
     H->Dp.Setting = !H->R68 && MwSetting(A, L"UsbcDp", 0) != 0;
-    MwLog(A, L"Dp_Setting", H->Dp.Setting);
+    /* UsbcDp 2 (RK3588, usbcport.c): hot-plug with woa-rockchip's rkusbcpd,
+     * the DP child kept even when nothing was plugged in at start. */
+    H->Dp.HotPlug = H->Dp.Setting && H->R88 && MwSetting(A, L"UsbcDp", 0) == 2;
+    MwLog(A, L"Dp_Setting", H->Dp.Setting | (ULONG)H->Dp.HotPlug << 1);
     /* HdmiScrambling (default 1): TMDS above 340 MHz with scrambling, for a
      * sink whose EDID says it takes it (hdmi_calc.h MwEdidLimitsHf). */
     H->ScrambleSetting = !H->R68 && MwSetting(A, L"HdmiScrambling", 1) != 0;    /* RK3566: up to 340 MHz */
@@ -377,6 +384,9 @@ static void ReadEdid(MW_ADAPTER *A)
 
 static void IndicateOne(MW_ADAPTER *A, ULONG Child, BOOLEAN Connected, PCWSTR Name)
 {
+    static const PCWSTR ind[4] = { L"Ind_Child0", L"Ind_Child1", L"Ind_Child2", L"Ind_Child3" };
+    MW_HDMI *H = &A->Hdmi;
+    ULONG k = Child < 4 ? Child : 3;
     DXGK_CHILD_STATUS cs;
     NTSTATUS st;
 
@@ -386,6 +396,17 @@ static void IndicateOne(MW_ADAPTER *A, ULONG Child, BOOLEAN Connected, PCWSTR Na
     cs.HotPlug.Connected = Connected;
     st = A->Dxgk.DxgkCbIndicateChildStatus(A->Dxgk.DeviceHandle, &cs);
     MwLog(A, Name, (ULONG)st);
+    /* Every connection change Windows is told of, per child: Ind_Child<n>
+     * (connects | disconnects << 16), Ind_Last (child | connected << 8),
+     * Ind_LastMs (ms since boot). Each one makes Windows build its
+     * topologies again. */
+    if (Connected)
+        H->IndConn[k]++;
+    else
+        H->IndDisc[k]++;
+    MwLog(A, ind[k], (H->IndConn[k] & 0xFFFF) | H->IndDisc[k] << 16);
+    MwLog(A, L"Ind_Last", (Child & 0xFF) | (Connected ? 1u : 0) << 8);
+    MwLog(A, L"Ind_LastMs", (ULONG)(KeQueryInterruptTime() / 10000));
     MwBc("DxgkCbIndicateChildStatus child %u connected %u: 0x%08x", Child, (ULONG)Connected, (ULONG)st);
 }
 
@@ -473,7 +494,7 @@ static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
         L"Blts", L"Fills", L"LastPresent", L"LastPresentSrc", L"LastPresentDst", L"Ref", L"SharedRef",
         L"ToFbFrom", L"FbSkips", L"VisOff1Ms", L"VisOff2Ms", L"VisOff3Ms", L"VisOff4Ms", L"VisOffN",
         L"Mmu0", L"Mmu1", L"Fault", L"Faults", L"PagingOffs",
-        L"Fixes", L"Fault0", L"Fault0St", L"Fault0Pte", L"FaultPte", L"Ms" };
+        L"Fixes", L"Fault0", L"Fault0St", L"Fault0Pte", L"FaultPte", L"DescRefFix", L"Ms" };
     ULONG v[ARRAYSIZE(names)], fault = 0, k = 0;
     WCHAR buf[48];
     UNICODE_STRING us;
@@ -538,6 +559,7 @@ static void Snapshot(MW_ADAPTER *A, PCWSTR Prefix)
     v[k++] = A->ScanFault0Status;
     v[k++] = A->ScanFault0Pte;
     v[k++] = A->ScanFaultPte;
+    v[k++] = (ULONG)H->DescRefFixes;
     v[k++] = (ULONG)(KeQueryInterruptTime() / 10000);
     for (ULONG i = 0; i < k; i++) {
         RtlInitEmptyUnicodeString(&us, buf, sizeof(buf));
@@ -585,6 +607,11 @@ static void Periodic(MW_ADAPTER *A)
         MwLog(A, L"Per_Sup2Path", (ULONG)H->Sup2Path);
         if (H->Extend)
             DualSnapshot(A);
+        if (H->Clone) {
+            MwLog(A, L"Dup_Copies", (ULONG)H->CloneCopies);
+            MwLog(A, L"Dup_Skips", (ULONG)H->CloneSkips);
+            MwLog(A, L"Dup_Vsyncs", H->CloneVsyncs);
+        }
 #ifdef MALI_SOC_RK3576
         MwR68Readback(A, L"PerRb");
 #endif
@@ -606,6 +633,16 @@ static void DpPoll(MW_ADAPTER *A)
     ULONG every = H->PollMs >= 1000 ? 1 : 1000 / H->PollMs;
     BOOLEAN there;
 
+    /* UsbcDp 2: what rkusbcpd said, at once (usbcport.c). */
+    if (MwUsbcPortPoll(A) == MW_USBC_GONE && D->Connected) {
+        D->Misses = 0;
+        D->Connected = FALSE;
+        D->Changes++;
+        MwLog(A, L"Dp_Changes", D->Changes);
+        MwLog(A, L"Dp_Connected", 0);
+        IndicateOne(A, D->Child, FALSE, L"Dp_Indicate");
+        return;
+    }
     if (++D->PollN % every != 0)
         return;
     Lock(&H->HwLock);
@@ -614,6 +651,7 @@ static void DpPoll(MW_ADAPTER *A)
     if (D->RbPending != 0 && --D->RbPending == 0 && D->Live && !H->Busy)
         MwDpReadback(A, L"DpRb2");
     Unlock(&H->HwLock);
+    MwDpReadbackLog(A);         /* the trace written outside HwLock */
     if (there == D->Connected) {
         D->Misses = 0;
         /* RK3588, the sink gone: every 5 s without an AUX answer DP0 is
@@ -628,7 +666,8 @@ static void DpPoll(MW_ADAPTER *A)
             ++D->GoneMisses;
             Lock(&H->HwLock);
             grf = MwDpGoneState(A, &hpd);
-            if (D->GoneMisses % 5 == 0 && !H->Busy)
+            /* Not while rkusbcpd has the PHY (UsbcDp 2). */
+            if (D->GoneMisses % 5 == 0 && !H->Busy && !D->PhyHeld)
                 MwDpAuxRecover(A);
             Unlock(&H->HwLock);
             if (D->AuxLast != D->LastGoneAux)
@@ -658,6 +697,14 @@ static void DpPoll(MW_ADAPTER *A)
         Lock(&H->HwLock);
         (void)MwDpRefreshCaps(A);
         (void)MwDpReadEdid(A);
+        /* RK3588: VP1 still running for a path Windows kept (no commit
+         * need follow, and ApplyDp would find the timing already on the
+         * wire): the new sink's link trained now (dp.c MwDpRetrain). */
+        if (D->R88 && D->Live && !H->Busy) {
+            InterlockedExchange(&H->Busy, 1);
+            (void)MwDpRetrain(A);
+            InterlockedExchange(&H->Busy, 0);
+        }
         Unlock(&H->HwLock);
         MwLog(A, L"Dp_AuxResets", D->AuxResets);
         D->GoneMisses = 0;
@@ -754,6 +801,7 @@ static VOID HpdThread(PVOID Context)
             DpPoll(a);
         if (H->R88)
             R88Select(a);
+        MwVxRetry(a);               /* a pointer or gamma change HwLock kept out (vop2x.c) */
         hpd = MwHdmiReadHpd(a, &raw);
         H->Polls++;
         if (raw != H->LastRaw) {
@@ -868,7 +916,8 @@ void MwHpdStart(MW_ADAPTER *A)
          * An HDMI boot: child 1 and source 1 next to HDMI on VP2. A DSI
          * boot with HdmiExtend: child 2 and a third source next to the
          * panel (VP2) and HDMI (VP0). */
-        if (H->Dp.Setting && H->Switch && H->Dp.ResVa != NULL && (!H->Dsi || H->Extend) && MwDpStart(A)) {
+        if (H->Dp.Setting && H->Switch && H->Dp.ResVa != NULL && (!H->Dsi || H->Extend) &&
+            (MwDpStart(A) || H->Dp.HotPlug)) {
             H->Dp.On = TRUE;
             H->Dp.Child = H->Children;
             H->Dp.Connected = MwDpSinkThere(A);
@@ -879,6 +928,8 @@ void MwHpdStart(MW_ADAPTER *A)
         }
         MwLog(A, L"Dp_Child", H->Dp.Child);
         MwLog(A, L"Dp_Sources3", H->Sources3);
+        if (H->Dp.On && H->Dp.HotPlug)
+            MwUsbcPortOpen(A);
     } else if (H->Dp.Setting && !H->Dsi && H->Switch && !H->Extend && H->Dp.ResVa != NULL && MwDpStart(A)) {
         H->Dp.On = TRUE;
         H->Dp.Connected = MwDpSinkThere(A);
@@ -887,6 +938,23 @@ void MwHpdStart(MW_ADAPTER *A)
     }
     MwLog(A, L"Dp_On", H->Dp.On);
     MwLog(A, L"Dp_Connected", H->Dp.Connected);
+    /* PanelEdid (RK3588 default 1, else 0): with a second display the
+     * panel child reports an EDID of its own timing, so that dxgkrnl's
+     * anchor target, which "PC screen only" lights alone, is the panel
+     * and not HDMI (dual_calc.h MwPanelEdid). PanelSizeMm (width << 16 |
+     * height) or PanelDiagonal (tenths of an inch, default 101, the 10.1in
+     * kit panel) give its size. Panel_Edid: width << 16 | height in mm, 0
+     * none. */
+    H->PanelEdidSize = 0;
+    if (H->Dsi && H->Expose && H->Children >= 2 && MwSetting(A, L"PanelEdid", H->R88 ? 1 : 0) != 0) {
+        const MW_TIMING *pt = H->HavePanel ? &H->Panel : &H->FwTiming;
+        mwh_u32 wmm, hmm;
+        MwPanelSizeMm(MwSetting(A, L"PanelSizeMm", 0), MwSetting(A, L"PanelDiagonal", 101), pt->HDisplay,
+                      pt->VDisplay, &wmm, &hmm);
+        if (MwPanelEdid(H->PanelEdid, pt, wmm, hmm))
+            H->PanelEdidSize = MW_PANEL_EDID_SIZE;
+        MwLog(A, L"Panel_Edid", H->PanelEdidSize ? wmm << 16 | (hmm & 0xFFFF) : 0);
+    }
     H->PanelVp = H->Dsi ? MW_PANEL_VP0 : MW_PANEL_OFF;
     RtlZeroMemory(&H->S2, sizeof(H->S2));
     H->S2.Visible = TRUE;
@@ -896,6 +964,8 @@ void MwHpdStart(MW_ADAPTER *A)
     H->S3.Target = MW_DUAL_NONE;
     H->LastDualSup = 0xFFFFFFFFu;
     H->LastDualSup3 = 0xFFFFFFFFu;
+    H->LastSup3W = H->LastSup3X = 0xFFFFFFFFu;
+    H->LastSupRing = 0xFFFFFFFFu;
 
     /* The state at start: two readings 10 ms apart. An HDMI boot's output
      * is connected whatever they say (the firmware lit it). */
@@ -966,15 +1036,19 @@ void MwHpdDisplayStop(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
 
+    MwUsbcPortClose(A);
+
     if (H->FwFbVa != NULL) {
         MmUnmapIoSpace(H->FwFbVa, H->FwFbSize);
         H->FwFbVa = NULL;
     }
-    if (H->ResVa != NULL && !H->OnRes && !H->S2.OnRes && !H->S3.OnRes && !A->ScanPaging) {
+    if (H->ResVa != NULL && !H->OnRes && !H->S2.OnRes && !H->S3.OnRes && !A->ScanPaging &&
+        !(H->Clone && H->CloneTgt == MW_DUAL_HDMI)) {   /* HdmiDuplicate: HDMI still reads it */
         MmFreeContiguousMemorySpecifyCache(H->ResVa, H->ResBytes, MmWriteCombined);
         H->ResVa = NULL;
     }
-    if (H->Dp.ResVa != NULL && !H->Dp.OnRes0 && !H->S2.OnDpRes && !H->S3.OnDpRes && !A->ScanPaging) {
+    if (H->Dp.ResVa != NULL && !H->Dp.OnRes0 && !H->S2.OnDpRes && !H->S3.OnDpRes && !A->ScanPaging &&
+        !(H->Clone && H->CloneTgt != MW_DUAL_HDMI)) {
         MmFreeContiguousMemorySpecifyCache(H->Dp.ResVa, H->Dp.ResBytes, MmWriteCombined);
         H->Dp.ResVa = NULL;
     }
@@ -1291,6 +1365,16 @@ static void LogOnChange(MW_ADAPTER *A, PCWSTR Name, ULONG *Last, ULONG V)
 static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DXGKARG_ISSUPPORTEDVIDPN *Arg);
 static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKARG_COMMITVIDPN *Arg);
 static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const DXGKARG_COMMITVIDPN *Arg);
+/* HdmiDuplicate (the end of this file). */
+#define MW_CLONE_NONE   0xFFu
+#define MW_CLONE_SRC    0xFEu           /* ApplyHdmi's Src for a clone: no source is bound */
+static ULONG CloneSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp);
+static ULONG CloneModes(MW_ADAPTER *A, MW_TIMING *M, ULONG N);
+static BOOLEAN CloneFits(MW_ADAPTER *A, ULONG Tgt, UINT PW, UINT PH, UINT Deg, const MW_TIMING *T, MW_R88_SCL *S);
+static void CloneSet(MW_ADAPTER *A, BOOLEAN On);
+static void CloneUnscale(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T);
+static void CloneBlack(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T);
+static void CloneStart(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T, UINT PW, UINT PH, const MW_R88_SCL *S);
 
 /* Hpd_IsSup: target | reason << 8 | supported << 16 | paths << 24. Reason:
  * 0 fine, 1 not source 0 or more than one path (clone/extend), 2 the target
@@ -1366,6 +1450,27 @@ NTSTATUS MwHpdIsSupportedVidPn(MW_ADAPTER *A, DXGKARG_ISSUPPORTEDVIDPN *Arg)
     return STATUS_SUCCESS;
 }
 
+
+/* RK3588 Dual_RotOffer (the panel's path, target 0) and Dual_RotOffer1
+ * (any other target's), when they change: target | source << 8 | rotation
+ * offered << 16 | the clone's second display << 17 | the path's rotation
+ * as Windows gave it (D3DKMDT_VPPR_*: 1..4 identity to 270, 0xFE
+ * unpinned) << 20 | a transformation of the path was the enumeration pivot
+ * << 28 | which (1 scaling, 2 rotation) << 29.
+ * What Settings can turn a Duplicate by is what was offered on both. */
+static void RotOffer(MW_ADAPTER *A, const D3DKMDT_VIDPN_PRESENT_PATH *Path, BOOLEAN Offered, BOOLEAN Scaled,
+                     ULONG Pivot)
+{
+    ULONG v = (Path->VidPnTargetId & 0xFF) | (Path->VidPnSourceId & 0xFF) << 8 | (Offered ? 1u : 0) << 16 |
+              (Scaled ? 1u : 0) << 17 | ((ULONG)Path->ContentTransformation.Rotation & 0xFF) << 20 |
+              (Pivot != 0 ? 1u : 0) << 28 | (Pivot & 3) << 29;
+
+    if (Path->VidPnTargetId == MW_DUAL_PANEL)
+        LogOnChange(A, L"Dual_RotOffer", &A->Hdmi.LastRotOffer, v);
+    else
+        LogOnChange(A, L"Dual_RotOffer1", &A->Hdmi.LastRotOffer1, v);
+}
+
 NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *Arg)
 {
     const DXGK_VIDPN_INTERFACE *v;
@@ -1374,6 +1479,7 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next;
     D3DKMDT_HVIDPN vp = Arg->hConstrainingVidPn;
     MW_TIMING m[MW_HDMI_MODES];
+    ULONG cs;
     NTSTATUS st;
 
     InterlockedIncrement(&A->Hdmi.EnumCalls);
@@ -1383,19 +1489,30 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
     st = v->pfnGetTopology(vp, &topo, &ti);
     if (!NT_SUCCESS(st))
         return st;
+    cs = CloneSource(A, v, vp);
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {
         D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE pt = Arg->EnumPivotType;
         BOOLEAN srcPivot = pt == D3DKMDT_EPT_VIDPNSOURCE && Arg->EnumPivot.VidPnSourceId == path->VidPnSourceId;
         BOOLEAN tgtPivot = pt == D3DKMDT_EPT_VIDPNTARGET && Arg->EnumPivot.VidPnTargetId == path->VidPnTargetId;
-        BOOLEAN xfPivot = (pt == D3DKMDT_EPT_SCALING || pt == D3DKMDT_EPT_ROTATION) &&
-                          Arg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
-                          Arg->EnumPivot.VidPnTargetId == path->VidPnTargetId;
+        BOOLEAN xfPath = Arg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
+                         Arg->EnumPivot.VidPnTargetId == path->VidPnTargetId;
+        BOOLEAN scPivot = pt == D3DKMDT_EPT_SCALING && xfPath, rotPivot = pt == D3DKMDT_EPT_ROTATION && xfPath;
+        ULONG pivotKind = scPivot ? 1u : rotPivot ? 2u : 0u;
+        unsigned updSup;
         ULONG n = TargetModes(A, path->VidPnTargetId, m);
         UINT w = 0, h = 0;
+        /* HdmiDuplicate: the second display of a clone shows the panel's
+         * source mode scaled: none of its sizes for the source, every
+         * timing its window can scale the panel's desktop to. */
+        BOOLEAN scaled = cs != MW_CLONE_NONE && path->VidPnSourceId == cs && path->VidPnTargetId != MW_DUAL_PANEL;
         BOOLEAN srcPinned = PinnedSource(v, vp, path->VidPnSourceId, &w, &h), any;
-        LONG tgt = PinnedTarget(A, v, vp, path->VidPnTargetId, m, n, &any);
+        LONG tgt;
         NTSTATUS r = STATUS_SUCCESS;
+
+        if (scaled)
+            n = CloneModes(A, m, n);
+        tgt = PinnedTarget(A, v, vp, path->VidPnTargetId, m, n, &any);
 
         /* Hpd_Enum: target | source pinned << 8 | target pinned << 9 |
          * pinned target is ours << 10 | modes << 16 | pinned source W/8 << 20. */
@@ -1403,40 +1520,63 @@ NTSTATUS MwHpdEnumVidPnCofuncModality(MW_ADAPTER *A, const DXGKARG_ENUMVIDPNCOFU
                     (path->VidPnTargetId & 0xFF) | (srcPinned ? 1u << 8 : 0) | (any ? 1u << 9 : 0) |
                     (tgt >= 0 ? 1u << 10 : 0) | (n & 0xF) << 16 | ((w / 8) & 0xFFF) << 20);
 
-        if (!srcPivot && !srcPinned && n != 0) {
+        if (!srcPivot && !srcPinned && n != 0 && !scaled) {
             r = AddSourceModes(A, v, vp, path->VidPnSourceId, m, n, any ? tgt : -1);
             if (!NT_SUCCESS(r))
                 MwLog(A, L"Fail_HpdAddSourceMode", (ULONG)r);
         }
         if (NT_SUCCESS(r) && !tgtPivot && !any && n != 0) {
-            r = AddTargetModes(A, v, vp, path->VidPnTargetId, m, n, srcPinned, w, h);
+            r = AddTargetModes(A, v, vp, path->VidPnTargetId, m, n, srcPinned && !scaled, w, h);
             if (!NT_SUCCESS(r))
                 MwLog(A, L"Fail_HpdAddTargetMode", (ULONG)r);
         }
-        /* Identity scaling only; rotation as display.c offers it. */
-        if (NT_SUCCESS(r) && !xfPivot &&
-            (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED ||
-             path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED)) {
+        /* Identity scaling only; rotation as display.c offers it. A
+         * clone's paths come with the rotation pinned, and dxgkrnl checks
+         * the next pin against what the path holds, refusing it before any
+         * call here: their rotation support is restated pinned or not
+         * (MwDualSupportUpdate). */
+        updSup = MwDualSupportUpdate(path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED,
+                                     (unsigned)path->ContentTransformation.Rotation, scPivot, rotPivot,
+                                     cs != MW_CLONE_NONE && path->VidPnSourceId == cs);
+        if (NT_SUCCESS(r) && updSup != 0) {
             D3DKMDT_VIDPN_PRESENT_PATH upd = *path;
-            if (upd.ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED) {
+            if (updSup & MW_DUAL_UPD_SCALING) {
                 RtlZeroMemory(&upd.ContentTransformation.ScalingSupport, sizeof(upd.ContentTransformation.ScalingSupport));
-                upd.ContentTransformation.ScalingSupport.Identity = 1;
+                if (scaled)
+                    upd.ContentTransformation.ScalingSupport.AspectRatioCenteredMax = 1;   /* letterboxed */
+                else
+                    upd.ContentTransformation.ScalingSupport.Identity = 1;
             }
-            if (upd.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
+            if (updSup & MW_DUAL_UPD_ROTATION) {
                 RtlZeroMemory(&upd.ContentTransformation.RotationSupport, sizeof(upd.ContentTransformation.RotationSupport));
                 upd.ContentTransformation.RotationSupport.Identity = 1;
                 /* HdmiExtend: rotation is the adapter's (A->RotDeg), so
                  * source 0's alone; source 1 is offered identity. */
-                if (!(A->Hdmi.Extend && path->VidPnSourceId != 0)) {
+                /* The clone's second display shows the desktop upright
+                 * whatever its path says (the copy turns it); offering every
+                 * rotation lets Windows rotate the duplicated desktop. */
+                if (scaled || (A->Hdmi.R88 && A->Hdmi.Dsi && A->Hdmi.Extend
+                        ? path->VidPnTargetId == MW_DUAL_PANEL  /* RK3588: the panel, on any source */
+                        : !(A->Hdmi.Extend && path->VidPnSourceId != 0))) {
                     upd.ContentTransformation.RotationSupport.Rotate90 = 1;
                     upd.ContentTransformation.RotationSupport.Rotate180 = 1;
                     upd.ContentTransformation.RotationSupport.Rotate270 = 1;
                 }
+                if (A->Hdmi.R88 && A->Hdmi.Extend)
+                    RotOffer(A, path, upd.ContentTransformation.RotationSupport.Rotate90 != 0, scaled, pivotKind);
                 Mw2xRotationSupport(&upd.ContentTransformation.RotationSupport);
             }
             r = ti->pfnUpdatePathSupportInfo(topo, &upd);
+        } else if (NT_SUCCESS(r) && A->Hdmi.R88 && A->Hdmi.Extend) {
+            RotOffer(A, path, FALSE, scaled, pivotKind);  /* nothing offered: pinned, or the pivot */
         }
         if (!NT_SUCCESS(r)) {
+            /* Dual_EnumFails, Dual_EnumFail (the status), Dual_EnumFailPath
+             * (source << 8 | target | the pivot type << 16). */
+            MwLog(A, L"Dual_EnumFails", ++A->Hdmi.EnumFails);
+            MwLog(A, L"Dual_EnumFail", (ULONG)r);
+            MwLog(A, L"Dual_EnumFailPath", (path->VidPnSourceId & 0xFF) << 8 | (path->VidPnTargetId & 0xFF) |
+                                               ((ULONG)pt & 0xFF) << 16);
             ti->pfnReleasePathInfo(topo, path);
             return r;
         }
@@ -1636,10 +1776,12 @@ static void Restore(MW_ADAPTER *A, const MW_TIMING *Prev, BOOLEAN PrevRes, ULONG
     MwLog(A, L"Mset_RestoreMode", (ULONG)back.HDisplay << 16 | back.VDisplay);
     if (PrevRes) {
         st = MwHdmiModeSet(A, &back, H->ResPa.LowPart, (ULONG)back.HDisplay * 4);
-        BindFb(A, Src, TRUE, back.HDisplay, back.VDisplay);
+        if (Src != MW_CLONE_SRC)
+            BindFb(A, Src, TRUE, back.HDisplay, back.VDisplay);
     } else {
         st = MwHdmiModeSet(A, &back, H->FwFb.PhysicAddress.LowPart, H->FwFb.Pitch);
-        BindFb(A, Src, FALSE, 0, 0);
+        if (Src != MW_CLONE_SRC)
+            BindFb(A, Src, FALSE, 0, 0);
     }
     MwLog(A, L"Mset_Restore", (ULONG)st);
     if (NT_SUCCESS(st)) {
@@ -1702,7 +1844,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     /* What is on the wire now, for a restore if this mode set fails. */
     prevKind = H->WireKind;
     prev = H->Wire;
-    prevRes = Src != 0 ? MwDualSrc(A, Src)->OnRes : H->OnRes;
+    prevRes = Src == MW_CLONE_SRC ? TRUE : Src != 0 ? MwDualSrc(A, Src)->OnRes : H->OnRes;
     if (H->ResVa == NULL || (SIZE_T)T->HDisplay * 4 * T->VDisplay > H->ResBytes)
         return STATUS_GRAPHICS_INVALID_VIDPN;
     if (H->Dsi && !KeepPanel)
@@ -1718,7 +1860,7 @@ static NTSTATUS ApplyHdmi(MW_ADAPTER *A, const MW_TIMING *T, ULONG Src, BOOLEAN 
     st = MwHdmiModeSet(A, T, H->ResPa.LowPart, (ULONG)T->HDisplay * 4);
     /* Once VP0 was touched the window is on our framebuffer, whatever the
      * outcome; STATUS_DEVICE_NOT_READY is a refusal before any write. */
-    if (st != STATUS_DEVICE_NOT_READY)
+    if (st != STATUS_DEVICE_NOT_READY && Src != MW_CLONE_SRC)
         BindFb(A, Src, TRUE, T->HDisplay, T->VDisplay);
     if (NT_SUCCESS(st)) {
         H->WireKind = MW_WIRE_HDMI;
@@ -1884,6 +2026,31 @@ NTSTATUS MwHpdRecommendMonitorModes(MW_ADAPTER *A, const DXGKARG_RECOMMENDMONITO
  * (MwDualWin): source 0 through A->Fb and A->Win0Mst, source 1 through
  * Hdmi.S2. */
 
+/* The VidPN source the panel is on in Vp, with a source mode pinned (in
+ * use); 0 when it is on none, or not the RK3588 with the panel. */
+static ULONG PanelSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp)
+{
+    D3DKMDT_HVIDPNTOPOLOGY topo;
+    const DXGK_VIDPNTOPOLOGY_INTERFACE *ti;
+    const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next;
+    ULONG k = 0;
+    UINT w, h;
+    NTSTATUS st;
+
+    if (!A->Hdmi.R88 || !A->Hdmi.Dsi || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
+        return 0;
+    st = ti->pfnAcquireFirstPathInfo(topo, &path);
+    while (st == STATUS_SUCCESS && path != NULL) {
+        if (path->VidPnTargetId == MW_DUAL_PANEL && path->VidPnSourceId < 0xFF &&
+            PinnedSource(V, Vp, path->VidPnSourceId, &w, &h))
+            k = path->VidPnSourceId;
+        st = ti->pfnAcquireNextPathInfo(topo, path, &next);
+        ti->pfnReleasePathInfo(topo, path);
+        path = next;
+    }
+    return k;
+}
+
 /* A path's rotation is identity, or nothing is pinned yet. */
 static BOOLEAN RotIdentity(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R)
 {
@@ -1896,7 +2063,7 @@ static BOOLEAN RotIdentity(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R)
  * the target's, 4 the pinned target mode is not ours, 5 the pinned source
  * and target sizes differ. */
 static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp,
-                            const D3DKMDT_VIDPN_PRESENT_PATH *Path)
+                            const D3DKMDT_VIDPN_PRESENT_PATH *Path, BOOLEAN Scaled)
 {
     MW_TIMING m[MW_HDMI_MODES];
     ULONG n = TargetModes(A, Path->VidPnTargetId, m);
@@ -1904,6 +2071,15 @@ static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMD
     BOOLEAN any;
     LONG t;
 
+    if (Scaled) {
+        /* HdmiDuplicate's second display: any timing its window can scale
+         * the panel's desktop to; the source size is the panel's. */
+        n = CloneModes(A, m, n);
+        if (n == 0)
+            return 2;
+        t = PinnedTarget(A, V, Vp, Path->VidPnTargetId, m, n, &any);
+        return (any && t < 0) ? 4 : 0;
+    }
     if (n == 0)
         return 2;
     if (PinnedSource(V, Vp, Path->VidPnSourceId, &w, &h)) {
@@ -1924,6 +2100,66 @@ static ULONG DualPathReason(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMD
     return 0;
 }
 
+/* The last topologies Windows asked about (dual_calc.h MwDualSupWord), a
+ * ring of registry values: Dual_SupRing0..7 for IsSupportedVidPn (a query
+ * equal to the one before it is not written again), Dual_ComRing0..3 for
+ * CommitVidPn; Dual_SupRingN / Dual_ComRingN count the words written, so
+ * the newest is (N - 1) % 8 or % 4. Dual_SupRingX* / Dual_ComRingX* of the
+ * same index hold the paths past the second (MwDualSupWordX, 0 for two or
+ * fewer); Dual_ComEnd* of the same index how that commit ended
+ * (MwDualComEnd) and Dual_ComMs* when it started (ms since boot). */
+static void SupRing(MW_ADAPTER *A, BOOLEAN Commit, ULONG V, ULONG X)
+{
+    static const PCWSTR sup[8] = { L"Dual_SupRing0", L"Dual_SupRing1", L"Dual_SupRing2", L"Dual_SupRing3",
+                                   L"Dual_SupRing4", L"Dual_SupRing5", L"Dual_SupRing6", L"Dual_SupRing7" };
+    static const PCWSTR supx[8] = { L"Dual_SupRingX0", L"Dual_SupRingX1", L"Dual_SupRingX2", L"Dual_SupRingX3",
+                                    L"Dual_SupRingX4", L"Dual_SupRingX5", L"Dual_SupRingX6", L"Dual_SupRingX7" };
+    static const PCWSTR com[4] = { L"Dual_ComRing0", L"Dual_ComRing1", L"Dual_ComRing2", L"Dual_ComRing3" };
+    static const PCWSTR comx[4] = { L"Dual_ComRingX0", L"Dual_ComRingX1", L"Dual_ComRingX2", L"Dual_ComRingX3" };
+    static const PCWSTR comMs[4] = { L"Dual_ComMs0", L"Dual_ComMs1", L"Dual_ComMs2", L"Dual_ComMs3" };
+    MW_HDMI *H = &A->Hdmi;
+
+    if (Commit) {
+        MwLog(A, com[H->ComRingN % 4], V);
+        MwLog(A, comx[H->ComRingN % 4], X);
+        MwLog(A, comMs[H->ComRingN % 4], (ULONG)(KeQueryInterruptTime() / 10000));
+        MwLog(A, L"Dual_ComRingN", ++H->ComRingN);
+        return;
+    }
+    if (V == H->LastSupRing && X == H->LastSupRingX)
+        return;
+    H->LastSupRing = V;
+    H->LastSupRingX = X;
+    MwLog(A, sup[H->SupRingN % 8], V);
+    MwLog(A, supx[H->SupRingN % 8], X);
+    MwLog(A, L"Dual_SupRingN", ++H->SupRingN);
+}
+
+/* How the commit Dual_ComRing has last (Dual_ComEnd*, MwDualComEnd). */
+static void ComEnd(MW_ADAPTER *A, ULONG Stage, NTSTATUS St)
+{
+    static const PCWSTR end[4] = { L"Dual_ComEnd0", L"Dual_ComEnd1", L"Dual_ComEnd2", L"Dual_ComEnd3" };
+    MW_HDMI *H = &A->Hdmi;
+
+    if (H->ComRingN != 0)
+        MwLog(A, end[(H->ComRingN - 1) % 4], MwDualComEnd(Stage, (ULONG)St));
+}
+
+/* A path as the trace has it (MW_DUAL_SUPPATH). */
+static void SupPath(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp,
+                    const D3DKMDT_VIDPN_PRESENT_PATH *Path, MW_DUAL_SUPPATH *P)
+{
+    UINT w, h;
+    BOOLEAN any;
+
+    P->Src = (mwh_u8)min(Path->VidPnSourceId, 0xFFu);
+    P->Tgt = (mwh_u8)min(Path->VidPnTargetId, 0xFFu);
+    P->Rotated = RotIdentity(Path->ContentTransformation.Rotation) ? 0 : 1;
+    P->SrcPinned = PinnedSource(V, Vp, Path->VidPnSourceId, &w, &h) ? 1 : 0;
+    (void)PinnedTarget(A, V, Vp, Path->VidPnTargetId, NULL, 0, &any);
+    P->TgtPinned = any ? 1 : 0;
+}
+
 /* Dual_IsSup (logged when it changes): paths | MwDualCheck's reason << 4 |
  * the first path reason that failed << 8 | supported << 12 | source 0's
  * target << 16 | source 1's << 24 (0xFF: none). */
@@ -1934,23 +2170,38 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
     const DXGK_VIDPNTOPOLOGY_INTERFACE *ti;
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next;
     MW_DUAL_PATH p[3];
+    MW_DUAL_SUPPATH tp[4] = { 0 };
     mwh_u8 map[MW_DUAL_SOURCES_MAX];
-    ULONG paths = 0, reason = 0, dual, nsrc = H->Sources3 ? 3u : MW_DUAL_SOURCES;
+    ULONG paths = 0, reason = 0, dual, nsrc = H->Sources3 ? 3u : MW_DUAL_SOURCES, cs, failPath = 3;
     NTSTATUS st;
 
     st = V->pfnGetTopology(Arg->hDesiredVidPn, &topo, &ti);
     if (!NT_SUCCESS(st))
         return st;
+    cs = CloneSource(A, V, Arg->hDesiredVidPn);
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {
         if (paths < ARRAYSIZE(p)) {
             p[paths].Src = (mwh_u8)min(path->VidPnSourceId, 0xFFu);
             p[paths].Tgt = (mwh_u8)min(path->VidPnTargetId, 0xFFu);
-            p[paths].RotIdentity = RotIdentity(path->ContentTransformation.Rotation) ? 1 : 0;
+            /* HdmiDuplicate: the clone's second display shows the desktop
+             * upright whatever rotation Windows gives its path (the copy
+             * turns it), so any is accepted there. */
+            p[paths].RotIdentity = (MwDualRotAccepted(path->VidPnTargetId, RotIdentity(path->ContentTransformation.Rotation),
+                                                      A->Hdmi.R88 && A->Hdmi.Dsi) ||
+                                    (cs != MW_CLONE_NONE && path->VidPnSourceId == cs &&
+                                     path->VidPnTargetId != MW_DUAL_PANEL)) ? 1 : 0;
+        }
+        if (paths < ARRAYSIZE(tp))
+            SupPath(A, V, Arg->hDesiredVidPn, path, &tp[paths]);
+        if (reason == 0 && path->VidPnSourceId < nsrc && path->VidPnTargetId < H->Children) {
+            reason = DualPathReason(A, V, Arg->hDesiredVidPn, path,
+                                    cs != MW_CLONE_NONE && path->VidPnSourceId == cs &&
+                                        path->VidPnTargetId != MW_DUAL_PANEL);
+            if (reason != 0)
+                failPath = paths;
         }
         paths++;
-        if (reason == 0 && path->VidPnSourceId < nsrc && path->VidPnTargetId < H->Children)
-            reason = DualPathReason(A, V, Arg->hDesiredVidPn, path);
         st = ti->pfnAcquireNextPathInfo(topo, path, &next);
         ti->pfnReleasePathInfo(topo, path);
         path = next;
@@ -1958,6 +2209,10 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
     dual = MwDualCheckN(p, min(paths, (ULONG)ARRAYSIZE(p)), H->Children, nsrc);
     if (paths > ARRAYSIZE(p))
         dual = MW_DUAL_TOO_MANY;
+    /* HdmiDuplicate: the panel and one more on one source (Dual_IsSup's
+     * topology reason stays 1 for any other clone). */
+    if (dual == MW_DUAL_CLONE && cs != MW_CLONE_NONE && MwDualCloneOk(p, paths))
+        dual = MW_DUAL_OK;
     MwDualMapN(p, dual == MW_DUAL_OK ? paths : 0, map, nsrc);
     Arg->IsVidPnSupported = dual == MW_DUAL_OK && reason == 0;
     /* By the single source's reasons: a topology refused counts as 1. */
@@ -1968,6 +2223,17 @@ static NTSTATUS DualIsSupported(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, DX
     LogOnChange(A, L"Dual_IsSup", &H->LastDualSup,
                 (paths & 0xF) | (dual & 0xF) << 4 | (reason & 0xF) << 8 | (Arg->IsVidPnSupported ? 1u : 0) << 12 |
                     (ULONG)map[0] << 16 | (ULONG)map[1] << 24);
+    SupRing(A, FALSE, MwDualSupWord(paths, Arg->IsVidPnSupported, dual, reason, failPath, tp),
+            MwDualSupWordX(paths, tp));
+    /* Three paths or more, kept apart from the ring (the two-path queries
+     * Windows makes many of a second would push them out): Dual_Sup3N,
+     * Dual_Sup3Last and Dual_Sup3LastX (MwDualSupWord, MwDualSupWordX). */
+    if (paths >= 3) {
+        MwLog(A, L"Dual_Sup3N", ++H->Sup3N);
+        LogOnChange(A, L"Dual_Sup3Last", &H->LastSup3W,
+                    MwDualSupWord(paths, Arg->IsVidPnSupported, dual, reason, failPath, tp));
+        LogOnChange(A, L"Dual_Sup3LastX", &H->LastSup3X, MwDualSupWordX(paths, tp));
+    }
     /* Source 2's target (RK3588 UsbcDp next to HdmiExtend). */
     if (H->Sources3)
         LogOnChange(A, L"Dual_IsSup3", &H->LastDualSup3, (ULONG)map[2] | (Arg->IsVidPnSupported ? 1u : 0) << 8);
@@ -2118,7 +2384,21 @@ static void DualBind(MW_ADAPTER *A, ULONG Src, ULONG Target, UINT W, UINT H2, co
             A->PathActive = FALSE;
             A->CommitsNoPath++;
         } else {
+            /* Its window is let go of too. First back on the source's own
+             * framebuffer (entered at its own address), if it shows a
+             * primary: the window may stay as it is (everything switched
+             * off) and must not be left on an IO address at a stop or D3.
+             * Pathless sources are unbound before any other is bound
+             * (MwDualBindOrder), so the window is still this source's.
+             * Then WinMst 0 stops MwScanXFlip (MwScanXWhy says off) and
+             * MwScanXToFb, which would otherwise still write this
+             * source's addresses into a window another source is given. */
+            MwScanXToFb(A, x);
             x->Active = FALSE;
+            x->WinMst = 0;
+            x->WinCfg = 0;
+            KeMemoryBarrier();
+            x->Showing = FALSE;
             x->Target = MW_DUAL_NONE;
         }
         return;
@@ -2251,7 +2531,38 @@ static NTSTATUS ApplyDp(MW_ADAPTER *A, const MW_TIMING *T)
     st = MwDpModeSet(A, T, D->ResPa.LowPart, (ULONG)T->HDisplay * 4);
     InterlockedExchange(&H->Busy, 0);
     Unlock(&H->HwLock);
+    MwDpReadbackLog(A);         /* RK3588: the mode set's readback (DpRb), outside HwLock */
     MwLog(A, L"Dp_ModeSet", (ULONG)T->HDisplay << 16 | T->VDisplay);
+    return st;
+}
+
+/* RK3588: DP's part of a commit, done before the panel's and HDMI's (VP1
+ * shares nothing with VP0 and VP2 here), so that a DP failure returns
+ * with them still as the old VidPN has them. DpT NULL: DP parked if it
+ * runs. A failed DP mode set leaves DP parked; the timing it had is set
+ * again if it had one (best effort), since Windows keeps the old VidPN.
+ * Trace: Dp_Restore (its status). */
+static NTSTATUS DualDp(MW_ADAPTER *A, const MW_TIMING *DpT)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_DP *D = &H->Dp;
+    MW_TIMING prev = D->Wire;
+    BOOLEAN live = D->Live;
+    NTSTATUS st;
+
+    if (DpT == NULL) {
+        if (D->Live) {
+            Lock(&H->HwLock);
+            InterlockedExchange(&H->Busy, 1);
+            MwDpPark(A);
+            InterlockedExchange(&H->Busy, 0);
+            Unlock(&H->HwLock);
+        }
+        return STATUS_SUCCESS;
+    }
+    st = ApplyDp(A, DpT);
+    if (!NT_SUCCESS(st) && live && prev.Clock != 0 && !D->Live && !MwTimingEqual(&prev, DpT))
+        MwLog(A, L"Dp_Restore", (ULONG)ApplyDp(A, &prev));
     return st;
 }
 
@@ -2273,6 +2584,7 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
         MW_TIMING T;
     } use[2];
     MW_DUAL_PATH p[2];
+    mwh_u8 order[MW_DUAL_SOURCES];
     MW_TIMING m[MW_HDMI_MODES];
     ULONG n = 0, hdmiSrc = 0;
     const MW_TIMING *hdmiT = NULL, *dpT = NULL;
@@ -2343,6 +2655,16 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
         MwLog(A, L"CommitNoPath", 0);
         return STATUS_SUCCESS;
     }
+    /* RK3588: DP first (DualDp), so that its failure leaves HDMI as the
+     * old VidPN has it. The RK3576 keeps its order: HDMI, then DP. */
+    if (H->R88) {
+        st = DualDp(A, dpT);
+        if (!NT_SUCCESS(st)) {
+            H->DualFails++;
+            MwLog(A, L"Dp_CommitStatus", (ULONG)st);
+            return st;
+        }
+    }
     if (hdmiT != NULL) {
         st = ApplyHdmi(A, hdmiT, hdmiSrc, TRUE);
         if (!NT_SUCCESS(st)) {
@@ -2351,22 +2673,28 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
             return st;
         }
     }
-    if (dpT != NULL) {
+    if (!H->R88 && dpT != NULL) {
         st = ApplyDp(A, dpT);
         if (!NT_SUCCESS(st)) {
             H->DualFails++;
             MwLog(A, L"Dp_CommitStatus", (ULONG)st);
             return st;
         }
-    } else if (H->Dp.Live) {
+    } else if (!H->R88 && H->Dp.Live) {
         Lock(&H->HwLock);
         InterlockedExchange(&H->Busy, 1);
         MwDpPark(A);
         InterlockedExchange(&H->Busy, 0);
         Unlock(&H->HwLock);
     }
-    for (ULONG s = 0; s < MW_DUAL_SOURCES; s++) {
-        ULONG i = 0;
+    /* Pathless sources first (dual_calc.h MwDualBindOrder). */
+    {
+        mwh_u8 map[MW_DUAL_SOURCES];
+        MwDualMap(p, n, map);
+        MwDualBindOrder(map, MW_DUAL_SOURCES, order);
+    }
+    for (ULONG k = 0; k < MW_DUAL_SOURCES; k++) {
+        ULONG s = order[k], i = 0;
         while (i < n && use[i].Src != s)
             i++;
         if (i == n)
@@ -2378,6 +2706,18 @@ static NTSTATUS DpDualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const
     MwLog(A, L"Dp_CommitStatus", 0);
     MwLog(A, L"CommitStatus", 0);
     return STATUS_SUCCESS;
+}
+
+/* A timing's refresh rate in Hz * 100, as the snapshots' Per_Ref. */
+static ULONG RefHz100(MW_ADAPTER *A, const MW_TIMING *T)
+{
+    D3DKMDT_VIDEO_SIGNAL_INFO sig;
+
+    if (T == NULL)
+        return 0;
+    RtlZeroMemory(&sig, sizeof(sig));
+    Signal(A, T, &sig);
+    return sig.VSyncFreq.Denominator ? (ULONG)(sig.VSyncFreq.Numerator * 100ull / sig.VSyncFreq.Denominator) : 0;
 }
 
 /* CommitVidPn with HdmiExtend. Trace: Dual_Commits, Dual_Commit (source 0's
@@ -2394,12 +2734,20 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
         ULONG Src, Tgt;
         UINT W, H, Deg;
         MW_TIMING T;
+        BOOLEAN Clone;          /* HdmiDuplicate: the second display of a clone, no source of its own */
+        ULONG Imp;              /* the path's ImportanceOrdinal (Dup_Primary) */
     } use[MW_DUAL_SOURCES_MAX];
     MW_DUAL_PATH p[MW_DUAL_SOURCES_MAX];
+    mwh_u8 order[MW_DUAL_SOURCES_MAX];
     MW_TIMING m[MW_HDMI_MODES];
-    ULONG n = 0, before = H->PanelVp, after, hdmiSrc = 0, nsrc = H->Sources3 ? 3u : MW_DUAL_SOURCES;
-    BOOLEAN panelOn = FALSE, hdmiOn = FALSE, bad = FALSE;
-    const MW_TIMING *hdmiT = NULL, *dpT = NULL;
+    ULONG n = 0, before = H->PanelVp, after, hdmiSrc = 0, nsrc = H->Sources3 ? 3u : MW_DUAL_SOURCES, dual;
+    ULONG cs, cloneTgt = MW_DUAL_NONE, prevClone = H->CloneWinOn ? H->CloneTgt : MW_DUAL_NONE;
+    BOOLEAN panelOn = FALSE, hdmiOn = FALSE, bad = FALSE, clone = FALSE;
+    const MW_TIMING *hdmiT = NULL, *dpT = NULL, *cloneT = NULL, *clonePanelT = NULL;
+    ULONG cloneImp = 0, all = 0;
+    UINT panelW = 0, panelH = 0, panelDeg = 0;
+    MW_R88_SCL scl = { 0 };
+    MW_DUAL_SUPPATH tp[4] = { 0 };
     NTSTATUS st;
 
     /* UsbcDp on an HDMI boot; next to a panel (RK3588) DP is the third
@@ -2410,33 +2758,49 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
     st = V->pfnGetTopology(Arg->hFunctionalVidPn, &topo, &ti);
     if (!NT_SUCCESS(st))
         return st;
+    /* RK3588 with the panel: its VidPN source becomes the driver's 0 (and
+     * 0 that one), from here on in this commit and for good once it binds. */
+    H->SrcSwapNext = PanelSource(A, V, Arg->hFunctionalVidPn);
+    cs = CloneSource(A, V, Arg->hFunctionalVidPn);
     st = ti->pfnAcquireFirstPathInfo(topo, &path);
     while (st == STATUS_SUCCESS && path != NULL) {
         UINT w = 0, h = 0;
+        if (all < ARRAYSIZE(tp))
+            SupPath(A, V, Arg->hFunctionalVidPn, path, &tp[all]);
+        all++;
         /* A path with no source mode pinned is being switched off. */
         if (PinnedSource(V, Arg->hFunctionalVidPn, path->VidPnSourceId, &w, &h)) {
             if (n >= nsrc) {
                 bad = TRUE;
             } else {
+                BOOLEAN scaled = cs != MW_CLONE_NONE && path->VidPnSourceId == cs &&
+                                 path->VidPnTargetId != MW_DUAL_PANEL;
                 ULONG k = TargetModes(A, path->VidPnTargetId, m);
                 BOOLEAN any;
-                LONG t = PinnedTarget(A, V, Arg->hFunctionalVidPn, path->VidPnTargetId, m, k, &any);
-                if (!any)
+                LONG t;
+                if (scaled)
+                    k = CloneModes(A, m, k);
+                t = PinnedTarget(A, V, Arg->hFunctionalVidPn, path->VidPnTargetId, m, k, &any);
+                if (!any && scaled && k != 0)
+                    t = 0;                          /* the monitor's preferred */
+                if (!any && !scaled)
                     for (ULONG i = 0; i < k && t < 0; i++)
                         if (m[i].HDisplay == w && m[i].VDisplay == h)
                             t = (LONG)i;
-                if (t < 0 || m[t].HDisplay != w || m[t].VDisplay != h) {
+                if (t < 0 || (!scaled && (m[t].HDisplay != w || m[t].VDisplay != h))) {
                     bad = TRUE;
                 } else {
-                    use[n].Src = path->VidPnSourceId;
+                    use[n].Src = MwDualSwapSrc(H->SrcSwapNext, path->VidPnSourceId);
                     use[n].Tgt = path->VidPnTargetId;
-                    use[n].W = w;
-                    use[n].H = h;
+                    use[n].Clone = scaled;
+                    use[n].Imp = (ULONG)path->ImportanceOrdinal;
+                    use[n].W = scaled ? m[t].HDisplay : w;
+                    use[n].H = scaled ? m[t].VDisplay : h;
                     use[n].Deg = MwPathDegrees(path->ContentTransformation.Rotation);
                     use[n].T = m[t];
                     p[n].Src = (mwh_u8)min(use[n].Src, 0xFFu);
                     p[n].Tgt = (mwh_u8)min(use[n].Tgt, 0xFFu);
-                    p[n].RotIdentity = RotIdentity(path->ContentTransformation.Rotation) ? 1 : 0;
+                    p[n].RotIdentity = (scaled || RotIdentity(path->ContentTransformation.Rotation)) ? 1 : 0;   /* the clone's: upright anyway */
                     n++;
                 }
             }
@@ -2445,11 +2809,38 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
         ti->pfnReleasePathInfo(topo, path);
         path = next;
     }
-    if (bad || MwDualCheckN(p, n, H->Children, nsrc) != MW_DUAL_OK) {
+    dual = MwDualCheckN(p, n, H->Children, nsrc);
+    if (dual == MW_DUAL_CLONE && cs != MW_CLONE_NONE && MwDualCloneOk(p, n)) {
+        dual = MW_DUAL_OK;
+        clone = TRUE;
+    }
+    for (ULONG i = 0; clone && i < n; i++) {
+        if (use[i].Clone) {
+            cloneTgt = use[i].Tgt;
+            cloneT = &use[i].T;
+            cloneImp |= (use[i].Imp & 0xFF) << 8;
+        } else {
+            clonePanelT = &use[i].T;
+            cloneImp |= use[i].Imp & 0xFF;
+            panelW = use[i].W;
+            panelH = use[i].H;
+            panelDeg = use[i].Deg;
+        }
+    }
+    /* HdmiDuplicate: refused before anything is touched when the window
+     * cannot scale the panel's desktop to that timing. */
+    if (clone && (cloneT == NULL || !CloneFits(A, cloneTgt, panelW, panelH, panelDeg, cloneT, &scl)))
+        bad = TRUE;
+    /* Every path of the functional VidPN, in Windows' source ids, those
+     * being switched off too (source mode not pinned). */
+    SupRing(A, TRUE, MwDualSupWord(all, !bad && dual == MW_DUAL_OK, dual, H->SrcSwapNext, 3, tp),
+            MwDualSupWordX(all, tp));
+    if (bad || dual != MW_DUAL_OK) {
         A->CommitsNotOurs++;
         H->DualFails++;
         MwLog(A, L"Dual_Fails", H->DualFails);
         MwLog(A, L"Dual_CommitStatus", (ULONG)STATUS_GRAPHICS_INVALID_VIDPN);
+        ComEnd(A, MW_DCOM_REFUSED, STATUS_GRAPHICS_INVALID_VIDPN);
         return STATUS_GRAPHICS_INVALID_VIDPN;
     }
     for (ULONG i = 0; i < n; i++) {
@@ -2458,7 +2849,7 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
         if (use[i].Tgt == MW_DUAL_HDMI) {
             hdmiOn = TRUE;
             hdmiT = &use[i].T;
-            hdmiSrc = use[i].Src;
+            hdmiSrc = use[i].Clone ? MW_CLONE_SRC : use[i].Src;
         }
         /* RK3588 UsbcDp: the third target, DP on VP1 (the panel's steps
          * do not touch it). */
@@ -2470,16 +2861,38 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
         mwh_u8 map[MW_DUAL_SOURCES_MAX];
         MwDualMapN(p, n, map, nsrc);
         MwLog(A, L"Dual_Commit", (ULONG)map[0] << 24 | (ULONG)map[1] << 16 | (before & 0xFF) << 8 | (after & 0xFF));
+        /* Dual_Commit3: source 2's target | paths in use << 8 | DP in
+         * use << 12 | HDMI << 13 | the panel << 14 | HDMI's driver source
+         * (0xFE the clone's) << 16 | the clone's target << 24. */
         if (H->Sources3)
-            MwLog(A, L"Dual_Commit3", map[2]);
+            MwLog(A, L"Dual_Commit3", (ULONG)map[2] | (n & 0xF) << 8 | (dpT != NULL ? 1u : 0) << 12 |
+                                          (hdmiOn ? 1u : 0) << 13 | (panelOn ? 1u : 0) << 14 |
+                                          (hdmiSrc & 0xFF) << 16 | (cloneTgt & 0xFF) << 24);
     }
+    MwLog(A, L"Dup_Commit", clone ? cloneTgt : MW_CLONE_NONE);
+    /* HdmiDuplicate: the copies stop until the new arrangement is set. */
+    CloneSet(A, FALSE);
     if (n == 0) {
         /* Everything being switched off: the hardware stays as it is. */
         MwHpdBlackEvent(A, 3);
         for (ULONG s = 0; s < nsrc; s++)
             DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
         MwLog(A, L"CommitNoPath", 0);
+        ComEnd(A, MW_DCOM_NOPATH, STATUS_SUCCESS);
         return STATUS_SUCCESS;
+    }
+    /* RK3588 UsbcDp: DP on VP1 at its timing, or parked without a path,
+     * before the panel's steps and HDMI (DualDp): a DP failure then
+     * returns with those as the old VidPN has them. */
+    if (H->Dp.On) {
+        st = DualDp(A, dpT);
+        if (!NT_SUCCESS(st)) {
+            H->DualFails++;
+            MwLog(A, L"Dual_Fails", H->DualFails);
+            MwLog(A, L"Dual_CommitStatus", (ULONG)st);
+            ComEnd(A, MW_DCOM_DP, st);
+            return st;
+        }
     }
     st = DualSteps(A, after, hdmiOn, hdmiT, hdmiSrc);
     if (!NT_SUCCESS(st)) {
@@ -2492,25 +2905,10 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
             (void)DualSteps(A, MW_PANEL_VP0, FALSE, NULL, 0);
         MwLog(A, L"Dual_PanelVp", H->PanelVp);
         MwLog(A, L"Dual_CommitStatus", (ULONG)st);
+        ComEnd(A, MW_DCOM_STEPS, st);
         return st;
     }
     MwLog(A, L"Dual_PanelVp", H->PanelVp);
-    /* RK3588 UsbcDp: DP on VP1 at its timing, or parked without a path. */
-    if (dpT != NULL) {
-        st = ApplyDp(A, dpT);
-        if (!NT_SUCCESS(st)) {
-            H->DualFails++;
-            MwLog(A, L"Dual_Fails", H->DualFails);
-            MwLog(A, L"Dual_CommitStatus", (ULONG)st);
-            return st;
-        }
-    } else if (H->Dp.On && H->Dp.Live) {
-        Lock(&H->HwLock);
-        InterlockedExchange(&H->Busy, 1);
-        MwDpPark(A);
-        InterlockedExchange(&H->Busy, 0);
-        Unlock(&H->HwLock);
-    }
     /* RK3588: the panel in use is lit, window and backlight, whatever the
      * steps were (a panel that stayed on its port runs none), unless
      * Windows has its child powered down. Trace: R88_PanelLit. */
@@ -2522,19 +2920,65 @@ static NTSTATUS DualCommit(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, const D
             MwBacklightPower(A, TRUE);
         MwLog(A, L"R88_PanelLit", H->R88PanelD3 ? 0u : 1u);
     }
-    /* The sources onto their targets: a source without a path is off. */
-    for (ULONG s = 0; s < nsrc; s++) {
-        ULONG i = 0;
-        while (i < n && use[i].Src != s)
+    if (H->SrcSwap != H->SrcSwapNext) {
+        H->SrcSwap = H->SrcSwapNext;        /* Dual_SrcSwap: the panel's VidPN source, the driver's 0 */
+        MwLog(A, L"Dual_SrcSwap", H->SrcSwap);
+    }
+    /* HdmiDuplicate: a display that was the clone's and is in use now
+     * another way gets its window back unscaled; a parked one is set whole
+     * by its next mode set. */
+    if (prevClone != MW_DUAL_NONE && prevClone != cloneTgt) {
+        BOOLEAN inUse = FALSE;
+        for (ULONG i = 0; i < n; i++)
+            if (use[i].Tgt == prevClone) {
+                CloneUnscale(A, prevClone, &use[i].T);
+                inUse = TRUE;
+            }
+        /* Not in use any more (Duplicate to the panel alone): nothing
+         * else sets its window, which would go on scaling the clone's
+         * buffer at the clone's pitch. Black, unscaled, at the timing it
+         * still runs. Trace: Dup_Parked. */
+        if (!inUse) {
+            CloneBlack(A, prevClone, &H->CloneT);
+            MwLog(A, L"Dup_Parked", prevClone);
+        }
+        /* Windows commits with no path in between (the copies stopped,
+         * H->Clone FALSE): CloneWinOn, not Clone, says the window is
+         * still the clone's. */
+        H->CloneWinOn = FALSE;
+    }
+
+    /* The sources onto their targets: a source without a path is off (the
+     * clone's second display has none). Pathless sources first
+     * (dual_calc.h MwDualBindOrder). */
+    {
+        mwh_u8 map[MW_DUAL_SOURCES_MAX];
+        MwDualMapN(p, n, map, nsrc);
+        MwDualBindOrder(map, nsrc, order);
+    }
+    for (ULONG k = 0; k < nsrc; k++) {
+        ULONG s = order[k], i = 0;
+        while (i < n && (use[i].Src != s || use[i].Clone))
             i++;
         if (i == n)
             DualBind(A, s, MW_DUAL_NONE, 0, 0, NULL, 0);
         else
             DualBind(A, s, use[i].Tgt, use[i].W, use[i].H, &use[i].T, use[i].Deg);
     }
+    if (clone) {
+        CloneStart(A, cloneTgt, cloneT, panelW, panelH, &scl);
+        /* The clone's two refresh rates (Hz * 100: the second display's
+         * << 16 | the panel's) and its paths' importance (the second
+         * display's << 8 | the panel's, 1 D3DKMDT_VPPI_PRIMARY): dxgkrnl's
+         * rate for the source is one of the two (memory.c
+         * MwDescribeAllocation, Per_SharedRef). */
+        MwLog(A, L"Dup_Ref", RefHz100(A, cloneT) << 16 | (RefHz100(A, clonePanelT) & 0xFFFF));
+        MwLog(A, L"Dup_Primary", cloneImp);
+    }
     Baseline(A);
     MwLog(A, L"Dual_CommitStatus", 0);
     MwLog(A, L"CommitStatus", 0);
+    ComEnd(A, MW_DCOM_OK, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -2573,8 +3017,12 @@ NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible)
 
     s->Visible = Visible;
     if (!Visible) {
+        s->VisOffs++;
         if (MwHpdFbEnter(A)) {
-            if (s->FbVa != NULL && !A->Hdmi.Hold)
+            /* Only while it has a path: a pathless source's framebuffer
+             * is still its last target's, which may be the clone's now
+             * (HdmiDuplicate: CloneFb), and nothing shows it otherwise. */
+            if (s->Active && s->FbVa != NULL && !A->Hdmi.Hold)
                 RtlZeroMemory(s->FbVa, s->FbSize);
             MwScanXToFb(A, s);
             MwHpdFbLeave(A);
@@ -2590,11 +3038,15 @@ NTSTATUS MwDualVisibility(MW_ADAPTER *A, ULONG Src, BOOLEAN Visible)
     return STATUS_SUCCESS;
 }
 
-/* Which source a primary is for, by its size (dual_calc.h MwDualSourceOf,
- * MwDualSourceOfN with three sources). 0 without HdmiExtend. Any IRQL. */
+/* Which source a primary is for: the one the runtime created it for
+ * (MW_ALLOC_SRC_*, memory.c), else by its size (dual_calc.h
+ * MwDualSourceOfId). 0 without HdmiExtend. Any IRQL. */
 ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const MW_ALLOCATION *P)
 {
     MW_DUAL_SRCSIZE s[MW_DUAL_SOURCES_MAX];
+    mwh_u32 num[MW_DUAL_SOURCES_MAX], den[MW_DUAL_SOURCES_MAX];
+    ULONG id, src;
+    int ambig = 0;
 
     if (!A->Hdmi.Extend || P == NULL)
         return 0;
@@ -2604,12 +3056,31 @@ ULONG MwDualSourceOfAlloc(MW_ADAPTER *A, const MW_ALLOCATION *P)
     s[1].Active = A->Hdmi.S2.Active;
     s[1].W = A->Hdmi.S2.Width;
     s[1].H = A->Hdmi.S2.Height;
-    if (!A->Hdmi.Sources3)
-        return MwDualSourceOf(P->Width, P->Height, s);
-    s[2].Active = A->Hdmi.S3.Active;
+    s[2].Active = A->Hdmi.Sources3 && A->Hdmi.S3.Active;
     s[2].W = A->Hdmi.S3.Width;
     s[2].H = A->Hdmi.S3.Height;
-    return MwDualSourceOfN(P->Width, P->Height, s, 3);
+    /* The source memory.c noted at creation (the VidPN's, so through the
+     * swap as it stands now, MwSrcIn), else by size. */
+    id = (P->Flags & MW_ALLOC_SRC_MASK) >> MW_ALLOC_SRC_SHIFT;
+    if (id != 0)
+        id = MwSrcIn(A, id - 1) + 1;
+    num[0] = A->Hdmi.RefNum;
+    den[0] = A->Hdmi.RefDen;
+    num[1] = A->Hdmi.S2.RefNum;
+    den[1] = A->Hdmi.S2.RefDen;
+    num[2] = A->Hdmi.S3.RefNum;
+    den[2] = A->Hdmi.S3.RefDen;
+    src = MwDualSourceOfIdRef(id, P->Width, P->Height, s, A->Hdmi.Sources3 ? 3u : MW_DUAL_SOURCES, num, den, &ambig);
+    /* Per_SrcOfNoId: lookups (describe, present) of primaries without
+     * their source; Per_SrcOfAmbig: of those, more than one extra source
+     * had their size; Per_SrcOf0..2: the answers. */
+    if (id == 0)
+        InterlockedIncrement(&A->Hdmi.DescNoId);
+    if (ambig)
+        InterlockedIncrement(&A->Hdmi.DescAmbig);
+    if (src < MW_DUAL_SOURCES_MAX)
+        InterlockedIncrement(&A->Hdmi.DescBySrc[src]);
+    return src;
 }
 
 /* One extra source's copy, CopyLock held: the current primary scanned out
@@ -2625,12 +3096,12 @@ static void DualCopyOne(MW_ADAPTER *A, MW_SRC2 *s)
         if (!s->Showing)
             (void)MwScanXFlip(A, s, p);
     } else if (p != NULL && p->Mdl != NULL && s->Visible && s->FbVa != NULL && !A->Hdmi.Hold && !A->Stopping) {
-        PUCHAR src = (PUCHAR)MmGetSystemAddressForMdlSafe(p->Mdl, NormalPagePriority | MdlMappingNoExecute);
+        /* CopyLock held and Mdl not NULL: the pages are still mapped. */
+        PUCHAR src = MwAllocKva(p, p->Mdl);
         if (src != NULL) {
             ULONG w = min(p->Width ? p->Width : s->FbW, s->FbW);
             ULONG h = min(p->Height ? p->Height : s->FbH, s->FbH);
             ULONG pitch = p->Pitch ? p->Pitch : w * 4;
-            src += (SIZE_T)p->MdlPage << PAGE_SHIFT;
             if ((SIZE_T)pitch * h <= p->Size) {
                 for (ULONG y = 0; y < h; y++)
                     RtlCopyMemory(s->FbVa + (SIZE_T)y * s->FbPitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
@@ -2664,7 +3135,7 @@ void MwDualCopy(MW_ADAPTER *A)
  * PerN_State; PerN_Fb W << 16 | H; PerN_Target. */
 static void DualSnapshotOne(MW_ADAPTER *A, const MW_SRC2 *s, PCWSTR Prefix)
 {
-    struct { PCWSTR N; ULONG V; } v[12];
+    struct { PCWSTR N; ULONG V; } v[13];
     ULONG k = 0;
     WCHAR buf[40];
     UNICODE_STRING us;
@@ -2681,6 +3152,7 @@ static void DualSnapshotOne(MW_ADAPTER *A, const MW_SRC2 *s, PCWSTR Prefix)
     v[k].N = L"Target"; v[k++].V = s->Target;
     v[k].N = L"State"; v[k++].V = (s->Active ? 1u : 0) | (s->Visible ? 2u : 0) | (s->Showing ? 4u : 0);
     v[k].N = L"Fb"; v[k++].V = s->FbW << 16 | (s->FbH & 0xFFFF);
+    v[k].N = L"VisOff"; v[k++].V = s->VisOffs;
     for (ULONG i = 0; i < k; i++) {
         RtlInitEmptyUnicodeString(&us, buf, sizeof(buf));
         if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"%ws_%ws", Prefix, v[i].N)))
@@ -2697,4 +3169,257 @@ static void DualSnapshot(MW_ADAPTER *A)
     MwLog(A, L"Per2_Src0Target", A->PathActive ? H->ActiveTarget : 0xFFu);
     if (H->Sources3)
         DualSnapshotOne(A, &H->S3, L"Per3");
+    MwLog(A, L"Per_SrcOfNoId", (ULONG)H->DescNoId);
+    MwLog(A, L"Per_SrcOfAmbig", (ULONG)H->DescAmbig);
+    MwLog(A, L"Per_SrcOf0", (ULONG)H->DescBySrc[0]);
+    MwLog(A, L"Per_SrcOf1", (ULONG)H->DescBySrc[1]);
+    MwLog(A, L"Per_SrcOf2", (ULONG)H->DescBySrc[2]);
+}
+
+/* ---- HdmiDuplicate: Duplicate with the panel (RK3588) ----
+ *
+ * With HdmiDuplicate 1 a clone of the panel and one more display (HDMI or
+ * DP) on one VidPN source is accepted. The source is the panel's: its
+ * modes, its rotation, the driver's source 0 (MwDualSwapSrc). The second
+ * display keeps its own timing (any its window can scale the panel's
+ * desktop to, CloneModes) and shows the desktop upright, letterboxed: the
+ * copy thread, which now copies every flip of source 0 (scan-out is off
+ * for it, scanout.c MwScanWhy), also writes the desktop unrotated into the
+ * second display's framebuffer (MwHpdCloneCopy), and its window scales
+ * that (rk3588_hdmi_calc.h MwR88CloneScale, hdmi.c MwR88CloneWin). The
+ * window cannot read the panel's buffer, which holds the desktop turned
+ * for the panel, and cannot rotate. Presents that blt into the panel's
+ * framebuffer without a flip reach the second display at the next flip.
+ * Trace: Dup_Setting, Dup_Commit (the clone's second target, 0xFF none),
+ * Dup_Size (desktop W << 16 | H), Dup_Win (the window's DSP_INFO),
+ * Dup_Copies, Dup_Skips and Dup_Vsyncs (vsyncs reported on the second
+ * display's target, command.c SyncVsync; with Per_*), R88_CloneWin. */
+
+/* The source a clone of the panel and one more display is on in Vp;
+ * MW_CLONE_NONE when there is none or HdmiDuplicate is off. */
+static ULONG CloneSource(MW_ADAPTER *A, const DXGK_VIDPN_INTERFACE *V, D3DKMDT_HVIDPN Vp)
+{
+    MW_HDMI *H = &A->Hdmi;
+    D3DKMDT_HVIDPNTOPOLOGY topo;
+    const DXGK_VIDPNTOPOLOGY_INTERFACE *ti;
+    const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL, *next;
+    ULONG src[4] = { 0 }, tgt[4] = { 0 }, n = 0, ps = MW_CLONE_NONE;
+    NTSTATUS st;
+
+    if (!H->DupSetting || !H->R88 || !H->Dsi || !H->Extend || !NT_SUCCESS(V->pfnGetTopology(Vp, &topo, &ti)))
+        return MW_CLONE_NONE;
+    st = ti->pfnAcquireFirstPathInfo(topo, &path);
+    while (st == STATUS_SUCCESS && path != NULL) {
+        if (n < ARRAYSIZE(src)) {
+            src[n] = path->VidPnSourceId;
+            tgt[n] = path->VidPnTargetId;
+        }
+        n++;
+        st = ti->pfnAcquireNextPathInfo(topo, path, &next);
+        ti->pfnReleasePathInfo(topo, path);
+        path = next;
+    }
+    if (n != 2 || src[0] != src[1] || tgt[0] == tgt[1])
+        return MW_CLONE_NONE;
+    for (ULONG i = 0; i < 2; i++)
+        if (tgt[i] == MW_DUAL_PANEL)
+            ps = src[i];
+    return ps;
+}
+
+/* Of a second display's timings, those its window can show the panel's
+ * desktop on in every orientation. In place; the count left. */
+static ULONG CloneModes(MW_ADAPTER *A, MW_TIMING *M, ULONG N)
+{
+    UINT pw = A->Hdmi.FwTiming.HDisplay, ph = A->Hdmi.FwTiming.VDisplay;
+    ULONG k = 0;
+    MW_R88_SCL s;
+
+    for (ULONG i = 0; i < N; i++)
+        if (!M[i].Fw && MwR88CloneScale(pw, ph, M[i].HDisplay, M[i].VDisplay, &s) &&
+            MwR88CloneScale(ph, pw, M[i].HDisplay, M[i].VDisplay, &s))
+            M[k++] = M[i];
+    return k;
+}
+
+/* The second display's framebuffer: HDMI's reserved one, or DP's. */
+static BOOLEAN CloneFb(MW_ADAPTER *A, ULONG Tgt, PUCHAR *Va, ULONG *Pa, SIZE_T *Bytes)
+{
+    MW_HDMI *H = &A->Hdmi;
+
+    if (Tgt == MW_DUAL_HDMI && H->ResVa != NULL) {
+        *Va = H->ResVa;
+        *Pa = H->ResPa.LowPart;
+        *Bytes = H->ResBytes;
+        return TRUE;
+    }
+    if (H->Dp.On && Tgt == H->Dp.Child && H->Dp.ResVa != NULL) {
+        *Va = H->Dp.ResVa;
+        *Pa = H->Dp.ResPa.LowPart;
+        *Bytes = H->Dp.ResBytes;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Can Tgt at T show the panel's PW x PH desktop turned Deg; its window in S. */
+static BOOLEAN CloneFits(MW_ADAPTER *A, ULONG Tgt, UINT PW, UINT PH, UINT Deg, const MW_TIMING *T, MW_R88_SCL *S)
+{
+    PUCHAR va;
+    ULONG pa;
+    SIZE_T bytes;
+    unsigned w, h;
+
+    if (!CloneFb(A, Tgt, &va, &pa, &bytes))
+        return FALSE;
+    MwR88CloneSize(PW, PH, Deg, &w, &h);
+    return (SIZE_T)T->HDisplay * 4 * T->VDisplay <= bytes && (SIZE_T)w * 4 * h <= bytes &&
+           MwR88CloneScale(w, h, T->HDisplay, T->VDisplay, S);
+}
+
+/* The copies on or off, between two copies of the copy thread. PASSIVE_LEVEL. */
+static void CloneSet(MW_ADAPTER *A, BOOLEAN On)
+{
+    if (!On && !A->Hdmi.Clone)
+        return;
+    ExAcquireFastMutex(&A->CopyLock);
+    A->Hdmi.Clone = On;
+    KeMemoryBarrier();
+    ExReleaseFastMutex(&A->CopyLock);
+}
+
+/* A former clone's display in use another way: its window unscaled on its
+ * framebuffer at T, as a mode set leaves it. */
+static void CloneUnscale(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T)
+{
+    MW_HDMI *H = &A->Hdmi;
+    PUCHAR va;
+    ULONG pa;
+    SIZE_T bytes;
+
+    if (!CloneFb(A, Tgt, &va, &pa, &bytes))
+        return;
+    Lock(&H->HwLock);
+    InterlockedExchange(&H->Busy, 1);
+    MwR88CloneWin(A, Tgt, NULL, T->HDisplay, T->VDisplay, pa, (ULONG)T->HDisplay * 4);
+    InterlockedExchange(&H->Busy, 0);
+    Unlock(&H->HwLock);
+}
+
+/* A former clone's display left without a path: its framebuffer black
+ * and its window unscaled on it at T. PASSIVE_LEVEL. */
+static void CloneBlack(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T)
+{
+    PUCHAR va;
+    ULONG pa;
+    SIZE_T bytes, need = (SIZE_T)T->HDisplay * 4 * T->VDisplay;
+
+    if (!CloneFb(A, Tgt, &va, &pa, &bytes))
+        return;
+    RtlZeroMemory(va, need <= bytes ? need : bytes);
+    KeMemoryBarrier();
+    CloneUnscale(A, Tgt, T);
+}
+
+/* The clone set up: the desktop's size, the second display's framebuffer
+ * cleared and its window scaled, then the copies on, the current flip
+ * copied again at the next vsync. PASSIVE_LEVEL. */
+static void CloneStart(MW_ADAPTER *A, ULONG Tgt, const MW_TIMING *T, UINT PW, UINT PH, const MW_R88_SCL *S)
+{
+    MW_HDMI *H = &A->Hdmi;
+    PUCHAR va;
+    ULONG pa;
+    SIZE_T bytes;
+    unsigned w, h;
+
+    if (!CloneFb(A, Tgt, &va, &pa, &bytes))
+        return;
+    MwR88CloneSize(PW, PH, A->RotDeg, &w, &h);
+    H->CloneTgt = Tgt;
+    H->CloneT = *T;
+    H->ClonePanelW = PW;
+    H->ClonePanelH = PH;
+    H->CloneW = w;
+    H->CloneH = h;
+    H->CloneVa = va;
+    H->ClonePa = pa;
+    H->CloneFbPitch = w * 4;
+    H->CloneBytes = (SIZE_T)w * 4 * h;
+    H->CloneScl = *S;
+    RtlZeroMemory(va, H->CloneBytes);
+    Lock(&H->HwLock);
+    InterlockedExchange(&H->Busy, 1);
+    MwR88CloneWin(A, Tgt, S, 0, 0, pa, w * 4);
+    InterlockedExchange(&H->Busy, 0);
+    Unlock(&H->HwLock);
+    H->CloneWinOn = TRUE;
+    CloneSet(A, TRUE);
+    InterlockedExchange(&A->ShownSeq, A->FlipSeq - 1);
+    MwLog(A, L"Dup_Size", (ULONG)w << 16 | h);
+    MwLog(A, L"Dup_Win", S->DspInfo);
+}
+
+/* The panel's rotation changed without a commit (display.c): the second
+ * display's picture turns with it, its window scaled again. PASSIVE_LEVEL. */
+void MwHpdCloneRotated(MW_ADAPTER *A)
+{
+    MW_HDMI *H = &A->Hdmi;
+    MW_R88_SCL s;
+    unsigned w, h;
+
+    if (!H->Clone)
+        return;
+    MwR88CloneSize(H->ClonePanelW, H->ClonePanelH, A->RotDeg, &w, &h);
+    if (w == H->CloneW && h == H->CloneH)
+        return;                             /* 0 and 180, 90 and 270: the copy turns it */
+    CloneSet(A, FALSE);
+    if (!CloneFits(A, H->CloneTgt, H->ClonePanelW, H->ClonePanelH, A->RotDeg, &H->CloneT, &s)) {
+        MwLog(A, L"Dup_Win", 0);
+        return;
+    }
+    CloneStart(A, H->CloneTgt, &H->CloneT, H->ClonePanelW, H->ClonePanelH, &s);
+}
+
+/* A flip of source 0 just copied for the panel (command.c ShowPrimary,
+ * CopyLock held): the desktop upright into the second display's
+ * framebuffer. A primary of the desktop's own size is the desktop as it
+ * is; one of the panel's size holds it turned for the panel (DWM draws it
+ * so, command.c MwFlipDegrees) and is turned back. */
+void MwHpdCloneCopy(MW_ADAPTER *A, struct _MW_ALLOCATION *P, const UCHAR *Src)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG pw, ph, pitch;
+    UINT deg = A->RotDeg;
+
+    if (!H->Clone || H->Busy || H->Hold || P == NULL || Src == NULL || H->CloneVa == NULL)
+        return;
+    pw = P->Width;
+    ph = P->Height;
+    pitch = P->Pitch ? P->Pitch : pw * 4;
+    if (pw == 0 || ph == 0 || pitch < pw * 4 || (SIZE_T)pitch * ph > P->Size) {
+        InterlockedIncrement(&H->CloneSkips);
+        return;
+    }
+    if (deg == 0 || MwFlipDegrees(A, P) != 0) {
+        if (pw != H->CloneW || ph != H->CloneH) {
+            InterlockedIncrement(&H->CloneSkips);
+            return;
+        }
+        for (ULONG y = 0; y < ph; y++)
+            RtlCopyMemory(H->CloneVa + (SIZE_T)y * H->CloneFbPitch, Src + (SIZE_T)y * pitch, (SIZE_T)pw * 4);
+    } else {
+        UINT inv = (360 - deg) % 360, lw, lh;
+        MW_ROT_RECT l;
+        MwRotLogicalSize(inv, H->CloneW, H->CloneH, &lw, &lh);
+        if (lw != pw || lh != ph) {
+            InterlockedIncrement(&H->CloneSkips);
+            return;
+        }
+        l.Left = 0;
+        l.Top = 0;
+        l.Right = (long)pw;
+        l.Bottom = (long)ph;
+        MwRotCopy(inv, H->CloneVa, (long)H->CloneFbPitch, H->CloneW, H->CloneH, Src, (long)pitch, 0, 0, &l);
+    }
+    InterlockedIncrement(&H->CloneCopies);
 }

@@ -268,6 +268,18 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
     alloc->Height = In->Height;
     alloc->Pitch = In->Pitch;
     alloc->Format = (D3DDDIFORMAT)In->Format;
+    /* dxgkrnl's shared primary (MwGetStandardAllocationDriverData just
+     * noted its source and rate): the rate it is for. A primary the UMD
+     * creates carries its source too (MW_ALLOC_SRC_FLAGS): the rate dxgkrnl
+     * last gave that source's shared primary, which only the clone's
+     * source uses (dual_calc.h MwDescRefPick). */
+    if ((In->Flags & MW_ALLOC_PRIMARY) && (In->Flags & MW_ALLOC_SRC_MASK) != 0) {
+        ULONG id = ((In->Flags & MW_ALLOC_SRC_MASK) >> MW_ALLOC_SRC_SHIFT) - 1;
+        if (id < MW_DUAL_SOURCES_MAX) {
+            alloc->RefNum = A->Hdmi.PrimRefNum[id];
+            alloc->RefDen = A->Hdmi.PrimRefDen[id];
+        }
+    }
 
     /* The GPU address, for the allocation's whole life. A CSF Mali's
      * shader pointers are 64-bit: no 16 MB window for code there. */
@@ -332,6 +344,10 @@ static void FreeAllocation(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
     if (Alloc->GpuVa != 0 && A->GpuUp)
         MkVaFree(&A->Gpu, Alloc->GpuVa, Alloc->Pages);
     ExReleaseFastMutex(&A->MmuLock);
+    /* the copy thread is past it, no present holds it and the display has
+     * let go of it: the CPU's view of its pages, if it was never unmapped
+     * (MwAllocKva) */
+    MwAllocKvaRelease(Alloc);
     ExFreePoolWithTag(Alloc, MW_TAG);
 }
 
@@ -374,6 +390,8 @@ NTSTATUS APIENTRY MwDescribeAllocation(IN_CONST_HANDLE hAdapter, DXGKARG_DESCRIB
 {
     MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->hAllocation;
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
+    ULONG dsrc;
+    unsigned pick = MW_DESC_REF_COMMITTED;
 
     Arg->Width = alloc->Width;
     Arg->Height = alloc->Height;
@@ -387,12 +405,28 @@ NTSTATUS APIENTRY MwDescribeAllocation(IN_CONST_HANDLE hAdapter, DXGKARG_DESCRIB
      * 241.70 MHz is 59.998 Hz. The firmware's own mode on the panel is
      * exactly 60 (display.c TimingMadeUp), which is why 60/1 never
      * mattered there. */
-    if (a != NULL && MwDualOn(a) && (alloc->Flags & MW_ALLOC_PRIMARY) && MwDualSourceOfAlloc(a, alloc) != 0 &&
-        MwDualSrc(a, MwDualSourceOfAlloc(a, alloc))->RefDen != 0) {
-        /* HdmiExtend: a primary of source 1's size has source 1's rate
+    dsrc = (a != NULL && MwDualOn(a) && (alloc->Flags & MW_ALLOC_PRIMARY)) ? MwDualSourceOfAlloc(a, alloc) : 0;
+    /* HdmiDuplicate, the clone's source (two targets at two rates):
+     * dxgkrnl's own rate (dual_calc.h MwDescRefPick), the one it created
+     * this shared primary with, else the one it last created that
+     * source's shared primary with. */
+    if (a != NULL && (alloc->Flags & MW_ALLOC_PRIMARY)) {
+        ULONG vs = MwSrcIn(a, dsrc);        /* the driver's source as Windows numbers it */
+        BOOLEAN srcKnown = vs < MW_DUAL_SOURCES_MAX && a->Hdmi.PrimRefDen[vs] != 0 && a->Hdmi.PrimRefNum[vs] != 0;
+        pick = MwDescRefPick(a->Hdmi.Clone && dsrc == 0, alloc->RefDen != 0 && alloc->RefNum != 0, srcKnown);
+    }
+
+    if (pick == MW_DESC_REF_OWN) {
+        Arg->RefreshRate.Numerator = alloc->RefNum;
+        Arg->RefreshRate.Denominator = alloc->RefDen;
+    } else if (pick == MW_DESC_REF_SRC) {
+        Arg->RefreshRate.Numerator = a->Hdmi.PrimRefNum[MwSrcIn(a, dsrc)];
+        Arg->RefreshRate.Denominator = a->Hdmi.PrimRefDen[MwSrcIn(a, dsrc)];
+    } else if (dsrc != 0 && MwDualSrc(a, dsrc)->RefDen != 0) {
+        /* HdmiExtend: a primary of source 1's has source 1's rate
          * (source 2's: RK3588 UsbcDp). */
-        Arg->RefreshRate.Numerator = MwDualSrc(a, MwDualSourceOfAlloc(a, alloc))->RefNum;
-        Arg->RefreshRate.Denominator = MwDualSrc(a, MwDualSourceOfAlloc(a, alloc))->RefDen;
+        Arg->RefreshRate.Numerator = MwDualSrc(a, dsrc)->RefNum;
+        Arg->RefreshRate.Denominator = MwDualSrc(a, dsrc)->RefDen;
     } else if (a != NULL && a->Hdmi.Switch && (alloc->Flags & MW_ALLOC_PRIMARY) && a->Hdmi.RefDen != 0) {
         Arg->RefreshRate.Numerator = a->Hdmi.RefNum;
         Arg->RefreshRate.Denominator = a->Hdmi.RefDen;
@@ -408,6 +442,15 @@ NTSTATUS APIENTRY MwDescribeAllocation(IN_CONST_HANDLE hAdapter, DXGKARG_DESCRIB
          * (board, 2026-11-22, the level 3 run that fixed it). */
         Arg->RefreshRate.Numerator = a->TimingPixelRate;
         Arg->RefreshRate.Denominator = a->TimingTotalW * a->TimingTotalH;
+    }
+    if (a != NULL && pick != MW_DESC_REF_COMMITTED) {
+        /* Per_DescRefFix: described at dxgkrnl's rate where the committed
+         * target's differs (before 2026-12-21 the committed one was
+         * reported, and Duplicate never flipped). */
+        ULONG cn = dsrc != 0 ? MwDualSrc(a, dsrc)->RefNum : a->Hdmi.RefNum;
+        ULONG cd = dsrc != 0 ? MwDualSrc(a, dsrc)->RefDen : a->Hdmi.RefDen;
+        if (cd != 0 && !MwRefSame(Arg->RefreshRate.Numerator, Arg->RefreshRate.Denominator, cn, cd))
+            InterlockedIncrement(&a->Hdmi.DescRefFixes);
     }
     if (a != NULL && a->Hdmi.Switch) {
         InterlockedIncrement(&a->Hdmi.Describes);
@@ -436,10 +479,25 @@ NTSTATUS APIENTRY MwGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapter,
             ((MW_ADAPTER *)hAdapter)->Hdmi.SharedPrimRefNum = Arg->pCreateSharedPrimarySurfaceData->RefreshRate.Numerator;
             ((MW_ADAPTER *)hAdapter)->Hdmi.SharedPrimRefDen = Arg->pCreateSharedPrimarySurfaceData->RefreshRate.Denominator;
         }
+        /* Its source's rate, for the primary about to be created
+         * (NewAllocation) and for DescribeAllocation. */
+        if (Arg->pCreateSharedPrimarySurfaceData->VidPnSourceId < MW_DUAL_SOURCES_MAX) {
+            MW_HDMI *H = &((MW_ADAPTER *)hAdapter)->Hdmi;
+            ULONG vs = Arg->pCreateSharedPrimarySurfaceData->VidPnSourceId;
+            H->PrimRefDen[vs] = 0;
+            KeMemoryBarrier();
+            H->PrimRefNum[vs] = Arg->pCreateSharedPrimarySurfaceData->RefreshRate.Numerator;
+            KeMemoryBarrier();
+            H->PrimRefDen[vs] = Arg->pCreateSharedPrimarySurfaceData->RefreshRate.Denominator;
+        }
         w = Arg->pCreateSharedPrimarySurfaceData->Width;
         h = Arg->pCreateSharedPrimarySurfaceData->Height;
         f = Arg->pCreateSharedPrimarySurfaceData->Format;
         flags |= MW_ALLOC_PRIMARY;
+        /* Which source it is for (hpd.c MwDualSourceOfAlloc), so that
+         * sources of the same size are told apart. */
+        if (Arg->pCreateSharedPrimarySurfaceData->VidPnSourceId < 0xF)
+            flags |= (Arg->pCreateSharedPrimarySurfaceData->VidPnSourceId + 1) << MW_ALLOC_SRC_SHIFT;
         break;
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
         w = Arg->pCreateShadowSurfaceData->Width;
@@ -577,6 +635,18 @@ NTSTATUS APIENTRY MwCloseAllocation(IN_CONST_HANDLE hDevice, const DXGKARG_CLOSE
 
 /* ---- residency ---- */
 
+#ifdef MALI_SOC_MT6789
+/* A primary the display reads in place lets go of its pages, and only then
+ * may the CPU's view of them go: the way back to the framebuffer copies
+ * through it, under MmuLock (scanout_mt6789.c). */
+static void ScanLetGo(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
+{
+    ExAcquireFastMutex(&A->MmuLock);
+    MwScanUnmap(A, Alloc);
+    ExReleaseFastMutex(&A->MmuLock);
+}
+#endif
+
 /* Map and unmap happen here, on the CPU, as viogpu3d does: the paging
  * buffer itself stays empty. Everything else VidMm may ask (transfers,
  * fills) is not supported, as in viogpu3d; with one aperture segment it
@@ -596,6 +666,13 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
         if (pages > alloc->Pages)
             pages = alloc->Pages;
         PPFN_NUMBER pfn = MmGetMdlPfnArray(Arg->MapApertureSegment.pMdl) + Arg->MapApertureSegment.MdlOffset;
+        /* Mapped again without an unmap: the CPU's view of the pages it
+         * had goes first (MwAllocKva). */
+#ifdef MALI_SOC_MT6789
+        ScanLetGo(a, alloc);
+#endif
+        if (alloc->Kva != NULL)
+            MwCopyForget(a, alloc, FALSE);
         ExAcquireFastMutex(&a->MmuLock);
         /* A CSF Mali: into the one VM of csf_wddm.c, executable (whether
          * a buffer holds shaders is known only to Mesa's VM_BIND, which
@@ -616,10 +693,9 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
          * dirty line written back later would land on what the GPU has
          * drawn since. To memory now, and out of the caches. */
         if (alloc->Mapped && (alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED) {
-            PUCHAR va = (PUCHAR)MmGetSystemAddressForMdlSafe(Arg->MapApertureSegment.pMdl,
-                                                             NormalPagePriority | MdlMappingNoExecute);
+            PUCHAR va = MwAllocKva(alloc, Arg->MapApertureSegment.pMdl);
             if (va != NULL)
-                MwDcCleanInvalidate(va + (SIZE_T)alloc->MdlPage * PAGE_SIZE, (SIZE_T)pages << PAGE_SHIFT);
+                MwDcCleanInvalidate(va, (SIZE_T)pages << PAGE_SHIFT);
         }
         /* an export of the pages it had before ends (vdecexport.c) */
         MwVdecGone(a, alloc, MW_VDEC_GONE_MAP);
@@ -635,18 +711,18 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT: {
         MW_ALLOCATION *alloc = (MW_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
         PMDL mdl = NULL;
-        ULONG mdlPage = 0, mdlPages = 0;
-#ifdef MALI_SOC_MT6789
-        /* A primary the display reads in place lets go of its pages even
-         * with the GPU down (scanout_mt6789.c). */
-        if (alloc != NULL && !a->GpuUp && alloc->ScanIova != 0) {
-            ExAcquireFastMutex(&a->MmuLock);
-            MwScanUnmap(a, alloc);
-            ExReleaseFastMutex(&a->MmuLock);
-        }
-#endif
-        if (alloc == NULL || !a->GpuUp)
+        ULONG mdlPages = 0;
+        if (alloc == NULL)
             return STATUS_SUCCESS;
+        if (!a->GpuUp) {
+#ifdef MALI_SOC_MT6789
+            /* The pages go back to VidMm with the GPU down too: the display
+             * and the CPU let go of them. */
+            ScanLetGo(a, alloc);
+            MwCopyForget(a, alloc, FALSE);
+#endif
+            return STATUS_SUCCESS;
+        }
         a->Unmaps++;
         ExAcquireFastMutex(&a->MmuLock);
         MwScanUnmap(a, alloc);
@@ -656,7 +732,6 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
             else
                 MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
             mdl = alloc->Mdl;
-            mdlPage = alloc->MdlPage;
             mdlPages = alloc->MdlPages;
         }
         alloc->Mapped = FALSE;
@@ -671,9 +746,9 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
          * MAP_APERTURE_SEGMENT drops them when they come back. The GPU is
          * done with the allocation, as for the page tables above. */
         if (mdl != NULL && mdlPages != 0 && (alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED) {
-            PUCHAR va = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+            PUCHAR va = MwAllocKva(alloc, mdl);
             if (va != NULL)
-                MwDcCleanInvalidate(va + (SIZE_T)mdlPage * PAGE_SIZE, (SIZE_T)mdlPages << PAGE_SHIFT);
+                MwDcCleanInvalidate(va, (SIZE_T)mdlPages << PAGE_SHIFT);
         }
         /* VidMm keeps the pages until this returns: the video decoder lets
          * go of them now (vdecexport.c) */
@@ -744,8 +819,8 @@ NTSTATUS MwEscapeAllocInfo(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc, MW_ESCAPE_A
  * pin waits for one step at most. */
 #define MW_SYNC_STEP            (1024ULL * 1024)
 
-/* One op of MW_ESCAPE_SYNC_BO, already checked. On the pages' system
- * mapping, the one MAP_APERTURE_SEGMENT cleans through: the allocation
+/* One op of MW_ESCAPE_SYNC_BO, already checked. On the CPU's view of the
+ * pages (MwAllocKva), as MAP_APERTURE_SEGMENT cleans them: the allocation
  * pinned, so the pages stay its own until the pin goes (MwAllocNoPages and
  * MwAllocDead wait for it), and MmuLock held only to read where they are,
  * not across the maintenance, which would hold up every map, unmap and
@@ -754,7 +829,6 @@ static void SyncBoOp(MW_ADAPTER *A, const MW_SYNC_BO_OP *Op)
 {
     MW_ALLOCATION *alloc = MwAllocPinHandle(A, (D3DKMT_HANDLE)Op->hAllocation);
     PMDL mdl = NULL;
-    ULONG page = 0;
     PUCHAR va;
 
     if (alloc == NULL)
@@ -762,16 +836,14 @@ static void SyncBoOp(MW_ADAPTER *A, const MW_SYNC_BO_OP *Op)
     if ((alloc->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED && Op->Size != 0) {
         ExAcquireFastMutex(&A->MmuLock);
         if (alloc->Mapped && alloc->Mdl != NULL &&
-            Op->Offset + Op->Size <= ((ULONG64)alloc->MdlPages << PAGE_SHIFT)) {
+            Op->Offset + Op->Size <= ((ULONG64)alloc->MdlPages << PAGE_SHIFT))
             mdl = alloc->Mdl;
-            page = alloc->MdlPage;
-        }
         ExReleaseFastMutex(&A->MmuLock);
     }
     if (mdl != NULL) {
-        va = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+        va = MwAllocKva(alloc, mdl);
         if (va != NULL) {
-            va += (SIZE_T)page * PAGE_SIZE + (SIZE_T)Op->Offset;
+            va += (SIZE_T)Op->Offset;
             for (ULONG64 done = 0, n = 0; done < Op->Size; done += n) {
                 /* Unmapped meanwhile: UNMAP_APERTURE_SEGMENT has cleaned
                  * and invalidated it all, and a map will again. */

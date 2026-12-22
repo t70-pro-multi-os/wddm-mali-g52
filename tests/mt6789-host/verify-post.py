@@ -95,6 +95,7 @@ def exercise(pe, symbols, layout, frame, fmt, case):
     result = mem + 0x8000
     for loc in (adapter, mem, stack, end):
         u.mem_map(loc, 0x20000)
+    u.mem_map(0xFFFFF78000000000, 0x1000)   # KUSER_SHARED_DATA, where KeQueryInterruptTime reads
     mock, seen, acpi, records, live = {}, [], [], {}, set()
 
     def put(key, number):

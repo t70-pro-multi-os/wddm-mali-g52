@@ -10,7 +10,18 @@
  * (vdpu383test-reglog.patch, README.md). `make run`.
  *
  *   vdec-host STREAM [--frames N] [--reglog-md5 MD5] [--av1-synth 0|1] [--log FILE] [--zero-copy]
- *             [--import-fail N] [--tex-rows-align N] [--kmd [--revoke-at N]]
+ *             [--import-fail N] [--tex-rows-align N] [--kmd [--revoke-at N]] [--ip 381|981 [--ten-bit]]
+ *
+ * --ten-bit (with --ip 381): a 10-bit decoder (vdec_options.ten_bit) for an
+ * HEVC Main 10 or VP9 profile 2 stream. Every picture must come out as NV15
+ * at MPP's pitch (v381_nv15_hor_stride), never in a texture (--zero-copy
+ * gives targets that must all be refused), and is checked through
+ * vdec_picture_to_p010: the fake's pattern as P010 words. The RK3576's
+ * VDPU383 (every run without --ip 381) must refuse 10-bit decoders.
+ * With --ip 981, an AV1 Main 10-bit stream: the AV1 decoder writes P010
+ * itself, so every picture must come out as VDEC_FMT_P010 at its rows
+ * (the picture's width 16-aligned, two bytes a sample, 64-aligned), the
+ * fake's pattern in its words.
  *
  * --zero-copy: every picture but every fourth is given a target, a slice of
  * one "texture array" of this test's (zero copy, vdec_set_target), laid out
@@ -39,6 +50,13 @@
  * its pages back; the next decode must be refused as revoked, refreshed
  * with a new export, and run.
  *
+ * vdec-host --nv15: no stream; vdec_picture_to_p010 (the fast unpack,
+ * NEON on ARM64) against the reference v38x_nv15_to_p010 on random NV15
+ * pictures: many widths (352, 1920, widths not a multiple of 4 or 16, an
+ * odd picture width rounded up), pitches from just enough to more than
+ * the row needs, source and destination at odd offsets; every word equal,
+ * the destination's slack untouched. Prints the time of a 1080p unpack.
+ *
  * The codec is told from the stream as vdpu383test does (IVF fourcc, then
  * the first NAL unit).
  *
@@ -49,6 +67,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../../tools/windows/vdectest/h264parse.h"
 #include "../../tools/windows/vdectest/hevcparse.h"
@@ -57,6 +76,7 @@
 #include "../../tools/windows/vdectest/md5.h"
 #include "../../video/vdec.h"
 #include "../../video/vdpu383/lib/vdpu383_av1.h"
+#include "../../video/vdpu383/lib/v38x_nv15.h"
 #include "fakekmd.h"
 
 #define MAX_SLOTS 128
@@ -82,6 +102,10 @@ static unsigned tex_rows_align, revoke_at, revoked;
 static int async_mode;
 /* --kmd: the decoding process, and another one */
 static int kmd;
+/* --ten-bit */
+static int ten_bit;
+static unsigned g_codec;
+static V383_DXVA_PicParams_HEVC last_hevc_pp;
 static fk_process proc_a = { 100, 1 }, proc_b = { 200, 1 };
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -165,6 +189,20 @@ static int decoded(unsigned slot, unsigned status, int rc, const vdec_picture *o
     CHECK(slot < MAX_SLOTS);
     CHECK(out->stride >= out->width && out->stride % 64 == 0);
     CHECK(out->luma_rows >= out->height);
+    if (ten_bit && g_codec == VDEC_CODEC_AV1) {
+        /* P010 in the AV1 decoder's own surface */
+        CHECK(out->format == VDEC_FMT_P010 && !out->in_target && out->data != NULL);
+        CHECK(out->stride == align_to(align_to(max_w, 16) * 2, 64));
+    } else if (ten_bit) {
+        /* NV15 in the decoder's own surface, MPP's pitch: HEVC from the
+         * picture's width aligned to 64, VP9 from the decoder's */
+        CHECK(out->format == VDEC_FMT_NV15 && !out->in_target && out->data != NULL);
+        CHECK(out->stride == (g_codec == VDEC_CODEC_HEVC ? v381_nv15_hor_stride(out->width, V381_NV15_HEVC)
+                                                         : v381_nv15_hor_stride(max_w, V381_NV15_VP9)));
+        CHECK(out->stride % 256 == 0 && (out->stride / 256) % 2 == 1);
+    } else {
+        CHECK(out->format == VDEC_FMT_NV12);
+    }
     status_of[slot] = status;
     last_pic[slot] = *out;
     if (out->in_target) {
@@ -196,6 +234,54 @@ static void check_output(int slot, unsigned w, unsigned h)
         CHECK(k.runs >= pictures - (revoke_at ? 0u : 0u));
     }
     p = &last_pic[slot];
+    if (ten_bit && p->format == VDEC_FMT_P010) {
+        /* the frontend copies these rows as they are */
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                bad += ((const uint16_t *)(const void *)(p->data + (size_t)y * p->stride))[x] !=
+                       (uint16_t)(vdec_fake_10(vdec_fake_luma(status_of[slot])) << 6);
+        for (y = 0; y < (h + 1) / 2; y++)
+            for (x = 0; x < (w + 1) / 2 * 2; x++)
+                bad += ((const uint16_t *)(const void *)(p->data + (size_t)(p->luma_rows + y) * p->stride))[x] !=
+                       (uint16_t)(vdec_fake_10((x & 1) ? vdec_fake_chroma_v((unsigned)slot)
+                                                       : vdec_fake_chroma((unsigned)slot)) << 6);
+        /* not NV15: nothing to unpack */
+        CHECK(vdec_picture_to_p010(p, (uint8_t *)(uintptr_t)p->data, p->stride, p->luma_rows, 2, 2) == -1);
+        CHECK(bad == 0);
+        outputs++;
+        return;
+    }
+    if (ten_bit) {
+        /* what the frontend does with a 10-bit picture: unpacked into the
+         * application's P010 texture, here one with 32 rows and 64 bytes
+         * of slack */
+        unsigned w2 = (w + 1) & ~1u, h2 = (h + 1) & ~1u, ds = w2 * 2 + 64, dr = h2 + 32;
+        uint16_t *t = calloc((size_t)ds * dr * 3 / 2, 1);
+        const uint8_t *tb = (const uint8_t *)t;
+
+        CHECK(t != NULL);
+        if (!t)
+            return;
+        CHECK(vdec_picture_to_p010(p, (uint8_t *)t, ds, dr, w2, h2) == 0);
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                bad += ((const uint16_t *)(const void *)(tb + (size_t)y * ds))[x] !=
+                       (uint16_t)(vdec_fake_10(vdec_fake_luma(status_of[slot])) << 6);
+        for (y = 0; y < h2 / 2; y++)
+            for (x = 0; x < w2; x++)
+                bad += ((const uint16_t *)(const void *)(tb + (size_t)(dr + y) * ds))[x] !=
+                       (uint16_t)(vdec_fake_10((x & 1) ? vdec_fake_chroma_v((unsigned)slot)
+                                                       : vdec_fake_chroma((unsigned)slot)) << 6);
+        /* sizes it cannot do */
+        CHECK(vdec_picture_to_p010(p, (uint8_t *)t, ds, dr, w2 + 1, h2) == -1);
+        CHECK(vdec_picture_to_p010(p, (uint8_t *)t, ds, dr, w2 + 2, h2) == -1);
+        CHECK(vdec_picture_to_p010(p, (uint8_t *)t, w2 * 2 - 2, dr, w2, h2) == -1);
+        CHECK(vdec_picture_to_p010(p, (uint8_t *)t, ds, h2 - 2, w2, h2) == -1);
+        free(t);
+        CHECK(bad == 0);
+        outputs++;
+        return;
+    }
     for (y = 0; y < h; y++)
         for (x = 0; x < w; x++)
             bad += p->data[(size_t)y * p->stride + x] != vdec_fake_luma(status_of[slot]);
@@ -246,6 +332,7 @@ static int hevc_cb(void *ctx, const HevcPicture *pic)
     if (make_decoder(VDEC_CODEC_HEVC, pic->width, pic->height))
         return -1;
     pp.StatusReportFeedbackNumber = pic->decode_index + 1;
+    last_hevc_pp = pp;
     give_target(V383_PIC_INDEX(pp.CurrPic), pic->decode_index, pic->width, pic->height);
     /* The matrix as FFmpeg hands it over: only with scaling lists on. */
     rc = vdec_hevc_decode(dec, &pp, V383_HEVC_SCALING_LIST_ENABLED(&pp) ? &pic->qm : NULL, pic->stream,
@@ -449,7 +536,7 @@ static void kmd_attacks(void)
     CHECK(escape(&proc_a, 0, IOCTL_VDPU383_RUN, &in, sizeof(in), sizeof(VDPU383_RUN_OUT), &c) == (long)0xC000000D);
     memset(&c, 0, sizeof(c));
     c.Code = MW_ESCAPE_VDEC_CALL;
-    c.Version = 2;
+    c.Version = 3;            /* 1 and 2 (VDEC_KMD_VERSION_VPU981) are known */
     c.Ioctl = IOCTL_VDPU383_GET_INFO;
     c.OutSize = sizeof(VDPU383_INFO);
     CHECK(fk_escape(&proc_a, 1, &c, sizeof(c)) == (long)0xC000000D);
@@ -493,6 +580,120 @@ static uint8_t *read_file(const char *path, size_t *len)
     return data;
 }
 
+/* --nv15: the fast unpack against the reference (see the top) */
+static uint32_t nv15_rng = 0x12345678u;
+
+static uint32_t nv15_rand(void)
+{
+    nv15_rng ^= nv15_rng << 13;
+    nv15_rng ^= nv15_rng >> 17;
+    nv15_rng ^= nv15_rng << 5;
+    return nv15_rng;
+}
+
+static unsigned nv15_case(unsigned pic_w, unsigned h, unsigned stride, unsigned src_off, unsigned dst_off,
+                          unsigned slack)
+{
+    unsigned w = (pic_w + 1) & ~1u, rows = h + (nv15_rand() & 7), ds = w * 2 + slack, dr = h + (nv15_rand() & 3);
+    size_t src_size = (size_t)stride * rows * 3 / 2 + src_off, dst_size = (size_t)ds * dr * 3 / 2 + dst_off + 2;
+    uint8_t *src = malloc(src_size), *a = malloc(dst_size), *b = malloc(dst_size);
+    vdec_picture p;
+    size_t i;
+    unsigned bad = 0;
+
+    if (!src || !a || !b) {
+        free(src); free(a); free(b);
+        failures++;
+        return 1;
+    }
+    for (i = 0; i < src_size; i++)
+        src[i] = (uint8_t)nv15_rand();
+    memset(a, 0xA5, dst_size);
+    memset(b, 0xA5, dst_size);
+    memset(&p, 0, sizeof(p));
+    p.data = src + src_off;
+    p.stride = stride;
+    p.luma_rows = rows;
+    p.width = pic_w;
+    p.height = h;
+    p.format = VDEC_FMT_NV15;
+    if (vdec_picture_to_p010(&p, a + dst_off, ds, dr, w, h) != 0)
+        bad = 1;
+    v38x_nv15_to_p010(src + src_off, stride, rows, b + dst_off, ds, dr, w, h);
+    if (memcmp(a, b, dst_size))
+        bad = 1;
+    if (bad)
+        printf("FAIL nv15 width %u (picture %u) height %u pitch %u src+%u dst+%u slack %u\n", w, pic_w, h, stride,
+               src_off, dst_off, slack);
+    free(src); free(a); free(b);
+    failures += bad;
+    return bad;
+}
+
+static double nv15_now(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static int nv15_test(void)
+{
+    static const unsigned widths[] = { 2, 4, 6, 8, 10, 14, 16, 18, 30, 32, 34, 62, 64, 66, 176, 350, 351, 352, 354,
+                                       1278, 1280, 1918, 1919, 1920, 1922, 2046, 2048, 2050, 3838, 3840, 4094, 4096,
+                                       4098, 7680 };
+    unsigned i, cases = 0, bad = 0, w, h, stride, need;
+
+    for (i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+        w = widths[i];
+        need = ((w + 1) & ~1u) / 4 * 5 + (((w + 1) & ~1u) % 4 ? 5 : 0);
+        h = 2 + 2 * (nv15_rand() % (w > 2000 ? 4 : 12));
+        /* just enough, MPP's (odd multiple of 256), and a pitch not a multiple of anything */
+        bad += nv15_case(w, h, need, 0, 0, 0); cases++;
+        bad += nv15_case(w, h, v381_nv15_hor_stride(w, V381_NV15_HEVC), 0, 0, 64); cases++;
+        bad += nv15_case(w, h, need + 1 + nv15_rand() % 300, 1 + nv15_rand() % 15, 2 * (nv15_rand() % 8), 2); cases++;
+    }
+    for (i = 0; i < 300; i++) {
+        w = 2 + nv15_rand() % 2500;
+        need = ((w + 1) & ~1u) / 4 * 5 + (((w + 1) & ~1u) % 4 ? 5 : 0);
+        h = 2 + 2 * (nv15_rand() % 6);
+        stride = (nv15_rand() & 1) ? need + nv15_rand() % 512 : v381_nv15_hor_stride(w, V381_NV15_VP9);
+        if (stride < need)
+            stride = need;
+        bad += nv15_case(w, h, stride, nv15_rand() % 64, 2 * (nv15_rand() % 32), 2 * (nv15_rand() % 40)); cases++;
+    }
+    printf("nv15: %u cases, %u mismatched\n", cases, bad);
+
+    /* 1080p: the fast unpack and the reference, from cached memory here */
+    {
+        unsigned st = v381_nv15_hor_stride(1920, V381_NV15_HEVC), n, reps = 20;
+        uint8_t *src = malloc((size_t)st * 1088 * 3 / 2), *dst = malloc((size_t)3840 * 1080 * 3 / 2);
+        vdec_picture p;
+        double t0, t1, t2;
+
+        if (!src || !dst) {
+            free(src); free(dst);
+            return 1;
+        }
+        for (n = 0; n < st * 1088 * 3 / 2; n++)
+            src[n] = (uint8_t)nv15_rand();
+        memset(&p, 0, sizeof(p));
+        p.data = src; p.stride = st; p.luma_rows = 1088; p.width = 1920; p.height = 1080; p.format = VDEC_FMT_NV15;
+        t0 = nv15_now();
+        for (n = 0; n < reps; n++)
+            CHECK(vdec_picture_to_p010(&p, dst, 3840, 1080, 1920, 1080) == 0);
+        t1 = nv15_now();
+        for (n = 0; n < reps; n++)
+            v38x_nv15_to_p010(src, st, 1088, dst, 3840, 1080, 1920, 1080);
+        t2 = nv15_now();
+        printf("nv15: 1080p unpack %.2f ms, reference %.2f ms (cached source, this build's flags)\n",
+               (t1 - t0) * 1e3 / reps, (t2 - t1) * 1e3 / reps);
+        free(src); free(dst);
+    }
+    return bad || failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *path = NULL, *want_md5 = NULL, *log = "vdec-host-reglog.txt";
@@ -503,6 +704,8 @@ int main(int argc, char **argv)
     char hex[33];
     int i, rc = 0, zc_none = 0;
 
+    if (argc == 2 && !strcmp(argv[1], "--nv15"))
+        return nv15_test();
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) want_frames = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--reglog-md5") && i + 1 < argc) want_md5 = argv[++i];
@@ -515,6 +718,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--revoke-at") && i + 1 < argc) revoke_at = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ip") && i + 1 < argc) ip = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--async")) async_mode = 1;
+        else if (!strcmp(argv[i], "--ten-bit")) ten_bit = 1;
         else if (!path) path = argv[i];
         else {
             printf("unknown argument %s\n", argv[i]);
@@ -536,10 +740,14 @@ int main(int argc, char **argv)
         fk_set_run_delay_us(300);       /* so that pictures do queue up */
     }
     /* --ip 381: the RK3588's VDPU381, from the fake (without --kmd) or the
-     * fake driver's VDPU383_INFO.ip (with it) */
-    if (ip == 381)
+     * fake driver's VDPU383_INFO.ip (with it). --ip 981: the same, with
+     * its AV1 decoder there (\\.\VPU981), which takes the AV1 decoders */
+    if (ip == 381 || ip == 981)
         setenv("D3D10UMD_VDEC_FAKE_IP", "381", 1);
-    fk_set_ip(ip);
+    if (ip == 981)
+        setenv("D3D10UMD_VDEC_FAKE_AV1D", "1", 1);
+    fk_set_ip(ip == 981 ? 381 : ip);
+    fk_set_av1d(ip == 981);
     if (import_fail) {
         char v[16];
         snprintf(v, sizeof v, "%u", import_fail);
@@ -553,6 +761,27 @@ int main(int argc, char **argv)
 
     codec = av1_probe(data, n) ? VDEC_CODEC_AV1 : vp9_probe(data, n) ? VDEC_CODEC_VP9 :
             hevc_probe(data, n) ? VDEC_CODEC_HEVC : VDEC_CODEC_H264;
+    g_codec = codec;
+    opts.ten_bit = (unsigned)ten_bit;
+    /* 10-bit decoders: the RK3588 only, HEVC and VP9 on the VDPU381, AV1
+     * when its AV1 decoder is there (--ip 981) */
+    CHECK(vdec_ten_bit_possible() == (ip == 381 || ip == 981));
+    {
+        static const vdec_codec cs[] = { VDEC_CODEC_H264, VDEC_CODEC_HEVC, VDEC_CODEC_VP9, VDEC_CODEC_AV1 };
+        vdec_options o = opts;
+        char e[160] = "";
+        unsigned k;
+
+        o.ten_bit = 1;
+        for (k = 0; k < 4; k++) {
+            vdec *x = vdec_create(cs[k], 176, 144, &o, e, sizeof(e));
+            CHECK((x != NULL) == ((ip == 381 || ip == 981) && (cs[k] == VDEC_CODEC_HEVC || cs[k] == VDEC_CODEC_VP9 ||
+                                                               (cs[k] == VDEC_CODEC_AV1 && ip == 981))));
+            if (!x)
+                printf("10-bit %u decoder refused (%s)\n", (unsigned)cs[k], e);
+            vdec_destroy(x);
+        }
+    }
     if (codec == VDEC_CODEC_H264) {
         H264Parser *p = calloc(1, sizeof(*p));
         h264_init(p, h264_out, NULL);
@@ -601,17 +830,31 @@ int main(int argc, char **argv)
     CHECK(st.fake == 1);
     CHECK(st.pictures == pictures && st.errors == 0);
     CHECK(st.path == (kmd ? VDEC_PATH_KMD : VDEC_PATH_MEM));
-    /* --async: every zero copy H.264 picture was queued */
+    /* --async: every zero copy H.264 and HEVC picture was queued */
     if (async_mode)
         printf("async: %u pictures queued\n", st.async);
-    CHECK(st.async == (async_mode && codec == VDEC_CODEC_H264 ? zc_in : 0u));
+    CHECK(st.async == (async_mode && (codec == VDEC_CODEC_H264 || codec == VDEC_CODEC_HEVC) ? zc_in : 0u));
     /* the decoder the backend found, and on the VDPU381 no codec but H.264 */
-    CHECK(st.ip == ip);
+    CHECK(st.ip == (ip == 981 ? 381u : ip));
+    if (ip == 981) {
+        CHECK(vdec_codec_available(VDEC_CODEC_AV1) && vdec_codec_available(VDEC_CODEC_H264));
+        printf("RK3588 AV1 decoder: AV1 offered\n");
+    }
     if (ip == 381) {
-        char e[160];
-        vdec *x = vdec_create(VDEC_CODEC_HEVC, 176, 144, NULL, e, sizeof(e));
+        /* no AV1 on the VDPU381 without the AV1 decoder, and no VP9 below
+         * 32x32 (V381_VP9_MIN_SIZE) */
+        CHECK(!vdec_codec_available(VDEC_CODEC_AV1));
+        char e[160] = "";
+        vdec *x = vdec_create(VDEC_CODEC_AV1, 176, 144, NULL, e, sizeof(e));
         CHECK(x == NULL);
-        printf("VDPU381: HEVC decoder refused (%s)\n", e);
+        printf("VDPU381: AV1 decoder refused (%s)\n", e);
+        vdec_destroy(x);
+        x = vdec_create(VDEC_CODEC_VP9, 16, 16, NULL, e, sizeof(e));
+        CHECK(x == NULL);
+        printf("VDPU381: 16x16 VP9 decoder refused (%s)\n", e);
+        vdec_destroy(x);
+        x = vdec_create(VDEC_CODEC_VP9, 32, 32, NULL, e, sizeof(e));
+        CHECK(x != NULL);
         vdec_destroy(x);
     }
     if (kmd) {
@@ -626,9 +869,9 @@ int main(int argc, char **argv)
     }
     /* VP9 writes 64-row superblocks: a texture with rows not a multiple of
      * 64 is not decoded into */
-    zc_none = zero_copy && tex_rows_align && codec == VDEC_CODEC_VP9 && tex_rows % 64;
+    zc_none = zero_copy && ((tex_rows_align && codec == VDEC_CODEC_VP9 && tex_rows % 64) || ten_bit);
     if (zc_none) {
-        printf("zero copy: %u of %u pictures given a %u-row texture, %u decoded into it (VP9: none expected)\n",
+        printf("zero copy: %u of %u pictures given a %u-row texture, %u decoded into it (VP9 rows or 10 bit: none expected)\n",
                zc_given, pictures, tex_rows, zc_in);
         CHECK(zc_in == 0 && st.imports == 0);
     } else if (zero_copy) {
@@ -665,6 +908,18 @@ int main(int argc, char **argv)
         big.wFrameHeightInMbsMinus1 = 200;
         V383_PP_SET(&big, V383_PP_CHROMA_FORMAT_IDC, 2, 1);
         CHECK(vdec_h264_decode(dec, &big, NULL, data, 16, &out, err, sizeof err) == -1);
+    }
+    /* A 10-bit decoder refuses 8-bit pictures (and an 8-bit one 10-bit
+     * pictures, which the 8-bit runs' parser never hands over). */
+    if (codec == VDEC_CODEC_HEVC && dec) {
+        V383_DXVA_PicParams_HEVC hp = last_hevc_pp;
+        vdec_picture out;
+        char err[160] = "";
+        unsigned depth = ten_bit ? 0u : 2u;
+        hp.wFormatAndSequenceInfoFlags = (unsigned short)((hp.wFormatAndSequenceInfoFlags & ~(0x3Fu << 3)) |
+                                                          depth << 3 | depth << 6);
+        CHECK(vdec_hevc_decode(dec, &hp, NULL, data, 16, &out, err, sizeof err) == -1);
+        printf("HEVC: %u-bit picture into a %u-bit decoder refused (%s)\n", depth + 8, ten_bit ? 10 : 8, err);
     }
     /* A decoder of one codec refuses another's pictures. */
     if (codec != VDEC_CODEC_HEVC && dec) {

@@ -83,12 +83,73 @@ firmware's overlay is not that shape, `R88_DualOff` says why and the
 driver stays single-source with `HdmiExclusive`.
 
 The panel child is `D3DKMDT_VOT_INTERNAL` and always connected, so Windows
-keeps the touchscreen on it. Rotation stays on source 0.
+keeps the touchscreen on it. Rotation is offered on the panel's path
+alone, on whichever VidPN source Windows puts it: the driver swaps that
+source with its own source 0, which has the rotated copies and presents
+(`MwDualSwapSrc`, `Dual_SrcSwap`, `Dual_RotOffer`). `Dual_Commit` and the
+`Per2_*` values are the driver's sources.
+
+Win+P "PC screen only" lights dxgkrnl's anchor target alone and "Second
+screen only" every other one. dxgkrnl ranks a target with no EDID below
+one with an EDID before it looks at the output technology, so an
+EDID-less panel lost to HDMI and the two choices came out swapped.
+`PanelEdid` (RK3588 default 1) gives the panel child an EDID of its own
+timing (`MwPanelEdid`, `Panel_Edid`); its size is `PanelSizeMm` (width
+<< 16 | height) or `PanelDiagonal` (tenths of an inch, default 101).
+The panel's monitor then has a new identity, so Windows forgets its old
+settings for it once. Board-tested 2026-12-21: both Win+P choices pick the
+right display, and the panel rotates in all 4 orientations with an
+external display on.
 
 Trace: `R88_HdmiVp` (0 with HdmiExtend), `R88_LayerSel`, `R88_DualWin`,
 `R88_DualOff` (1 VP0 already has layers, 2 VP1 has fewer than two, 3 no
 free Esmart), `R88_Mix`, `R88_MixWait`, `R88_ParkHold`, `R88_PanelWin`,
 with the `Dual_*` values below.
+
+## Duplicate with the panel (RK3588, HdmiDuplicate)
+
+`HdmiDuplicate` 1 (default 0, board-tested 2026-12-21) lets Win+P
+"Duplicate" put the panel and HDMI or DP on one source. The source is the
+panel's (its mode and rotation); the second display keeps its own timing
+and shows the desktop upright and letterboxed, black around. Its window
+(Esmart0 on VP0, or Esmart1 on VP1 for DP) scales with mainline's
+`vop2_setup_scale` values (`MwR88CloneScale`: up to 8x up, under 2x down).
+The window cannot read the panel's buffer (the desktop turned for the
+panel), so every flip of the panel's source is copied (scan-out is off for
+it) and also written upright into the second display's framebuffer
+(`MwHpdCloneCopy`). Only timings the window can scale the panel's desktop
+to in every orientation are offered for the second display. Blt presents
+without a flip reach it at the next flip. The source has two targets at
+two refresh rates; a primary of it describes the rate dxgkrnl created its
+shared primary with, not the panel's (otherwise dxgkrnl never lets the
+source flip: both screens black, `Per_PrimCreates` and `Per_VisOff`
+climbing). Each emulated vsync of the source is reported on both targets,
+as two CRTCs would raise it: with the panel's alone the source's flips
+never retired (a TDR with the GPU idle every few seconds, then 0x116).
+A rotation Windows gives the second display's path (the primary clone
+path) turns the panel's source as one on the panel's path does
+(`Upd_Path`). Trace: `Dup_Setting`,
+`Dup_Commit` (the second display's target, 0xFF none), `Dup_Size`,
+`Dup_Win`, `Dup_Copies`, `Dup_Skips`, `Dup_Vsyncs` (vsyncs on the second
+display's target), `R88_CloneWin`, `Dup_Ref` (Hz x 100:
+second display << 16 | panel), `Dup_Primary` (path importance, second
+display << 8 | panel; 1 primary), `Per_SharedRef`, `Per_LastDescRef`,
+`Per_DescRefFix`. Board test:
+[DUPLICATE-RK3588-TEST.zh.md](DUPLICATE-RK3588-TEST.zh.md).
+
+On the board: panel and HDMI duplicate, scaled and letterboxed, no
+flicker; leaving Duplicate parks the second display black.
+
+Orientation in Duplicate: dxgkrnl checks a rotation Settings pins against
+the rotation support the path holds, before asking the driver anything
+(`PinContentRotation`, 0xC01E0306). A path Windows creates holds identity
+only, and the clone's paths arrive with the rotation already pinned, so
+the driver restates every rotation on both clone paths whether pinned or
+not (`MwDualSupportUpdate`); `Dual_RotOffer` and `Dual_RotOffer1` then
+show bit 16 in Duplicate. Before that, Windows reverted the change without
+asking IsSupportedVidPn. Only Offset0 is offered, so the two paths of the
+clone turn together (path-independent rotation, wddm2plan.h). Not yet
+board-tested.
 
 ## Trace values
 
@@ -98,6 +159,8 @@ Under `Device Parameters\maliwddm`, with those in [HDMI-HPD.md](HDMI-HPD.md):
 |---|---|
 | `Hpd_ExtendSetting`, `Dual_On` | The setting as read; two sources reported. |
 | `Dual_IsSup` | Last changed IsSupportedVidPn: paths \| topology reason << 4 \| path reason << 8 \| supported << 12 \| source 0's target << 16 \| source 1's << 24 (0xFF none). Topology reasons: 1 clone, 2 a target twice, 3 no such source/target, 4 too many paths, 5 source 1 rotated. |
+| `Dual_SupRing0`..`7`, `Dual_SupRingN` | The last IsSupportedVidPn topologies (a repeat is not written again), newest at (N - 1) % 8, in Windows' source ids: paths (bits 0-1) \| supported << 2 \| topology reason << 3 \| path reason << 6 \| failing path << 9 (3 none) \| first two paths a byte each from bit 16: source \| target << 2 \| rotated << 4 \| source mode pinned << 5 \| target mode pinned << 6 \| 0x80 (`MwDualSupWord`). |
+| `Dual_ComRing0`..`3`, `Dual_ComRingN` | The same for each CommitVidPn, every path of the functional VidPN (those being switched off have no source mode pinned); bits 6-8 the panel's VidPN source. |
 | `Dual_Commits`, `Dual_Commit` | Commits; source 0's target << 24 \| source 1's << 16 \| panel port before << 8 \| after (0 VP0, 2 VP2, 15 off). |
 | `Dual_Steps` | Steps run, a nibble each, first lowest: 1 park, 2 panel on VP0, 3 panel to VP2, 4 HDMI, 5 backlight on, 6 off. |
 | `Dual_Step` | Each step as it ends: step << 28 \| status. |
@@ -105,6 +168,9 @@ Under `Device Parameters\maliwddm`, with those in [HDMI-HPD.md](HDMI-HPD.md):
 | `Dual_ParkHold` | VP2 reported DSP_HOLD when parked. |
 | `Dual_Bind0`, `Dual_Bind1`, `Dual_Same0`, `Dual_Same1` | A source given a target: target << 28 \| Esmart << 24 \| port << 20 \| width & 0x3FF << 10 \| height & 0x3FF; or nothing changed. |
 | `Dual_PanelVp`, `Dual_CommitStatus`, `Dual_Fails` | After the commit. |
+| `Panel_Edid` | The panel's EDID: width << 16 \| height in mm; 0 none. |
+| `Dual_RotOffer`, `Dual_RotOffer1` | Rotation offered on the panel's path / another target's path, when it changes: target \| source << 8 \| offered << 16 \| the clone's second display << 17 \| the path's rotation (D3DKMDT_VPPR_*, 0xFE unpinned) << 20 \| a transformation of the path was the pivot << 28 \| which (1 scaling, 2 rotation) << 29. |
+| `Upd_Path` | Last changed UpdateActiveVidPnPresentPath: target \| source << 8 \| rotation << 16 \| clone << 24. |
 | `Per2_*` | Source 1's snapshot: Flips, Scanned, Copied, CopySkips, NotMapped, Invisible, Vsyncs, ToFbs, Blts, Target, State (active \| visible << 1 \| on a primary << 2), Fb, PanelVp, Src0Target. |
 
 ## Known issues

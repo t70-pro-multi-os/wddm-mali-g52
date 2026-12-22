@@ -131,6 +131,10 @@
   <ItemGroup Label="RockchipSources" Condition="'$(MaliTarget)'=='rockchip'">
     <ClCompile Include="..\common\malisoc.c" />
     <ClCompile Include="rk356x.c" />
+    <!-- the RK35xx cursor, gamma, GPU clock and USB-C; maliwddm.h stands in on the MT6789 -->
+    <ClCompile Include="vop2x.c" />
+    <ClCompile Include="r88dvfs.c" />
+    <ClCompile Include="usbcport.c" />
   </ItemGroup>
 
   <ItemGroup>

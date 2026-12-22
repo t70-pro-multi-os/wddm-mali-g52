@@ -1120,6 +1120,8 @@ static void VpProgram(MW_HDMI *H, const MW_TIMING *T, BOOLEAN Dsi, ULONG FbAddr,
     VopW(H, VP0_DSP_CTRL, R->DspCtrl);
     VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP0);
     Ms(20);
+    /* The port set up again: VopGamma's LUT and HwCursor's window back (vop2x.c). */
+    MwVxVpOn(CONTAINING_RECORD(H, MW_ADAPTER, Hdmi), 0, R->DspCtrl);
 }
 
 /* DCLK_VP0 back on the CRU's dclk_vp0_src (CLKSEL_CON147 bit 11 = 0), gated
@@ -1253,6 +1255,7 @@ static NTSTATUS HdmiSetup(MSET *M, const MW_TIMING *T, const MW_VP_REGS *R)
         VopW(H, VP0_DSP_CTRL, R->DspCtrl);
         VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP0);
         Ms(20);
+        MwVxVpOn(CONTAINING_RECORD(H, MW_ADAPTER, Hdmi), 0, R->DspCtrl);
     }
 
     /* [4d] TMDS, not FRL; [5] RGB, 8 bpc; [6] HDCP2 bypass; [7] HDMI, not
@@ -1721,6 +1724,7 @@ NTSTATUS MwHdmiPanelToVp2(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch, BOOLEAN From
     VopW(H, VP2_BASE + 0x00, r.DspCtrl);
     VopW(H, VOP_CFG_DONE, VOP_CFG_DONE_VP2);
     Ms(20);
+    MwVxVpOn(A, 2, r.DspCtrl);
     MwLog(A, L"Dual_P2Step", 7);
     MwLog(A, L"Dual_P2Status", 0);
     return STATUS_SUCCESS;
@@ -1984,6 +1988,8 @@ static void R88DclkToPhy(MW_HDMI *H, const MW_VP_REGS *R)
     VopW(H, R88H_VP(vp) + R88H_VP_DSP_CTRL, R->DspCtrl);
     R88CfgDoneVp(H, vp);
     Ms(20);
+    /* The port set up again: VopGamma's LUT and HwCursor's window back (vop2x.c). */
+    MwVxVpOn(CONTAINING_RECORD(H, MW_ADAPTER, Hdmi), vp, R->DspCtrl);
 }
 
 /* HdmiExtend: the overlay with HDMI's window on VP0 (MwR88DualMix), once.
@@ -2225,6 +2231,7 @@ static NTSTATUS R88DsiRestore(MW_ADAPTER *A, ULONG FbAddr, ULONG Pitch)
     VopW(H, b + R88H_VP_DSP_CTRL, H->R88Snap.DspCtrl & ~R88H_DSP_STANDBY);
     R88CfgDone(H);
     Ms(20);
+    MwVxVpOn(A, R88H_FW_VP, H->R88Snap.DspCtrl & ~R88H_DSP_STANDBY);
     MwLog(A, L"Dsi_Step", 3);
     MwLog(A, L"Dsi_Status", 0);
     return STATUS_SUCCESS;
@@ -2462,6 +2469,39 @@ void MwR88Readback(MW_ADAPTER *A, PCWSTR Prefix)
         if (NT_SUCCESS(RtlUnicodeStringPrintf(&us, L"%ws_%ws", Prefix, v[i].N)))
             MwLog(A, buf, v[i].V);
     }
+}
+
+/* HdmiDuplicate: the second display's window (HDMI's R88ExtWin on VP0, or
+ * DP's Esmart1 on VP1) on Fb, Pitch bytes a line: scaled as S says
+ * (MwR88CloneScale), or with S NULL unscaled at W x H as a mode set leaves
+ * it (MwR88EsmartWrites). REGION0_CTRL is not touched (no pre-scale).
+ * HwLock held, flips held off. Trace: R88_CloneWin (DSP_INFO, 0 unscaled). */
+void MwR88CloneWin(MW_ADAPTER *A, ULONG Tgt, const MW_R88_SCL *S, UINT W, UINT H2, ULONG Fb, ULONG Pitch)
+{
+    MW_HDMI *H = &A->Hdmi;
+    ULONG win, vp, b, size = ((ULONG)H2 - 1) << 16 | (((ULONG)W - 1) & 0xFFFF);
+
+    if (Tgt == MW_DUAL_HDMI) {
+        if (H->R88ExtWin > 3)
+            return;
+        win = H->R88ExtWin;
+        vp = R88H_EXT_VP;
+    } else {
+        win = R88D_ESMART;
+        vp = R88D_VP;
+    }
+    if (!MwHdmiPowered(A))
+        return;
+    b = R88H_ESMART(win);
+    VopW(H, b + R88H_WIN_VIR, Pitch / 4);
+    VopW(H, b + R88H_WIN_YRGB_MST, Fb);
+    VopW(H, b + R88H_WIN_ACT_INFO, S != NULL ? S->ActInfo : size);
+    VopW(H, b + R88H_WIN_DSP_INFO, S != NULL ? S->DspInfo : size);
+    VopW(H, b + R88H_WIN_DSP_ST, S != NULL ? S->DspSt : 0);
+    VopW(H, b + R88H_WIN_SCL_FACTOR, S != NULL ? S->SclFactor : 0x10001000u);
+    VopW(H, b + R88H_WIN_SCL_CTRL, S != NULL ? S->SclCtrl : 0);
+    R88CfgDoneVp(H, vp);
+    MwLog(A, L"R88_CloneWin", S != NULL ? S->DspInfo : 0);
 }
 
 /* hpd.c DualBind's window for a target (MwR88DualWin). */

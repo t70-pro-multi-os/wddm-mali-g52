@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../../drivers/maliwddm/dual_calc.h"
+#include "../../include/maliwddm_abi.h"
 
 static int fails, checks;
 
@@ -152,7 +153,7 @@ static void test_clock(void)
 
 static void test_topology(void)
 {
-    MW_DUAL_PATH p[3];
+    MW_DUAL_PATH p[3] = { { 0 } };
     mwh_u8 t[2];
 
     CHECK(MwDualCheck(p, 0, 2) == MW_DUAL_OK, "no path: everything off");
@@ -300,6 +301,207 @@ static void test_windows(void)
     CHECK(MwEsmartLayerId(0, 0) != 0xF && MwEsmartLayerId(1, 2) != 0xF, "windows allowed on their ports");
 }
 
+static void test_swap_src(void)
+{
+    CHECK(MwDualSwapSrc(0, 0) == 0 && MwDualSwapSrc(0, 1) == 1 && MwDualSwapSrc(0, 2) == 2, "no swap");
+    CHECK(MwDualSwapSrc(1, 1) == 0 && MwDualSwapSrc(1, 0) == 1, "panel on source 1: swapped with 0");
+    CHECK(MwDualSwapSrc(1, 2) == 2, "a third source untouched");
+    CHECK(MwDualSwapSrc(2, 2) == 0 && MwDualSwapSrc(2, 0) == 2 && MwDualSwapSrc(2, 1) == 1, "panel on source 2");
+    for (unsigned k = 0; k < 3; k++)
+        for (unsigned s = 0; s < 3; s++)
+            CHECK(MwDualSwapSrc(k, MwDualSwapSrc(k, s)) == s, "its own inverse k %u s %u", k, s);
+}
+
+/* The topologies Windows tries with the panel (target 0) and a second
+ * display (target 1) on the RK3588: each source assignment, the panel
+ * rotated or not. IsSupportedVidPn's check (MwDualRotAccepted, MwDualCheck
+ * on VidPN sources) must accept every extend and single-display one; the
+ * commit's check (MwDualCheck on the driver's sources after MwDualSwapSrc)
+ * too, with the panel on the driver's 0 and the other on 1. Clone (one
+ * source, both targets) is refused: the panel has one mode and there is no
+ * scaling to show it on the other display. */
+static void test_rk3588_topologies(void)
+{
+    static const unsigned rots[2] = { 1, 0 };   /* identity, rotated */
+    unsigned tried = 0;
+
+    for (unsigned ps = 0; ps < 2; ps++)
+        for (unsigned r = 0; r < 2; r++) {
+            /* Extend: panel on ps, the other display on the other source. */
+            MW_DUAL_PATH v[2] = { { (mwh_u8)ps, MW_DUAL_PANEL, 0 }, { (mwh_u8)(ps ^ 1), MW_DUAL_HDMI, 1 } };
+            MW_DUAL_PATH in[2];
+            unsigned k = ps;    /* PanelSource */
+            v[0].RotIdentity = (mwh_u8)MwDualRotAccepted(MW_DUAL_PANEL, (int)rots[r], 1);
+            CHECK(MwDualCheck(v, 2, 2) == MW_DUAL_OK, "extend, panel on %u, rot %u: IsSupported", ps, r);
+            for (unsigned i = 0; i < 2; i++) {
+                in[i] = v[i];
+                in[i].Src = (mwh_u8)MwDualSwapSrc(k, v[i].Src);
+            }
+            in[0].RotIdentity = (mwh_u8)rots[r];  /* the commit checks the real rotation */
+            CHECK(MwDualCheck(in, 2, 2) == MW_DUAL_OK && in[0].Src == 0 && in[1].Src == 1,
+                  "extend, panel on %u, rot %u: commit binds the panel to the driver's 0", ps, r);
+            /* The other order of paths. */
+            {
+                MW_DUAL_PATH w[2] = { v[1], v[0] };
+                CHECK(MwDualCheck(w, 2, 2) == MW_DUAL_OK, "extend, paths swapped, panel on %u", ps);
+            }
+            /* The panel alone on ps ("PC screen only"). */
+            CHECK(MwDualCheck(v, 1, 2) == MW_DUAL_OK && MwDualSwapSrc(k, ps) == 0, "panel alone on %u, rot %u", ps, r);
+            /* The other display alone on either source ("Second screen only"): no panel, no swap. */
+            {
+                MW_DUAL_PATH o = { (mwh_u8)ps, MW_DUAL_HDMI, 1 };
+                CHECK(MwDualCheck(&o, 1, 2) == MW_DUAL_OK && MwDualSwapSrc(0, ps) == ps, "second screen alone on %u", ps);
+            }
+            /* Clone: both targets on ps. */
+            {
+                MW_DUAL_PATH c[2] = { { (mwh_u8)ps, MW_DUAL_PANEL, 1 }, { (mwh_u8)ps, MW_DUAL_HDMI, 1 } };
+                CHECK(MwDualCheck(c, 2, 2) == MW_DUAL_CLONE, "clone on %u refused", ps);
+            }
+            tried++;
+        }
+    /* The second display rotated stays refused on the driver's 1. */
+    {
+        MW_DUAL_PATH v[2] = { { 0, MW_DUAL_PANEL, 1 }, { 1, MW_DUAL_HDMI, 0 } };
+        v[1].RotIdentity = (mwh_u8)MwDualRotAccepted(MW_DUAL_HDMI, 0, 1);
+        CHECK(MwDualCheck(v, 2, 2) == MW_DUAL_ROTATED, "second display rotated on source 1 refused");
+    }
+    CHECK(tried == 4, "tried %u", tried);
+}
+
+static int has_step(const mwh_u8 *S, unsigned N, unsigned Step)
+{
+    for (unsigned i = 0; i < N; i++)
+        if (S[i] == Step)
+            return 1;
+    return 0;
+}
+
+/* Win+P on the RK3588 with the panel, any source Windows picks, with two
+ * targets or three (UsbcDp's DP child next to HdmiExtend): "PC screen only"
+ * is the panel alone, accepted rotated or not and committed to the panel
+ * (the driver's source 0, target 0, VP0, backlight on, HDMI not touched);
+ * "Second screen only" is HDMI alone, committed to HDMI with the panel off
+ * and nothing of the panel's steps. From each arrangement the board can be
+ * in (panel on VP0, both on, HDMI alone). */
+static void test_panel_alone_any_source(void)
+{
+    static const unsigned cur[3] = { MW_PANEL_VP0, MW_PANEL_VP2, MW_PANEL_OFF };
+
+    for (unsigned targets = 2; targets <= 3; targets++) {
+        unsigned nsrc = targets;
+        for (unsigned ps = 0; ps < nsrc; ps++)
+            for (unsigned rot = 0; rot < 2; rot++) {
+                int ident = rot == 0;
+                MW_DUAL_PATH v = { (mwh_u8)ps, MW_DUAL_PANEL, (mwh_u8)MwDualRotAccepted(MW_DUAL_PANEL, ident, 1) };
+                MW_DUAL_PATH in;
+                mwh_u8 map[MW_DUAL_SOURCES_MAX], steps[MW_DSTEP_MAX];
+                unsigned k = ps, n;
+
+                CHECK(MwDualCheckN(&v, 1, targets, nsrc) == MW_DUAL_OK,
+                      "panel alone, %u targets, source %u, rot %u: IsSupported", targets, ps, rot);
+                in = v;
+                in.Src = (mwh_u8)MwDualSwapSrc(k, v.Src);
+                in.RotIdentity = (mwh_u8)ident;
+                CHECK(in.Src == 0 && MwDualCheckN(&in, 1, targets, nsrc) == MW_DUAL_OK,
+                      "panel alone, %u targets, source %u, rot %u: committed on the driver's 0", targets, ps, rot);
+                MwDualMapN(&in, 1, map, nsrc);
+                CHECK(map[0] == MW_DUAL_PANEL, "panel alone on %u: the driver's 0 shows the panel", ps);
+                for (unsigned s = 1; s < nsrc; s++)
+                    CHECK(map[s] == MW_DUAL_NONE, "panel alone on %u: source %u off", ps, s);
+                for (unsigned c = 0; c < 3; c++) {
+                    CHECK(MwDualPanelVpFor(1, 0, cur[c]) == MW_PANEL_VP0, "panel alone from %u: VP0", cur[c]);
+                    n = MwDualSteps(cur[c], MW_PANEL_VP0, 0, steps);
+                    CHECK(!has_step(steps, n, MW_DSTEP_HDMI) && !has_step(steps, n, MW_DSTEP_BL_OFF),
+                          "panel alone from %u: no HDMI step, backlight not turned off", cur[c]);
+                    CHECK(cur[c] != MW_PANEL_OFF || (has_step(steps, n, MW_DSTEP_PANEL_VP0) &&
+                                                     has_step(steps, n, MW_DSTEP_BL_ON)),
+                          "panel alone after HDMI alone: panel back on VP0, backlight on");
+                }
+            }
+        for (unsigned hs = 0; hs < nsrc; hs++) {
+            /* No panel path: PanelSource is 0, no swap. */
+            MW_DUAL_PATH o = { (mwh_u8)hs, MW_DUAL_HDMI, 1 };
+            mwh_u8 map[MW_DUAL_SOURCES_MAX], steps[MW_DSTEP_MAX];
+            unsigned n;
+
+            CHECK(MwDualCheckN(&o, 1, targets, nsrc) == MW_DUAL_OK, "HDMI alone on %u: IsSupported", hs);
+            o.Src = (mwh_u8)MwDualSwapSrc(0, o.Src);
+            MwDualMapN(&o, 1, map, nsrc);
+            CHECK(map[hs] == MW_DUAL_HDMI, "HDMI alone on %u: committed to HDMI", hs);
+            for (unsigned s = 0; s < nsrc; s++)
+                CHECK(s == hs || map[s] == MW_DUAL_NONE, "HDMI alone on %u: nothing on the panel", hs);
+            for (unsigned c = 0; c < 3; c++) {
+                CHECK(MwDualPanelVpFor(0, 1, cur[c]) == MW_PANEL_OFF, "HDMI alone from %u: panel off", cur[c]);
+                n = MwDualSteps(cur[c], MW_PANEL_OFF, 1, steps);
+                CHECK(!has_step(steps, n, MW_DSTEP_PANEL_VP0) && !has_step(steps, n, MW_DSTEP_PANEL_VP2) &&
+                          !has_step(steps, n, MW_DSTEP_BL_ON) && has_step(steps, n, MW_DSTEP_HDMI),
+                      "HDMI alone from %u: HDMI set, the panel not lit", cur[c]);
+            }
+        }
+    }
+}
+
+static void test_sup_word(void)
+{
+    MW_DUAL_SUPPATH p[2] = { { 1, MW_DUAL_PANEL, 1, 1, 0 }, { 0, MW_DUAL_HDMI, 0, 1, 1 } };
+
+    /* The panel alone on source 1, rotated, source mode pinned. */
+    CHECK(MwDualSupWord(1, 1, MW_DUAL_OK, 0, 3, p) == (0xB1u << 16 | 3u << 9 | 1u << 2 | 1u),
+          "panel alone: 0x%08x", MwDualSupWord(1, 1, MW_DUAL_OK, 0, 3, p));
+    /* Extend refused for path 1's size (reason 3). */
+    CHECK(MwDualSupWord(2, 0, MW_DUAL_OK, 3, 1, p) == (0xE4u << 24 | 0xB1u << 16 | 1u << 9 | 3u << 6 | 2u),
+          "extend refused: 0x%08x", MwDualSupWord(2, 0, MW_DUAL_OK, 3, 1, p));
+    CHECK((MwDualSupWord(5, 0, MW_DUAL_TOO_MANY, 0, 3, p) & 0x3Fu) == (3u | MW_DUAL_TOO_MANY << 3), "many paths");
+    CHECK(MwDualSupWord(0, 1, MW_DUAL_OK, 0, 3, p) == (3u << 9 | 1u << 2), "no path: everything off");
+}
+
+static void test_clone(void)
+{
+    MW_DUAL_PATH c[2] = { { 0, MW_DUAL_PANEL, 0 }, { 0, MW_DUAL_HDMI, 1 } };
+
+    CHECK(MwDualCheck(c, 2, 3) == MW_DUAL_CLONE && MwDualCloneOk(c, 2), "panel rotated + HDMI on source 0");
+    c[0].Src = c[1].Src = 1;
+    CHECK(MwDualCloneOk(c, 2), "on source 1 too");
+    c[1].Tgt = 2;
+    CHECK(MwDualCloneOk(c, 2), "panel + DP");
+    c[1].RotIdentity = 0;
+    CHECK(!MwDualCloneOk(c, 2), "the second display rotated: refused");
+    c[1].RotIdentity = 1;
+    c[1].Src = 0;
+    CHECK(!MwDualCloneOk(c, 2), "two sources: not a clone");
+    c[1].Src = 1;
+    c[0].Tgt = MW_DUAL_HDMI;
+    CHECK(!MwDualCloneOk(c, 2), "HDMI + DP without the panel: refused");
+    CHECK(!MwDualCloneOk(c, 1), "one path");
+}
+
+/* MwDualSupportUpdate: outside a clone, what the driver did before (both
+ * restated when unpinned, nothing on any transformation pivot); on a
+ * clone's paths the rotation support is restated with the rotation pinned
+ * too, so a Duplicate's orientation can be pinned. */
+static void test_support_update(void)
+{
+    const unsigned S = MW_DUAL_UPD_SCALING, R = MW_DUAL_UPD_ROTATION, U = MW_VPPR_UNPINNED;
+
+    for (unsigned c = 0; c < 2; c++) {
+        CHECK(MwDualSupportUpdate(1, U, 0, 0, (int)c) == (S | R), "clone %u: both unpinned", c);
+        CHECK(MwDualSupportUpdate(0, U, 0, 0, (int)c) == R, "clone %u: rotation unpinned", c);
+        CHECK(MwDualSupportUpdate(1, 1, 0, 0, (int)c) == (c ? S | R : S), "clone %u: rotation pinned", c);
+        CHECK(MwDualSupportUpdate(1, U, 0, 1, (int)c) == 0, "clone %u: rotation pivot", c);
+        CHECK(MwDualSupportUpdate(1, 2, 0, 1, (int)c) == 0, "clone %u: rotation pivot, pinned", c);
+    }
+    CHECK(MwDualSupportUpdate(0, 1, 0, 0, 0) == 0, "both pinned, no clone: nothing (as before)");
+    CHECK(MwDualSupportUpdate(1, U, 1, 0, 0) == 0, "scaling pivot, no clone: nothing (as before)");
+    CHECK(MwDualSupportUpdate(0, 1, 0, 0, 1) == R, "both pinned, clone: rotation (the fix)");
+    for (unsigned r = 1; r <= 4; r++)
+        CHECK(MwDualSupportUpdate(0, r, 1, 0, 1) == R, "clone, scaling pivot, rotation %u pinned", r);
+    CHECK(MwDualSupportUpdate(1, U, 1, 0, 1) == R, "clone, scaling pivot: rotation, not scaling");
+    for (unsigned r = 5; r <= 16; r++)
+        CHECK(MwDualSupportUpdate(0, r, 0, 0, 1) == 0, "clone, pinned with an offset (%u): left alone", r);
+    CHECK(MwDualSupportUpdate(0, 0, 0, 0, 1) == 0, "uninitialized: left alone");
+    CHECK(MwDualSupportUpdate(0, 255, 0, 0, 1) == 0, "not specified: left alone");
+}
+
 static void test_source_of(void)
 {
     MW_DUAL_SRCSIZE s[2] = { { 1, 800, 1280 }, { 1, 2560, 1440 } };
@@ -316,6 +518,272 @@ static void test_source_of(void)
     CHECK(MwDualSourceOf(2560, 1440, s) == 0, "same size on both: source 0");
 }
 
+static void test_vsync_target(void)
+{
+    CHECK(MwDualVsyncTarget(1, 1, 2) == 1, "active source: its target");
+    CHECK(MwDualVsyncTarget(0, 1, 2) == MW_DUAL_NONE, "inactive: none");
+    CHECK(MwDualVsyncTarget(1, MW_DUAL_NONE, 2) == MW_DUAL_NONE, "active read before the unbind, target after: none");
+    CHECK(MwDualVsyncTarget(1, 2, 2) == MW_DUAL_NONE, "a target the adapter does not have: none");
+    CHECK(MwDualVsyncTarget(1, 2, 3) == 2, "three targets: DP's");
+}
+
+static void test_clone_vsync(void)
+{
+    CHECK(MwCloneVsyncTarget(1, MW_DUAL_HDMI, MW_DUAL_PANEL, 0, MW_DUAL_NONE, 2) == MW_DUAL_HDMI,
+          "clone of the panel and HDMI: HDMI's vsync too");
+    CHECK(MwCloneVsyncTarget(1, 2, MW_DUAL_PANEL, 0, MW_DUAL_NONE, 3) == 2, "clone with DP: DP's");
+    CHECK(MwCloneVsyncTarget(0, MW_DUAL_HDMI, MW_DUAL_PANEL, 0, MW_DUAL_NONE, 2) == MW_DUAL_NONE, "no clone: none");
+    CHECK(MwCloneVsyncTarget(1, MW_DUAL_PANEL, MW_DUAL_PANEL, 0, MW_DUAL_NONE, 2) == MW_DUAL_NONE,
+          "the panel's own target: not twice");
+    CHECK(MwCloneVsyncTarget(1, 2, MW_DUAL_PANEL, 0, MW_DUAL_NONE, 2) == MW_DUAL_NONE,
+          "a target the adapter does not have: none");
+    CHECK(MwCloneVsyncTarget(1, MW_DUAL_NONE, MW_DUAL_PANEL, 0, MW_DUAL_NONE, 3) == MW_DUAL_NONE,
+          "MW_DUAL_NONE: none");
+    CHECK(MwCloneVsyncTarget(1, MW_DUAL_HDMI, MW_DUAL_PANEL, 1, MW_DUAL_HDMI, 2) == MW_DUAL_NONE,
+          "source 1 reports on it already: not twice");
+}
+
+static void test_bind_order(void)
+{
+    mwh_u8 t[3], o[3];
+
+    t[0] = 1; t[1] = MW_DUAL_NONE; t[2] = 0;
+    MwDualBindOrder(t, 3, o);
+    CHECK(o[0] == 1 && o[1] == 0 && o[2] == 2, "pathless source 1 first, then 0 and 2");
+    t[0] = MW_DUAL_NONE; t[1] = MW_DUAL_NONE; t[2] = 2;
+    MwDualBindOrder(t, 3, o);
+    CHECK(o[0] == 0 && o[1] == 1 && o[2] == 2, "two pathless, by number");
+    t[0] = 0; t[1] = 1;
+    MwDualBindOrder(t, 2, o);
+    CHECK(o[0] == 0 && o[1] == 1, "all bound: source order as before");
+    t[0] = MW_DUAL_NONE; t[1] = MW_DUAL_NONE;
+    MwDualBindOrder(t, 2, o);
+    CHECK(o[0] == 0 && o[1] == 1, "none bound: source order as before");
+}
+
+static void test_source_of_id(void)
+{
+    MW_DUAL_SRCSIZE s[3] = { { 1, 800, 1280 }, { 1, 1920, 1080 }, { 1, 1920, 1080 } };
+
+    CHECK(MwDualSourceOfId(0, 1920, 1080, s, 3) == 0, "not known, two of the size: by size, source 0");
+    CHECK(MwDualSourceOfId(2, 1920, 1080, s, 3) == 1 && MwDualSourceOfId(3, 1920, 1080, s, 3) == 2,
+          "known: HDMI and DP of the same size told apart");
+    CHECK(MwDualSourceOfId(1, 1920, 1080, s, 3) == 0, "known source 0");
+    CHECK(MwDualSourceOfId(3, 1920, 1080, s, 2) == 0, "a source the adapter does not have: 0");
+    CHECK(MwDualSourceOfId(9, 1920, 1080, s, 3) == 0, "out of range: 0");
+    s[2].Active = 0;
+    CHECK(MwDualSourceOfId(3, 1920, 1080, s, 3) == 0, "known source without a path: 0, as by size");
+    CHECK(MwDualSourceOfId(0, 1920, 1080, s, 3) == 1, "not known, one active of the size: by size");
+    {
+        MW_DUAL_SRCSIZE t[2] = { { 1, 800, 1280 }, { 1, 2560, 1440 } };
+        CHECK(MwDualSourceOfId(0, 2560, 1440, t, 2) == MwDualSourceOf(2560, 1440, t) &&
+                  MwDualSourceOfId(0, 800, 1280, t, 2) == MwDualSourceOf(800, 1280, t),
+              "two sources, not known: MwDualSourceOf's answers");
+    }
+}
+
+/* Board 2026-12-21, Duplicate (HdmiDuplicate 1): the panel (60 Hz) and HDMI
+ * 2560x1440 (CVT-RB 241.5 MHz, 2720 x 1481: 59.95 Hz) on one source.
+ * dxgkrnl created the source's shared primary, described it, turned the
+ * source off and destroyed it, six times a second, and never flipped: the
+ * driver described it at the panel's rate. memory.c MwDescribeAllocation's
+ * choice, modelled: what a primary of the clone's source is described at
+ * must be what dxgkrnl created it with, whichever target that rate is. */
+static void describe(int Clone, unsigned long long OwnN, unsigned long long OwnD, unsigned long long SrcN,
+                     unsigned long long SrcD, unsigned long long ComN, unsigned long long ComD,
+                     unsigned long long *N, unsigned long long *D)
+{
+    unsigned k = MwDescRefPick(Clone, OwnN != 0 && OwnD != 0, SrcN != 0 && SrcD != 0);
+
+    *N = k == MW_DESC_REF_OWN ? OwnN : k == MW_DESC_REF_SRC ? SrcN : ComN;
+    *D = k == MW_DESC_REF_OWN ? OwnD : k == MW_DESC_REF_SRC ? SrcD : ComD;
+}
+
+static void test_desc_ref(void)
+{
+    const unsigned long long hn = 241500000ull, hd = 2720ull * 1481, pn = 60, pd = 1;
+    unsigned long long n, d;
+
+    CHECK(!MwRefSame(hn, hd, pn, pd), "the board's two rates differ (59.95 against 60)");
+    CHECK(MwRefSame(120, 2, 60, 1) && !MwRefSame(60, 0, 60, 0), "MwRefSame");
+    /* The board's sequence: commit (committed rate the panel's), then
+     * dxgkrnl's shared primary at HDMI's rate, then its description. */
+    describe(1, hn, hd, hn, hd, pn, pd, &n, &d);
+    CHECK(MwRefSame(n, d, hn, hd), "clone: the shared primary described at the rate dxgkrnl created it with");
+    describe(1, pn, pd, pn, pd, pn, pd, &n, &d);
+    CHECK(MwRefSame(n, d, pn, pd), "clone at the panel's rate: the panel's, as before");
+    /* DWM's own primaries (the UMD's, no creation rate): the source's. */
+    describe(1, 0, 0, hn, hd, pn, pd, &n, &d);
+    CHECK(MwRefSame(n, d, hn, hd), "clone, a UMD primary: the rate dxgkrnl gave the source's shared primary");
+    describe(1, 0, 0, 0, 0, pn, pd, &n, &d);
+    CHECK(MwRefSame(n, d, pn, pd), "clone, nothing known: the committed target's");
+    /* Not a clone: the committed target's, as board-tested (Extend, one
+     * display), whatever dxgkrnl passed. */
+    describe(0, hn, hd, hn, hd, pn, pd, &n, &d);
+    CHECK(MwRefSame(n, d, pn, pd), "no clone: the committed target's rate");
+    CHECK(MwDescRefPick(1, 1, 1) == MW_DESC_REF_OWN && MwDescRefPick(1, 0, 1) == MW_DESC_REF_SRC &&
+              MwDescRefPick(1, 0, 0) == MW_DESC_REF_COMMITTED && MwDescRefPick(0, 1, 1) == MW_DESC_REF_COMMITTED,
+          "MwDescRefPick's order");
+}
+
+/* PanelEdid: the panel's EDID parses back to its own timing (as
+ * hdmi_calc.h reads an EDID), sums to 0, and a timing with no sync
+ * positions (the firmware's) still gives a valid one. */
+static void test_panel_edid(void)
+{
+    MW_TIMING p = { 0 }, back;
+    mwh_u8 e[MW_PANEL_EDID_SIZE];
+    mwh_u32 w, h, sum = 0;
+
+    /* The TaishanPi 4M kit panel as VP2 ran it (portrait 800 x 1280). */
+    p.Clock = 70000;
+    p.HDisplay = 800, p.HSyncStart = 840, p.HSyncEnd = 860, p.HTotal = 880;
+    p.VDisplay = 1280, p.VSyncStart = 1290, p.VSyncEnd = 1294, p.VTotal = 1310;
+    MwPanelSizeMm(0, 101, p.HDisplay, p.VDisplay, &w, &h);
+    CHECK(w >= 135 && w <= 137 && h >= 217 && h <= 218, "10.1in at 800 x 1280: about 136 x 217 mm");
+    MwPanelSizeMm(150u << 16 | 240u, 101, 800, 1280, &w, &h);
+    CHECK(w == 150 && h == 240, "PanelSizeMm wins over the diagonal");
+    MwPanelSizeMm(0, 101, 800, 1280, &w, &h);
+    CHECK(MwPanelEdid(e, &p, w, h), "the panel's timing makes an EDID");
+    for (unsigned i = 0; i < sizeof(e); i++)
+        sum += e[i];
+    CHECK((sum & 0xFF) == 0, "the EDID's checksum");
+    CHECK(e[0] == 0 && e[1] == 0xFF && e[7] == 0 && e[18] == 1 && e[19] == 4 && (e[20] & 0x80), "EDID 1.4, digital");
+    CHECK(e[126] == 0, "no extension block");
+    CHECK(MwEdidDtd(e + 54, &back), "its detailed timing parses");
+    CHECK(back.HDisplay == 800 && back.VDisplay == 1280 && back.HTotal == 880 && back.VTotal == 1310 &&
+              back.HSyncStart == 840 && back.HSyncEnd == 860 && back.VSyncStart == 1290 && back.VSyncEnd == 1294 &&
+              back.Clock == 70000, "and is the panel's timing");
+    CHECK(e[72 + 3] == 0xFC, "a name descriptor");
+    CHECK(e[21] == 14 && e[22] == 22, "the size in cm");
+
+    /* The firmware's timing: no sync positions, an odd clock. */
+    p.HSyncStart = p.HSyncEnd = p.VSyncStart = p.VSyncEnd = 0;
+    p.Clock = 69996;
+    CHECK(MwPanelEdid(e, &p, w, h) && MwEdidDtd(e + 54, &back), "the firmware's timing: sync made up, still valid");
+    CHECK(back.HTotal == 880 && back.VTotal == 1310 && back.Clock == 70000, "totals kept, clock to 10 kHz");
+    sum = 0;
+    for (unsigned i = 0; i < sizeof(e); i++)
+        sum += e[i];
+    CHECK((sum & 0xFF) == 0, "its checksum");
+
+    p.HTotal = 800;
+    CHECK(!MwPanelEdid(e, &p, w, h), "no horizontal blanking: no EDID");
+    p.HTotal = 880, p.Clock = 0;
+    CHECK(!MwPanelEdid(e, &p, w, h), "no clock: no EDID");
+}
+
+/* Board 2026-12-21: the panel (800x1280, 60 Hz), DP and HDMI at
+ * 2560x1440 each in Extend. A primary DWM created without its source (an
+ * older UMD) must still be one of sources 1 and 2, not the panel's 0. */
+static void test_source_of_id_ref(void)
+{
+    MW_DUAL_SRCSIZE s[3] = { { 1, 800, 1280 }, { 1, 2560, 1440 }, { 1, 2560, 1440 } };
+    mwh_u32 num[3] = { 60, 241500000u, 241500000u }, den[3] = { 1, 2720u * 1481u, 2720u * 1481u };
+    int amb = 0;
+
+    CHECK(MwDualSourceOfIdRef(0, 2560, 1440, s, 3, num, den, &amb) == 1 && amb == 1,
+          "two of the size at one rate: the first, ambiguous noted");
+    CHECK(MwDualSourceOfIdRef(3, 2560, 1440, s, 3, num, den, &amb) == 2 && amb == 0, "known: that source");
+    CHECK(MwDualSourceOfIdRef(0, 800, 1280, s, 3, num, den, &amb) == 0 && amb == 0, "the panel's size: 0");
+    num[2] = 148500000u, den[2] = 2200u * 1125u;
+    CHECK(MwDualSourceOfIdRef(0, 2560, 1440, s, 3, num, den, &amb) == 0 && amb == 1,
+          "two of the size at two rates: not known, 0 as before");
+    den[1] = den[2] = 0;
+    CHECK(MwDualSourceOfIdRef(0, 2560, 1440, s, 3, num, den, NULL) == 0, "rates not known: 0 as before");
+    s[2].Active = 0;
+    CHECK(MwDualSourceOfIdRef(0, 2560, 1440, s, 3, num, den, &amb) == 1 && amb == 0, "one of the size: that one");
+    CHECK(MW_ALLOC_SRC_FLAGS(2) == 3u << 8 && MW_ALLOC_SRC_FLAGS(15) == 0, "the UMD's source bits");
+}
+
+/* The RK3588 with the panel, HDMI and DP (UsbcDp next to HdmiExtend:
+ * three targets, three sources), Win+P "Extend" as the board traced it on
+ * 2026-12-21 (Dual_ComRing, oldest first: e9e00606 panel + DP, e9e00607
+ * all three, e6e00606 panel + HDMI on source 2, 00e00605 the panel alone;
+ * Dual_SupRing a8e00606 / a4e00606, the two clones of the panel). The
+ * words must decode to those topologies, and each step of the sequence
+ * must be one the driver accepts and carries out with the steps it has. */
+static void test_three_extend(void)
+{
+    const MW_DUAL_SUPPATH panel = { 0, MW_DUAL_PANEL, 0, 1, 1 }, dp = { 1, 2, 0, 1, 1 }, hdmi = { 2, MW_DUAL_HDMI, 0, 1, 1 };
+    MW_DUAL_SUPPATH t[4];
+    MW_DUAL_PATH p[4];
+    mwh_u8 map[3], order[3], steps[8];
+    unsigned n, vp;
+
+    /* The words, as traced. */
+    t[0] = panel, t[1] = dp, t[2] = hdmi;
+    CHECK(MwDualSupWord(2, 1, MW_DUAL_OK, 0, 3, t) == 0xe9e00606u, "panel + DP: 0x%08x", MwDualSupWord(2, 1, MW_DUAL_OK, 0, 3, t));
+    CHECK(MwDualSupWord(3, 1, MW_DUAL_OK, 0, 3, t) == 0xe9e00607u, "all three: 0x%08x", MwDualSupWord(3, 1, MW_DUAL_OK, 0, 3, t));
+    CHECK(MwDualSupWordX(3, t) == (3u << 16 | 0xe6u), "all three, the third path: 0x%08x", MwDualSupWordX(3, t));
+    CHECK(MwDualSupWordX(2, t) == 0 && MwDualSupWordX(1, t) == 0, "two paths or fewer: no extra word");
+    t[3] = (MW_DUAL_SUPPATH){ 0, 3, 1, 0, 0 };
+    CHECK(MwDualSupWordX(4, t) == (4u << 16 | 0x9Cu << 8 | 0xe6u), "four paths: 0x%08x", MwDualSupWordX(4, t));
+    CHECK((MwDualSupWordX(300, t) >> 16) == 255, "a path count that does not fit");
+    t[1] = hdmi;
+    CHECK(MwDualSupWord(2, 1, MW_DUAL_OK, 0, 3, t) == 0xe6e00606u, "panel + HDMI on 2");
+    CHECK(MwDualSupWord(1, 1, MW_DUAL_OK, 0, 3, t) == 0x00e00605u, "the panel alone");
+    t[1] = (MW_DUAL_SUPPATH){ 0, 2, 0, 1, 0 };
+    CHECK(MwDualSupWord(2, 1, MW_DUAL_OK, 0, 3, t) == 0xa8e00606u, "the clone panel + DP");
+    t[1] = (MW_DUAL_SUPPATH){ 0, MW_DUAL_HDMI, 0, 1, 0 };
+    CHECK(MwDualSupWord(2, 1, MW_DUAL_OK, 0, 3, t) == 0xa4e00606u, "the clone panel + HDMI");
+
+    /* Panel + DP (VP0 in dual_calc.h's terms: the panel without HDMI). */
+    p[0] = (MW_DUAL_PATH){ 0, MW_DUAL_PANEL, 1 };
+    p[1] = (MW_DUAL_PATH){ 1, 2, 1 };
+    p[2] = (MW_DUAL_PATH){ 2, MW_DUAL_HDMI, 1 };
+    CHECK(MwDualCheckN(p, 2, 3, 3) == MW_DUAL_OK, "panel + DP");
+    vp = MwDualPanelVpFor(1, 0, MW_PANEL_VP0);
+    CHECK(vp == MW_PANEL_VP0, "panel + DP: the panel stays");
+
+    /* All three: accepted, each source on its own target, HDMI's steps. */
+    CHECK(MwDualCheckN(p, 3, 3, 3) == MW_DUAL_OK, "all three accepted");
+    CHECK(MwDualCheckN(p, 3, 3, 2) == MW_DUAL_TOO_MANY, "all three with two sources: too many");
+    MwDualMapN(p, 3, map, 3);
+    CHECK(map[0] == MW_DUAL_PANEL && map[1] == 2 && map[2] == MW_DUAL_HDMI, "all three: the map");
+    MwDualBindOrder(map, 3, order);
+    CHECK(order[0] == 0 && order[1] == 1 && order[2] == 2, "all three: bound in source order");
+    vp = MwDualPanelVpFor(1, 1, MW_PANEL_VP0);
+    n = MwDualSteps(MW_PANEL_VP0, vp, 1, steps);
+    CHECK(vp == MW_PANEL_VP2 && n == 2 && steps[0] == MW_DSTEP_PANEL_VP2 && steps[1] == MW_DSTEP_HDMI,
+          "all three from panel + DP: the panel's port, then HDMI (%u steps)", n);
+
+    /* Panel + HDMI on source 2, DP dropped: source 1 let go of first. */
+    CHECK(MwDualCheckN((MW_DUAL_PATH[]){ p[0], p[2] }, 2, 3, 3) == MW_DUAL_OK, "panel + HDMI on 2");
+    MwDualMapN((MW_DUAL_PATH[]){ p[0], p[2] }, 2, map, 3);
+    MwDualBindOrder(map, 3, order);
+    CHECK(map[1] == MW_DUAL_NONE && order[0] == 1 && order[1] == 0 && order[2] == 2, "panel + HDMI on 2: source 1 first");
+    n = MwDualSteps(MW_PANEL_VP2, MwDualPanelVpFor(1, 1, MW_PANEL_VP2), 1, steps);
+    CHECK(n == 1 && steps[0] == MW_DSTEP_HDMI, "panel + HDMI after all three: HDMI's mode set only");
+
+    /* The panel alone: back to its own port, HDMI let go of. */
+    vp = MwDualPanelVpFor(1, 0, MW_PANEL_VP2);
+    n = MwDualSteps(MW_PANEL_VP2, vp, 0, steps);
+    CHECK(vp == MW_PANEL_VP0 && n == 2 && steps[0] == MW_DSTEP_PARK && steps[1] == MW_DSTEP_PANEL_VP0,
+          "the panel alone after: park, panel back");
+
+    /* Clones with three paths are not HdmiDuplicate's: refused. */
+    {
+        MW_DUAL_PATH c[3] = { { 0, MW_DUAL_PANEL, 1 }, { 0, MW_DUAL_HDMI, 1 }, { 0, 2, 1 } };
+        CHECK(MwDualCheckN(c, 3, 3, 3) == MW_DUAL_CLONE && !MwDualCloneOk(c, 3), "all three on one source refused");
+        c[2].Src = 1;
+        CHECK(MwDualCheckN(c, 3, 3, 3) == MW_DUAL_CLONE && !MwDualCloneOk(c, 3), "a clone and an extend refused");
+    }
+    /* The two clones Windows asks about are HdmiDuplicate's. */
+    {
+        MW_DUAL_PATH c[2] = { { 0, MW_DUAL_PANEL, 1 }, { 0, 2, 1 } };
+        CHECK(MwDualCheckN(c, 2, 3, 3) == MW_DUAL_CLONE && MwDualCloneOk(c, 2), "the clone panel + DP");
+        c[1].Tgt = MW_DUAL_HDMI;
+        CHECK(MwDualCheckN(c, 2, 3, 3) == MW_DUAL_CLONE && MwDualCloneOk(c, 2), "the clone panel + HDMI");
+    }
+
+    /* How a commit ended. */
+    CHECK(MwDualComEnd(MW_DCOM_OK, 0) == 0, "bound");
+    CHECK(MwDualComEnd(MW_DCOM_REFUSED, 0xC01E0300u) == 0x101E0300u, "refused: 0x%08x",
+          MwDualComEnd(MW_DCOM_REFUSED, 0xC01E0300u));
+    CHECK(MwDualComEnd(MW_DCOM_STEPS, 0xC0000001u) == 0x30000001u, "a mode set failed");
+}
+
 int main(void)
 {
     test_vp2_against_vendor();
@@ -323,7 +791,21 @@ int main(void)
     test_topology();
     test_steps();
     test_windows();
+    test_swap_src();
+    test_rk3588_topologies();
+    test_clone();
+    test_support_update();
+    test_panel_alone_any_source();
+    test_sup_word();
     test_source_of();
+    test_vsync_target();
+    test_clone_vsync();
+    test_bind_order();
+    test_source_of_id();
+    test_desc_ref();
+    test_panel_edid();
+    test_three_extend();
+    test_source_of_id_ref();
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

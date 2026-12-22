@@ -124,6 +124,276 @@ MW_HC_INLINE unsigned MwDualPanelVpFor(int PanelOn, int HdmiOn, unsigned Cur)
     return Cur;
 }
 
+/* The RK3588 with the panel: rotation is the driver's source 0's alone
+ * (A->RotDeg, its copies and presents), so the VidPN source Windows puts
+ * the panel on, K, is the driver's 0 and 0 is K: a swap, its own inverse.
+ * K 0: no swap. */
+MW_HC_INLINE unsigned MwDualSwapSrc(unsigned K, unsigned Src)
+{
+    return K == 0 ? Src : Src == K ? 0u : Src == 0 ? K : Src;
+}
+
+/* IsSupportedVidPn's RotIdentity for a path: the panel's path may be
+ * rotated on any source when PanelRotates (the RK3588 with the panel: its
+ * source becomes the driver's 0 at the commit, MwDualSwapSrc). */
+MW_HC_INLINE int MwDualRotAccepted(unsigned Tgt, int RotIdentity, int PanelRotates)
+{
+    return RotIdentity || (PanelRotates && Tgt == MW_DUAL_PANEL);
+}
+
+/* ---- which supports EnumVidPnCofuncModality restates on a path ----
+ *
+ * dxgkrnl checks a rotation Windows pins against the RotationSupport the
+ * path holds at that moment, and refuses it there, before any driver call
+ * (dxgkrnl 10.0.28000.3779: DXGDMM_VIDPNTOPOLOGY_INTERFACE_V1_IMPL::
+ * PinPathContentRotation 0x1403d2d80 -> DMMVIDPNPRESENTPATH::
+ * PinContentRotation 0x14002a83c -> IsRotationTransformationSupported
+ * 0x14002a8e4, 0xC01E0306 when the bit is off). A path dxgkrnl creates holds
+ * Identity | Offset0 (0x11, the path constructor at 0x140046552) until the
+ * driver's pfnUpdatePathSupportInfo says more, and that call is taken with
+ * the rotation pinned too (UpdatePathSupportInfo 0x140389cb0 -> SetRotation-
+ * Support). A Duplicate's paths reach us with the rotation already pinned
+ * (identity): restated only when unpinned, the clone's paths kept 0x11, so
+ * Settings' orientation was refused before IsSupportedVidPn was asked.
+ *
+ * Bit 0 ScalingSupport, bit 1 RotationSupport. Rotation is D3DKMDT_VPPR_*
+ * (1..4 identity to 270, 5..16 with an offset, 254 unpinned). Neither is
+ * restated on the path that is the enumeration's pivot of that kind; on a
+ * clone's paths (Clone) the rotation is restated pinned or not, but not
+ * when pinned with an offset (the driver offers Offset0 only). */
+#define MW_DUAL_UPD_SCALING     1u
+#define MW_DUAL_UPD_ROTATION    2u
+#define MW_VPPR_UNPINNED        254u
+
+MW_HC_INLINE unsigned MwDualSupportUpdate(int ScalingUnpinned, unsigned Rotation, int ScalingPivot,
+                                          int RotationPivot, int Clone)
+{
+    unsigned u = 0;
+
+    if (ScalingUnpinned && !ScalingPivot && !RotationPivot)
+        u |= MW_DUAL_UPD_SCALING;
+    if (!RotationPivot) {
+        if (Rotation == MW_VPPR_UNPINNED && (!ScalingPivot || Clone))
+            u |= MW_DUAL_UPD_ROTATION;
+        else if (Clone && Rotation >= 1 && Rotation <= 4)
+            u |= MW_DUAL_UPD_ROTATION;
+    }
+    return u;
+}
+
+/* ---- the topologies Windows asks about, for the trace ----
+ *
+ * One word per IsSupportedVidPn or CommitVidPn (hpd.c Dual_SupRing*,
+ * Dual_ComRing*), in VidPN source ids as Windows gave them (before
+ * MwDualSwapSrc): bits 0-1 the number of paths (3: three or more), bit 2
+ * supported (a commit: accepted), bits 3-5 MwDualCheckN's answer, bits 6-8
+ * the path reason (IsSupported) or the panel's VidPN source (a commit),
+ * bits 9-10 the path that failed (3: none), then the first two paths a
+ * byte each from bit 16: source & 3 | target & 3 << 2 | rotated << 4 |
+ * source mode pinned << 5 | target mode pinned << 6 | 1 << 7. */
+typedef struct _MW_DUAL_SUPPATH {
+    mwh_u8 Src, Tgt;
+    mwh_u8 Rotated;             /* a rotation other than identity is pinned */
+    mwh_u8 SrcPinned, TgtPinned;
+} MW_DUAL_SUPPATH;
+
+MW_HC_INLINE mwh_u32 MwDualSupWord(unsigned Paths, int Supported, unsigned Dual, unsigned Reason, unsigned FailPath,
+                                   const MW_DUAL_SUPPATH *P)
+{
+    mwh_u32 v = (Paths > 3 ? 3u : Paths) | (Supported ? 1u : 0) << 2 | (Dual & 7) << 3 | (Reason & 7) << 6 |
+                (FailPath > 3 ? 3u : FailPath) << 9;
+
+    for (unsigned i = 0; i < 2 && i < Paths; i++)
+        v |= (mwh_u32)((P[i].Src & 3) | (P[i].Tgt & 3) << 2 | (P[i].Rotated ? 1 : 0) << 4 |
+                       (P[i].SrcPinned ? 1 : 0) << 5 | (P[i].TgtPinned ? 1 : 0) << 6 | 0x80) << (16 + 8 * i);
+    return v;
+}
+
+/* The paths MwDualSupWord has no room for (hpd.c Dual_SupRingX*,
+ * Dual_ComRingX*, written next to the word of the same index): the third
+ * and fourth paths a byte each, as MwDualSupWord's, from bit 0, and the
+ * number of paths (up to 255) from bit 16. 0 for two paths or fewer, so a
+ * two-path word reads as it always did. */
+MW_HC_INLINE mwh_u32 MwDualSupWordX(unsigned Paths, const MW_DUAL_SUPPATH *P)
+{
+    mwh_u32 v;
+
+    if (Paths <= 2)
+        return 0;
+    v = (mwh_u32)(Paths > 255 ? 255 : Paths) << 16;
+    for (unsigned i = 2; i < 4 && i < Paths; i++)
+        v |= (mwh_u32)((P[i].Src & 3) | (P[i].Tgt & 3) << 2 | (P[i].Rotated ? 1 : 0) << 4 |
+                       (P[i].SrcPinned ? 1 : 0) << 5 | (P[i].TgtPinned ? 1 : 0) << 6 | 0x80) << (8 * (i - 2));
+    return v;
+}
+
+/* How a CommitVidPn ended (hpd.c Dual_ComEnd*, next to the Dual_ComRing
+ * word of the same index): the stage << 28 | the status's low 28 bits. */
+#define MW_DCOM_OK              0u      /* bound, Dual_CommitStatus 0 */
+#define MW_DCOM_REFUSED         1u      /* the topology or a mode, before anything was touched */
+#define MW_DCOM_DP              2u      /* DP's mode set (DualDp) failed */
+#define MW_DCOM_STEPS           3u      /* the panel's steps or HDMI's mode set failed */
+#define MW_DCOM_NOPATH          4u      /* no path: everything switched off */
+
+MW_HC_INLINE mwh_u32 MwDualComEnd(unsigned Stage, mwh_u32 Status)
+{
+    return (mwh_u32)(Stage & 0xF) << 28 | (Status & 0x0FFFFFFFu);
+}
+
+/* ---- the panel's EDID (PanelEdid, hpd.c) ----
+ *
+ * Win+P "PC screen only" (SDC_TOPOLOGY_INTERNAL) is the topology that has
+ * only dxgkrnl's anchor target on it (CCD_TOPOLOGY::QueryTopologyClass),
+ * and "Second screen only" every target but the anchor. The anchor is the
+ * best target by BTL_TOPOLOGY_CONSTRUCTOR::_ANCHOR_INFO::_IsBetterAnchorTarget
+ * (dxgkrnl 10.0.22621.2428 and 10.0.28000.3779, amd64, public symbols,
+ * tools/re/dxgk-annotate.py), in this order: adapter, monitor type,
+ * DMMVIDEOPRESENTTARGET byte 0x19c, TargetPriorityList, and only then the
+ * output technology (_GetVotPreference: INTERNAL 1, DP embedded 2, HDMI 5).
+ * Byte 0x19c is VIDPN_MGR::OnMonitorConnectionChanged's copy of the third
+ * flag of DXGMONITOR::_GetMonitorNativeFlags, "the monitor has no parsed
+ * EDID", and a target with it set loses to one without. A panel with no
+ * EDID beside an HDMI monitor with one therefore made HDMI the anchor:
+ * "PC screen only" lit HDMI and "Second screen only" the panel, though
+ * the panel is D3DKMDT_VOT_INTERNAL. With an EDID the two tie up to the
+ * output technology and the panel wins.
+ *
+ * The EDID: version 1.4, digital, one detailed timing (the panel's, as
+ * its port runs it), the physical size, a name. Its pixel clock is in
+ * 10 kHz steps; the exact mode stays the one RecommendMonitorModes adds. */
+#define MW_PANEL_EDID_SIZE  128u
+
+MW_HC_INLINE mwh_u32 MwIsqrt64(unsigned long long X)
+{
+    unsigned long long r = 0, b = 1ull << 62;
+
+    while (b > X)
+        b >>= 2;
+    while (b != 0) {
+        if (X >= r + b) {
+            X -= r + b;
+            r = (r >> 1) + b;
+        } else {
+            r >>= 1;
+        }
+        b >>= 2;
+    }
+    return (mwh_u32)r;
+}
+
+/* The physical size: SizeMm (width << 16 | height) when set, else from a
+ * diagonal in tenths of an inch and the panel's shape. */
+MW_HC_INLINE void MwPanelSizeMm(mwh_u32 SizeMm, mwh_u32 Diag10, mwh_u32 W, mwh_u32 H, mwh_u32 *Wmm, mwh_u32 *Hmm)
+{
+    mwh_u32 d;
+
+    if (SizeMm != 0) {
+        *Wmm = SizeMm >> 16;
+        *Hmm = SizeMm & 0xFFFF;
+        return;
+    }
+    d = MwIsqrt64((unsigned long long)W * W + (unsigned long long)H * H);
+    *Wmm = d ? (mwh_u32)((unsigned long long)Diag10 * 254 * W / ((unsigned long long)d * 100)) : 0;
+    *Hmm = d ? (mwh_u32)((unsigned long long)Diag10 * 254 * H / ((unsigned long long)d * 100)) : 0;
+}
+
+/* E: 128 bytes. T: the panel's timing; a timing without sync positions
+ * (the firmware's, MwHpdStart's FwTiming) gets them a quarter into its
+ * blanking. Clock in kHz. 0 when the timing cannot be described. */
+MW_HC_INLINE int MwPanelEdid(mwh_u8 *E, const MW_TIMING *T, mwh_u32 Wmm, mwh_u32 Hmm)
+{
+    static const mwh_u8 chroma[10] = { 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54 };   /* sRGB */
+    static const char name[13] = { 'B', 'u', 'i', 'l', 't', '-', 'i', 'n', ' ', 'D', 'S', 'I', '\n' };
+    mwh_u32 ha = T->HDisplay, va = T->VDisplay, hb, vb, hfp, hsw, vfp, vsw, clk = (T->Clock + 5) / 10;
+    mwh_u8 *d, sum = 0;
+    unsigned i;
+
+    if (ha == 0 || va == 0 || ha > 4095 || va > 4095 || T->HTotal <= ha || T->VTotal <= va || clk == 0 ||
+        clk > 0xFFFF)
+        return 0;
+    hb = T->HTotal - ha;
+    vb = T->VTotal - va;
+    if (hb > 4095 || vb > 4095)
+        return 0;
+    if (T->HSyncStart > ha && T->HSyncEnd > T->HSyncStart && T->HSyncEnd < T->HTotal &&
+        T->VSyncStart > va && T->VSyncEnd > T->VSyncStart && T->VSyncEnd < T->VTotal) {
+        hfp = T->HSyncStart - ha;
+        hsw = T->HSyncEnd - T->HSyncStart;
+        vfp = T->VSyncStart - va;
+        vsw = T->VSyncEnd - T->VSyncStart;
+    } else {
+        hfp = hb / 4 ? hb / 4 : 1;
+        hsw = hb / 4 ? hb / 4 : 1;
+        vfp = vb / 4 ? vb / 4 : 1;
+        vsw = vb / 4 ? vb / 4 : 1;
+    }
+    if (hfp > 1023)
+        hfp = 1023;
+    if (hsw > 1023)
+        hsw = 1023;
+    if (vfp > 63)
+        vfp = 63;
+    if (vsw > 63)
+        vsw = 63;
+    if (hfp + hsw >= hb || vfp + vsw >= vb)
+        return 0;
+    if (Wmm > 4095)
+        Wmm = 4095;
+    if (Hmm > 4095)
+        Hmm = 4095;
+
+    for (i = 0; i < MW_PANEL_EDID_SIZE; i++)
+        E[i] = 0;
+    E[1] = E[2] = E[3] = E[4] = E[5] = E[6] = 0xFF;
+    /* Manufacturer "MWD" (5-bit letters), product 0x0001, no serial. */
+    E[8] = (mwh_u8)(('M' - '@') << 2 | ('W' - '@') >> 3);
+    E[9] = (mwh_u8)((('W' - '@') & 7) << 5 | ('D' - '@'));
+    E[10] = 0x01;
+    E[16] = 0;                  /* week unknown */
+    E[17] = 2026 - 1990;
+    E[18] = 1;
+    E[19] = 4;
+    E[20] = 0xA0;               /* digital, 8 bits per colour, interface not defined */
+    E[21] = (mwh_u8)((Wmm + 5) / 10 > 255 ? 255 : (Wmm + 5) / 10);
+    E[22] = (mwh_u8)((Hmm + 5) / 10 > 255 ? 255 : (Hmm + 5) / 10);
+    E[23] = 120;                /* gamma 2.2 */
+    E[24] = 0x06;               /* sRGB default, preferred timing is native */
+    for (i = 0; i < 10; i++)
+        E[25 + i] = chroma[i];
+    for (i = 38; i < 54; i++)
+        E[i] = 0x01;            /* no standard timings */
+
+    d = E + 54;                 /* the detailed timing */
+    d[0] = (mwh_u8)(clk & 0xFF);
+    d[1] = (mwh_u8)(clk >> 8);
+    d[2] = (mwh_u8)(ha & 0xFF);
+    d[3] = (mwh_u8)(hb & 0xFF);
+    d[4] = (mwh_u8)((ha >> 8) << 4 | (hb >> 8));
+    d[5] = (mwh_u8)(va & 0xFF);
+    d[6] = (mwh_u8)(vb & 0xFF);
+    d[7] = (mwh_u8)((va >> 8) << 4 | (vb >> 8));
+    d[8] = (mwh_u8)(hfp & 0xFF);
+    d[9] = (mwh_u8)(hsw & 0xFF);
+    d[10] = (mwh_u8)((vfp & 0xF) << 4 | (vsw & 0xF));
+    d[11] = (mwh_u8)((hfp >> 8) << 6 | (hsw >> 8) << 4 | (vfp >> 4) << 2 | (vsw >> 4));
+    d[12] = (mwh_u8)(Wmm & 0xFF);
+    d[13] = (mwh_u8)(Hmm & 0xFF);
+    d[14] = (mwh_u8)((Wmm >> 8) << 4 | (Hmm >> 8));
+    d[17] = (mwh_u8)(0x18 | (T->PVSync ? 0x04 : 0) | (T->PHSync ? 0x02 : 0));   /* digital separate sync */
+
+    d = E + 72;                 /* the name */
+    d[3] = 0xFC;
+    for (i = 0; i < 13; i++)
+        d[5 + i] = (mwh_u8)name[i];
+    E[90 + 3] = 0x10;           /* two dummy descriptors */
+    E[108 + 3] = 0x10;
+
+    for (i = 0; i < MW_PANEL_EDID_SIZE - 1; i++)
+        sum = (mwh_u8)(sum + E[i]);
+    E[127] = (mwh_u8)(0x100 - sum);
+    return 1;
+}
+
 /* ---- the steps from one arrangement to the next ----
  *
  * hpd.c carries them out in this order, each under HwLock:
@@ -396,6 +666,58 @@ MW_HC_INLINE unsigned MwDclkWrites(unsigned Vp, unsigned Parent, unsigned Div, M
     return n;
 }
 
+/* The order a commit binds its sources in (hpd.c DualBind), from each
+ * source's target (MwDualMapN): first every source without a path, then
+ * the others, each group by source number. A source losing its path lets
+ * go of its window before another source is put on it, so nothing left of
+ * the old binding (a flip, a window put back on its framebuffer) can land
+ * in the window the other source has now. Sources entries in Order. */
+MW_HC_INLINE void MwDualBindOrder(const mwh_u8 *Tgt, unsigned Sources, mwh_u8 *Order)
+{
+    unsigned k = 0;
+
+    for (unsigned s = 0; s < Sources; s++)
+        if (Tgt[s] == MW_DUAL_NONE)
+            Order[k++] = (mwh_u8)s;
+    for (unsigned s = 0; s < Sources; s++)
+        if (Tgt[s] != MW_DUAL_NONE)
+            Order[k++] = (mwh_u8)s;
+}
+
+/* ---- an extra source's vsync ----
+ *
+ * The target an extra source's vsync is reported on (command.c SyncVsync),
+ * from one reading of its Active and Target: DualBind changes them from
+ * another processor, and a source losing its path goes Active 0, Target
+ * MW_DUAL_NONE, so two separate reads could see Active 1 with Target
+ * MW_DUAL_NONE. MW_DUAL_NONE: report nothing (inactive, or not one of the
+ * Targets the adapter has). */
+MW_HC_INLINE unsigned MwDualVsyncTarget(int Active, unsigned Target, unsigned Targets)
+{
+    return (Active && Target < Targets) ? Target : MW_DUAL_NONE;
+}
+
+/* ---- the clone's second vsync ----
+ *
+ * HdmiDuplicate: source 0 drives two targets, the panel (Src0Tgt) and the
+ * clone's second display (CloneTgt). A display controller in clone mode
+ * raises a vsync on every CRTC, each reported with its own target, and
+ * dxgkrnl may complete the source's flip from the vsync of the path it
+ * holds primary, which need not be the panel's. With the panel's alone a
+ * flip of the clone's source never retired (board 2026-12-21: Per_Flips 1,
+ * then a TDR with the GPU idle, six times, 0x116). So each emulated vsync
+ * of source 0 is reported on the clone's second target too, from one
+ * reading of Clone and CloneTgt. MW_DUAL_NONE: none (no clone, a target
+ * the adapter does not have, the panel's own, or one an extra source is
+ * reporting on: S2Active, S2Tgt). */
+MW_HC_INLINE unsigned MwCloneVsyncTarget(int Clone, unsigned CloneTgt, unsigned Src0Tgt, int S2Active,
+                                         unsigned S2Tgt, unsigned Targets)
+{
+    if (!Clone || CloneTgt >= Targets || CloneTgt == Src0Tgt || (S2Active && S2Tgt == CloneTgt))
+        return MW_DUAL_NONE;
+    return CloneTgt;
+}
+
 /* ---- which source a primary belongs to ---- */
 
 typedef struct _MW_DUAL_SRCSIZE {
@@ -429,4 +751,112 @@ MW_HC_INLINE unsigned MwDualSourceOfN(unsigned W, unsigned H, const MW_DUAL_SRCS
             hits++;
         }
     return hits == 1 ? hit : 0u;
+}
+
+/* ---- HdmiDuplicate (RK3588): one source on the panel and one more ----
+ *
+ * The clone MwDualCheck refuses, allowed when it is exactly the panel and
+ * one other target on one source, that other path not rotated (it shows
+ * the desktop upright, scaled: rk3588_hdmi_calc.h MwR88CloneScale). */
+MW_HC_INLINE int MwDualCloneOk(const MW_DUAL_PATH *P, unsigned N)
+{
+    unsigned panel;
+
+    if (N != 2 || P[0].Src != P[1].Src || P[0].Tgt == P[1].Tgt)
+        return 0;
+    if (P[0].Tgt == MW_DUAL_PANEL)
+        panel = 0;
+    else if (P[1].Tgt == MW_DUAL_PANEL)
+        panel = 1;
+    else
+        return 0;
+    return P[panel ^ 1].RotIdentity != 0;
+}
+
+/* By the source the runtime created it for, when that is known (IdPlus1:
+ * VidPnSourceId + 1, 0 not known): that source while it has a path, else
+ * 0 as for a size no active source has. Not known (a primary the UMD
+ * created): by size, MwDualSourceOfN. */
+MW_HC_INLINE unsigned MwDualSourceOfId(unsigned IdPlus1, unsigned W, unsigned H, const MW_DUAL_SRCSIZE *S,
+                                       unsigned N)
+{
+    if (IdPlus1 != 0) {
+        unsigned src = IdPlus1 - 1;
+        return (src != 0 && src < N && src < MW_DUAL_SOURCES_MAX && S[src].Active) ? src : 0u;
+    }
+    return MwDualSourceOfN(W, H, S, N);
+}
+
+/* ---- the refresh rate a primary describes ----
+ *
+ * dxgkrnl lets a source flip only to a primary whose DescribeAllocation
+ * matches the mode it has, refresh rate included: a primary that does not
+ * is created, described, turned off and destroyed again, and DWM never
+ * flips (board 2026-11-22 at 59.998 Hz against 60/1; board 2026-12-21 in
+ * Duplicate, panel and HDMI on one source). A source with one target has
+ * that target's rate. The clone's source (HdmiDuplicate) has two targets
+ * at two rates, the panel's and the second display's, and dxgkrnl's rate
+ * for the source is one of them; the driver is not told which.
+ *
+ * So memory.c MwDescribeAllocation reports, for a primary of the clone's
+ * source: the rate dxgkrnl created it with, when it is dxgkrnl's shared
+ * primary (Own); else the rate dxgkrnl last created that source's shared
+ * primary with (SrcShared); else the committed target's, the panel's.
+ * Every other source keeps the committed target's rate, as board-tested.
+ * Each argument: that rate is known (numerator and denominator not 0). */
+#define MW_DESC_REF_OWN         0u
+#define MW_DESC_REF_SRC         1u
+#define MW_DESC_REF_COMMITTED   2u
+
+MW_HC_INLINE unsigned MwDescRefPick(int Clone, int Own, int SrcShared)
+{
+    if (Clone && Own)
+        return MW_DESC_REF_OWN;
+    if (Clone && SrcShared)
+        return MW_DESC_REF_SRC;
+    return MW_DESC_REF_COMMITTED;
+}
+
+/* Two refresh rates the same (N1 / D1 == N2 / D2, denominators not 0). */
+MW_HC_INLINE int MwRefSame(unsigned long long N1, unsigned long long D1, unsigned long long N2,
+                           unsigned long long D2)
+{
+    return D1 != 0 && D2 != 0 && N1 * D2 == N2 * D1;
+}
+
+/* MwDualSourceOfId with the sources' committed refresh rates (Num / Den,
+ * N entries, 0 / 0 not known), for a primary the UMD created without its
+ * source (an older UMD): of several extra sources with the primary's size
+ * the first, when they all have one rate, since that rate is then the
+ * one DescribeAllocation must give whichever of them it is. Board
+ * 2026-12-21, the panel, HDMI and DP at 2560x1440 each in Extend: by size
+ * alone such a primary fell back to source 0, was described at the
+ * panel's rate, and DWM created, turned off and destroyed primaries of
+ * sources 1 and 2 (Per_PrimCreates 1200, Per2_VisOff and Per3_VisOff 590)
+ * until Windows gave up on the topology. *Ambig (may be NULL): set to 1
+ * when more than one extra source has the size. */
+MW_HC_INLINE unsigned MwDualSourceOfIdRef(unsigned IdPlus1, unsigned W, unsigned H, const MW_DUAL_SRCSIZE *S,
+                                          unsigned N, const mwh_u32 *Num, const mwh_u32 *Den, int *Ambig)
+{
+    unsigned first = 0, hits = 0, same = 1;
+
+    if (Ambig != 0)
+        *Ambig = 0;
+    if (IdPlus1 != 0)
+        return MwDualSourceOfId(IdPlus1, W, H, S, N);
+    if (S[0].Active && S[0].W == W && S[0].H == H)
+        return 0;
+    for (unsigned i = 1; i < N && i < MW_DUAL_SOURCES_MAX; i++)
+        if (S[i].Active && S[i].W == W && S[i].H == H) {
+            if (hits == 0)
+                first = i;
+            else if (!MwRefSame(Num[i], Den[i], Num[first], Den[first]))
+                same = 0;
+            hits++;
+        }
+    if (hits > 1 && Ambig != 0)
+        *Ambig = 1;
+    if (hits == 1 || (hits > 1 && same))
+        return first;
+    return 0;
 }

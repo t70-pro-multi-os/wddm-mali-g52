@@ -281,11 +281,9 @@ static void ToFb(MW_ADAPTER *A, MW_MTDISP *D, BOOLEAN Copy)
             } else if (c.Buf == MTS_BUF_DIRECT && locked) {
                 /* In place only in the framebuffer's own layout and size. */
                 MW_ALLOCATION *p = (MW_ALLOCATION *)(ULONG_PTR)c.Owner;
-                PUCHAR src = p->Mdl != NULL ? (PUCHAR)MmGetSystemAddressForMdlSafe(
-                                                  p->Mdl, NormalPagePriority | MdlMappingNoExecute)
-                                            : NULL;
+                PUCHAR src = MwAllocKva(p, p->Mdl);
                 if (src != NULL)
-                    RtlCopyMemory(A->FbVa, src + ((SIZE_T)p->MdlPage << PAGE_SHIFT), A->FbSize);
+                    RtlCopyMemory(A->FbVa, src, A->FbSize);
             }
         }
         (void)MtdWaitBlank(A, D, KeGetCurrentIrql() < DISPATCH_LEVEL ? 40000 : MTD_SPIN_US);
@@ -985,7 +983,7 @@ BOOLEAN MwScanCopy(MW_ADAPTER *A)
     MW_MTDISP *D = A->Mt.Disp;
     MTD_CTX c;
     MW_ALLOCATION *p;
-    PUCHAR src = NULL;
+    PUCHAR src;
     UINT deg, w, h;
     ULONG rp, how;
     ULONG64 t0;
@@ -1017,11 +1015,9 @@ BOOLEAN MwScanCopy(MW_ADAPTER *A)
     w = p->Width ? p->Width : A->Fb.Width;
     h = p->Height ? p->Height : A->Fb.Height;
     rp = p->Pitch ? p->Pitch : w * 4;
-    if (p->Mdl != NULL)
-        src = (PUCHAR)MmGetSystemAddressForMdlSafe(p->Mdl, NormalPagePriority | MdlMappingNoExecute);
+    src = MwAllocKva(p, p->Mdl);
     ok = src != NULL && rp >= w * 4 && (SIZE_T)rp * h <= p->Size &&
-         MtsFrameCopy(deg, D->BackVa[c.Idx], (long)A->Fb.Pitch, A->Fb.Width, A->Fb.Height,
-                      src + ((SIZE_T)p->MdlPage << PAGE_SHIFT), (long)rp, w, h);
+         MtsFrameCopy(deg, D->BackVa[c.Idx], (long)A->Fb.Pitch, A->Fb.Width, A->Fb.Height, src, (long)rp, w, h);
     if (!ok) {
         D->CopySkips++;
         A->FlipCopySkips++;
@@ -1666,11 +1662,9 @@ void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
     c.P = P;
     (void)MtdSync(A, SyncForget, &c);
     if (c.Shown) {
-        if (A->FbVa != NULL && P->Mdl != NULL) {
-            PUCHAR src = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
-            if (src != NULL)
-                RtlCopyMemory(A->FbVa, src + ((SIZE_T)P->MdlPage << PAGE_SHIFT), A->FbSize);
-        }
+        PUCHAR src = A->FbVa != NULL ? MwAllocKva(P, P->Mdl) : NULL;
+        if (src != NULL)
+            RtlCopyMemory(A->FbVa, src, A->FbSize);
         (void)MtdWaitBlank(A, D, 40000);
         (void)MtdSync(A, SyncToFb, &c);
         if (c.Idx == MTI_NONE) {

@@ -26,7 +26,12 @@
  *     vdpu383.sys frees its buffers and releases its imports. Revocation of
  *     an import when its allocation goes is vdecexport.c's, as before.
  *
- * At most MW_VDEC_SESSIONS sessions, MW_VDEC_SESSIONS_PROCESS per process.
+ * On the RK3588 an escape of VDEC_KMD_VERSION_VPU981 goes to the AV1
+ * decoder instead (vdpu383.sys's \Device\VPU981): a second session of the
+ * device (MW_DEVICE.Vdec981), with the same rules.
+ *
+ * At most MW_VDEC_SESSIONS sessions, MW_VDEC_SESSIONS_PROCESS per process
+ * (both kinds counted).
  * Off with UmdVideo 0 or UmdVideoKmd 0 (read at the adapter's start): the
  * escape is then refused and the UMD falls back to opening \\.\VDPU383
  * itself, which needs vdpu383.sys's UserAccess.
@@ -55,7 +60,8 @@ typedef struct _MW_VDEC_SESSION {
     LIST_ENTRY Link;
     MW_DEVICE *Device;
     HANDLE Pid;
-    HANDLE File;                        /* kernel handle of \Device\VDPU383 */
+    BOOLEAN Av1d;                       /* \Device\VPU981, not \Device\VDPU383 */
+    HANDLE File;                        /* kernel handle of the device */
     PFILE_OBJECT Fo;
     PDEVICE_OBJECT Dev;
     EX_RUNDOWN_REF Rundown;             /* calls in progress */
@@ -113,22 +119,28 @@ static void SessionClose(MW_ADAPTER *A, MW_VDEC_SESSION *S)
     ExFreePoolWithTag(S, MW_TAG);
 }
 
-/* DestroyDevice: the device's session ends. */
+/* DestroyDevice: the device's sessions end. */
 void MwVdecKmdDeviceGone(MW_DEVICE *Dev)
 {
     MW_ADAPTER *a = Dev->Adapter;
-    MW_VDEC_SESSION *s;
+    MW_VDEC_SESSION *s, *s981;
 
-    if (Dev->Vdec == NULL)
+    if (Dev->Vdec == NULL && Dev->Vdec981 == NULL)
         return;
     SessGateEnter(a);
     s = Dev->Vdec;
+    s981 = Dev->Vdec981;
     Dev->Vdec = NULL;
+    Dev->Vdec981 = NULL;
     if (s != NULL)
         RemoveEntryList(&s->Link);
+    if (s981 != NULL)
+        RemoveEntryList(&s981->Link);
     SessGateLeave(a);
     if (s != NULL)
         SessionClose(a, s);
+    if (s981 != NULL)
+        SessionClose(a, s981);
 }
 
 /* StopDevice, RemoveDevice: every session ends, before the exports do
@@ -149,7 +161,10 @@ void MwVdecKmdStop(MW_ADAPTER *A)
         SessGateEnter(A);
         if (!IsListEmpty(&A->VdecSessions)) {
             s = CONTAINING_RECORD(RemoveHeadList(&A->VdecSessions), MW_VDEC_SESSION, Link);
-            s->Device->Vdec = NULL;
+            if (s->Av1d)
+                s->Device->Vdec981 = NULL;
+            else
+                s->Device->Vdec = NULL;
         }
         SessGateLeave(A);
         if (s == NULL)
@@ -158,20 +173,22 @@ void MwVdecKmdStop(MW_ADAPTER *A)
     }
 }
 
-/* The device's session, opened on its first call; with a call's rundown
- * protection held. Gate held. */
-static NTSTATUS SessionGet(MW_ADAPTER *A, MW_DEVICE *Dev, MW_VDEC_SESSION **Out)
+/* The device's session (Av1d: its AV1 decoder session), opened on its
+ * first call; with a call's rundown protection held. Gate held. */
+static NTSTATUS SessionGet(MW_ADAPTER *A, MW_DEVICE *Dev, BOOLEAN Av1d, MW_VDEC_SESSION **Out)
 {
 #ifdef MALI_SOC_MT6789
     UNICODE_STRING name;
     PZZWSTR links = NULL;
 #else
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\VDPU383");
+    UNICODE_STRING name383 = RTL_CONSTANT_STRING(L"\\Device\\VDPU383");
+    UNICODE_STRING name981 = RTL_CONSTANT_STRING(L"\\Device\\VPU981");
+    UNICODE_STRING name = Av1d ? name981 : name383;
 #endif
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     HANDLE pid = PsGetCurrentProcessId(), h = NULL;
-    MW_VDEC_SESSION *s = Dev->Vdec;
+    MW_VDEC_SESSION *s = Av1d ? Dev->Vdec981 : Dev->Vdec;
     PFILE_OBJECT fo = NULL;
     PLIST_ENTRY l;
     ULONG mine = 0;
@@ -228,6 +245,7 @@ static NTSTATUS SessionGet(MW_ADAPTER *A, MW_DEVICE *Dev, MW_VDEC_SESSION **Out)
         return st;
     }
     s->Device = Dev;
+    s->Av1d = Av1d;
     s->Pid = pid;
     s->File = h;
     s->Fo = fo;
@@ -235,7 +253,10 @@ static NTSTATUS SessionGet(MW_ADAPTER *A, MW_DEVICE *Dev, MW_VDEC_SESSION **Out)
     ExInitializeRundownProtection(&s->Rundown);
     (void)ExAcquireRundownProtection(&s->Rundown);
     InsertTailList(&A->VdecSessions, &s->Link);
-    Dev->Vdec = s;
+    if (Av1d)
+        Dev->Vdec981 = s;
+    else
+        Dev->Vdec = s;
     InterlockedIncrement((volatile LONG *)&A->VdecKmdSessions);
     if ((ULONG)InterlockedIncrement((volatile LONG *)&A->VdecKmdSessionsMade) <= 4) {
         MwLog(A, L"VdecKmdSessionsMade", A->VdecKmdSessionsMade);
@@ -338,7 +359,7 @@ NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
         st = STATUS_INVALID_PARAMETER;
     else {
         SessGateEnter(A);
-        st = SessionGet(A, (MW_DEVICE *)Esc->hDevice, &s);
+        st = SessionGet(A, (MW_DEVICE *)Esc->hDevice, c->Version == VDEC_KMD_VERSION_VPU981, &s);
         SessGateLeave(A);
     }
     if (!NT_SUCCESS(st)) {

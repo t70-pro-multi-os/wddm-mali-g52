@@ -18,10 +18,31 @@
  * and the profile is derived (V383_H264Extra absent), and the scaling
  * matrix is taken as present whenever the DXVA matrix is not flat.
  * HEVC: the reference picture set table the decoder needs is rebuilt from
- * DXVA (v383_hevc_rebuild_rps). VP9 and AV1: the decoder's memory between
+ * DXVA (v383_hevc_rebuild_rps).
+ *
+ * AV1 on the RK3588 is not the VDPU381's: it goes to the separate AV1
+ * decoder (vdpu383.sys's \Device\VPU981, ip 981; lib/vpu981_av1.h), through
+ * a second session of the KMD (VDEC_KMD_VERSION_VPU981) or \\.\VPU981.
+ * Its decoder object keeps a V981_Av1State, and each surface is the
+ * post-processor's NV12 (10 bit: P010) output followed by the decoder's
+ * own reference picture (v981_av1_ref_size: rows of the picture's bits
+ * rounded up to 128, as MPP), as vdpu383test --ip 981 lays them out; the
+ * tile data goes in
+ * as DXVA hands it over. No zero copy yet: the textures are imported into
+ * the VDPU381's session, not the AV1 decoder's.
+ *
+ * VP9 and AV1: the decoder's memory between
  * frames (V383_Vp9State, V383_Av1State, the auxiliary buffer, the
  * co-located motion vectors and the CDF buffers) belongs to the decoder
  * object, so two decoders in one process never share it.
+ *
+ * 10 bit (vdec_options.ten_bit, the VDPU381 only): HEVC Main 10 and VP9
+ * profile 2 decode into NV15 surfaces of the decoder's own at MPP's row
+ * pitch (v381_nv15_hor_stride: a 64-aligned pitch decodes 352-wide VP9
+ * wrong on the board), never into the application's texture, which is
+ * P010; the caller unpacks each picture into it (vdec_picture_to_p010).
+ * vdpu383test lays its 10-bit surfaces out the same way. AV1 10 bit (the
+ * RK3588's AV1 decoder) needs no unpacking: that decoder writes P010.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -50,12 +71,22 @@
 #include "vdpu383/lib/vdpu383_vp9.h"
 #include "vdpu383/lib/vdpu383_av1.h"
 #include "vdpu383/lib/vdpu381_h264.h"
+#include "vdpu383/lib/vdpu381_hevc.h"
+#include "vdpu383/lib/vdpu381_vp9.h"
+#include "vdpu383/lib/v38x_nv15.h"
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define VDEC_NV15_NEON 1
+#endif
+#include "vdpu383/lib/vpu981_av1.h"
 
 #define VDEC_MAX_SURFACES   128         /* DXVA Index7Bits */
 #define VDEC_MIN_STREAM     (4u << 20)
 #define VDEC_SLOTS          3
 
 typedef struct vdec_buf {
+    unsigned dev;               /* 0: the VDPU383/VDPU381; 981: the RK3588's AV1 decoder */
     unsigned handle;
     uint32_t dma;
     uint32_t size;
@@ -102,13 +133,24 @@ struct vdec {
     V383_Av1Surface as[V383_AV1_MAX_SURFACES];
     vdec_buf aux, rcb, strm, colmv[2];
     unsigned aux_len;                   /* bytes of aux the builder writes (reglog) */
+    /* H.264 and HEVC: the builders write the auxiliary buffer a byte at a
+     * time, which in the decoder's uncached, write-combined buffer cost
+     * 2.2 ms per HEVC picture on the RK3588 (A76 at 2.2 GHz); they write
+     * this cached copy instead, copied whole to aux afterwards. */
+    uint8_t *aux_shadow;
     unsigned pictures;
     VDPU383_RUN_IN *run_in;
     VDPU383_RUN_OUT *run_out;
     /* codec state, kept per decoder */
     V383_HevcRpsTable *rps;
     V383_Vp9State vp9;
+    V381_Vp9State *vp9_381;             /* VP9 on the VDPU381 (g_ip 381) */
     V383_Av1State av1;
+    /* AV1 on the RK3588's AV1 decoder (dev 981): its state and surfaces */
+    unsigned dev;
+    V981_Av1State *av1_981;
+    V981_Av1Surface s981[V383_AV1_MAX_SURFACES];
+    unsigned out_size, ref_size;
     /*
      * Asynchronous decode (D3D10UMD_VDEC_ASYNC, async_* below): H.264
      * pictures that go straight into the application's texture are queued
@@ -143,6 +185,9 @@ static int g_can_import;                /* the driver imports (interface 3, IOMM
  * RK3576's VDPU383, 381 the RK3588's VDPU381 (H.264 only, its own
  * register file, lib/vdpu381_h264.c). The fake: D3D10UMD_VDEC_FAKE_IP. */
 static unsigned g_ip = 383;
+/* The RK3588's AV1 decoder: -1 not asked yet, 0 absent, 1 there (only with
+ * g_ip 381). The fake: D3D10UMD_VDEC_FAKE_AV1D=1. */
+static int g_av1d = -1;
 static int g_zc_env = -1;               /* D3D10UMD_VDEC_ZEROCOPY: -1 unset, 0 off, 1 on */
 static unsigned g_import_retry = 64;    /* D3D10UMD_VDEC_IMPORT_RETRY */
 static unsigned g_fake_import_fail;     /* D3D10UMD_VDEC_FAKE_IMPORT_FAIL: the fake refuses this many imports */
@@ -157,6 +202,7 @@ static void *g_escape_ctx;
 static int g_escape_test;
 #ifdef _WIN32
 static HANDLE g_dev = INVALID_HANDLE_VALUE;
+static HANDLE g_dev981 = INVALID_HANDLE_VALUE;     /* \\.\VPU981, VDEC_PATH_DIRECT */
 static SRWLOCK g_lock = SRWLOCK_INIT;
 #endif
 
@@ -258,8 +304,8 @@ static unsigned g_kmd_calls;
 
 /* One call through maliwddm: 1 on success with *got bytes in out, else 0
  * and the Win32 error in *error. */
-static int kmd_call(unsigned code, const void *in, unsigned in_size, void *out, unsigned out_size,
-                    unsigned *got, unsigned *error)
+static int kmd_call(unsigned version, unsigned code, const void *in, unsigned in_size, void *out,
+                    unsigned out_size, unsigned *got, unsigned *error)
 {
     VDEC_KMD_CALL *c;
     long st;
@@ -275,7 +321,7 @@ static int kmd_call(unsigned code, const void *in, unsigned in_size, void *out, 
         return 0;
     }
     c->Code = MW_ESCAPE_VDEC_CALL;
-    c->Version = VDEC_KMD_VERSION;
+    c->Version = version;
     c->Ioctl = code;
     c->InSize = in_size;
     c->OutSize = out_size;
@@ -417,13 +463,14 @@ static int kmt_open(void)
  * of a failure in g_last_error. */
 static unsigned g_last_error;
 
-static int dev_call(unsigned code, const void *in, unsigned in_size, void *out, unsigned out_size,
-                    unsigned *got)
+static int dev_call_on(unsigned dev, unsigned code, const void *in, unsigned in_size, void *out,
+                       unsigned out_size, unsigned *got)
 {
     unsigned n = 0;
 
     if (g_path == VDEC_PATH_KMD) {
-        int ok = kmd_call(code, in, in_size, out, out_size, &n, &g_last_error);
+        int ok = kmd_call(dev == 981 ? VDEC_KMD_VERSION_VPU981 : VDEC_KMD_VERSION, code, in, in_size, out,
+                          out_size, &n, &g_last_error);
         if (got)
             *got = n;
         return ok;
@@ -431,7 +478,18 @@ static int dev_call(unsigned code, const void *in, unsigned in_size, void *out, 
 #ifdef _WIN32
     if (g_path == VDEC_PATH_DIRECT) {
         DWORD d = 0;
-        if (!DeviceIoControl(g_dev, code, (void *)in, in_size, out, out_size, &d, NULL)) {
+        HANDLE h = g_dev;
+        if (dev == 981) {
+            if (g_dev981 == INVALID_HANDLE_VALUE)
+                g_dev981 = CreateFileW(VPU981_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0,
+                                       NULL);
+            h = g_dev981;
+            if (h == INVALID_HANDLE_VALUE) {
+                g_last_error = (unsigned)GetLastError();
+                return 0;
+            }
+        }
+        if (!DeviceIoControl(h, code, (void *)in, in_size, out, out_size, &d, NULL)) {
             g_last_error = (unsigned)GetLastError();
             return 0;
         }
@@ -440,9 +498,40 @@ static int dev_call(unsigned code, const void *in, unsigned in_size, void *out, 
         return 1;
     }
 #endif
-    (void)in; (void)in_size; (void)out; (void)out_size;
+    (void)dev; (void)in; (void)in_size; (void)out; (void)out_size;
     g_last_error = 31;
     return 0;
+}
+
+static int dev_call(unsigned code, const void *in, unsigned in_size, void *out, unsigned out_size,
+                    unsigned *got)
+{
+    return dev_call_on(0, code, in, in_size, out, out_size, got);
+}
+
+/* Is the RK3588's AV1 decoder there (vdpu383.sys ip 981, interface 7)?
+ * Asked once, when an AV1 decoder is first wanted. */
+static int av1d_available(void)
+{
+    if (g_ip != 381)
+        return 0;
+    if (g_av1d < 0) {
+        g_av1d = 0;
+        if (g_path == VDEC_PATH_MEM) {
+            const char *v = getenv("D3D10UMD_VDEC_FAKE_AV1D");
+            g_av1d = v && v[0] == '1';
+        } else {
+            VDPU383_INFO info;
+            unsigned got = 0;
+
+            memset(&info, 0, sizeof(info));
+            if (dev_call_on(981, IOCTL_VDPU383_GET_INFO, NULL, 0, &info, sizeof(info), &got) &&
+                got >= offsetof(VDPU383_INFO, ip) + sizeof(info.ip) && info.interface_version >= 7 &&
+                info.ip == 981)
+                g_av1d = 1;
+        }
+    }
+    return g_av1d == 1;
 }
 
 static void read_info(void)
@@ -538,11 +627,143 @@ int vdec_available(void)
     return g_state == 1;
 }
 
+int vdec_ten_bit_possible(void)
+{
+    return vdec_available() && g_ip == 381;
+}
+
+/*
+ * NV15 to P010, fast. The decoder's surfaces are mapped write-combined
+ * (Normal non-cacheable, vdpu383_ioctl.h): every CPU load from them goes to
+ * DRAM on its own. v38x_nv15_row_to_p010 reads them a byte at a time, five
+ * loads per four samples, about 3.9 million uncached loads for a 1080p
+ * picture: ~60 ms on the board (TaishanPi 4M, 15 fps). So a row is read in
+ * pieces of NV15_CHUNK samples, each copied into a cached buffer on the
+ * stack with 16-byte loads (64 bytes per step on ARM64), and unpacked from
+ * there: with NEON 16 samples (20 bytes) per step, two table lookups put
+ * each sample's two bytes in a 16-bit lane, a shift per lane moves the
+ * sample to bits 6..15 and a mask clears the rest; elsewhere, and for the
+ * last samples of a row, v38x_nv15_row_to_p010 on the cached copy. The
+ * destination is written front to back in whole vectors. Bit exact with
+ * v38x_nv15_to_p010 (tests/vdec-host --nv15).
+ */
+#define NV15_CHUNK 2048u                /* samples, a multiple of 16: 2560 bytes */
+
+/* len bytes from the mapping to dst (cached) */
+static void nv15_stage(uint8_t *dst, const uint8_t *src, size_t len)
+{
+#ifdef VDEC_NV15_NEON
+    for (; len >= 64; len -= 64, src += 64, dst += 64) {
+        uint8x16_t a = vld1q_u8(src), b = vld1q_u8(src + 16), c = vld1q_u8(src + 32), d = vld1q_u8(src + 48);
+
+        vst1q_u8(dst, a);
+        vst1q_u8(dst + 16, b);
+        vst1q_u8(dst + 32, c);
+        vst1q_u8(dst + 48, d);
+    }
+    for (; len >= 16; len -= 16, src += 16, dst += 16)
+        vst1q_u8(dst, vld1q_u8(src));
+#endif
+    if (len)
+        memcpy(dst, src, len);
+}
+
+/* n samples from the cached copy s (readable 32 bytes past its end) */
+static void nv15_unpack(const uint8_t *s, uint16_t *d, unsigned n)
+{
+    unsigned i = 0;
+#ifdef VDEC_NV15_NEON
+    static const uint8_t pick[16] = { 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 8, 9 };
+    static const int16_t left[8] = { 6, 4, 2, 0, 6, 4, 2, 0 };
+    const uint8x16_t t = vld1q_u8(pick);
+    const int16x8_t sh = vld1q_s16(left);
+    const uint16x8_t m = vdupq_n_u16(0xFFC0);
+
+    for (; i + 16 <= n; i += 16, s += 20) {
+        uint16x8_t lo = vreinterpretq_u16_u8(vqtbl1q_u8(vld1q_u8(s), t));
+        uint16x8_t hi = vreinterpretq_u16_u8(vqtbl1q_u8(vld1q_u8(s + 10), t));
+
+        vst1q_u16(d + i, vandq_u16(vshlq_u16(lo, sh), m));
+        vst1q_u16(d + i + 8, vandq_u16(vshlq_u16(hi, sh), m));
+    }
+#endif
+    if (i < n)
+        v38x_nv15_row_to_p010(s, d + i, n - i);
+}
+
+/* One row of n samples; avail: bytes readable at src (the row pitch). */
+static void nv15_row_fast(const uint8_t *src, size_t avail, uint16_t *dst, unsigned n, uint8_t *scratch)
+{
+    unsigned done = 0;
+
+    while (done < n) {
+        unsigned k = n - done < NV15_CHUNK ? n - done : NV15_CHUNK;
+        size_t off = (size_t)done / 4 * 5, need = ((size_t)k * 10 + 7) / 8, len = (need + 15) & ~(size_t)15;
+
+        if (len > avail - off)
+            len = avail - off;
+        nv15_stage(scratch, src + off, len);
+        nv15_unpack(scratch, dst + done, k);
+        done += k;
+    }
+}
+
+/* v38x_nv15_to_p010's arguments; the caller has checked them. */
+static void nv15_to_p010_fast(const uint8_t *src, unsigned src_stride, unsigned src_height, uint8_t *dst,
+                              unsigned dst_stride, unsigned dst_height, unsigned width, unsigned height)
+{
+    uint8_t raw[NV15_CHUNK / 4 * 5 + 64 + 32];
+    uint8_t *scratch = (uint8_t *)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
+    unsigned y;
+
+    for (y = 0; y < height; y++)
+        nv15_row_fast(src + (size_t)y * src_stride, src_stride, (uint16_t *)(void *)(dst + (size_t)y * dst_stride),
+                      width, scratch);
+    src += (size_t)src_stride * src_height;
+    dst += (size_t)dst_stride * dst_height;
+    for (y = 0; y < height / 2; y++)
+        nv15_row_fast(src + (size_t)y * src_stride, src_stride, (uint16_t *)(void *)(dst + (size_t)y * dst_stride),
+                      width, scratch);
+}
+
+int vdec_picture_to_p010(const vdec_picture *pic, uint8_t *dst, unsigned dst_stride, unsigned dst_rows,
+                         unsigned width, unsigned height)
+{
+    if (!pic || !pic->data || pic->in_target || pic->format != VDEC_FMT_NV15 || !dst || (width & 1) ||
+        (height & 1) || width > ((pic->width + 1) & ~1u) || height > ((pic->height + 1) & ~1u) ||
+        (width + 3) / 4 * 5 > pic->stride || height > pic->luma_rows ||
+        (unsigned long long)width * 2 > dst_stride || height > dst_rows)
+        return -1;
+    nv15_to_p010_fast(pic->data, pic->stride, pic->luma_rows, dst, dst_stride, dst_rows, width, height);
+    return 0;
+}
+
+int vdec_codec_available(vdec_codec codec)
+{
+    int ok;
+
+    if (!vdec_available())
+        return 0;
+    if (g_ip != 381)
+        return 1;
+    if (codec != VDEC_CODEC_AV1)
+        return 1;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&g_lock);
+#endif
+    ok = av1d_available();
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&g_lock);
+#endif
+    return ok;
+}
+
 /* ------------------------------------------------------------ buffers */
 
-static int buf_alloc(uint32_t size, vdec_buf *b)
+static int buf_alloc_on(unsigned dev, uint32_t size, vdec_buf *b)
 {
     memset(b, 0, sizeof(*b));
+    b->dev = dev;
     size = align_up(size, 4096);
     if (g_path == VDEC_PATH_MEM) {
         b->cpu = (uint8_t *)calloc(1, size);
@@ -561,7 +782,7 @@ static int buf_alloc(uint32_t size, vdec_buf *b)
 
         in.size = size;
         memset(&out, 0, sizeof(out));
-        if (!dev_call(IOCTL_VDPU383_ALLOC, &in, sizeof(in), &out, sizeof(out), &got) || got < sizeof(out))
+        if (!dev_call_on(dev, IOCTL_VDPU383_ALLOC, &in, sizeof(in), &out, sizeof(out), &got) || got < sizeof(out))
             return -1;
         b->handle = out.handle;
         b->dma = out.dma;
@@ -573,6 +794,11 @@ static int buf_alloc(uint32_t size, vdec_buf *b)
     }
 }
 
+static int buf_alloc(uint32_t size, vdec_buf *b)
+{
+    return buf_alloc_on(0, size, b);
+}
+
 static void buf_free(vdec_buf *b)
 {
     if (!b->handle)
@@ -582,9 +808,17 @@ static void buf_free(vdec_buf *b)
     } else {
         VDPU383_FREE_IN in;
         in.handle = b->handle;
-        (void)dev_call(IOCTL_VDPU383_FREE, &in, sizeof(in), NULL, 0, NULL);
+        (void)dev_call_on(b->dev, IOCTL_VDPU383_FREE, &in, sizeof(in), NULL, 0, NULL);
     }
     memset(b, 0, sizeof(*b));
+}
+
+static int buf_alloc_zero_on(unsigned dev, uint32_t size, vdec_buf *b)
+{
+    if (buf_alloc_on(dev, size, b))
+        return -1;
+    memset(b->cpu, 0, b->size);
+    return 0;
 }
 
 static int buf_alloc_zero(uint32_t size, vdec_buf *b)
@@ -608,8 +842,10 @@ static void free_surfaces(vdec *d)
         buf_free(&d->fb[i]);
         d->vs[i].dma = 0;
         d->vs[i].colmv_dma = 0;
-        if (i < V383_AV1_MAX_SURFACES)
+        if (i < V383_AV1_MAX_SURFACES) {
             memset(&d->as[i], 0, sizeof(d->as[i]));
+            memset(&d->s981[i], 0, sizeof(d->s981[i]));
+        }
     }
     buf_free(&d->rcb);
     d->width = d->height = 0;
@@ -623,7 +859,7 @@ static int stream_room(vdec *d, unsigned need, unsigned keep, char *err, size_t 
 {
     if (need > d->strm.size) {
         buf_free(&d->strm);
-        if (buf_alloc(need > VDEC_MIN_STREAM ? need : VDEC_MIN_STREAM, &d->strm)) {
+        if (buf_alloc_on(d->dev, need > VDEC_MIN_STREAM ? need : VDEC_MIN_STREAM, &d->strm)) {
             set_err(err, errlen, "bitstream buffer (%u bytes) not allocated", need, 0);
             return -1;
         }
@@ -652,7 +888,8 @@ static int setup_geometry(vdec *d, unsigned w, unsigned h, unsigned key, unsigne
     d->width = w;
     d->height = h;
     d->frame_mbs_only = key;
-    d->hor = align_up(w, 64);
+    /* 10 bit: NV15 rows at MPP's pitch (vdpu383test's, v38x_nv15.h) */
+    d->hor = d->opt.ten_bit ? v381_nv15_hor_stride(w, V381_NV15_HEVC) : align_up(w, 64);
     d->ver = align_up(h, 16);
     /* Zero copy decided for each stream geometry, from the texture of its
      * first picture: the surfaces' layout becomes the texture's. Rows as
@@ -753,7 +990,8 @@ static int target_fits(const vdec *d, unsigned hor, unsigned ver, unsigned rows_
 {
     const vdec_target *t = &d->tgt;
 
-    if (!d->have_tgt || !t->token || !g_can_import || d->opt.no_zero_copy || g_zc_env == 0)
+    /* 10 bit: the texture is P010, the decoder writes NV15 */
+    if (!d->have_tgt || !t->token || !g_can_import || d->opt.no_zero_copy || d->opt.ten_bit || g_zc_env == 0)
         return 0;
     return t->stride % 64 == 0 && t->stride >= hor && t->stride <= 16384 && t->luma_rows >= ver &&
            t->luma_rows % rows_align == 0 && t->luma_rows <= 16384 && t->offset % 256 == 0 &&
@@ -1101,8 +1339,8 @@ static void reglog(const vdec *d, const V383_RegFile *rf)
 
         if (!(rf->write_mask[r / 32] & (1u << (r % 32))))
             continue;
-        role = ((g_ip == 381 ? v381_is_addr_reg(r) : is_addr_reg(r)) && rf->regs[r]) ?
-               buf_role(d, rf->regs[r], &off, &idx) : NULL;
+        role = ((d->dev == 981 ? v981_is_addr_reg(r) : g_ip == 381 ? v381_is_addr_reg(r) : is_addr_reg(r)) &&
+                rf->regs[r]) ? buf_role(d, rf->regs[r], &off, &idx) : NULL;
         if (role && idx != ~0u)
             fprintf(g_reglog, "r%u s%u+0x%x\n", r, idx, (unsigned)off);
         else if (role)
@@ -1112,10 +1350,11 @@ static void reglog(const vdec *d, const V383_RegFile *rf)
     }
     fprintf(g_reglog, "timeout 0x%08x\n", rf->core_timeout);
     fprintf(g_reglog, "aux %u %016llx\n", d->aux_len,
-            (unsigned long long)(g_ip == 381 ? fnv1a_aux381(d->aux.cpu, d->aux_len, d->aux.dma) :
+            (unsigned long long)(g_ip == 381 && d->codec == VDEC_CODEC_H264 ?
+                                 fnv1a_aux381(d->aux.cpu, d->aux_len, d->aux.dma) :
                                                fnv1a(d->aux.cpu, d->aux_len)));
-    sa = rf->regs[128];
-    sl = rf->regs[g_ip == 381 ? V381_REG_STRM_LEN : 66];
+    sa = rf->regs[d->dev == 981 ? 169 : 128];
+    sl = rf->regs[d->dev == 981 ? 6 : g_ip == 381 ? V381_REG_STRM_LEN : 66];
     if (sa >= d->strm.dma && sa - d->strm.dma + (uint64_t)sl <= d->strm.size)
         fprintf(g_reglog, "strm %u %016llx\n", (unsigned)sl,
                 (unsigned long long)fnv1a(d->strm.cpu + (sa - d->strm.dma), sl));
@@ -1332,11 +1571,12 @@ static int async_start_worker(void)
     return 0;
 }
 
-/* Whether this decoder's pictures may be queued at all: H.264, whose
- * auxiliary buffer holds nothing from one picture to the next. */
+/* Whether this decoder's pictures may be queued at all: H.264 and HEVC,
+ * whose builders rewrite the whole auxiliary buffer for every picture
+ * (VP9 and AV1 keep probabilities in it from one frame to the next). */
 static int async_codec(const vdec *d)
 {
-    return async_on() && d->codec == VDEC_CODEC_H264;
+    return async_on() && (d->codec == VDEC_CODEC_H264 || d->codec == VDEC_CODEC_HEVC);
 }
 
 /* The next slot for the picture about to be built: its buffers become the
@@ -1429,8 +1669,25 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         set_err(err, errlen, "no VDPU383 device (\\\\.\\VDPU383 did not open)", 0, 0);
         return NULL;
     }
-    if (g_ip == 381 && codec != VDEC_CODEC_H264) {
-        set_err(err, errlen, "the VDPU381 (RK3588) decodes H.264 only so far (codec %u)", (unsigned)codec, 0);
+    /* The RK3588's VDPU381: H.264, HEVC Main, VP9 profile 0; AV1 is
+     * another block there. VP9 below V381_VP9_MIN_SIZE decodes wrong, so
+     * such a decoder is refused and the player decodes in software. */
+    if (g_ip == 381 && codec == VDEC_CODEC_AV1 && !vdec_codec_available(VDEC_CODEC_AV1)) {
+        set_err(err, errlen, "the VDPU381 (RK3588) does not decode AV1, and its AV1 decoder (\\\\.\\VPU981) "
+                "did not answer", 0, 0);
+        return NULL;
+    }
+    if (g_ip == 381 && codec == VDEC_CODEC_VP9 && width && height &&
+        (width < V381_VP9_MIN_SIZE || height < V381_VP9_MIN_SIZE)) {
+        set_err(err, errlen, "VP9 %ux%u: the VDPU381 decodes VP9 from 32x32", width, height);
+        return NULL;
+    }
+    /* 10 bit: HEVC Main 10 and VP9 profile 2 on the VDPU381 only (the
+     * VDPU383's 10-bit layout is another), AV1 on the RK3588's AV1 decoder
+     * (there when the VDPU381 is, checked above) */
+    if (opt && opt->ten_bit && (!vdec_ten_bit_possible() || codec == VDEC_CODEC_H264)) {
+        set_err(err, errlen, "10 bit: HEVC, VP9 and AV1 on the RK3588 only (codec %u, decoder %u)",
+                (unsigned)codec, g_ip);
         return NULL;
     }
     d = (vdec *)calloc(1, sizeof(*d));
@@ -1439,6 +1696,7 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
     d->codec = codec;
     if (opt)
         d->opt = *opt;
+    d->opt.ten_bit = d->opt.ten_bit ? 1 : 0;
     /* H.264, HEVC: a bound. VP9, AV1: the geometry of every surface, as
      * given (vdpu383test sizes them from the stream's largest frame). */
     d->max_w = width ? width : 16;
@@ -1467,21 +1725,55 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
     case VDEC_CODEC_VP9: {
         /* One geometry for the stream, as the texture array has (and as
          * vdpu383test sets up for the largest frame): 64-aligned both ways. */
-        unsigned colmv = v383_vp9_colmv_size(d->max_w, d->max_h);
-        aux = V383_VP9_AUX_SIZE;
-        d->aux_len = V383_VP9_AUX_SIZE;
+        unsigned colmv = g_ip == 381 ? v381_vp9_colmv_size(d->max_w, d->max_h) :
+                                       v383_vp9_colmv_size(d->max_w, d->max_h);
+        aux = g_ip == 381 ? V381_VP9_AUX_SIZE : V383_VP9_AUX_SIZE;
+        d->aux_len = aux;
         d->width = d->max_w;
         d->height = d->max_h;
-        d->hor = align_up(d->max_w, 64);
+        d->hor = d->opt.ten_bit ? v381_nv15_hor_stride(d->max_w, V381_NV15_VP9) : align_up(d->max_w, 64);
         d->ver = align_up(d->max_h, 64);
         d->surf_size = align_up(d->hor * d->ver * 3 / 2, 4096);
-        if (buf_alloc_zero(v383_vp9_rcb_size(d->max_w, d->max_h) + 4096, &d->rcb) ||
+        if (buf_alloc_zero((g_ip == 381 ? v381_rcb_size(d->max_w, d->max_h) :
+                                          v383_vp9_rcb_size(d->max_w, d->max_h)) + 4096, &d->rcb) ||
             buf_alloc_zero(colmv, &d->colmv[0]) || buf_alloc_zero(colmv, &d->colmv[1]))
             goto nomem;
-        v383_vp9_reset(&d->vp9);
+        if (g_ip == 381) {
+            d->vp9_381 = (V381_Vp9State *)calloc(1, sizeof(*d->vp9_381));
+            if (!d->vp9_381)
+                goto nomem;
+            v381_vp9_reset(d->vp9_381);
+        } else {
+            v383_vp9_reset(&d->vp9);
+        }
         break;
     }
-    default: {                          /* AV1 */
+    default:                            /* AV1 */
+        if (g_ip == 381) {
+            /* the RK3588's AV1 decoder: vdpu383test --ip 981's geometry
+             * (setup_surfaces_981: picture 16-aligned, output rows 64-byte
+             * aligned, NV12 or for 10 bit P010; the reference picture's
+             * size from the library, its rows rounded up to 128 bits) */
+            unsigned bd = d->opt.ten_bit ? 10u : 8u, pic_w = align_up(d->max_w, 16);
+
+            d->dev = 981;
+            d->zc = -1;
+            d->width = d->max_w;
+            d->height = d->max_h;
+            d->hor = align_up(pic_w * (d->opt.ten_bit ? 2u : 1u), 64);
+            d->ver = align_up(d->max_h, 16);
+            d->out_size = v981_av1_out_size(d->hor, d->ver);
+            d->ref_size = v981_av1_ref_size(pic_w, d->ver, bd);
+            d->surf_size = d->out_size + d->ref_size;
+            aux = v981_av1_aux_size(d->max_w, d->max_h, bd);
+            d->aux_len = aux;
+            d->av1_981 = (V981_Av1State *)calloc(1, sizeof(*d->av1_981));
+            if (!d->av1_981)
+                goto nomem;
+            v981_av1_reset(d->av1_981);
+            break;
+        }
+    {
         unsigned colmv = v383_av1_colmv_size(d->max_w, d->max_h);
         aux = v383_av1_aux_size(d->max_w, d->max_h);
         d->aux_len = aux;
@@ -1496,7 +1788,10 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         break;
     }
     }
-    if (buf_alloc_zero(aux, &d->aux))
+    if (buf_alloc_zero_on(d->dev, aux, &d->aux))
+        goto nomem;
+    if ((codec == VDEC_CODEC_H264 || codec == VDEC_CODEC_HEVC) &&
+        !(d->aux_shadow = (uint8_t *)calloc(1, d->aux_len)))
         goto nomem;
     return d;
 
@@ -1566,6 +1861,9 @@ void vdec_destroy(vdec *d)
     buf_free(&d->colmv[0]);
     buf_free(&d->colmv[1]);
     free(d->rps);
+    free(d->vp9_381);
+    free(d->aux_shadow);
+    free(d->av1_981);
     free(d->run_in);
     free(d->run_out);
     free(d);
@@ -1609,7 +1907,7 @@ static int run(vdec *d, const V383_RegFile *rf, char *err, size_t errlen)
     in->timeout_ms = 2000;
     in->flags = VDPU383_RUN_RESET_ON_ERROR;
     memset(out, 0, sizeof(*out));
-    if (!dev_call(IOCTL_VDPU383_RUN, in, sizeof(*in), out, sizeof(*out), NULL)) {
+    if (!dev_call_on(d->dev, IOCTL_VDPU383_RUN, in, sizeof(*in), out, sizeof(*out), NULL)) {
         set_err(err, errlen, "IOCTL_VDPU383_RUN failed (%u)", g_last_error, 0);
         return -1;
     }
@@ -1632,6 +1930,19 @@ static int run(vdec *d, const V383_RegFile *rf, char *err, size_t errlen)
     return 0;
 }
 
+/* A row of NV15: n 10-bit samples, a at even positions, b at odd ones. */
+static void nv15_fill_row(uint8_t *row, unsigned n, unsigned a, unsigned b)
+{
+    unsigned i;
+
+    memset(row, 0, (n * 10 + 7) / 8);
+    for (i = 0; i < n; i++) {
+        unsigned v = (i & 1) ? b : a, bit = i * 10;
+        row[bit >> 3] |= (uint8_t)(v << (bit & 7));
+        row[(bit >> 3) + 1] |= (uint8_t)(v >> (8 - (bit & 7)));
+    }
+}
+
 /* The fake decoder's pattern, where the picture went. */
 static void fake_pattern(vdec *d, const uint8_t *pic, unsigned idx, unsigned status_report)
 {
@@ -1639,6 +1950,35 @@ static void fake_pattern(vdec *d, const uint8_t *pic, unsigned idx, unsigned sta
     size_t luma = (size_t)d->hor * d->ver;
     uint8_t *c = s + luma;
     size_t i;
+
+    if (d->opt.ten_bit && d->dev == 981) {
+        /* P010 (the AV1 decoder's 10-bit output): the pattern's samples in
+         * the upper ten bits of each word */
+        uint16_t l = (uint16_t)(vdec_fake_10(vdec_fake_luma(status_report)) << 6);
+        uint16_t cb = (uint16_t)(vdec_fake_10(vdec_fake_chroma(idx)) << 6);
+        uint16_t cr = (uint16_t)(vdec_fake_10(vdec_fake_chroma_v(idx)) << 6);
+        uint16_t *w = (uint16_t *)(void *)s;
+
+        for (i = 0; i < luma / 2; i++)
+            w[i] = l;
+        w = (uint16_t *)(void *)c;
+        for (i = 0; i + 1 < luma / 4; i += 2) {
+            w[i] = cb;
+            w[i + 1] = cr;
+        }
+        return;
+    }
+    if (d->opt.ten_bit) {
+        /* the same pattern in 10-bit samples, every row as many as fit */
+        unsigned n = d->hor * 8 / 10, y;
+        for (y = 0; y < d->ver; y++)
+            nv15_fill_row(s + (size_t)y * d->hor, n, vdec_fake_10(vdec_fake_luma(status_report)),
+                          vdec_fake_10(vdec_fake_luma(status_report)));
+        for (y = 0; y < d->ver / 2; y++)
+            nv15_fill_row(c + (size_t)y * d->hor, n & ~1u, vdec_fake_10(vdec_fake_chroma(idx)),
+                          vdec_fake_10(vdec_fake_chroma_v(idx)));
+        return;
+    }
 
     memset(s, vdec_fake_luma(status_report), luma);
     for (i = 0; i + 1 < luma / 2; i += 2) {
@@ -1679,6 +2019,7 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
         out->luma_rows = d->ver;
         out->width = w;
         out->height = h;
+        out->format = VDEC_FMT_NV12;
         if (g_profile)
             d->prof.exit = now_us();
         return 0;
@@ -1731,6 +2072,7 @@ static int finish(vdec *d, const V383_RegFile *rf, unsigned idx, unsigned status
     out->luma_rows = d->ver;
     out->width = w;
     out->height = h;
+    out->format = !d->opt.ten_bit ? VDEC_FMT_NV12 : d->dev == 981 ? VDEC_FMT_P010 : VDEC_FMT_NV15;
     if (g_profile)
         d->prof.exit = now_us();
     return 0;
@@ -1804,7 +2146,7 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
     bi.stream_cpu = d->strm.cpu;
     bi.stream_dma = d->strm.dma;
     bi.stream_len = align_up(bitstream_len, 16);
-    bi.aux_cpu = d->aux.cpu;
+    bi.aux_cpu = d->aux_shadow;
     bi.aux_dma = d->aux.dma;
     bi.rcb_dma = d->rcb.dma;
     bi.surfaces = d->vs;
@@ -1813,6 +2155,7 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
     bi.ver_stride = d->ver;
 
     rc = (unsigned)(g_ip == 381 ? v381_h264_build(&bi, &rf) : v383_h264_build(&bi, &rf));
+    memcpy(d->aux.cpu, d->aux_shadow, d->aux_len);
     if (rc) {
         set_err(err, errlen, "register builder refused the picture (%d)", rc, 0);
         goto fail;
@@ -1845,9 +2188,13 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
         set_err(err, errlen, "nothing to decode", 0, 0);
         goto fail;
     }
-    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 || V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) ||
-        V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp)) {
-        set_err(err, errlen, "HEVC Main only (bit depth %u, chroma format %u)",
+    /* the decoder's depth: 8 (Main) or, with ten_bit, 10 (Main 10), luma
+     * and chroma alike; a Main 10 stream of 8-bit pictures is refused */
+    if (V383_HEVC_CHROMA_FORMAT_IDC(pp) != 1 ||
+        V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) != (d->opt.ten_bit ? 2u : 0u) ||
+        V383_HEVC_BIT_DEPTH_CHROMA_MINUS8(pp) != (d->opt.ten_bit ? 2u : 0u)) {
+        set_err(err, errlen, d->opt.ten_bit ? "HEVC Main 10 decoder: 10-bit 4:2:0 only (bit depth %u, chroma format %u)"
+                                            : "HEVC Main only (bit depth %u, chroma format %u)",
                 V383_HEVC_BIT_DEPTH_LUMA_MINUS8(pp) + 8u, V383_HEVC_CHROMA_FORMAT_IDC(pp));
         goto fail;
     }
@@ -1859,7 +2206,9 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
     h = v383_hevc_height(pp);
     /* As vdpu383test: the co-located MV size from the minimum coding block. */
     cb = 1u << (pp->log2_min_luma_coding_block_size_minus3 + 3);
-    if (setup_geometry(d, w, h, cb, v383_hevc_colmv_size(w, h, cb), v383_hevc_rcb_size(w, h), err, errlen))
+    if (g_ip == 381 ? setup_geometry(d, w, h, cb, v381_hevc_colmv_size(w, h), v381_rcb_size(w, h), err, errlen) :
+                      setup_geometry(d, w, h, cb, v383_hevc_colmv_size(w, h, cb), v383_hevc_rcb_size(w, h),
+                                     err, errlen))
         goto fail;
 
     idx = V383_PIC_INDEX(pp->CurrPic);
@@ -1869,6 +2218,10 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
         if (pp->RefPicList[i].bPicEntry != 0xFF &&
             ensure_surface(d, V383_PIC_INDEX(pp->RefPicList[i]), err, errlen))
             goto fail;
+
+    /* the buffers of a free slot, when pictures are queued */
+    if (async_next_slot(d, err, errlen))
+        goto fail;
 
     need = v383_hevc_stream_read_len(bitstream_len);
     if (stream_room(d, need, bitstream_len, err, errlen))
@@ -1882,7 +2235,7 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
     bi.stream_cpu = d->strm.cpu;
     bi.stream_dma = d->strm.dma;
     bi.stream_len = bitstream_len;
-    bi.aux_cpu = d->aux.cpu;
+    bi.aux_cpu = d->aux_shadow;
     bi.aux_dma = d->aux.dma;
     bi.rcb_dma = d->rcb.dma;
     bi.surfaces = d->vs;
@@ -1891,7 +2244,8 @@ int vdec_hevc_decode(vdec *d, const V383_DXVA_PicParams_HEVC *pp, const V383_DXV
     bi.ver_stride = d->ver;
     bi.rebuild_scratch = d->rps;
 
-    rc = v383_hevc_build(&bi, &rf);
+    rc = g_ip == 381 ? v381_hevc_build(&bi, &rf) : v383_hevc_build(&bi, &rf);
+    memcpy(d->aux.cpu, d->aux_shadow, d->aux_len);
     if (rc) {
         set_err(err, errlen, rc == V383_E_UNSUPPORTED ? "no reference set table fits the picture's slices (%d)"
                                                       : "register builder refused the picture (%d)",
@@ -1925,10 +2279,13 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
         set_err(err, errlen, "nothing to decode", 0, 0);
         goto fail;
     }
-    if (pp->BitDepthMinus8Luma || pp->BitDepthMinus8Chroma || !V383_VP9_SUBSAMPLING_X(pp) ||
-        !V383_VP9_SUBSAMPLING_Y(pp)) {
-        set_err(err, errlen, "VP9 profile 0 only (bit depth %u, profile %u)", pp->BitDepthMinus8Luma + 8u,
-                pp->profile);
+    /* profile 0, or with ten_bit profile 2 at 10 bit; 4:2:0 */
+    if (pp->BitDepthMinus8Luma != (d->opt.ten_bit ? 2u : 0u) ||
+        pp->BitDepthMinus8Chroma != (d->opt.ten_bit ? 2u : 0u) ||
+        pp->profile != (d->opt.ten_bit ? 2u : 0u) || !V383_VP9_SUBSAMPLING_X(pp) || !V383_VP9_SUBSAMPLING_Y(pp)) {
+        set_err(err, errlen, d->opt.ten_bit ? "VP9 profile 2 decoder: 10-bit 4:2:0 only (bit depth %u, profile %u)"
+                                            : "VP9 profile 0 only (bit depth %u, profile %u)",
+                pp->BitDepthMinus8Luma + 8u, pp->profile);
         goto fail;
     }
     if (pp->width > d->max_w || pp->height > d->max_h || !pp->width || !pp->height) {
@@ -1948,7 +2305,10 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
             ensure_surface(d, V383_PIC_INDEX(pp->ref_frame_map[i]), err, errlen))
             goto fail;
 
-    need = (pp->uncompressed_header_size_byte_aligned & ~15u) + v383_vp9_stream_read_len(frame_len) + 16;
+    /* the VDPU381 reads the frame from its first byte; the builder reads
+     * its compressed header from the CPU view */
+    need = g_ip == 381 ? v381_vp9_stream_read_len(frame_len) :
+           (pp->uncompressed_header_size_byte_aligned & ~15u) + v383_vp9_stream_read_len(frame_len) + 16;
     if (stream_room(d, need, frame_len, err, errlen))
         goto fail;
     memcpy(d->strm.cpu, frame, frame_len);
@@ -1969,7 +2329,29 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
     bi.hor_stride = d->hor;
     bi.ver_stride = d->ver;
 
-    rc = v383_vp9_build(&bi, &rf);
+    if (g_ip == 381) {
+        V381_Vp9Input b1;
+
+        memset(&b1, 0, sizeof(b1));
+        b1.pp = pp;
+        b1.state = d->vp9_381;
+        b1.options = d->opt.vp9_options;        /* the low bits mean the same as V383_VP9_OPT_* */
+        b1.stream_cpu = d->strm.cpu;
+        b1.stream_dma = d->strm.dma;
+        b1.stream_len = frame_len;
+        b1.aux_cpu = d->aux.cpu;
+        b1.aux_dma = d->aux.dma;
+        b1.rcb_dma = d->rcb.dma;
+        b1.colmv_dma[0] = d->colmv[0].dma;
+        b1.colmv_dma[1] = d->colmv[1].dma;
+        b1.surfaces = d->vs;
+        b1.num_surfaces = VDEC_MAX_SURFACES;
+        b1.hor_stride = d->hor;
+        b1.ver_stride = d->ver;
+        rc = v381_vp9_build(&b1, &rf);
+    } else {
+        rc = v383_vp9_build(&bi, &rf);
+    }
     if (rc) {
         set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
         goto fail;
@@ -1984,6 +2366,81 @@ fail:
         d->have_tgt = 0;
     g_stats.errors++;
     return -1;
+}
+
+/* Surface i of the AV1 decoder (dev 981): output and reference picture in
+ * one buffer, zeroed, so every address a frame names is a buffer of ours. */
+static int ensure_surface_981(vdec *d, unsigned i, char *err, size_t errlen)
+{
+    if (i >= V383_AV1_MAX_SURFACES) {
+        set_err(err, errlen, "texture index %u: the AV1 decoder keeps state for %u surfaces", i,
+                V383_AV1_MAX_SURFACES);
+        return -1;
+    }
+    if (d->surf[i].handle)
+        return 0;
+    if (buf_alloc_zero_on(981, d->surf_size, &d->surf[i])) {
+        set_err(err, errlen, "surface %u (%u bytes) not allocated", i, d->surf_size);
+        return -1;
+    }
+    d->s981[i].out_luma_dma = d->surf[i].dma;
+    d->s981[i].out_chroma_dma = d->surf[i].dma + d->hor * d->ver;
+    d->s981[i].ref_dma = d->surf[i].dma + d->out_size;
+    return 0;
+}
+
+/* AV1 on the RK3588's AV1 decoder: vdpu383test decode --ip 981
+ * --dxva-only's sequence (decode_cb_981). */
+static int av1_decode_981(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_Tile_AV1 *tiles,
+                          unsigned num_tiles, const uint8_t *data, unsigned data_len, vdec_picture *out,
+                          char *err, size_t errlen)
+{
+    V981_Av1Input bi;
+    V383_RegFile rf;
+    unsigned idx = pp->CurrPicTextureIndex, i, len = 0;
+    int rc;
+
+    for (i = 0; i < num_tiles; i++)
+        if (tiles[i].DataOffset + tiles[i].DataSize > len)
+            len = tiles[i].DataOffset + tiles[i].DataSize;
+    if (len > data_len || !len) {
+        set_err(err, errlen, "tiles outside the bitstream (%u bytes)", data_len, 0);
+        return -1;
+    }
+    if (ensure_surface_981(d, idx, err, errlen))
+        return -1;
+    for (i = 0; i < 8; i++)
+        if (pp->RefFrameMapTextureIndex[i] < V383_AV1_MAX_SURFACES &&
+            ensure_surface_981(d, pp->RefFrameMapTextureIndex[i], err, errlen))
+            return -1;
+    if (stream_room(d, len + 4096, len, err, errlen))
+        return -1;
+    memcpy(d->strm.cpu, data, len);
+
+    memset(&bi, 0, sizeof(bi));
+    bi.pp = pp;
+    bi.tiles = tiles;
+    bi.num_tiles = num_tiles;
+    bi.state = d->av1_981;
+    bi.stream_dma = d->strm.dma;
+    bi.stream_len = len;
+    bi.stream_buf_len = d->strm.size;
+    bi.tile_size_bytes = 0;             /* from the gaps between the tiles */
+    bi.error_resilient = -1;            /* as the spec forces it */
+    bi.aux_cpu = d->aux.cpu;
+    bi.aux_dma = d->aux.dma;
+    bi.aux_size = d->aux.size;
+    bi.surfaces = d->s981;
+    bi.num_surfaces = V383_AV1_MAX_SURFACES;
+    bi.pic_width = align_up(d->max_w, 16);
+    bi.pic_height = d->ver;
+    bi.out_stride = d->hor;
+    rc = v981_av1_build(&bi, &rf);
+    if (rc) {
+        set_err(err, errlen, "register builder refused the frame (%d)", (unsigned)rc, 0);
+        return -1;
+    }
+    return finish(d, &rf, idx, pp->StatusReportFeedbackNumber, pp->width, pp->height, out, err, errlen);
 }
 
 int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_Tile_AV1 *tiles,
@@ -2002,13 +2459,23 @@ int vdec_av1_decode(vdec *d, const V383_DXVA_PicParams_AV1 *pp, const V383_DXVA_
         set_err(err, errlen, "nothing to decode", 0, 0);
         goto fail;
     }
-    if (pp->bitdepth != 8 || pp->seq_profile != 0) {
-        set_err(err, errlen, "AV1 Main 8 bit only (bit depth %u, profile %u)", pp->bitdepth, pp->seq_profile);
+    /* Main, 8 bit; on the RK3588's AV1 decoder 10 bit too, a decoder of
+     * one depth (vdec_options.ten_bit): its surfaces are sized for it */
+    if (pp->bitdepth != (d->opt.ten_bit ? 10u : 8u) || pp->seq_profile != 0) {
+        set_err(err, errlen, d->opt.ten_bit ? "AV1 decoder for Main 10 bit (bit depth %u, profile %u)"
+                                            : "AV1 Main 8 bit only (bit depth %u, profile %u)",
+                pp->bitdepth, pp->seq_profile);
         goto fail;
     }
     if (pp->width > d->max_w || pp->height > d->max_h || !pp->width || !pp->height) {
         set_err(err, errlen, "frame %ux%u does not fit the decoder", pp->width, pp->height);
         goto fail;
+    }
+    if (d->dev == 981) {
+        if (av1_decode_981(d, pp, tiles, num_tiles, data, data_len, out, err, errlen))
+            goto fail;
+        d->have_tgt = 0;
+        return 0;
     }
     for (i = 0; i < num_tiles; i++) {
         if ((uint64_t)tiles[i].DataOffset + tiles[i].DataSize > data_len || !tiles[i].DataSize) {

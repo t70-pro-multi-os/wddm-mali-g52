@@ -20,6 +20,8 @@
 #include "hdmi_calc.h"
 #include "thermal_calc.h"
 #include "gpuclk_calc.h"
+#include "r88dvfs_calc.h"
+#include "rk_usbc_port.h"
 #include "perfdata_calc.h"
 #include "scale.h"
 #include "dual_calc.h"
@@ -27,6 +29,7 @@
 #include "rk3568_calc.h"
 #include "rk3588_hdmi_calc.h"
 #include "rk3588_dp_calc.h"
+#include "vop2x_calc.h"
 
 /* The adapter's own power and ACPI target (video.h; dispmprt.h has it in newer WDKs). */
 #ifndef DISPLAY_ADAPTER_HW_ID
@@ -164,6 +167,16 @@ typedef struct _MW_ALLOCATION {
     LIST_ENTRY Live;
     ULONG64 Serial;
     volatile LONG Pins;
+    /* The CPU's view of the pages from MdlPage on (MwAllocKva), through an
+     * MDL of the driver's own: VidMm's MDL is never mapped, since a system
+     * mapping recorded in it (MmGetSystemAddressForMdlSafe) outlives our
+     * use of it and is released by whoever frees that MDL, by its size
+     * then. Made on first use, released with the pages (MwAllocNoPages)
+     * or at destruction (MwAllocKvaRelease). */
+    struct _MW_ALLOC_KVA *volatile Kva;
+    /* dxgkrnl's shared primary: the refresh rate it was created with
+     * (memory.c, DescribeAllocation reports it); 0/0 for any other. */
+    ULONG RefNum, RefDen;
 } MW_ALLOCATION;
 
 /* One process's GPU memory (memory.c). Pid 0 is a free entry. */
@@ -174,6 +187,33 @@ typedef struct _MW_MEM_SLOT {
 } MW_MEM_SLOT;
 
 typedef struct _MW_ADAPTER MW_ADAPTER;
+
+/* GpuDvfs on the RK3588 (r88dvfs.c, r88dvfs_calc.h). The worker's Tick
+ * owns everything but the fields marked otherwise. */
+typedef struct _MW_R88DVFS {
+    volatile LONG On;           /* the clock is this module's (GpuDvfs 1 or 2) */
+    ULONG Mode;                 /* MW_DV_MODE_* */
+    ULONG OffReason;            /* why not on (r88dvfs.c, GpuDvfsOff) */
+    PUCHAR Cru;                 /* CLKSEL_CON158's page */
+    unsigned long Pll[8];       /* Hz by mux value: GPLL, CPLL */
+    MW_DV_STEP Steps[MW_DV_MAX_STEPS];
+    ULONG N, Cur;
+    volatile ULONG CurHz;       /* read by the performance queries */
+    ULONG64 LastTick, LastBusy, LastTherm, LastTrace;
+    ULONG Governor;             /* the load's step at the last sample */
+    ULONG BusyPct;              /* busy share of the last sample */
+    MW_DV_THERM Therm;
+    BOOLEAN Guarded;            /* the TSADC runs */
+    ULONG Switches, Ups, Downs, Foreign, ReadbackErrors, LastReadback;
+    BOOLEAN TraceDirty;
+    ULONG TracedSwitches;       /* Switches at the last trace asked for */
+    /* Any thread, any time after AddDevice. */
+    volatile LONG CoolPctPlus1; /* Windows' passive cooling, + 1; 0 never asked */
+    volatile LONG CoolCalls, ActiveCalls;
+    volatile LONG CoolingGiven;
+    volatile LONG Stable;       /* DxgkDdiSetStablePowerState */
+    volatile LONG NotD0;        /* the adapter is leaving D0: no switch */
+} MW_R88DVFS;
 
 /* A DDI's CPU time (MW_ESCAPE_PERF): updated with interlocked operations,
  * since several DDIs, and the same one on several contexts, run at once. */
@@ -225,6 +265,7 @@ typedef struct _MW_SRC2 {
     volatile LONG CopyBusy;     /* the vsync DPC asked the copy thread for a copy */
     ULONG RefNum, RefDen;       /* the committed target mode's refresh rate */
     ULONG Flips, ScanFlips, Copies, CopySkips, NotMapped, Invisible, Vsyncs, ToFbs, Blts;
+    ULONG VisOffs;              /* SetVidPnSourceVisibility FALSE calls (PerN_VisOff) */
 } MW_SRC2;
 
 /* UsbcDp (dp.c, dp_calc.h, docs/USBC-DP.md): DisplayPort over USB-C on VP1
@@ -232,6 +273,13 @@ typedef struct _MW_SRC2 {
  * Alt Mode. Setting is the Device Parameter (0 by default); On says the DP
  * child and the second source were reported. With Setting 0 none of this
  * is used and nothing is mapped. */
+/* One value of dp.c's readback (MwDpReadback): its trace name and value. */
+#define MW_DP_RB_MAX 72
+typedef struct _MW_DP_RBV {
+    PCWSTR N;
+    ULONG V;
+} MW_DP_RBV;
+
 typedef struct _MW_DP {
     BOOLEAN Setting, On;
     BOOLEAN Present;            /* the firmware's alt mode is there and the sink's DPCD answered */
@@ -251,6 +299,23 @@ typedef struct _MW_DP {
     ULONG AuxLast;              /* AUX_STATUS of the last transfer; bit 31: no reply event (GENERAL_INTERRUPT) */
     ULONG PollNt, PollPow;      /* the presence poll's AUX status, MwDpPowerBits */
     ULONG LastGoneAux, LastGoneNt, LastGonePow, LastGoneGrf, LastGoneHpd;
+    /* RK3588: the last readback (MwDpReadback, HwLock), RbN values with
+     * RbPrefix, until MwDpReadbackLog writes them out; RbN 0 none. */
+    MW_DP_RBV Rb[MW_DP_RB_MAX];
+    ULONG RbN;
+    PCWSTR RbPrefix;
+    /* UsbcDp 2 (usbcport.c): hot-plug with rkusbcpd. HotPlug keeps the DP
+     * child when nothing was there at start; PhyHeld while rkusbcpd sets
+     * the PHY up (no PMA access); Port is its last state (PortLock). */
+    BOOLEAN HotPlug;
+    PCALLBACK_OBJECT PortObj;
+    PVOID PortReg;
+    KSPIN_LOCK PortLock;
+    RK_USBC_PORT_STATE Port;
+    volatile LONG PortPending, PhyHeld;
+    ULONG PortPhyGen, PortRetry, PortStarts, PhyPrepares, PhyBusy;
+    volatile LONG PortCb[5];    /* callbacks received, by code 1..4 (0: other) */
+    LONG PortCbLogged[5];
     UCHAR Dpcd[16];
     MW_DP_CAPS Caps;
     MW_DP_TRAIN Train;
@@ -363,6 +428,13 @@ typedef struct _MW_HDMI {
     volatile LONG PrimCreates, LastPrimWH, LastPrimPitch, Describes, LastDescWH, LastDescRef;
     volatile LONG PresentBltsH, PresentFillsH, LastPresentFlags, LastPresentDstWH, LastPresentSrcWH;
     ULONG SharedPrimRefNum, SharedPrimRefDen;
+    /* The same for each VidPN source (by its VidPnSourceId, not through
+     * the swap): the rate dxgkrnl last created that source's shared
+     * primary with, 0/0 none yet. DescRefFixes: primaries described at a
+     * rate other than the committed target's (dual_calc.h MwDescRefPick),
+     * Per_DescRefFix. */
+    ULONG PrimRefNum[MW_DUAL_SOURCES_MAX], PrimRefDen[MW_DUAL_SOURCES_MAX];
+    volatile LONG DescRefFixes;
     /* A->Fb/FbVa/FbSize change under the CPU writers that do not take
      * CopyLock (a blt present at submission, which can be above
      * PASSIVE_LEVEL, and the clear at visibility off): they count
@@ -394,6 +466,14 @@ typedef struct _MW_HDMI {
     BOOLEAN ExtendSetting, Extend;
     ULONG PanelVp;
     ULONG DualCommits, DualFails, LastDualSup, LastDualSup3;
+    /* Dual_SupRing* / Dual_ComRing* (hpd.c SupRing): words written, the last one. */
+    ULONG SupRingN, LastSupRing, LastSupRingX, ComRingN;
+    /* hpd.c IndicateOne: connects and disconnects told per child (Ind_Child*);
+     * MwHpdEnumVidPnCofuncModality's failures (Dual_EnumFails). */
+    ULONG IndConn[4], IndDisc[4];
+    ULONG EnumFails;
+    ULONG Sup3N, LastSup3W, LastSup3X;  /* Dual_Sup3* */
+    volatile LONG DescNoId, DescAmbig, DescBySrc[3];   /* Per_SrcOf* (MwDualSourceOfAlloc) */
     MW_SRC2 S2;
     /* RK3588 UsbcDp next to HdmiExtend (a DSI boot): source 2, DP's. With
      * Sources3 FALSE it is never used. */
@@ -437,6 +517,34 @@ typedef struct _MW_HDMI {
     ULONG R88HdmiVp, R88ExtWin, R88DualWhy, R88MixPortSel, R88MixLayerSel;
     BOOLEAN R88MixOn;
     BOOLEAN R88PanelD3;         /* Windows has the panel's child powered down (MwHpdChildPower) */
+    /* RK3588 with the panel: the VidPN source the panel is on, swapped
+     * with source 0 inside the driver (MwSrcIn), so that the panel always
+     * has source 0's rotation, copies and presents. 0: no swap. */
+    ULONG SrcSwap, SrcSwapNext;
+    /* HdmiDuplicate (RK3588 with the panel, default 0): Duplicate, the
+     * panel and HDMI or DP on one source. Clone while it runs: CloneTgt
+     * shows the panel's desktop upright (CloneW x CloneH, copied by
+     * MwHpdCloneCopy into CloneVa, CloneFbPitch bytes a line) scaled by
+     * its window (CloneScl) to CloneT. */
+    BOOLEAN DupSetting;
+    /* PanelEdid (dual_calc.h MwPanelEdid): the panel child's EDID, built at
+     * start; PanelEdidSize 0 reports none (STATUS_MONITOR_NO_DESCRIPTOR). */
+    UCHAR PanelEdid[128];
+    ULONG PanelEdidSize;
+    volatile BOOLEAN Clone;
+    ULONG CloneTgt;
+    BOOLEAN CloneWinOn;         /* CloneTgt's window still scales the clone (CloneStart until unscaled) */
+    UINT CloneW, CloneH, ClonePanelW, ClonePanelH;
+    PUCHAR CloneVa;
+    ULONG ClonePa, CloneFbPitch;
+    SIZE_T CloneBytes;
+    MW_TIMING CloneT;
+    MW_R88_SCL CloneScl;
+    volatile LONG CloneCopies, CloneSkips;
+    ULONG CloneVsyncs;          /* vsyncs reported on CloneTgt (command.c SyncVsync) */
+    ULONG LastRotOffer;         /* Dual_RotOffer, logged when it changes */
+    ULONG LastRotOffer1;        /* Dual_RotOffer1, the same for the other targets */
+    ULONG LastUpdPath;          /* Upd_Path, logged when it changes */
     PUCHAR R88Ctl[2], R88Phy[2], R88PhyGrf[2], R88VopGrf;
     struct {
         ULONG DspCtrl, MipiCtrl, ColorBar, ClkCtrl, PreScan, PostHAct, PostVAct, PostScl, PostSclCtrl;
@@ -448,9 +556,14 @@ typedef struct _MW_HDMI {
 
 typedef struct _MW_DEVICE {
     MW_ADAPTER *Adapter;
+    /* Made by dwm.exe: on a CSF Mali with G610Csg 1 or 2 its contexts'
+     * work goes to the high-priority group (csfgpu.h, docs/G610-M4.md). */
+    BOOLEAN HighPriority;
     /* The video decoder's session for this device (vdecproxy.c), opened at
-     * its first MW_ESCAPE_VDEC_CALL; under the adapter's VdecSessGate. */
+     * its first MW_ESCAPE_VDEC_CALL; under the adapter's VdecSessGate.
+     * Vdec981: the RK3588 AV1 decoder's (VDEC_KMD_VERSION_VPU981). */
     struct _MW_VDEC_SESSION *Vdec;
+    struct _MW_VDEC_SESSION *Vdec981;
 } MW_DEVICE;
 
 typedef struct _MW_CONTEXT {
@@ -557,6 +670,48 @@ typedef struct {
     ULONG64 SubmitTick, DoneTick;
 } MW_SUB_REC;
 
+/* The VOP2 hardware cursor and gamma LUT (vop2x.c, vop2x_calc.h,
+ * docs/CURSOR-GAMMA.md), behind HwCursor and VopGamma (both 0 by
+ * default). Per driver source (MwSrcIn): its cursor and its ramp. Lock
+ * (after Hdmi.HwLock when both are held) guards all of it. */
+#define MW_VX_SOURCES   3u
+typedef struct _MW_VX_CUR {
+    BOOLEAN Shape;              /* a shape is in Buf, the hardware draws it */
+    BOOLEAN Visible;            /* SetPointerPosition's Visible */
+    BOOLEAN On;                 /* the window is on now */
+    BOOLEAN Pending;            /* a change waits for the hardware (a mode set had it) */
+    LONG X, Y, XHot, YHot;
+    ULONG Buf, Shown;           /* the buffer with the newest shape, the one the window reads */
+    ULONG Vp, Esmart, Prim, Layer; /* bound: port (0xFF none), cursor window, the primary's, the layer */
+    ULONG Ctrl;                 /* REGION0_CTRL without EN */
+    UINT ScrW, ScrH;
+    MW_CUR_PLACE Placed;
+} MW_VX_CUR;
+typedef struct _MW_VX_GAM {
+    BOOLEAN Want;               /* a ramp that is not the identity */
+    BOOLEAN Pending;
+    ULONG Vp;                   /* the port the LUT is on, 0xFF none */
+    ULONG Type;
+    ULONG Lut[MW_GAM_LEN];
+} MW_VX_GAM;
+typedef struct _MW_VX {
+    BOOLEAN Soc;                /* the RK3576's or the RK3588's VOP2 */
+    BOOLEAN BufMapped;          /* MwScanStart entered the buffers */
+    ULONG CurSetting, GamSetting;
+    PUCHAR BufVa;
+    PHYSICAL_ADDRESS BufPa;
+    SIZE_T BufBytes;
+    KMUTEX Lock;
+    MW_VX_CUR C[MW_VX_SOURCES];
+    MW_VX_GAM G[MW_VX_SOURCES];
+    ULONG WinOwner[4];          /* Esmart n: source + 1 using it for a cursor, 0 none */
+    ULONG WinUsed;              /* bit n: Esmart n has been a cursor window */
+    ULONG Base[3];              /* VP_DSP_CTRL the driver last wrote whole (MwVxVpOn) */
+    BOOLEAN BaseKnown[3];
+    ULONG LastNoWin, LastWhy, LastGam, DxgiPoints;
+    ULONG Binds, Moves, Shapes, Refused, Deferred, GamLoads, Ramps, VpOns, Commits;
+} MW_VX;
+
 struct _MW_ADAPTER {
     PDEVICE_OBJECT Pdo;
     DXGKRNL_INTERFACE Dxgk;
@@ -647,6 +802,13 @@ struct _MW_ADAPTER {
      * behind csfgpu.h runs the GPU, not Gpu above (whose VA allocator alone
      * is used). NULL on a job-manager Mali, and while the GPU is off. */
     MW_CSF *Csf;
+    /* G610Csg (docs/G610-M4.md, StartDevice): 0 one CSG for everyone, 1 a
+     * second at a higher priority for dwm's contexts, 2 that and
+     * preemption by CSG suspend. */
+    ULONG CsfCsg;
+    /* G610Csg 2: the serial (MwCsfPreempt) of the newest node-0 request
+     * and of the last one the worker finished; interrupt level. */
+    ULONG CsfPreemptAsked, CsfPreemptServed;
 
     /* Submissions, shared with the ISR (DxgkCbSynchronizeExecution). */
     MW_SUBMISSION Queue[MW_QUEUE_DEPTH];
@@ -790,6 +952,10 @@ struct _MW_ADAPTER {
     volatile LONG R88High;      /* 1 while above 600 MHz */
     volatile LONG R88HotDrops;
     ULONG R88Hz, R88HotHz;      /* the rate set at start; after an 85 C drop */
+    ULONG R88GpllHz, R88CpllHz; /* as R88GpuClock read them from the CRU */
+    MW_DV_SENSOR R88Sensor;     /* the GPU's TSADC reading at run time (ThermMonDpc) */
+    volatile LONG R88SensorLost; /* it stopped: the clock went to the lowest step */
+    MW_R88DVFS Dvfs;            /* GpuDvfs, the clock at run time (r88dvfs.c) */
     /* RK3588 thermal monitor (ThermMonDpc): no clock to step, only state. */
     volatile BOOLEAN ThermMonOn;
     volatile LONG ThermMonMilliC, ThermMonMaxMilliC;
@@ -967,6 +1133,9 @@ struct _MW_ADAPTER {
     /* HDMI hot-plug, all of it behind HdmiHpd (hdmi.c, hpd.c). */
     MW_HDMI Hdmi;
 
+    /* HwCursor and VopGamma (vop2x.c). */
+    MW_VX Vx;
+
     /* Zero-copy decode (vdecexport.c): allocations exported to vdpu383.sys.
      * VdecOn while the callback object is registered (UmdVideo and
      * UmdVideoZeroCopy on). VdecLock guards the export list and each
@@ -1138,6 +1307,17 @@ ULONG MwUmdVideoZeroCopy(MW_ADAPTER *A);  /* adapter.c: UmdVideoZeroCopy, per So
 /* adapter.c: the GPU's temperature (hotter TSADC channel, 0 = no reading)
  * and clock (Hz, 0 = not known) now; pcw.c: the "RK3576 GPU" counters. */
 int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC);
+/* r88dvfs.c: the RK3588's GPU clock at run time (GpuDvfs). */
+#ifndef MALI_SOC_MT6789
+void MwR88DvfsStart(MW_ADAPTER *A);
+void MwR88DvfsStop(MW_ADAPTER *A);
+void MwR88DvfsTick(void *Owner, ULONG64 BusyTime);
+void MwR88DvfsPower(MW_ADAPTER *A, BOOLEAN D0);
+void MwR88DvfsStable(MW_ADAPTER *A, BOOLEAN Enabled);
+void MwR88DvfsTrace(MW_ADAPTER *A);
+NTSTATUS MwR88DvfsQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi);
+ULONG MwR88DvfsTopHz(MW_ADAPTER *A);
+#endif
 ULONG MwGpuClkHzNow(MW_ADAPTER *A);
 void MwPcwInit(void);
 void MwPcwExit(void);
@@ -1178,6 +1358,11 @@ BOOLEAN MwScanUsable(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 #define MW_SCAN_WHY_SIZE        4   /* HdmiHpd 3: entered, but not the size VP0 shows now */
 void MwHpdBlackEvent(MW_ADAPTER *A, LONG Why);
 void MwHpdChildPower(MW_ADAPTER *A, ULONG Uid, BOOLEAN On);
+/* HdmiDuplicate (hpd.c): the second display's copy of a source-0 flip
+ * (command.c, CopyLock held), and a rotation changed without a commit
+ * (display.c). */
+void MwHpdCloneCopy(MW_ADAPTER *A, struct _MW_ALLOCATION *P, const UCHAR *Src);
+void MwHpdCloneRotated(MW_ADAPTER *A);
 BOOLEAN MwHpdFbEnter(MW_ADAPTER *A);
 void MwHpdFbLeave(MW_ADAPTER *A);
 ULONG MwScanWhy(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
@@ -1214,6 +1399,8 @@ void MwAllocNoPages(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 BOOLEAN MwAllocPinFor(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Held);
 void MwAllocUnpin(struct _MW_ALLOCATION *Alloc);
 BOOLEAN MwAllocLeaving(struct _MW_ALLOCATION *Alloc, PMDL Mdl);
+PUCHAR MwAllocKva(struct _MW_ALLOCATION *Alloc, PMDL Mdl);
+void MwAllocKvaRelease(struct _MW_ALLOCATION *Alloc);
 void MwDcClean(PVOID Va, SIZE_T Length);            /* cache.asm */
 void MwDcCleanInvalidate(PVOID Va, SIZE_T Length);
 void MwCommandStop(MW_ADAPTER *A);
@@ -1337,15 +1524,100 @@ NTSTATUS MwDpModeSet(MW_ADAPTER *A, const MW_TIMING *T, ULONG FbAddr, ULONG Pitc
 void MwDpPark(MW_ADAPTER *A);
 void MwDpUnmap(MW_ADAPTER *A);
 void MwDpReadback(MW_ADAPTER *A, PCWSTR Prefix);
+void MwDpReadbackLog(MW_ADAPTER *A);
 void MwDpAuxRecover(MW_ADAPTER *A);
+NTSTATUS MwDpRetrain(MW_ADAPTER *A);
 ULONG MwDpPowerBits(MW_ADAPTER *A);
 ULONG MwDpGoneState(MW_ADAPTER *A, ULONG *Hpd);
 BOOLEAN MwDpRefreshCaps(MW_ADAPTER *A);
+
+/* usbcport.c (UsbcDp 2: DP hot-plug with rkusbcpd) */
+#define MW_USBC_NONE    0u
+#define MW_USBC_GONE    1u      /* the alt mode is gone: disconnect now */
+#ifndef MALI_SOC_MT6789
+void MwUsbcPortOpen(MW_ADAPTER *A);
+void MwUsbcPortClose(MW_ADAPTER *A);
+ULONG MwUsbcPortPoll(MW_ADAPTER *A);
+#endif
 ULONG MwHdmiVpRawStatus(MW_ADAPTER *A);
 
 /* rk356x.c: the RK3566/RK3568 display hardware (hdmi.c's functions when
  * A->Hdmi.R68). MwR68Settings decides R68 (from MwHpdSettings). */
 BOOLEAN MwR68Settings(MW_ADAPTER *A);
+/* vop2x.c: the VOP2 cursor and gamma LUT */
+#ifndef MALI_SOC_MT6789
+void MwVxStart(MW_ADAPTER *A);
+void MwVxStop(MW_ADAPTER *A);
+void MwVxFree(MW_ADAPTER *A);
+void MwVxDriverCaps(MW_ADAPTER *A, DXGK_DRIVERCAPS *Caps);
+NTSTATUS MwVxSetPointerShape(MW_ADAPTER *A, const DXGKARG_SETPOINTERSHAPE *Arg);
+NTSTATUS MwVxSetPointerPosition(MW_ADAPTER *A, const DXGKARG_SETPOINTERPOSITION *Arg);
+void MwVxGammaPath(MW_ADAPTER *A, const D3DKMDT_VIDPN_PRESENT_PATH *P);
+void MwVxVpOn(MW_ADAPTER *A, ULONG Vp, ULONG DspCtrl);
+void MwVxCommitted(MW_ADAPTER *A);
+void MwVxRetry(MW_ADAPTER *A);
+#else
+/* vop2x.c, r88dvfs.c and usbcport.c are not in the MT6789's build: the
+ * pointer is dxgkrnl's own (a shape is refused, a position ignored), the
+ * gamma ramp color_mt6789.c's, the GPU's clock mt6789.c's. */
+static __inline void MwVxStart(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwVxStop(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwVxFree(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwVxCommitted(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwVxRetry(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwR88DvfsStop(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwR88DvfsTrace(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwUsbcPortOpen(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline void MwUsbcPortClose(MW_ADAPTER *A) { UNREFERENCED_PARAMETER(A); }
+static __inline ULONG MwUsbcPortPoll(MW_ADAPTER *A)
+{
+    UNREFERENCED_PARAMETER(A);
+    return MW_USBC_NONE;
+}
+static __inline void MwR88DvfsTick(void *Owner, ULONG64 BusyTime)
+{
+    UNREFERENCED_PARAMETER(Owner);
+    UNREFERENCED_PARAMETER(BusyTime);
+}
+static __inline void MwR88DvfsPower(MW_ADAPTER *A, BOOLEAN D0)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(D0);
+}
+static __inline void MwR88DvfsStable(MW_ADAPTER *A, BOOLEAN Enabled)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Enabled);
+}
+static __inline void MwVxDriverCaps(MW_ADAPTER *A, DXGK_DRIVERCAPS *Caps)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Caps);
+}
+static __inline void MwVxGammaPath(MW_ADAPTER *A, const D3DKMDT_VIDPN_PRESENT_PATH *P)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(P);
+}
+static __inline void MwVxVpOn(MW_ADAPTER *A, ULONG Vp, ULONG DspCtrl)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Vp);
+    UNREFERENCED_PARAMETER(DspCtrl);
+}
+static __inline NTSTATUS MwVxSetPointerShape(MW_ADAPTER *A, const DXGKARG_SETPOINTERSHAPE *Arg)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Arg);
+    return STATUS_NOT_SUPPORTED;
+}
+static __inline NTSTATUS MwVxSetPointerPosition(MW_ADAPTER *A, const DXGKARG_SETPOINTERPOSITION *Arg)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Arg);
+    return STATUS_SUCCESS;
+}
+#endif
 /* RK3588 (hdmi.c): MwR88Settings decides A->Hdmi.R88 from MwHpdSettings
  * (HdmiHpd 1 or more only); MwR88PortWanted and MwR88UsePort let the
  * poll thread move to the other HDMI port while nothing is connected;
@@ -1358,6 +1630,7 @@ BOOLEAN MwR88PanelTiming(MW_ADAPTER *A, MW_TIMING *T);
  * off, and a target's window (MwR88DualWin). */
 void MwR88PanelWindow(MW_ADAPTER *A, BOOLEAN On);
 int MwR88Win(MW_ADAPTER *A, ULONG Target, MW_DUAL_WIN *W);
+void MwR88CloneWin(MW_ADAPTER *A, ULONG Tgt, const MW_R88_SCL *S, UINT W, UINT H, ULONG Fb, ULONG Pitch);
 void MwR88Readback(MW_ADAPTER *A, PCWSTR Prefix);
 NTSTATUS MwR68Map(MW_ADAPTER *A);
 void MwR68Unmap(MW_ADAPTER *A);
@@ -1404,3 +1677,10 @@ static __inline BOOLEAN MwDualSrcOk(const MW_ADAPTER *A, ULONG Src)
 /* display.c's, for hpd.c */
 UINT MwPathDegrees(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R);
 void MwSetRotation(MW_ADAPTER *A, UINT Deg, PCWSTR Why);
+
+/* The driver's source for a VidPN source (and back: it is a swap). Only
+ * the RK3588 with the panel ever swaps (Hdmi.SrcSwap, hpd.c DualCommit). */
+static __inline ULONG MwSrcIn(const MW_ADAPTER *A, ULONG Src)
+{
+    return MwDualSwapSrc(A->Hdmi.SrcSwap, Src);
+}

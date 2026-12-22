@@ -5,7 +5,7 @@
 On `main` since 2026-11-26, in this repo and in edk2-rk3576. The RK3576's DisplayPort
 controller drives a monitor on the USB-C port (DisplayPort Alt Mode) as a
 second display next to HDMI, under Windows 11 23H2. Both halves are off by
-default. **Nothing here has run on a board.**
+default. **Not run on an RK3576 board yet**; the RK3588 part (below) is board-tested.
 
 Code: `drivers/maliwddm/dp_calc.h` (the arithmetic, checked by
 `tests/dp-host`), `dp.c` (the hardware), `hpd.c` (`UsbcDp` in settings,
@@ -189,7 +189,7 @@ the RTC's runtime service has to be settled first.
 
 ## RK3588 (JLCLab (LCKFB) TaishanPi 4M)
 
-Branch `r88-dp`, not run on a board. Firmware: edk2-rk3588 fork `master`
+Board-tested on the TaishanPi 4M (2026-12-20), off by default (`UsbcDp` 1). Plug the adapter in before power-on; after replugging it, reboot. Firmware: edk2-rk3588 fork `master`
 (v1.1-tspi4m.1 and later) enters the alt mode at boot and keeps it at
 ExitBootServices (`UsbDpPhyDxe/USBC-DP.md`). Code: `rk3588_dp_calc.h`
 (checked by `tests/dp-host`), the RK3588 part at the end of `dp.c`.
@@ -204,13 +204,33 @@ ExitBootServices (`UsbDpPhyDxe/USBC-DP.md`). Code: `rk3588_dp_calc.h`
 | dclk | dclk_vop1_src = GPLL or CPLL / 1..32 (V0PLL is the panel's); modes within 2 % of their clock, offered at the clock they get (1440p60 RB: 237.6 MHz, 59.0 Hz) |
 | Sources | HDMI boot: HDMI (child 0, VP2) + DP (child 1). DSI boot with HdmiExtend: panel (0, VP2) + HDMI (1, VP0) + DP (2, VP1), three VidPN sources |
 
-Presence is polled over AUX as on the RK3576; no PD under Windows (plug
-in before power-on). Extra trace values: `Dp_Child`, `Dp_Sources3`,
+Presence is polled over AUX as on the RK3576; without a port driver there
+is no PD under Windows (plug in before power-on). Extra trace values: `Dp_Child`, `Dp_Sources3`,
 `Dp_Pmu`, `Dp_Gates`, `Dp_Aux16`, `Dp_Gpll`, `Dp_Cpll`, `Dp_Lanes`,
 `Dp_Mix`, `Dp_MixPort`, `Dp_MixOff`, `Dp_Dclk`, `Dp_DclkSel`, `Dp_IfEn`,
 `Dp_IfPol`, `Dp_TrainDrive23`, `Dual_Commit3`, `Dual_IsSup3`,
 `Dual_Bind2`, `Per3_*`; `Dp_Off` 5 PHY0's PMA in reset, 6 no layer for
 Esmart1 on VP1. Board test plan: [USBC-DP-RK3588-TEST.zh.md](USBC-DP-RK3588-TEST.zh.md).
+
+**Hot-plug, `UsbcDp` 2** (`usbcport.c`, board-tested 2026-12-21): with woa-rockchip's `rkusbcpd` (its `docs/dev/usbc-pd.md`) running
+the USB-C port. The DP child is reported even when nothing was plugged in
+at start. rkusbcpd's events come through `\Callback\RkUsbcPort0`
+(`rk_usbc_port.h`): the alt mode gone disconnects at once; a PHY it set up
+again (`PHY_DONE`), or a configured mode with no DP side yet, runs
+`MwDpStart` again from the poll thread; around a PHY set-up `PhyHeld` keeps
+every PMA access out. Trace: `Usbc_Open`, `Usbc_QueryVersion`,
+`Usbc_State`, `Usbc_Gen`, `Usbc_PhyGen`, `Usbc_Starts`, `Usbc_StartOk`,
+`Usbc_PhyPrepares`, `Usbc_PhyBusy`, `Usbc_Reg`, `Usbc_Cb1`..`Usbc_Cb4`
+(callbacks received per code; `Usbc_Cb4` includes maliwddm's own QUERY).
+Both drivers open the object with `OBJ_PERMANENT`, or each gets its own.
+
+On the board: an adapter plugged in after boot gives a picture without a
+reboot; a DP cable replug and an adapter flip recover it. Needs
+woa-rockchip's `rk3xi2c` from main eeffc33 or newer (older builds could
+corrupt kernel memory under rkusbcpd traffic, MEMORY_MANAGEMENT 0x1A) and
+the edk2 firmware with the "USB-C DisplayPort" option. Known issue: panel,
+HDMI and DP all extended at once leaves HDMI and DP dark and the panel
+flickers; use two displays at a time.
 
 ## Board test plan
 

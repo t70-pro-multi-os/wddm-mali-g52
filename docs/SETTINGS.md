@@ -53,10 +53,12 @@ A change needs a full restart. Details in
 | Name | Default | Meaning |
 |---|---|---|
 | `UmdVideo` | 2 | 0: off. 1: D3D11.1 interface and a video device with no profiles in mpv, ffmpeg, ffplay, ffprobe, vlc, vdectest, d3dprobe. 2: as 1, with the decoder's profiles when `\\.\VDPU383` opens. 3: as 2 in every process except dwm, logonui, consent. Above 3 counts as 0. |
-| `UmdVideoCodecs` | 0 | Profiles offered, bit 0 H.264, 1 HEVC Main, 2 VP9 profile 0, 3 AV1 Main. 0: all four. 1: H.264 only. Read only with `UmdVideo` set. Always 1 on the RK3588. |
+| `UmdVideoCodecs` | 0 | Profiles offered, bit 0 H.264, 1 HEVC Main, 2 VP9 profile 0, 3 AV1 Main. 0: all four. 1: H.264 only. Read only with `UmdVideo` set. On the RK3588 AV1 (bit 3) only with `UmdVideoAv1` 1. |
+| `UmdVideoAv1` | 1 | RK3588 only. 1: AV1 Main on the SoC's AV1 decoder (`ACPI\RKCP0981`, vdpu383.sys `\\.\VPU981`); the profile is listed only when that device answers. 0: no AV1 profile. |
 | `UmdAv1Synth` | 0 | AV1 tile wrapping. 0: one OBU_TILE_GROUP. 1: an OBU_FRAME with a 16-byte zero frame header. |
 | `UmdVp9Mpp` | 0 | VP9 frame contexts. 0: as the spec says. 1: reset all four on intra frames (as MPP). 2: write the adapted context (as MPP). 3: both. |
-| `UmdVideoAsync` | 0 | 1: H.264 pictures decoded into the application's texture are queued to a worker thread instead of waited for one at a time (UMD `D3D10UMD_VDEC_ASYNC=1` does the same). |
+| `UmdVideoAsync` | 0 (RK3588: 1) | 1: H.264 and HEVC pictures decoded into the application's texture are queued to a worker thread instead of waited for one at a time (UMD `D3D10UMD_VDEC_ASYNC=1` does the same). |
+| `UmdVideo10Bit` | 0 | RK3588 only (ignored elsewhere). 1: HEVC Main 10 and VP9 profile 2 decoder profiles with P010 output; each picture is decoded as NV15 and unpacked into the application's P010 texture on the CPU (no zero copy). AV1 Main also takes P010 (10-bit AV1, the AV1 decoder writes P010, copied). Needs the codec's bit of `UmdVideoCodecs`. Board-tested with ffmpeg (HEVC Main 10 and AV1 10 bit, bit exact) and in Edge. |
 | `UmdVideoZeroCopy` | 1 | The decoder writes into the application's texture. 0: copy every picture. |
 | `UmdVideoKmd` | 1 | The decoder's calls go through maliwddm ([CHROMIUM-VIDEO.md](CHROMIUM-VIDEO.md), C2): no process opens `\\.\VDPU383`. 0: the UMD opens it itself, which needs vdpu383.sys's `UserAccess`. |
 
@@ -90,9 +92,13 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 | `HdmiExclusive` | 1 | Level 3 on a DSI boot: the panel is reported gone while HDMI is connected. 0: report both (HDMI stays black with one source). Ignored with `HdmiExtend` 1. |
 | `HdmiDefault60` | 1 | Level 3: the preferred mode is the largest size at the rate nearest 60 Hz. 0: the monitor's preferred timing. |
 | `HdmiExtend` | 0 (RK3588: 1) | 1, on a DSI boot with `HdmiHpd` 3: panel and HDMI as an extended desktop. RK3588: HDMI on VP0 next to the panel, board-tested ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). 0: exclusive. |
+| `HdmiDuplicate` | 0 | RK3588 with the panel: 1 allows Duplicate (Win+P), the second display showing the panel's desktop scaled and letterboxed ([DUAL-DISPLAY.md](DUAL-DISPLAY.md)). Board-tested; leaving Duplicate parks the second display black. Known issue: an orientation change in Duplicate does not apply. |
+| `PanelEdid` | 0 (RK3588: 1) | RK3588 with the panel: gives the panel an EDID so Win+P "PC screen only" and "Second screen only" pick the panel and the external display. Side effect: Windows sees the panel as a new monitor once (scale may reset). |
 | `HdmiMaxPixels` | 8294400 (3840x2160) | Size of the level 3 framebuffer; larger modes are not offered. 1280x720 to 4096x2304. When that much contiguous memory is not there at start, 2560x1600 (`Hpd_ReserveFellBack`). |
 | `HdmiScrambling` | 1 | Level 3: modes above 340 MHz TMDS (up to 600) with HDMI 2.0 scrambling, for a sink whose EDID has SCDC. 0: nothing above 340 MHz. |
-| `UsbcDp` | 0 | 1, on an HDMI boot with `HdmiHpd` 3: a monitor on USB-C (DisplayPort Alt Mode) as a second display. Needs the firmware option "USB-C DisplayPort (experimental)" too. RK3588: also as a third display next to the panel and HDMI (HdmiExtend). Not run on a board. [USBC-DP.md](USBC-DP.md). |
+| `UsbcDp` | 0 | 1, on an HDMI boot with `HdmiHpd` 3: a monitor on USB-C (DisplayPort Alt Mode) as a second display. Needs the firmware option "USB-C DisplayPort (experimental)" too. RK3588: also as a third display next to the panel and HDMI (HdmiExtend). Board-tested on the RK3588 only. RK3588: 2 adds hot-plug with woa-rockchip's `rkusbcpd` (board-tested). [USBC-DP.md](USBC-DP.md). |
+| `HwCursor` | 0 | RK3576 and RK3588: 1 the VOP2 draws the mouse pointer ([CURSOR-GAMMA.md](CURSOR-GAMMA.md)); where it cannot, Windows draws it. Add 2: colour pointers are already premultiplied. Add 4: SetPointerPosition's X/Y is the hot spot. Add 8: pointer rows come bottom first. TaishanPi 4M: runs without errors, the look of the pointer not checked yet; not run on the RK3576. |
+| `VopGamma` | 0 | RK3576 and RK3588: 1 gamma ramps (Night light, calibration, DXGI) go to the port's gamma LUT. 3: also on an RK3576 VP0 the firmware set up. TaishanPi 4M: ramps load and reset without errors, the colours not checked yet; not run on the RK3576. |
 
 ### GPU clock, temperature, scheduling
 
@@ -124,7 +130,11 @@ Read at adapter start. Details in [G610-M4.md](G610-M4.md).
 |---|---|---|
 | `CsfGpu` | 1 | 0: the GPU stays off. The desktop is still copied to the screen; nothing renders. |
 | `CsfHangTest` | 0 | 1: allows `m5test csf hang`, the TDR test. Read at each request. |
+| `CsfIsolate` | 0 | 1: a GPU fault or hang restarts only the contexts of the process whose job was running; other apps and DWM keep their work. The engine reset keeps the firmware and fails over to a full adapter reset if the group does not stop. Board-tested on the TaishanPi 4M: FurMark kept running through three GPU hangs caused by another program. |
 | `IgnorePmu` | 0 | 1: start the GPU even when the PMU says PD_GPU is off. |
+| `G610Csg` | 0 | 1: dwm's work runs in a CS group of its own at a higher priority, everything else in the shared one (board-tested, recommended). 2: that, and preemption by suspending CS groups (set `EnablePreemption` 1 too): failed on the board, do not use. |
+| `GpuClkR88` | 750 | The GPU clock in MHz set before the MCU boots, at most 750 (CPLL / 2); up to 600 a GPLL division. 0 leaves the firmware's clock (and `GpuDvfs` off). With `GpuDvfs` it is the top step. Not set and no GPU temperature readable (the firmware did not start the TSADC): the firmware's clock stays (`GpuClkR88NoTemp` 1). A value set here applies even then. If the temperature stops reading later, the clock drops to 198 MHz (`GpuClkR88SensorLost` 1). |
+| `GpuDvfs` | 0 | 0: the clock stays at `GpuClkR88` (one drop to 594 MHz at 85 C). 1: load governor, steps 198/297/396/594/750 MHz up to `GpuClkR88`, under the temperature cap (one step down a second at 85 C, up below 83 C) and Windows' passive cooling. 2: the same caps, no load governor. Without a GPU temperature both stay off (`GpuDvfsOff` 10); a sensor that stops reading drops the clock to 198 MHz. [G610-M4.md](G610-M4.md#clock-at-run-time-gpudvfs) |
 
 ## Parameters (service key)
 
@@ -132,7 +142,7 @@ Read once per boot. Details in [WDDM2.md](WDDM2.md).
 
 | Name | Default | Meaning |
 |---|---|---|
-| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (0x2400 is the Task Manager probe). The driver deletes it when a probe falls back. |
+| `WddmProbe` | not set (WDDM 2.0) | 0x1300: force WDDM 1.3. 0x2000 to 0x3100: a one-shot probe at that version (0x2400 is the Task Manager probe; on the RK3588 it is what shows the GPU temperature in Task Manager on 26100 and later). The driver deletes it when a probe falls back. |
 | `WddmProbeKeep` | 0 | 1: no fallback for a probe. |
 | `Wddm2Shape` | 0 | 0: physical mode with a copy paging node. 1: also GpuMmu caps and DDIs. |
 | `Wddm2Budget` | 1 | 0: no segment budget group or application-target flags. |
@@ -156,6 +166,16 @@ The driver writes these itself; do not set them: `WddmProbeArmed`,
 `WddmProbeHardMisses`, `WddmProbeSoftMisses`, `WddmProbeLastMiss`,
 `WddmProbeArmFailed`, `WddmProbeUnknown`, `ProbeBoots`, and the journal
 under `Services\maliwddm\Probe\Boot<n>`.
+
+## OpenCL
+
+`HKLM\SOFTWARE\wddm-mali-g52`, read when a program loads OpenCL. Details in
+[OPENCL.md](OPENCL.md).
+
+| Name | Default | Meaning |
+|---|---|---|
+| `OpenCL` | 1 | 0: the platform has no Mali device. The environment variable `MALIKM_OPENCL=0` does it for one program. |
+| `OpenCLSliceMs` | 50 | Mali-G610 only: a long kernel goes to the GPU in pieces of about this many ms (at most 1000), so that it does not hit Windows' GPU timeout. 0: never cut. `MALIKM_OPENCL_SLICE_MS` overrides it for one program. |
 
 ## Set by the INF
 

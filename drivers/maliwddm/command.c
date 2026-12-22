@@ -58,8 +58,8 @@ void MwCommandSettings(MW_ADAPTER *A)
         return;
     v = MwSetting(A, L"TimeSlice", 0);
     A->Slice = v > MW_SLICE_MAX_MS ? MW_SLICE_MAX_MS : v;
-    /* A CSF Mali has no soft-stop of ours yet (suspending a CSG is M5):
-     * a DMA buffer always runs to its end. */
+    /* A CSF Mali has no soft-stop: TimeSlice does not apply. G610Csg 2
+     * preempts by suspending CSGs instead (below). */
     if (MwSocHas(A, MK_SOC_CAP_CSF))
         A->Slice = 0;
     /* PollMs: how often the timer looks at the job status while work is in
@@ -78,6 +78,11 @@ void MwCommandSettings(MW_ADAPTER *A)
     /* PresentGpuFlush (default 0): on a CSF Mali, clean the GPU's caches
      * before every flip copy (ShowPrimary; docs/G610-M4.md). */
     A->PresentGpuFlush = MwSetting(A, L"PresentGpuFlush", 0) != 0;
+    /* G610Csg (default 0): on a CSF Mali, 1 gives dwm's contexts a CSG of
+     * their own at a higher priority, 2 also preempts by suspending CSGs
+     * (docs/G610-M4.md). Changing it takes a restart of the adapter. */
+    v = MwSocHas(A, MK_SOC_CAP_CSF) ? MwSetting(A, L"G610Csg", 0) : 0;
+    A->CsfCsg = v > 2 ? 2 : v;
     A->SliceRead = TRUE;
 }
 
@@ -140,6 +145,29 @@ static void JobEnded(MW_ADAPTER *A, ULONG Flags, BOOLEAN ByPoll)
 
 /* ---- devices and contexts ---- */
 
+/* Exported by ntoskrnl, not declared in the WDK headers (probe.c). */
+NTKERNELAPI PCHAR PsGetProcessImageFileName(PEPROCESS Process);
+
+/* The calling process is dwm.exe (the image name, up to 15 characters). */
+static BOOLEAN IsDwm(void)
+{
+    static const CHAR want[] = "dwm.exe";
+    PCHAR img = PsGetProcessImageFileName(PsGetCurrentProcess());
+    ULONG i;
+
+    if (img == NULL)
+        return FALSE;
+    for (i = 0; i < sizeof(want); i++) {
+        CHAR c = img[i];
+
+        if (c >= 'A' && c <= 'Z')
+            c = (CHAR)(c - 'A' + 'a');
+        if (c != want[i])
+            return FALSE;
+    }
+    return TRUE;
+}
+
 NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE *Arg)
 {
     MwBc("CreateDevice: flags 0x%08x (system device %u)", Arg->Flags.Value, (ULONG)Arg->Flags.SystemDevice);
@@ -148,6 +176,11 @@ NTSTATUS APIENTRY MwCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE 
     if (dev == NULL)
         return STATUS_NO_MEMORY;
     dev->Adapter = (MW_ADAPTER *)hAdapter;
+    /* dwm.exe composes the desktop: with G610Csg its work gets a CSG of
+     * higher priority, so that a heavy program does not hold it up.
+     * dxgkrnl (WDDM 2.0) tells the KMD no context priority; the process
+     * that makes the device is the caller (CreateDevice runs in it). */
+    dev->HighPriority = IsDwm();
     Arg->hDevice = dev;
     return STATUS_SUCCESS;
 }
@@ -183,6 +216,10 @@ NTSTATUS APIENTRY MwCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT
 
 NTSTATUS APIENTRY MwDestroyContext(IN_CONST_HANDLE hContext)
 {
+    MW_CONTEXT *ctx = (MW_CONTEXT *)hContext;
+
+    /* G610Csg 2: what a preemption handed back of it will not come again. */
+    MwCsfContextGone(ctx->Device->Adapter->Csf, ctx);
     ExFreePoolWithTag(hContext, MW_TAG);
     return STATUS_SUCCESS;
 }
@@ -404,8 +441,101 @@ void MwAllocDead(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
     WaitForPins(Alloc);
 }
 
+/* ---- the CPU's view of an allocation ----
+ * VidMm's MDL (MAP_APERTURE_SEGMENT's pMdl) is VidMm's: mapping it with
+ * MmGetSystemAddressForMdlSafe records a system mapping in it
+ * (MDL_MAPPED_TO_SYSTEM_VA, MappedSystemVa) that the driver never undoes,
+ * and that is released, if at all, by whoever frees that MDL, by the
+ * MDL's size at that time. A release by a larger size hands back system
+ * PTEs that are still valid: bugcheck 0x1A, 0x5100 (allocation bitmap
+ * corrupt) when the next caller gets them, a valid kernel RW cached PTE
+ * over RAM in parameter 4 (TaishanPi 4M, 2026-12-21). Here the pages are
+ * mapped through an MDL of the driver's own, with the same cache type as
+ * before (MmCached, as the macro asked), and unmapped by the driver
+ * before the pages go back to VidMm. */
+typedef struct _MW_ALLOC_KVA {
+    PMDL SrcMdl;            /* VidMm's, the pages were copied from */
+    PMDL Mdl;               /* ours */
+    PUCHAR Va;              /* page MdlPage of SrcMdl */
+} MW_ALLOC_KVA;
+
+static void KvaFree(MW_ALLOC_KVA *K)
+{
+    if (K->Va != NULL)
+        MmUnmapLockedPages(K->Va, K->Mdl);
+    if (K->Mdl != NULL)
+        ExFreePoolWithTag(K->Mdl, MW_TAG);
+    ExFreePoolWithTag(K, MW_TAG);
+}
+
+/* Replaces MmGetSystemAddressForMdlSafe(Mdl) + MdlPage pages. Mdl is
+ * Alloc->Mdl as the caller holds it: pinned (AllocPin), or under CopyLock
+ * with Alloc->Mdl not NULL, or in MAP_APERTURE_SEGMENT; on the MT6789 also
+ * under MmuLock while the display reads the allocation in place, which
+ * MwScanUnmap ends before the view goes (memory.c). Maps from MdlPage
+ * to the end of the allocation or of the MDL, as much as the old view
+ * reached. NULL without memory. IRQL <= DISPATCH_LEVEL. */
+PUCHAR MwAllocKva(MW_ALLOCATION *Alloc, PMDL Mdl)
+{
+    MW_ALLOC_KVA *k, *mine;
+    SIZE_T total, pages;
+
+    if (Alloc == NULL || Mdl == NULL)
+        return NULL;
+    k = Alloc->Kva;
+    if (k != NULL)
+        return k->SrcMdl == Mdl ? k->Va : NULL;
+    total = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(Mdl), MmGetMdlByteCount(Mdl));
+    if ((SIZE_T)Alloc->MdlPage >= total)
+        return NULL;
+    pages = total - Alloc->MdlPage;
+    if (Alloc->Pages != 0 && pages > Alloc->Pages)
+        pages = Alloc->Pages;
+    if (pages == 0 || pages > (MAXULONG >> PAGE_SHIFT))
+        return NULL;
+    mine = (MW_ALLOC_KVA *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*mine), MW_TAG);
+    if (mine == NULL)
+        return NULL;
+    mine->SrcMdl = Mdl;
+    mine->Mdl = (PMDL)ExAllocatePool2(POOL_FLAG_NON_PAGED, MmSizeOfMdl(NULL, pages << PAGE_SHIFT), MW_TAG);
+    if (mine->Mdl == NULL) {
+        KvaFree(mine);
+        return NULL;
+    }
+    MmInitializeMdl(mine->Mdl, NULL, pages << PAGE_SHIFT);
+    RtlCopyMemory(MmGetMdlPfnArray(mine->Mdl), MmGetMdlPfnArray(Mdl) + Alloc->MdlPage,
+                  pages * sizeof(PFN_NUMBER));
+    /* VidMm holds the pages locked while they are mapped. */
+    mine->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    mine->Va = (PUCHAR)MmMapLockedPagesSpecifyCache(mine->Mdl, KernelMode, MmCached, NULL, FALSE,
+                                                    (ULONG)NormalPagePriority | MdlMappingNoExecute);
+    if (mine->Va == NULL) {
+        KvaFree(mine);
+        return NULL;
+    }
+    k = (MW_ALLOC_KVA *)InterlockedCompareExchangePointer((PVOID volatile *)&Alloc->Kva, mine, NULL);
+    if (k != NULL) {
+        /* made at the same time by another user of the same pages */
+        KvaFree(mine);
+        return k->SrcMdl == Mdl ? k->Va : NULL;
+    }
+    return mine->Va;
+}
+
+/* Nobody can be using it: pins drained, CopyLock held or the copy thread
+ * past the allocation (MwCopyForget). Any IRQL <= DISPATCH_LEVEL. */
+void MwAllocKvaRelease(MW_ALLOCATION *Alloc)
+{
+    MW_ALLOC_KVA *k = (MW_ALLOC_KVA *)InterlockedExchangePointer((PVOID volatile *)&Alloc->Kva, NULL);
+
+    if (k != NULL)
+        KvaFree(k);
+}
+
 /* Its pages are going back to VidMm (UNMAP_APERTURE_SEGMENT): a present
- * that starts now sees no pages, one that is copying finishes first. */
+ * that starts now sees no pages, one that is copying finishes first, and
+ * then the driver's view of the pages goes. Under CopyLock
+ * (MwCopyForget), so the copy thread is not in it either. */
 void MwAllocNoPages(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
 {
     KIRQL irql;
@@ -414,6 +544,7 @@ void MwAllocNoPages(MW_ADAPTER *A, MW_ALLOCATION *Alloc)
     Alloc->Mdl = NULL;
     KeReleaseSpinLock(&A->LiveLock, irql);
     WaitForPins(Alloc);
+    MwAllocKvaRelease(Alloc);
 }
 
 /* The allocation a present named, if it is still that one. Pinned: undo
@@ -492,8 +623,8 @@ static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
     PUCHAR va;
     if (Alloc == NULL || Mdl == NULL)
         return NULL;
-    va = (PUCHAR)MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority | MdlMappingNoExecute);
-    return va != NULL ? va + (SIZE_T)Alloc->MdlPage * PAGE_SIZE : NULL;
+    va = MwAllocKva(Alloc, Mdl);
+    return va;
 }
 
 static void ClipRect(RECT *R, LONG W, LONG H)
@@ -717,13 +848,13 @@ NTSTATUS MwCsfProbePrimary(MW_ADAPTER *A, MW_CSF_PROBE_DATA *D)
     D->AllocFlags = p->Flags;
     off = (SIZE_T)(p->Height / 2) * pitch + (SIZE_T)(p->Width / 2) * 4;
     va = off + 4 > (SIZE_T)p->MdlPages * PAGE_SIZE ? NULL :
-         (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+         MwAllocKva(p, mdl);
     if (va == NULL) {
         Unpin(p);
         D->ProbeResult = -14;      /* EFAULT */
         return STATUS_SUCCESS;
     }
-    cpu = (volatile ULONG *)(va + (SIZE_T)p->MdlPage * PAGE_SIZE + off);
+    cpu = (volatile ULONG *)(va + off);
     D->GpuVa = p->GpuVa + off;
     D->CpuPa = ((ULONG64)MmGetMdlPfnArray(mdl)[p->MdlPage + (off >> PAGE_SHIFT)] << PAGE_SHIFT) +
                (off & (PAGE_SIZE - 1));
@@ -772,13 +903,15 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
     /* The picture's size in the framebuffer: the firmware's, or a smaller
      * source mode's that the window scales (MwScrW, scanout.c). */
     UINT sw = MwScrW(A), sh = MwScrH(A);
+    ULONG dsrc = (MwDualOn(A) && Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY))
+                     ? MwDualSourceOfAlloc(A, Op->Dst)
+                     : 0;
 
-    if (MwDualOn(A) && Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) &&
-        MwDualSourceOfAlloc(A, Op->Dst) != 0) {
+    if (dsrc != 0) {
         /* HdmiExtend: a primary of source 1's (or 2's, RK3588 UsbcDp)
          * goes to that source's framebuffer, unrotated (rotation is
          * source 0's). */
-        MW_SRC2 *s2 = MwDualSrc(A, MwDualSourceOfAlloc(A, Op->Dst));
+        MW_SRC2 *s2 = MwDualSrc(A, dsrc);
         if (s2->FbVa == NULL) {
             A->PresentSkips++;
             return;
@@ -1380,6 +1513,7 @@ static BOOLEAN SyncVsync(PVOID Context)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
+    ULONG tgt;
 
     /* HdmiExtend: source 0's target only while source 0 has a path. */
     if (!MwDualOn(a) || a->PathActive) {
@@ -1389,21 +1523,38 @@ static BOOLEAN SyncVsync(PVOID Context)
         n.CrtcVsync.PhysicalAddress = a->CopyThread != NULL ? a->ShownAddr : a->ScanAddr;
         MwRing(MW_RING_VSYNC, n.CrtcVsync.VidPnTargetId, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
+        /* HdmiDuplicate: the same vsync, the same flip, on the clone's
+         * second target, as two CRTCs would raise it (dual_calc.h
+         * MwCloneVsyncTarget). CloneTgt is set before Clone goes TRUE. */
+        tgt = MwCloneVsyncTarget(a->Hdmi.Clone, a->Hdmi.CloneTgt, n.CrtcVsync.VidPnTargetId, a->Hdmi.S2.Active,
+                                 a->Hdmi.S2.Target, a->Hdmi.Children);
+        if (tgt != MW_DUAL_NONE) {
+            n.CrtcVsync.VidPnTargetId = tgt;
+            MwRing(MW_RING_VSYNC, tgt, (ULONG64)n.CrtcVsync.PhysicalAddress.QuadPart);
+            a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
+            a->Hdmi.CloneVsyncs++;
+        }
     }
     /* And source 1's target, from the same emulated tick (hpd.c). */
-    if (MwDualOn(a) && a->Hdmi.S2.Active) {
+    /* Target read once, then checked (dual_calc.h MwDualVsyncTarget):
+     * DualBind may be unbinding the source on another processor. */
+    tgt = MwDualOn(a) ? MwDualVsyncTarget(a->Hdmi.S2.Active, a->Hdmi.S2.Target, a->Hdmi.Children) : MW_DUAL_NONE;
+    if (tgt != MW_DUAL_NONE) {
         DXGKARGCB_NOTIFY_INTERRUPT_DATA n2 = {0};
         n2.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        n2.CrtcVsync.VidPnTargetId = a->Hdmi.S2.Target;
+        n2.CrtcVsync.VidPnTargetId = tgt;
         n2.CrtcVsync.PhysicalAddress = a->Hdmi.S2.ShownAddr;
         MwRing(MW_RING_VSYNC, n2.CrtcVsync.VidPnTargetId, (ULONG64)n2.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n2);
     }
     /* RK3588 UsbcDp next to HdmiExtend: source 2's target too. */
-    if (MwDualOn(a) && a->Hdmi.Sources3 && a->Hdmi.S3.Active) {
+    tgt = MwDualOn(a) && a->Hdmi.Sources3
+              ? MwDualVsyncTarget(a->Hdmi.S3.Active, a->Hdmi.S3.Target, a->Hdmi.Children)
+              : MW_DUAL_NONE;
+    if (tgt != MW_DUAL_NONE) {
         DXGKARGCB_NOTIFY_INTERRUPT_DATA n3 = {0};
         n3.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        n3.CrtcVsync.VidPnTargetId = a->Hdmi.S3.Target;
+        n3.CrtcVsync.VidPnTargetId = tgt;
         n3.CrtcVsync.PhysicalAddress = a->Hdmi.S3.ShownAddr;
         MwRing(MW_RING_VSYNC, n3.CrtcVsync.VidPnTargetId, (ULONG64)n3.CrtcVsync.PhysicalAddress.QuadPart);
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n3);
@@ -1454,14 +1605,13 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     if (!MwScanShowable(A, P))
         return;
 #endif
-    src = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
+    src = MwAllocKva(P, P->Mdl);
     if (src == NULL) {
         A->FlipCopySkips++;
         return;
     }
-    src += (SIZE_T)P->MdlPage << PAGE_SHIFT;
     /* The kernel's view of the primary is a cached mapping
-     * (MmGetSystemAddressForMdlSafe), and the GPU writes memory behind the
+     * (MwAllocKva), and the GPU writes memory behind the
      * CPU's caches (no coherency on the RK3588 or RK3576). Lines the last
      * copy left in the caches would be read again instead of this frame:
      * stale 64-byte blocks where the picture changes (the Start menu on
@@ -1488,6 +1638,7 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
                 return;
             }
             MwRotCopy(deg, A->FbVa, (long)A->Fb.Pitch, sw, sh, src, (long)rp, 0, 0, &l);
+            MwHpdCloneCopy(A, P, src);      /* HdmiDuplicate's second display */
             A->RotFlipCopies++;
             A->FlipCopies++;
             A->LastPath = 3;
@@ -1523,6 +1674,7 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
             RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
         PtAfter(A, A->FbVa, (LONG)A->Fb.Pitch, &r);
     }
+    MwHpdCloneCopy(A, P, src);              /* HdmiDuplicate's second display */
     A->FlipCopies++;
     A->LastPath = 2;
     MwTickAdd(&A->FlipCopyTicks, &A->FlipCopyMaxTicks, t0);
@@ -2097,7 +2249,10 @@ static BOOLEAN SyncCsfSubmitted(PVOID Context)
 static NTSTATUS CsfSubmit(MW_ADAPTER *A, const MW_SUBMISSION *Sub)
 {
     MW_SYNC sync;
-    NTSTATUS st = MwCsfSubmit(A->Csf, Sub->FenceId, Sub->Commands, Sub->Count / 2);
+    /* dwm's contexts on the high lane (G610Csg); paging buffers have none. */
+    ULONG prio = Sub->Ctx != NULL && Sub->Ctx->Device->HighPriority ? 1 : 0;
+    NTSTATUS st = MwCsfSubmit(A->Csf, Sub->FenceId, Sub->Ctx != NULL ? (const void *)Sub->Ctx->Device : NULL,
+                              prio, Sub->Ctx, Sub->Commands, Sub->Count / 2);
 
     if (NT_SUCCESS(st)) {
         sync.A = A;
@@ -2154,6 +2309,39 @@ static BOOLEAN SyncCsfIdle(PVOID Context)
     return TRUE;
 }
 
+/* G610Csg 2: the worker finished the request with this serial: suspended
+ * the busy groups, handed back what was not done, completed the rest. */
+typedef struct {
+    MW_ADAPTER *A;
+    ULONG Serial;
+} MW_CSF_PREEMPTED;
+
+static BOOLEAN SyncCsfPreempted(PVOID Context)
+{
+    MW_CSF_PREEMPTED *p = (MW_CSF_PREEMPTED *)Context;
+    MW_ADAPTER *a = p->A;
+
+    a->CsfPreemptServed = p->Serial;
+    /* A newer request (Asked) is answered when the worker has done that
+     * one too: it may cut later. */
+    if (a->PreemptPending && a->CsfPreemptAsked == p->Serial)
+        FinishPreempt(a);
+    if (a->NeedDpc) {
+        a->NeedDpc = FALSE;
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+static void CsfPreempted(void *Owner, ULONG Serial)
+{
+    MW_CSF_PREEMPTED p;
+
+    p.A = (MW_ADAPTER *)Owner;
+    p.Serial = Serial;
+    (void)Synchronize(p.A, SyncCsfPreempted, &p);
+}
+
 static void CsfIdle(void *Owner)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)Owner;
@@ -2169,10 +2357,19 @@ void MwCsfHooks(MW_ADAPTER *A, MW_CSF_HOOKS *H)
     H->Log = MwLogHook;
     H->Completed = CsfCompleted;
     H->Idle = CsfIdle;
+    H->Preempted = CsfPreempted;
     H->Publish = MwPtPublishHook;
     /* CsfRecover (default 1): csfgpu.h. StartDevice, PASSIVE_LEVEL. */
     H->Recover = MwSetting(A, L"CsfRecover", 1) != 0;
     H->FlushMode = MwSetting(A, L"CsfFlushMode", 1);
+    /* CsfIsolate (default 0): csfgpu.h, docs/SETTINGS.md. */
+    H->Isolate = MwSetting(A, L"CsfIsolate", 0) != 0;
+    /* G610Csg (default 0): docs/G610-M4.md, csfgpu.h. */
+    MwCommandSettings(A);
+    H->Csg = A->CsfCsg;
+    /* The RK3588's clock governor, idle until GpuDvfs turns it on. */
+    if (A->Gpu.Soc != NULL && A->Gpu.Soc->Id == MK_SOC_RK3588)
+        H->Tick = MwR88DvfsTick;
 }
 
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)
@@ -2248,6 +2445,7 @@ NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMIT
 typedef struct {
     MW_ADAPTER *A;
     ULONG Fence;
+    ULONG Serial;               /* G610Csg 2: MwCsfPreempt's */
 } MW_PREEMPT;
 
 static BOOLEAN SyncPreempt(PVOID Context)
@@ -2286,8 +2484,12 @@ static BOOLEAN SyncCsfPreempt(PVOID Context)
         a->PreemptTick = MwTick();
     a->PreemptPending = TRUE;
     a->PreemptFence = p->Fence;
+    a->CsfPreemptAsked = p->Serial;
     if (MwCsfBusy(a->Csf) == 0) {
         a->PreemptIdle++;
+        FinishPreempt(a);
+    } else if (p->Serial != 0 && a->CsfPreemptServed == p->Serial) {
+        /* G610Csg 2: the worker was quicker than this (SyncCsfPreempted). */
         FinishPreempt(a);
     }
     if (a->NeedDpc) {
@@ -2327,8 +2529,15 @@ NTSTATUS APIENTRY MwPreemptCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_PREEM
         return STATUS_SUCCESS;
     p.A = a;
     p.Fence = Arg->PreemptionFenceId;
+    p.Serial = 0;
     if (a->Csf != NULL) {
-        /* Answered when the worker finds nothing left (CsfIdle), or now. */
+        /* Answered when the worker finds nothing left (CsfIdle), or now.
+         * G610Csg 2: the worker suspends the busy groups and hands back
+         * what is not done (MwCsfPreempt), then CsfPreempted answers. The
+         * request goes to the worker first: everything SubmitCommand gave
+         * it so far is before the cut. */
+        if (a->CsfCsg >= 2)
+            p.Serial = MwCsfPreempt(a->Csf);
         (void)Synchronize(a, SyncCsfPreempt, &p);
         return STATUS_SUCCESS;
     }
@@ -2516,6 +2725,51 @@ static void CsfReset(MW_ADAPTER *A)
     (void)MwCsfReset(A->Csf);
 }
 
+/* CsfIsolate's engine reset (Microsoft Learn: DxgkDdiResetEngine, "TDR
+ * changes in Windows 8"). The group is ended and made again with the
+ * firmware kept; only the device whose job was running starts its
+ * contexts again (csf_wddm.c). LastAbortedFenceId is the packet that was in
+ * execution: one queue, each job waits for the one before, so the oldest
+ * not done; dxgkrnl puts its device in error and resubmits the packets
+ * after it with new fences. It must lie between the last completed and the
+ * last submitted fence (else bugcheck 0x119), and becomes the node's last
+ * completed one. A firmware that does not let the group go fails the DDI:
+ * dxgkrnl then resets the adapter (ResetFromTimeout, the MCU again). */
+static BOOLEAN SyncCsfEngineDone(PVOID Context)
+{
+    MW_SYNC *s = (MW_SYNC *)Context;
+
+    s->A->LastCompletedFence = s->New->FenceId;
+    return TRUE;
+}
+
+static NTSTATUS CsfResetEngine(MW_ADAPTER *A, DXGKARG_RESETENGINE *Arg)
+{
+    MW_SUBMISSION one;
+    MW_SYNC sync;
+    ULONG aborted = 0;
+    NTSTATUS st;
+
+    (void)Synchronize(A, SyncCsfReset, A);
+    A->Gpu.Resets++;
+    st = MwCsfResetEngine(A->Csf, &aborted);
+    if (!NT_SUCCESS(st)) {
+        MwTdrLogQueue(A);
+        return st;
+    }
+    if (aborted == 0 || !FenceBefore(A->LastCompletedFence, aborted) ||
+        FenceBefore(A->LastSubmittedFence, aborted))
+        aborted = A->LastCompletedFence;
+    Arg->LastAbortedFenceId = aborted;
+    one.FenceId = aborted;
+    sync.A = A;
+    sync.New = &one;
+    sync.Status = STATUS_SUCCESS;
+    (void)Synchronize(A, SyncCsfEngineDone, &sync);
+    MwTdrLogQueue(A);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS APIENTRY MwResetFromTimeout(IN_CONST_HANDLE hAdapter)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
@@ -2544,12 +2798,40 @@ NTSTATUS APIENTRY MwRestartFromTimeout(IN_CONST_HANDLE hAdapter)
     return STATUS_SUCCESS;
 }
 
+/* After the CSF state in a TDR's secondary dump data: source 0's flip and
+ * vsync state, which a TDR with the GPU idle points at (a flip dxgkrnl
+ * never saw retire), and the preemption requests. Reason: the bugcheck
+ * code dxgkrnl collects for. flips: SetVidPnSourceAddress calls on source
+ * 0; unrep: flips not yet reported done by a vsync; flipms, vsyncms: ms
+ * since the last of each; vis: source visible; tgt: the target source 0's
+ * vsync is reported on; clone: Clone and CloneTgt (HdmiDuplicate); cvs:
+ * vsyncs reported on CloneTgt; copy: CopyBusy and the longest flip copy
+ * in us; preempt: calls, answered, one waiting. */
+static void DescribeDisplay(MW_ADAPTER *a, const DXGKARG_COLLECTDBGINFO *Arg)
+{
+    size_t used = 0;
+    ULONG64 now = MwTick();
+
+    if (!NT_SUCCESS(RtlStringCbLengthA((NTSTRSAFE_PCSTR)Arg->pBuffer, Arg->BufferSize, &used)) ||
+        used + 1 >= Arg->BufferSize)
+        return;
+    (void)RtlStringCbPrintfA((NTSTRSAFE_PSTR)((PCHAR)Arg->pBuffer + used), Arg->BufferSize - used,
+                             " | reason 0x%x flips %u unrep %ld flipms %u vsyncms %u vis %u tgt %u "
+                             "clone %u:%u cvs %u copy %ld %uus preempt %ld/%u pend %u",
+                             Arg->Reason, a->Flips, a->FlipSeq - a->ReportedSeq, MsSince(a, a->FlipTick, now),
+                             MsSince(a, a->LastVsyncTick, now), (ULONG)a->SourceVisible, a->Hdmi.ActiveTarget,
+                             (ULONG)a->Hdmi.Clone, a->Hdmi.CloneTgt, a->Hdmi.CloneVsyncs, a->CopyBusy,
+                             a->PerfHz != 0 ? (ULONG)(a->FlipCopyMaxTicks * 1000000ull / a->PerfHz) : 0,
+                             a->PreemptCalls, a->PreemptAnswered, (ULONG)a->PreemptPending);
+}
+
 NTSTATUS APIENTRY MwCollectDbgInfo(IN_CONST_HANDLE hAdapter, const DXGKARG_COLLECTDBGINFO *Arg)
 {
     MW_ADAPTER *a = (MW_ADAPTER *)hAdapter;
 
     if (a->Csf != NULL && Arg->pBuffer != NULL && Arg->BufferSize > 0) {
         MwCsfDescribe(a->Csf, (PCHAR)Arg->pBuffer, Arg->BufferSize);
+        DescribeDisplay(a, Arg);
         return STATUS_SUCCESS;
     }
     if (Arg->pBuffer != NULL && Arg->BufferSize > 0)
@@ -2605,6 +2887,8 @@ NTSTATUS APIENTRY MwResetEngine(IN_CONST_HANDLE hAdapter, DXGKARG_RESETENGINE *A
         return STATUS_SUCCESS;
     }
     a->TdrNode = Arg->NodeOrdinal;
+    if (a->Csf != NULL && MwCsfIsolate(a->Csf))
+        return CsfResetEngine(a, Arg);
     if (a->Csf != NULL) {
         CsfReset(a);
     } else {

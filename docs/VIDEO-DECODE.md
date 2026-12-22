@@ -58,7 +58,7 @@ GPU0 Device Parameters, see [SETTINGS.md](SETTINGS.md): `UmdVideo`
 mpv, ffmpeg, ffplay, ffprobe, vlc, vdectest and d3dprobe; 2 the same with
 the decoder's profiles; 3 as 2 in every process except dwm, LogonUI and
 consent), `UmdVideoCodecs`, `UmdAv1Synth`, `UmdVp9Mpp`,
-`UmdVideoZeroCopy`. All need a full restart.
+`UmdVideoZeroCopy`, `UmdVideo10Bit` (RK3588 only). All need a full restart.
 
 vdpu383.sys (`ACPI\RKCP0383\0\Device Parameters`): `UserAccess` 0, 1 or
 2 as above; 0 with the maliwddm path.
@@ -66,9 +66,15 @@ vdpu383.sys (`ACPI\RKCP0383\0\Device Parameters`): `UserAccess` 0, 1 or
 ### RK3588 (TaishanPi 4M, VDPU381)
 
 Firmware: enable "Video decoder (experimental)" (`ACPI\RKCP0381`, driven
-by vdpu383.sys, which reports `VDPU383_INFO.ip` 381). H.264 only: the
-KMD always passes `UmdVideoCodecs` 1 there. Defaults on the RK3588:
-`UmdVideo` 2, `UmdReportFL11` 1, `UmdVideoZeroCopy` 1. With
+by vdpu383.sys, which reports `VDPU383_INFO.ip` 381). H.264, HEVC Main
+and VP9 profile 0 (VP9 from 32x32, smaller decoders are refused so the
+player decodes in software). AV1: the RK3588's separate AV1 decoder,
+`ACPI\RKCP0981` under the same firmware option, vdpu383.sys ip 981
+(woa-rockchip 2744c52 or newer); vdec.c sends AV1 there through a second
+KMD session (`VDEC_KMD_VERSION_VPU981`, `\Device\VPU981`), no zero copy
+yet. The profile is offered only when that decoder answers; `UmdVideoAv1`
+0 takes it out of `UmdVideoCodecs`. Defaults on the RK3588:
+`UmdVideo` 2, `UmdReportFL11` 1, `UmdVideoZeroCopy` 1, `UmdVideoAsync` 1. With
 `UmdReportFL11` 1, `UmdVideo` 2 reaches the Chromium GPU process (Mesa
 patch 0105; before it Edge needed 3 on the RK3588). `UmdVideo` 3
 crashed explorer, ShellHost and TabTip before patch 0104 (minimum
@@ -83,6 +89,22 @@ zero copy (software 278 to 428 fps). Edge with `UmdVideo` 3 (before 0105),
 D3D11VideoDecoder, 1080p30 real time, 0 to 2 dropped frames per 20 s,
 colours right, on both paths.
 
+Per picture (1080p H.264, zero copy, `D3D10UMD_VDEC_PROFILE`, 2026-12-20):
+decoder 2.13 to 2.25 ms, driver and escape about 0.1 ms, application and
+UMD 0.7 to 0.9 ms. One picture at a time that gives 250 to 285 fps; with
+`UmdVideoAsync` 1 the next picture is prepared while the decoder runs:
+295 to 357 fps (process start-up included), about 445 fps once running,
+the decoder's own limit on one core. Clocks from the CRU: aclk 750, core
+and cabac 594 MHz.
+
+HEVC 1080p (t-hevc): 209 to 216 fps one at a time, 282 to 296 queued,
+MD5 equal to software; the decoder takes 1.36 ms per picture, the
+backend 2.2 ms (the builder's byte writes into the uncached auxiliary
+buffer, now built in cached memory and copied once). VP9 is not queued.
+Soak with `UmdVideoAsync` 1, 33 minutes: Edge H.264 and VP9 1080p loops
+and FFmpeg, about 60000 decodes, no decoder timeout, TDR, CSF reset or
+application error; Edge drops the same with and without queueing.
+
 UMD environment variables, for tests:
 
 | Variable | Effect |
@@ -92,7 +114,7 @@ UMD environment variables, for tests:
 | `D3D10UMD_VDEC_ZEROCOPY=0` | force the copy path |
 | `D3D10UMD_UMDVIDEO=<n>` | `UmdVideo` when no KMD answers (CI) |
 | `D3D10UMD_VDEC_FAKE_IP=381` | with the fake: build the RK3588 VDPU381's register file (CI) |
-| `D3D10UMD_VDEC_ASYNC=1` | queue H.264 zero copy pictures to a worker thread (`UmdVideoAsync` 1) |
+| `D3D10UMD_VDEC_ASYNC=1` | queue H.264 and HEVC zero copy pictures to a worker thread (`UmdVideoAsync` 1) |
 | `D3D10UMD_VDEC_PROFILE=<file>` | per decoder, append the mean time per picture: application, backend, call, and the driver's split (decoder, interrupt to thread) from vdpu383.sys interface 6 |
 
 ## 3. Codec status
@@ -103,7 +125,10 @@ UMD environment variables, for tests:
 | HEVC Main | `5b11d51b-2f4c-4452-bcc3-09f2a1160cc0` | 1 | board: matches software decode; vdpu383test 60 of 75 conformance streams bit-exact, the rest allocation failures fixed since by the driver's IOMMU, not rerun |
 | VP9 profile 0 | `463707f8-a1d0-4585-876d-83aa6d60b89e` | 1 | board: matches software decode; 215 vectors checked off the board |
 | AV1 Main, 8 bit | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | reference slot bug fixed (section 9), not rerun on the board; 21 streams checked off the board |
-| 10 bit (HEVC Main 10, VP9 profile 2, AV1 10 bit) | | | not offered |
+| HEVC Main 10 (RK3588, `UmdVideo10Bit` 1) | `107af0e0-ef1a-4d19-aba8-67a163073d13` | 1 | P010 out; board 2026-12-21: FFmpeg d3d11va 1080p bit exact vs software, about 100 fps; Edge lists it, playback not checked |
+| VP9 profile 2 (RK3588, `UmdVideo10Bit` 1) | `a4c749ef-6ecf-48aa-8448-50a7a1165ff7` | 1 | P010 out; Edge lists it as hardware decode, playback not checked |
+| AV1 Main (RK3588, AV1 decoder; 10 bit with `UmdVideo10Bit` 1) | `b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a` | 1 | NV12 or P010 out, no zero copy; board-tested on the TaishanPi 4M: ffmpeg d3d11va bit exact with dav1d at 8 and 10 bit, Edge plays both with D3D11VideoDecoder; vdpu383test 24 of 24 streams bit exact |
+| 10 bit on the RK3576 | | | not offered |
 | V4 video processor and plane views | | | CI on softpipe only; Edge 2026-11-26 showed wrong chroma through the plane views (CHROMIUM-VIDEO.md, C3) |
 
 The board results are from FFmpeg on the JLCLab (LCKFB) TaishanPi 3M, 2026-11-25.
@@ -116,10 +141,15 @@ Slice and tile offsets are relative to the bitstream buffer of the same
 (Chromium does this) works. AV1 texture indices must be below 32; a
 higher index fails that frame.
 
-Why no 10 bit: the decoder writes 10-bit pictures packed (4 samples in 5
-bytes), the UMD has no P010 texture, and the HEVC builder is Main only.
-`CheckVideoDecoderFormat` refuses P010, so players decode 10-bit streams
-in software.
+10 bit (RK3588, `UmdVideo10Bit` 1): the VDPU381 writes NV15 (4 samples
+in 5 bytes). video/vdec.c decodes into NV15 surfaces of its own at MPP's
+row pitch (`v381_nv15_hor_stride`), and each picture is unpacked into the
+application's P010 texture on the CPU (`vdec_picture_to_p010`, Mesa patch
+0108). No zero copy. P010 textures have R16/R16G16 plane views and are
+video processor input. Elsewhere `CheckVideoDecoderFormat` refuses P010,
+so players decode 10-bit streams in software. Default stays 0. AV1 on the
+RK3588's AV1 decoder needs no unpack: that decoder writes P010 into the
+decoder's own surfaces and each picture is copied (Mesa patch 0109).
 
 ## 4. Tests and CI
 

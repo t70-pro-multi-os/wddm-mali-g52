@@ -1,7 +1,7 @@
 diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
 --- a/src/gallium/frontends/d3d10umd/Video.cpp
 +++ b/src/gallium/frontends/d3d10umd/Video.cpp
-@@ -52,6 +52,7 @@
+@@ -54,6 +54,7 @@
  #include <string.h>
  
  #include "video/vdec.h"
@@ -9,7 +9,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
  
  
  /* ----------------------------------------------------------- settings */
-@@ -81,7 +82,8 @@
+@@ -83,7 +84,8 @@ ProcessIs(const char *const *names, unsigned count)
   *   1  the D3D11.1 interface and the video DDI with no decoder profiles,
   *      in the processes below: a player sees a video device and decodes
   *      in software, which checks the new interface alone.
@@ -19,22 +19,25 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
   *   3  2 in every process but the compositor and the logon screen
   *      (for players not on the list; Media Foundation decodes in the
   *      application's process).
-@@ -96,11 +98,13 @@
-  *               (0 the specification's, 3 MPP's).
+@@ -99,15 +101,16 @@ ProcessIs(const char *const *names, unsigned count)
   *   bit 20      UmdVideoZeroCopy 0: every picture copied (V3a), as
   *               before zero copy.
-- * A UMD from before these bits sees a value above 3 and offers nothing.
-+ *   bit 21      UmdVideoAsync 1: queued H.264 decodes (vdec.c).
+  *   bit 21      UmdVideoAsync: queued decodes (video/vdec.c).
 + *   bit 22      the adapter uses the MT6789 codec service.
+  *   bit 23      UmdVideo10Bit: HEVC Main 10 and VP9 profile 2 with P010
+  *               output, when the decoder is the RK3588's VDPU381
+  *               (vdec_ten_bit_possible), and AV1 Main with P010 output
+  *               where its AV1 decoder is; the KMD sets it on the RK3588 only.
+- * A UMD from before these bits sees a value above 3 and offers nothing.
   */
  #define VIDEO_CODECS_ALL 0xFu
  #define VIDEO_NO_ZERO_COPY (1u << 20)   /* maliwddm_abi.h MW_UMD_VIDEO_NO_ZERO_COPY */
  #define VIDEO_ASYNC (1u << 21)          /* maliwddm_abi.h MW_UMD_VIDEO_ASYNC: queued decodes (vdec.c) */
 +#define VIDEO_MT6789 (1u << 22)         /* maliwddm_abi.h MW_UMD_VIDEO_MT6789 */
+ #define VIDEO_TEN_BIT (1u << 23)        /* maliwddm_abi.h MW_UMD_VIDEO_10BIT: HEVC Main 10, VP9 profile 2 */
  static unsigned g_video_codecs, g_video_av1_synth, g_video_vp9_mpp;
  static bool g_video_zero_copy = true;
- 
-@@ -125,16 +129,16 @@
+@@ -134,8 +137,10 @@ VideoEffective(unsigned setting)
     };
     unsigned level = setting & 0xFF;
  
@@ -46,7 +49,8 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     g_video_codecs = (setting >> 8) & VIDEO_CODECS_ALL;
     g_video_av1_synth = (setting >> 16) & 1;
     g_video_vp9_mpp = (setting >> 18) & 3;
-    g_video_zero_copy = !(setting & VIDEO_NO_ZERO_COPY);
+@@ -143,8 +148,6 @@ VideoEffective(unsigned setting)
+    g_video_ten_bit = (setting & VIDEO_TEN_BIT) != 0;
     if (setting & VIDEO_ASYNC)
        vdec_set_async(1);
 -   if (ProcessIs(never, ARRAYSIZE(never)))
@@ -54,30 +58,29 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     if (level == 3)
        return 2;
     return ProcessIs(players, ARRAYSIZE(players)) ? level : 0;
-@@ -190,34 +194,47 @@
- #define VIDEO_MAX_HEIGHT 2304
- 
- static bool
--CodecOffered(vdec_codec codec)
-+MediaTek(const Device *pDevice)
- {
--   unsigned mask = g_video_codecs ? g_video_codecs : VIDEO_CODECS_ALL;
--   return (mask >> codec) & 1;
-+   return (pDevice->video & VIDEO_MT6789) != 0;
+@@ -232,24 +235,52 @@ TenBitOffered(void)
  }
  
--static bool
--ProfilesOffered(const Device *pDevice)
+ static bool
+-ProfileUsable(const VideoProfile *p)
++MediaTek(const Device *pDevice)
+ {
+-   return CodecOffered(p->codec) && (!p->ten_bit || TenBitOffered());
++   return (pDevice->video & VIDEO_MT6789) != 0;
++}
++
++/* The codecs offered (1 << vdec_codec), and the MT6789 service's limits. */
 +static unsigned
 +DecoderMask(const Device *pDevice, MTK_VDEC_QUERY_OUT *info = NULL)
- {
--   return pDevice->video >= 2 && vdec_available();
++{
++   unsigned mask = 0;
++
 +   if ((pDevice->video & 0xFF) < 2)
 +      return 0;
 +   if (MediaTek(pDevice)) {
 +      MTK_VDEC_QUERY_OUT caps;
-+      unsigned mask = (pDevice->video >> 8) & VIDEO_CODECS_ALL;
 +
++      mask = (pDevice->video >> 8) & VIDEO_CODECS_ALL;
 +      if (mtk_vdec_win_caps(&caps))
 +         return 0;
 +      if (info)
@@ -86,33 +89,50 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
 +      return (mask ? mask : VIDEO_CODECS_ALL) & caps.Codecs &
 +             (MTK_VDEC_CAP_H264 | MTK_VDEC_CAP_HEVC);
 +   }
-+   return vdec_available() ? (g_video_codecs ? g_video_codecs : VIDEO_CODECS_ALL) : 0;
++   if (vdec_available())
++      for (unsigned i = 0; i < ARRAYSIZE(Profiles); i++)
++         if (CodecOffered(Profiles[i].codec))
++            mask |= 1u << Profiles[i].codec;
++   return mask;
  }
  
- /* The profile of a GUID, NULL when it is not one offered here. */
++/* The MT6789 has no 10-bit profile here (its KMD never sets the bit). */
+ static bool
+-ProfilesOffered(const Device *pDevice)
++ProfileUsable(unsigned mask, const VideoProfile *p)
+ {
+-   return pDevice->video >= 2 && vdec_available();
++   return (mask & (1u << p->codec)) && (!p->ten_bit || TenBitOffered());
+ }
+ 
+ /* The profile of a GUID with this output format (DXGI_FORMAT_UNKNOWN: the
+  * first offered of the GUID), NULL when it is not one offered here. */
  static const VideoProfile *
--FindProfile(const GUID *guid)
-+FindProfile(unsigned mask, const GUID *guid)
+-FindProfile(const GUID *guid, DXGI_FORMAT format)
++FindProfile(unsigned mask, const GUID *guid, DXGI_FORMAT format)
  {
     for (unsigned i = 0; i < ARRAYSIZE(Profiles); i++)
-       if (IsEqualGUID(*guid, *Profiles[i].guid))
--         return CodecOffered(Profiles[i].codec) ? &Profiles[i] : NULL;
-+         return (mask & (1u << Profiles[i].codec)) ? &Profiles[i] : NULL;
+-      if (IsEqualGUID(*guid, *Profiles[i].guid) && ProfileUsable(&Profiles[i]) &&
++      if (IsEqualGUID(*guid, *Profiles[i].guid) && ProfileUsable(mask, &Profiles[i]) &&
+           (format == DXGI_FORMAT_UNKNOWN || format == Profiles[i].format))
+          return &Profiles[i];
     return NULL;
- }
+@@ -257,11 +288,11 @@ FindProfile(const GUID *guid, DXGI_FORMAT format)
  
- /* The Index-th profile offered. */
+ /* The Index-th profile offered, each GUID once (the first of its entries). */
  static const VideoProfile *
 -NthProfile(UINT index)
 +NthProfile(unsigned mask, UINT index)
  {
     for (unsigned i = 0; i < ARRAYSIZE(Profiles); i++)
--      if (CodecOffered(Profiles[i].codec) && index-- == 0)
-+      if ((mask & (1u << Profiles[i].codec)) && index-- == 0)
+-      if (ProfileUsable(&Profiles[i]) && FindProfile(Profiles[i].guid, DXGI_FORMAT_UNKNOWN) == &Profiles[i] &&
+-          index-- == 0)
++      if (ProfileUsable(mask, &Profiles[i]) &&
++          FindProfile(mask, Profiles[i].guid, DXGI_FORMAT_UNKNOWN) == &Profiles[i] && index-- == 0)
           return &Profiles[i];
     return NULL;
  }
-@@ -250,6 +267,7 @@
+@@ -294,6 +325,7 @@ struct VideoDecoder {
     UINT width, height;
     const VideoProfile *profile;
     vdec *dec;
@@ -120,7 +140,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     VideoOutputView *target;
     bool have_pp, have_qm;
     VideoPicParams pp;
-@@ -298,22 +316,20 @@
+@@ -355,23 +387,21 @@ static VOID APIENTRY
  VideoGetVideoDecoderProfileCount(D3D10DDI_HDEVICE hDevice, UINT *pCount)
  {
     Device *pDevice = CastDevice(hDevice);
@@ -133,11 +153,13 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
 +   while (NthProfile(mask, n))
 +      n++;
     *pCount = n;
--   DebugPrintf("video: %u decoder profile(s) (UmdVideo here %u, codecs 0x%x, decoder %s)\n", *pCount,
+-   DebugPrintf("video: %u decoder profile(s) (UmdVideo here %u, codecs 0x%x, 10 bit %s, decoder %s)\n", *pCount,
 -               pDevice->video, g_video_codecs ? g_video_codecs : VIDEO_CODECS_ALL,
+-               !g_video_ten_bit ? "off" : TenBitOffered() ? "on" : "not on this decoder",
 -               vdec_available() ? "available" : "absent");
-+   DebugPrintf("video: %u decoder profile(s), %s codec mask 0x%x\n", n,
-+               MediaTek(pDevice) ? "MT6789" : "VDPU383", mask);
++   DebugPrintf("video: %u decoder profile(s) (UmdVideo here %u, %s codecs 0x%x, 10 bit %s)\n", n,
++               pDevice->video & 0xFF, MediaTek(pDevice) ? "MT6789" : "Rockchip", mask,
++               !g_video_ten_bit ? "off" : TenBitOffered() ? "on" : "not on this decoder");
  }
  
  static VOID APIENTRY
@@ -149,34 +171,38 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     if (p)
        *pGuid = *p->guid;
     else
-@@ -323,9 +339,24 @@
+@@ -379,13 +409,26 @@ VideoGetVideoDecoderProfile(D3D10DDI_HDEVICE hDevice, UINT Index, GUID *pGuid)
+ }
+ 
  static const VideoProfile *
- DescSupported(Device *pDevice, const GUID *guid, DXGI_FORMAT format)
+-DescSupported(Device *pDevice, const GUID *guid, DXGI_FORMAT format)
++DescSupported(Device *pDevice, const GUID *guid, DXGI_FORMAT format, MTK_VDEC_QUERY_OUT *info = NULL)
  {
--   if (!ProfilesOffered(pDevice) || format != DXGI_FORMAT_NV12)
-+   if (format != DXGI_FORMAT_NV12)
+-   const VideoProfile *p;
++   if (MediaTek(pDevice) && format != DXGI_FORMAT_NV12)
 +      return NULL;
-+   return FindProfile(DecoderMask(pDevice), guid);
++   return FindProfile(DecoderMask(pDevice, info), guid, format);
 +}
 +
 +static const VideoProfile *
 +ProfileForDesc(Device *pDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc)
 +{
 +   MTK_VDEC_QUERY_OUT caps = {};
-+   if (pDesc->OutputFormat != DXGI_FORMAT_NV12 || !pDesc->SampleWidth || !pDesc->SampleHeight)
++   if (!pDesc->SampleWidth || !pDesc->SampleHeight)
 +      return NULL;
-+
-+   const VideoProfile *p = FindProfile(DecoderMask(pDevice, &caps), &pDesc->Guid);
+ 
+-   if (!ProfilesOffered(pDevice) || !(p = FindProfile(guid, format)))
++   const VideoProfile *p = DescSupported(pDevice, &pDesc->Guid, pDesc->OutputFormat, &caps);
 +   if (!p)
        return NULL;
--   return FindProfile(guid);
+-   return p;
 +   UINT max_w = MediaTek(pDevice) ? caps.MaxWidth[p->codec] : VIDEO_MAX_WIDTH;
 +   UINT max_h = MediaTek(pDevice) ? caps.MaxHeight[p->codec] : VIDEO_MAX_HEIGHT;
 +   return pDesc->SampleWidth <= max_w && pDesc->SampleHeight <= max_h ? p : NULL;
  }
  
  static VOID APIENTRY
-@@ -339,18 +370,17 @@
+@@ -399,18 +442,17 @@ static VOID APIENTRY
  VideoGetVideoDecoderConfigCount(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
                                  UINT *pCount)
  {
@@ -189,7 +215,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
  VideoGetVideoDecoderConfig(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
                             UINT Index, D3D11_1DDI_VIDEO_DECODER_CONFIG *pConfig)
  {
--   const VideoProfile *p = FindProfile(&pDesc->Guid);
+-   const VideoProfile *p = FindProfile(&pDesc->Guid, pDesc->OutputFormat);
 -   (void)hDevice;
 -   (void)Index;
 +   const VideoProfile *p = ProfileForDesc(CastDevice(hDevice), pDesc);
@@ -199,7 +225,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     pConfig->guidConfigBitstreamEncryption = NoEncrypt;
     pConfig->guidConfigMBcontrolEncryption = NoEncrypt;
     pConfig->guidConfigResidDiffEncryption = NoEncrypt;
-@@ -358,7 +388,7 @@
+@@ -418,7 +460,7 @@ VideoGetVideoDecoderConfig(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECO
      * which is what the VDPU383 reads (and the only form Chromium accepts).
      * HEVC 1 (DXVA_Slice_HEVC_Short, start codes too), VP9 1 (the whole
      * frame), AV1 1 (the tiles, DXVA_Tile_AV1). */
@@ -208,7 +234,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
  }
  
  static const D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE BufferTypes[] = {
-@@ -427,7 +457,7 @@
+@@ -487,7 +529,7 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
     char err[160] = "";
  
     memset(d, 0, sizeof *d);
@@ -217,7 +243,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     if (!p || pCreate->Config.ConfigBitstreamRaw != p->bitstream_raw) {
        DebugPrintf("video: CreateVideoDecoder refused (profile %s, format %u or bitstream form %u)\n",
                    p ? p->name : "not offered", (unsigned)pCreate->Desc.OutputFormat,
-@@ -437,6 +467,12 @@
+@@ -497,6 +539,12 @@ VideoCreateVideoDecoder(D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDE
     d->profile = p;
     d->width = pCreate->Desc.SampleWidth;
     d->height = pCreate->Desc.SampleHeight;
@@ -230,7 +256,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     memset(&opt, 0, sizeof opt);
     opt.av1_synth = g_video_av1_synth;
     opt.vp9_options = g_video_vp9_mpp;
-@@ -457,6 +493,16 @@
+@@ -520,6 +568,16 @@ static VOID APIENTRY
  VideoDestroyVideoDecoder(D3D10DDI_HDEVICE, D3D11_1DDI_HDECODE hDecode)
  {
     VideoDecoder *d = CastDecoder(hDecode);
@@ -247,7 +273,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
     vdec_stats st;
     unsigned planes, plane_reads, plane_aliases;
  
-@@ -562,9 +608,17 @@
+@@ -626,9 +684,17 @@ ReadSliceControl(Device *pDevice, VideoDecoder *d, const D3D11_1DDI_VIDEO_DECODE
        return false;
     switch (d->profile->codec) {
     case VDEC_CODEC_H264:
@@ -268,7 +294,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
        return true;
     case VDEC_CODEC_HEVC:
     case VDEC_CODEC_VP9:
-@@ -641,7 +695,11 @@
+@@ -705,7 +771,11 @@ VideoVideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDec
              return E_OUTOFMEMORY;
           break;
        case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM: {
@@ -280,7 +306,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
           if (need > d->bitstream_cap) {
              uint8_t *n = (uint8_t *)realloc(d->bitstream, need);
              if (!n)
-@@ -703,7 +761,7 @@
+@@ -796,7 +866,7 @@ VideoNv12ZeroCopyWanted(Device *pDevice, UINT BindFlags, UINT Usage, UINT MiscFl
     const bool srv = (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) != 0;
     static int shared_copy = -1;
  
@@ -289,7 +315,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
        return false;
     if (Usage != D3D10_DDI_USAGE_DEFAULT || MapFlags != 0) {
        g_zc_cpu += decoder;
-@@ -851,6 +909,20 @@
+@@ -944,6 +1014,20 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
     if (!d->target || !d->have_pp || !d->bitstream_len) {
        snprintf(err, sizeof err, "incomplete frame (view %d, parameters %d, %u bitstream bytes)",
                 d->target != NULL, d->have_pp, d->bitstream_len);
@@ -303,14 +329,14 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
 +         rc = mtk_vdec_client_h264(dec, &d->pp.h264, d->have_qm ? &d->qm.h264 : NULL,
 +                                   d->bitstream, DataLength(d), &pic, err, sizeof err);
 +      if (rc == 0) {
-+         ok = CopyToTarget(pDevice, d->target, &pic);
++         ok = CopyToTarget(pDevice, d, d->target, &pic);
 +         if (!ok)
 +            snprintf(err, sizeof err, "the output view is not an NV12 texture");
 +      }
     } else {
        vdec_target tgt;
  
-@@ -890,6 +962,8 @@
+@@ -984,6 +1068,8 @@ VideoVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode)
     d->frames++;
     if (!ok) {
        d->errors++;
@@ -319,7 +345,7 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
        /* The frame is wrong, not the device: nothing reported that would
         * remove it (mesa-patches 0069). */
        if (d->logged++ < 20)
-@@ -913,7 +987,7 @@
+@@ -1007,7 +1093,7 @@ VideoCalcPrivateVideoDecoderOutputViewSize(D3D10DDI_HDEVICE,
  }
  
  static HRESULT APIENTRY
@@ -328,23 +354,26 @@ diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3
                                    D3D11_1DDI_HVIDEODECODEROUTPUTVIEW hView,
                                    D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW)
  {
-@@ -921,7 +995,8 @@
+@@ -1015,9 +1101,9 @@ VideoCreateVideoDecoderOutputView(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVI
     Resource *r = CastResource(p->hDrvResource);
  
     memset(v, 0, sizeof *v);
--   if (!r || !r->nv12 || !FindProfile(&p->DecodeProfile) ||
-+   if (!r || !r->resource || !r->nv12 ||
-+       !DescSupported(CastDevice(hDevice), &p->DecodeProfile, DXGI_FORMAT_NV12) ||
+-   const VideoProfile *prof = r && r->nv12 ? FindProfile(&p->DecodeProfile, r->p010 ? DXGI_FORMAT_P010
+-                                                                                 : DXGI_FORMAT_NV12) : NULL;
+-   if (!r || !r->nv12 || !prof || r->p010 != prof->ten_bit ||
++   const VideoProfile *prof = r && r->nv12 ? DescSupported(CastDevice(hDevice), &p->DecodeProfile,
++                                                           r->p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12) : NULL;
++   if (!r || !r->resource || !r->nv12 || !prof || r->p010 != prof->ten_bit ||
         p->FirstArraySlice >= r->resource->array_size)
        return E_INVALIDARG;
     v->resource = r;
 diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
 --- a/src/gallium/frontends/d3d10umd/meson.build
 +++ b/src/gallium/frontends/d3d10umd/meson.build
-@@ -40,6 +40,13 @@
-     'video/vdpu383/lib/vdpu383_av1.c',
-     'video/vdpu383/lib/vdpu383_av1_cdf.c',
-     'video/vdpu383/lib/vdpu381_h264.c',
+@@ -44,6 +44,13 @@ libd3d10umd = static_library(
+     'video/vdpu383/lib/vdpu381_vp9.c',
+     'video/vdpu383/lib/vpu981_av1.c',
+     'video/vdpu383/lib/vpu981_av1_cdf.c',
 +    'video/mtk/h264_ps.c',
 +    'video/mtk/hevc_ps.c',
 +    'video/mtk/vp9_frame.c',

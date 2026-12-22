@@ -5,7 +5,9 @@ directory to `src/gallium/frontends/d3d10umd/video`). The design and the
 board test are in [docs/VIDEO-DECODE.md](../docs/VIDEO-DECODE.md).
 
 - `vdec.c`, `vdec.h`: DXVA H.264, HEVC Main, VP9 profile 0 and AV1 Main
-  (8 bit) pictures decoded through vdpu383.sys's bring-up interface, one
+  (8 bit) pictures, and on the RK3588's VDPU381 HEVC Main 10 and VP9
+  profile 2 (NV15 surfaces at MPP's pitch, unpacked to P010 by
+  `vdec_picture_to_p010`) decoded through vdpu383.sys's bring-up interface, one
   decoder surface per DXVA surface index; each call an escape to maliwddm
   (`vdec_kmd.h`, docs/CHROMIUM-VIDEO.md C2), or straight to the device when
   that path is off; a fake decoder for CI
@@ -28,9 +30,17 @@ board test are in [docs/VIDEO-DECODE.md](../docs/VIDEO-DECODE.md).
   VDPU381 files (`lib/vdpu381_h264.*`, the shared RPS packer in
   `lib/vdpu383_h264.*`, interface 5 with `VDPU383_INFO.ip`, the VDPU381
   address check) are from woa-rockchip 07798c3; vdec.c picks the VDPU381
-  builder when the driver reports ip 381, and offers it H.264 only.
-  `vdpu383_ioctl.h` is at interface 6 (timing words, woa-rockchip
-  07ce912 on r88-vdec-perf). Keep the files
+  builder when the driver reports ip 381. HEVC Main and VP9 profile 0
+  for the VDPU381 (`lib/vdpu381_hevc.*`, `lib/vdpu381_vp9.*`), the shared
+  HEVC RPS table writer and `vdpu383_ioctl.h` (interface 6) are from
+  woa-rockchip d873c83; their 10-bit (Main 10, profile 2) versions and
+  `lib/v38x_nv15.h` (MPP's NV15 pitch, NV15 to P010) from 6554919. The
+  RK3588 AV1 decoder's builder (`lib/vpu981_av1*`, ported from mainline's
+  rockchip_vpu981_hw_av1_dec.c, reference rows rounded up to 128 bits as
+  MPP: `v981_av1_ref_row_bytes()`), `vdpu383_ioctl.h` (interface 7, ip 981,
+  `\\.\VPU981`) and `vdpu383_check.h` (its register and address check)
+  are from woa-rockchip 2744c52 (every file of `vdpu383/` equals that
+  tree); vdec.c sends AV1 there on the RK3588. Keep the files
   identical to that tree; sha256 at the copy:
 
 ```
@@ -42,9 +52,14 @@ ff8de91ad7402abd08b56c62e2af945d73e45a7791b933a781d02df880a8fa7d  lib/v383_dxva_
 baf596eba17a517edbef76f750922ddaa4fb26218be46999a407d0bb25412f8a  lib/vdpu383_h264.h
 1d21ea87602d54e3e4f231ab90b5f068b751bb2353dd0a0f73116f70d8961549  lib/vdpu381_h264.c
 9dda3a6ad6780822d95e53ebcdbefd1623a945ddfb5a231ee94a3864489c1512  lib/vdpu381_h264.h
+69f4b252099e77da6336c0fbd9319637d5d94508116408f4954dfb8e4ffaf113  lib/vdpu381_vp9.h
+cf24326cee6393f6622351da2277e9afe120cefbab530ec9d4213463d5bb4055  lib/vdpu381_vp9.c
+7a7e614c8f3f1327e09988136cb3b4dcd4b2e1b981611c652e277dd822392ebf  lib/vdpu381_hevc.h
+b0f11e30ce3be64ce3eccb2197d2262302206d28791e58766abc350528fc1bdc  lib/vdpu381_hevc.c
+d9b3260b794d11ac0c0458a5f58195da81fe1e8300a34ecc5d22eafff0172029  lib/v38x_nv15.h
 2b008ae34c932bdd3c92eb66da7931ea4c69a9962f3e8c8cbedc57fc6a2861ed  lib/vdpu383_cabac.c
-5b1b7d7c56c6785222b9c5e170d800fe020aaf681587ae921ae3f7d799c88feb  lib/vdpu383_hevc.c
-c35a4b745bc7c5f18884eaf64517c5f2994ac8c7f7fa025514018ffb87d41677  lib/vdpu383_hevc.h
+467549c6070ab54b075e8bae97280db958c542de2ff0eb7a23c46eb1300e803a  lib/vdpu383_hevc.c
+8655afacb2ebaa4b103f5deb93ff2e458ebb3afa066478ba43b00f9c81c1d6ba  lib/vdpu383_hevc.h
 e55453b5b7769294f5180fc1893a7442c92fc8685fc0853166daf6aa50f4a89c  lib/vdpu383_hevc_cabac.c
 c383fb96f8e9f1a0b6fcd026e344789a017e21e3872323d2683c95952a2d1613  lib/vdpu383_vp9.c
 58469fc5a6037c6dd0300256ef4731db841078798ac93f5913205812b59e0dc4  lib/vdpu383_vp9.h
@@ -52,8 +67,13 @@ e0e62f53651b80e9009b41df1e83958067f84cd3b0ded9ef6afaf00d3d698568  lib/vdpu383_vp
 10eca42edffed73a2869bbbf57f1732d353742ba9a341829d8313d0f1eebc007  lib/vdpu383_av1.c
 81d91d1a583f3a8f336f9d81051fc49c27141b4e8e26f3f590a7e99e5d633681  lib/vdpu383_av1.h
 a4294a22a13b5fa5eadbd1ab5ec8452a7a89e6937bf318a72d7f1abb0a9976d2  lib/vdpu383_av1_cdf.c
-d8bfad60b33e24e167e906bd9551b1c7095cc433f1e953388c33ed245487960d  vdpu383_ioctl.h
-3e68e74493499429fa0624e4f0530cecc303219a1b96feb147be044703ce5ccf  vdpu383_check.h
+aaba6915fd2a82b607cdffce7f3dae9f73c206239e325e6a07558f8bed1e44f0  lib/vpu981_av1.c
+75d1d62a05112b19a667bd55c0fbe533da1e5dbf58cf37415f79aeeadfcdca4d  lib/vpu981_av1.h
+eb608a3d7a834bded9899e55bd69cf18a35eb9392a2fa0d5e7dde82d0e01fecb  lib/vpu981_av1_cdf.c
+b9e25833c2fd27dca7b3b8eeeab9bac5bb0f0c9c13e8262e6b3055f3e91a2c41  lib/vpu981_av1_cdf.h
+f5046dd88aa77f67d742c84ffcb1656650c8aae9ad789df129afcae338be8d6f  lib/vpu981_av1_regs.h
+27ba85c115ecf370f5ce19b2ce93d75e631792f46d918cdf7e0501f8bfe9c25d  vdpu383_ioctl.h
+143a115bfd8b2faae297711512e9572948964ef483ce5cb6ec72781dfc93957a  vdpu383_check.h
 fa934aab5719c7271eab227328871a62f1f8f735fb50560fc46d5cdb4c362760  vdpu383_import.h
 ```
 
@@ -71,6 +91,9 @@ states it):
 | `lib/vdpu383_vp9_probs.c` (probability tables) | mainline Linux v4l2-vp9.c, Collabora (values from libvpx) | GPL-2.0 |
 | `lib/vdpu383_av1.c` (registers, global record, buffer handling) | ported from MPP hal_av1d_vdpu383.c, hal_av1d_com.c, codec/dec/av1 | Apache-2.0 OR MIT, used as MIT; the file GPL-2.0-only |
 | `lib/vdpu383_av1_cdf.c` (default CDFs) | MPP hal_av1d_com.c | Apache-2.0 OR MIT, used as MIT; the file GPL-2.0-only |
+| `lib/vdpu381_vp9.c` (compressed header reader, registers) | ported from MPP vp9d_codec.c and hal_vp9d_vdpu381.c | Apache-2.0 OR MIT, used as MIT; the file GPL-2.0-only. The delta record follows MPP's hal_vp9d_com.c (Apache-2.0 only), written fresh |
+| `lib/vpu981_av1.c`, `lib/vpu981_av1_regs.h`, `lib/vpu981_av1_cdf.h` (RK3588 AV1 decoder) | ported from mainline Linux drivers/media/platform/verisilicon, Collabora | GPL-2.0-only |
+| `lib/vpu981_av1_cdf.c` (default CDF tables) | mainline Linux rockchip_av1_entropymode.c, Alliance for Open Media | BSD-2-Clause |
 | the rest of `lib/`, `vdpu383_ioctl.h`, `vdpu383_check.h` | written for woa-rockchip | GPL-2.0-only |
 
 ## The parsers and test streams
@@ -80,7 +103,7 @@ states it):
 `tools/vdpu383test`, the same commit), with the include paths changed;
 `h264parse.*` also takes a stream one access unit at a time
 (`h264_feed`, `h264_flush`), for the MT6789 tests' made-up decoder, and
-`hevcparse.*` takes Main 10 streams when asked
+`hevcparse.*` takes any mix of 8 to 10 bit luma and chroma when asked
 (`max_bit_depth_minus8`), for the MT6789 backend's HEVC tests, and one
 access unit at a time (`hevc_feed`, `hevc_flush`), and `vp9parse.*` one
 frame or superframe at a time (`vp9_feed`), for the made-up decoder.
@@ -94,6 +117,9 @@ yuv420p`) with the md5 vdectest prints as `output md5`:
 | `testsrc-176x144-high.264` | `4889b443...` | `-c:v libx264 -profile:v high -preset medium -bf 2 -g 12 -x264-params keyint=12:min-keyint=12:scenecut=0 -bsf:v h264_mp4toannexb -f h264`, 12 frames | `28b5ac0bb9dbb31571f6692a27b3d31a` |
 | `testsrc-176x144-main.hevc` | `ce4c271a...` | `-c:v libx265 -preset medium -x265-params keyint=12:min-keyint=12:scenecut=0:bframes=3:b-adapt=0:b-pyramid=1 -f hevc`, 12 frames (I, P, B, referenced B) | `10f8ca257adc8a71cd23d34050735b1c` |
 | `testsrc-176x144-p0.ivf` | `157fbee0...` | `-c:v libvpx-vp9 -b:v 200k -g 12 -auto-alt-ref 1 -lag-in-frames 8 -f ivf`, 12 frames | `58a90238270c1b1cd87f8aabab4563e2` |
+| `testsrc-176x144-main10.hevc` | `1cf81820...` | as the Main stream with `-pix_fmt yuv420p10le -profile:v main10` (FFmpeg 6.1.1), 12 frames | `4f690395fb43153844f8d92f61d46aa6` (yuv420p10le) |
+| `testsrc-176x144-p2.ivf` | `6c28734c...` | as the profile 0 stream with `-pix_fmt yuv420p10le -profile:v 2`, 12 frames | `1e56b1f80912db63a7b730aad203c092` (yuv420p10le) |
+| `testsrc-352x288-10bit.av1.ivf` | `f0db4a03...` | `-pix_fmt yuv420p10le -c:v libaom-av1 -cpu-used 8 -crf 35 -g 12 -tile-columns 1 -tile-rows 0 -row-mt 0 -f ivf` at 352x288, 12 frames shown (13 decoded, 2 tiles); the RK3588 AV1 decoder's 10-bit case | `58f0273c2a90cc22238b45d3628b7554` (yuv420p10le, libdav1d and libaom) |
 | `testsrc-352x288-2tiles.av1.ivf` | `21022137...` | `-c:v libaom-av1 -cpu-used 6 -b:v 300k -g 12 -tile-columns 1 -tile-rows 0 -row-mt 0 -f ivf` at 352x288, 12 frames shown (13 decoded, 4 hidden, 3 shown again, 2 tiles) | `b67b6b2e6f33e3ff19a88ee653571362` |
 
 All made with `-f lavfi -i testsrc=size=WxH:rate=25 -frames:v N -pix_fmt yuv420p`.
@@ -113,13 +139,13 @@ from `ffmpeg -i F -f rawvideo -pix_fmt yuv420p`:
 For its HEVC parameter sets and slice headers, made the same way with
 FFmpeg 9.0.2 and libx265 4.3 (`-c:v libx265 -preset medium -x265-params
 P -f hevc`, P below; `G` is `scenecut=0:bframes=3:b-adapt=0:b-pyramid=1`),
-output md5 from `ffmpeg -i F -f rawvideo -pix_fmt yuv420p` (`yuv420p10le`
-for Main 10). `testsrc-176x144-main.hevc` above is also used:
+output md5 from `ffmpeg -i F -f rawvideo -pix_fmt yuv420p`.
+`testsrc-176x144-main.hevc` and `testsrc-176x144-main10.hevc` above are
+also used:
 
 | File | sha256 | Made with | Output md5 |
 |---|---|---|---|
 | `testsrc-176x144-cra.hevc` | `8b9ebc80...` | P `keyint=8:min-keyint=8:G:open-gop=1`, 24 frames (CRA with RASL pictures) | `b3d213875a5d4eb936df90cbecdfed76` |
-| `testsrc-176x144-main10.hevc` | `31b90658...` | `-pix_fmt yuv420p10le -profile:v main10`, P `keyint=12:min-keyint=12:G`, 12 frames | `aed44aa3aa9abba6fbb6d255841585ea` |
 | `testsrc-176x144-scaling.hevc` | `472c519b...` | P `keyint=12:min-keyint=12:G:scaling-list=default`, 12 frames (the default scaling lists) | `a91c69c03603af62c4dba2221fe8e10d` |
 | `testsrc-176x144-slices-wp.hevc` | `49963387...` | `-vf fade=in:0:16`, P `keyint=16:min-keyint=16:G:slices=3:ref=4:weightp=1:weightb=1`, 16 frames (3 slices, weighted prediction) | `175261f01b5edfcba8a0a7b506d37769` |
 | `testsrc-176x144-tlayers.hevc` | `d1ced2c0...` | P `keyint=16:min-keyint=16:G:temporal-layers=3`, 16 frames (TSA pictures in 3 temporal layers) | `5382e7ae530e6e3d591be75761fcba03` |
@@ -127,14 +153,13 @@ for Main 10). `testsrc-176x144-main.hevc` above is also used:
 
 For its VP9 frame check, made the same way with FFmpeg 9.0.2 and libvpx
 1.17.0 (`-c:v libvpx-vp9 ... -f ivf`), output md5 from `ffmpeg -i F -f
-rawvideo -pix_fmt yuv420p` (`yuv420p10le` for profile 2).
-`testsrc-176x144-p0.ivf` above is also used:
+rawvideo -pix_fmt yuv420p`. `testsrc-176x144-p0.ivf` and
+`testsrc-176x144-p2.ivf` above are also used:
 
 | File | sha256 | Made with | Output md5 |
 |---|---|---|---|
 | `testsrc-176x144-arf.ivf` | `364ddb66...` | `-b:v 200k -g 24 -auto-alt-ref 1 -lag-in-frames 16 -frame-parallel 0`, two passes, 24 frames shown (26 decoded, 2 hidden in superframes) | `04594fb5323b1a622258c693b8a1ab26` |
 | `testsrc-176x144-errres.ivf` | `c98a5ff4...` | `-b:v 200k -g 12 -error-resilient 1 -frame-parallel 1 -auto-alt-ref 0 -lag-in-frames 0`, 12 frames | `19881f2b9509b329f56e63f3d3589a26` |
-| `testsrc-176x144-p2.ivf` | `7dba320a...` | `-pix_fmt yuv420p10le -profile:v 2 -b:v 300k -g 16 -auto-alt-ref 1 -lag-in-frames 8`, 16 frames (10 bits) | `ed2ef2e194d69a16ee94d54627959bb3` |
 | `testsrc-176x144-rt-aq.ivf` | `82f17a03...` | `-b:v 150k -g 16 -deadline realtime -cpu-used 8 -aq-mode 3 -lag-in-frames 0`, 16 frames (segmentation) | `d20e55419f1ed57bf31b3aea1745e8ec` |
 | `testsrc-180x100-lossless.ivf` | `30b94184...` | at 180x100, `-lossless 1 -g 12 -auto-alt-ref 1 -lag-in-frames 8`, 12 frames | `536d48c18261a01089e729e62222ec42` |
 
@@ -142,9 +167,9 @@ rawvideo -pix_fmt yuv420p` (`yuv420p10le` for profile 2).
 
 `tests/vdec-host/reglog.md5` holds, per test stream, the md5 of the
 register log vdpu383test writes with `tests/vdec-host/vdpu383test-reglog.patch`
-applied (woa-rockchip a16bd9a):
+applied (woa-rockchip 6e8299c; every line of the file checked against it):
 
-    vdpu383test --null decode tests/data/STREAM --dxva-only [--av1-synth 1] --reglog log.txt
+    vdpu383test --null decode tests/data/STREAM --dxva-only [--av1-synth 1] [--ip 381|981] --reglog log.txt
 
 The log is each register file with its addresses as buffer and offset
 (`strm`, `aux`, `rcb`, `colmv0`, `colmv1`, `sN` the surface of DXVA index
