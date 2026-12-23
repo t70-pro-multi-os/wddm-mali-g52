@@ -174,6 +174,25 @@ def firmware(env):
     assert b.step("START_DONE") == [(0, [1, 1, 1, 1])], b.step("START_DONE")
     assert b.desktop().draw(1)
 
+    # Without GpuPowerDxe's successful power-on record, SPM0 cannot attest
+    # the rails through PMIC, so this start must stay with Basic Display.
+    b, status = refused(env, lambda b: b.soc.spm.refuse.update(Pmic=0xC00000BB), found=0)
+    assert status == 0xC00000BB, f"PMIC denied without a firmware power-on record: {status:#x}"
+
+    # A record whose result is not RES_POWERED is not evidence either, even
+    # when the firmware had powered the GPU. Keep the GPU and display untouched.
+    def deny_unverified_handoff(b):
+        b.soc.spm.refuse.update(Pmic=0xC00000BB)
+        size, page = b.methods.args
+        invalid = bytearray(page)
+        result = env.record.start + 0x08  # GRES, the firmware's recorded result
+        invalid[result:result + 4] = bytes(4)
+        devinfo = b.methods.keywords.get("devinfo", True)
+        b.methods = lambda clocks=emu_t70.PWM_ON: env.acpi(size, bytes(invalid), clocks, devinfo)
+
+    b, status = refused(env, deny_unverified_handoff)
+    assert status == 0xC00000BB, f"PMIC denied with an unverified firmware record: {status:#x}"
+
 
 @case
 def gates(env):

@@ -830,12 +830,17 @@ class Boot:
         part = nt.alloc(16 * len(rects), "sub-rectangles") if rects else 0
         for i, r in enumerate(rects):
             nt.wr(part + 16 * i, struct.pack("<4i", *r))
-        while offset is not None:
-            blob, size, offset = self.build("Present", [None, source, target], Flags=1 if source else 2, Color=color, MultipassOffset=offset,
+        while True:
+            previous = offset
+            blob, size, offset = self.build("Present", [None, source, target], Flags=1 if source else 2, Color=color, MultipassOffset=previous,
                                             SrcRect=struct.pack("<4i", *at), DstRect=struct.pack("<4i", x, y, x + right - left, y + bottom - top),
                                             SubRectCnt=len(rects), pDstSubRects=part)
+            if offset is not None:
+                assert previous < offset < len(rects), f"Present MultipassOffset did not advance within {len(rects)} rectangles: {previous} -> {offset}"
             before()
             fence = self.submit(self.work, blob, flags=2, size=size)
+            if offset is None:
+                break
         if part:
             nt.drop(part)
         return fence
