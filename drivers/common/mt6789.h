@@ -233,8 +233,9 @@ NTSTATUS MtDevinfoWord(const UCHAR *Buf, ULONG Len, ULONG Index, ULONG *Value);
 #define MT_TOP_NO_DEVINFO       0u      /* no DVIN, or an empty buffer: MT_OPP_TOP */
 #define MT_TOP_SEGMENT          1u      /* the segment, bits 15..8 the word's low byte */
 #define MT_TOP_DEVINFO_BAD      2u      /* DVIN failed or its buffer is malformed: MT_OPP_TOP */
+#define MT_TOP_UNSET            0xFFu   /* no Mt6789DvfsTop registry cap */
 #define MT_TOP_SOURCE(Kind, Segment, Setting)                                                       \
-    ((Kind) | ((Segment) & 0xFFu) << 8 | ((Setting) > 0xFFu ? 0xFFu : (Setting)) << 24)
+    ((Kind) | ((Segment) & 0xFFu) << 8 | ((Setting) >= MT_OPP_COUNT ? MT_TOP_UNSET : (Setting)) << 24)
 /* The fastest row from GPU0's DVIN answer (St, and the buffer Buf, Len
  * when St is a success) and the Mt6789DvfsTop setting (MT_OPP_COUNT or
  * more: not set), which can only lower it. *Source: MT_TOP_SOURCE;

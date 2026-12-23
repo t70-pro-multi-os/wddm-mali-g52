@@ -179,7 +179,7 @@ void TestDevinfo(void)
     /* The top row: the segment's low byte, as the stock module takes it. */
     DvMake(220, 0x12345602);
     CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), MT_OPP_COUNT, &src, &why) == MT_OPP_TOP_T && why == STATUS_SUCCESS &&
-          src == MT_TOP_SOURCE(MT_TOP_SEGMENT, 0x02, MT_OPP_COUNT) && src == (1u | 0x02u << 8 | 45u << 24),
+          src == MT_TOP_SOURCE(MT_TOP_SEGMENT, 0x02, MT_OPP_COUNT) && src == (1u | 0x02u << 8 | MT_TOP_UNSET << 24),
           "segment 2: row 0, source %08x", src);
     DvMake(220, 0x01);
     CHECK(TopFrom(STATUS_SUCCESS, sizeof(Dv), MT_OPP_COUNT, &src, &why) == MT_OPP_TOP &&
