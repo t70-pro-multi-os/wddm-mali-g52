@@ -246,6 +246,36 @@ static void Arm(void)
     InterlockedExchange(&Trial, TRIAL_ARMED);
 }
 
+/* Older MT6789 INFs wrote Scheduler\EnablePreemption = 0 for every adapter
+ * of the system; 49f58b9 dropped that write. The driver answers every
+ * preemption request itself, so the override only silences dxgkrnl's calls,
+ * here and on other adapters. Delete it once and leave the scheduler to
+ * Windows and to whoever sets it afterwards. */
+static void SchedulerLegacyClean(void)
+{
+    DECLARE_CONST_UNICODE_STRING(Scheduler,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler");
+    DECLARE_CONST_UNICODE_STRING(Name, L"EnablePreemption");
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    NTSTATUS Status;
+
+    if (ParamRead(L"LegacySchedulerCleaned", 0) != 0)
+        return;
+    InitializeObjectAttributes(&oa, &Scheduler, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwOpenKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND) {
+        ParamWrite(L"LegacySchedulerCleaned", 1);
+        return;
+    }
+    if (!NT_SUCCESS(Status))
+        return;
+    /* Not found is fine: nothing of ours is there to take back. */
+    (void)ZwDeleteValueKey(key, &Name);
+    ZwClose(key);
+    ParamWrite(L"LegacySchedulerCleaned", 1);
+}
+
 void MwVersionInit(PUNICODE_STRING RegistryPath)
 {
     UNICODE_STRING suffix = RTL_CONSTANT_STRING(L"\\Parameters");
@@ -275,6 +305,9 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     MwWddm2PowerDdis = ParamRead(L"Wddm2PowerDdis", 1);
     MwWddm2RotOffset = ParamRead(L"Wddm2RotOffset", 1);
     MwWddm2AcquireHandle = ParamRead(L"Wddm2AcquireHandle", 1);
+
+    /* One cleanup of an override this driver's own older INFs wrote. */
+    SchedulerLegacyClean();
 
     /* The decision itself is wddm2plan.h's, checked by tests/wddm2-host. */
     in.Want = ParamRead(L"WddmProbe", 0);
