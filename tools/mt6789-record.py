@@ -986,14 +986,15 @@ VCU_RANGES = [(1 << i, n) for i, n in enumerate(
     ["VDEC", "VDEC_FMT", "larb7", "VENC_SYS", "VENC", "SMI", "IOMMU", "GCE", "larb0", "larb1", "VENC_CLK"])]
 VCU_DOMAIN = {1: "VDEC", 2: "VENC"}
 VCU_CODEC_ACTION = {0: "get", 1: "put", 2: "drop instance", 3: "drain"}
-# VCU_DEVINFO's V[0] (drivers/mtkvcu/vcu_devinfo.h).
-VCU_DECODE_EVENT = {1: "a decoder asked for"}
+VCU_DECODE_EVENT = {1: "a decoder asked for", 2: "a register refused"}
+VCU_REGISTER_OP = {0: "query", 1: "read", 2: "write"}
 VCU_CODEC = {1: "H.264", 2: "HEVC", 3: "HEIF", 4: "VP8", 5: "VP9", 6: "MPEG-4", 7: "H.263", 8: "MPEG-1/2"}
+# VCU_DEVINFO's V[0] (drivers/mtkvcu/vcu_devinfo.h).
 VCU_DEVINFO_KIND = {0: "none: no DVIN or an empty buffer, no file", 1: "served",
                     2: "DVIN failed or not LK's devinfo, no file"}
 VCU_IOMMU_EVENT = {0: "as found", 1: "OVL ports as found", 2: "taken", 3: "a table in use: left alone, no lease",
-                   4: "restored at D0", 5: "given up at the stop", 6: "no memory for the tables",
-                   7: "no GSIV 335: not taken"}
+                   4: "restored", 5: "given up at the stop", 6: "no memory for the tables",
+                   7: "no GSIV 335: not taken", 8: "interrupts off for 10 s", 9: "SMI common as found"}
 # VCU_IOMMU 3's V[2]: the OVL ports translating, in event 1's order.
 VCU_OVL_PORTS = [(1, "larb0 port 1"), (2, "larb0 port 2"), (4, "larb1 port 0"), (8, "larb1 port 1")]
 
@@ -1012,19 +1013,36 @@ def vcu_iommu(w, v):
         f += [port("larb0 port 1", v[1] & 0xFFFF), port("port 2", v[1] >> 16),
               port("larb1 port 0", v[2] & 0xFFFF), port("port 1", v[2] >> 16), "FAULT_ST1 " + h(v[3])]
     elif e == 2:
-        f += ["PT_BASE written " + h(v[1]), "table address bits 63..32 0x%X" % v[2], "second levels %d" % v[3]]
+        f += ["PT_BASE written " + h(v[1]), "read back " + h(v[2]), "second levels %d" % v[3]]
     elif e == 3:
         f += ["PT_BASE " + h(v[1]),
               "translating: " + (", ".join(n for b, n in VCU_OVL_PORTS if v[2] & b) or "none")]
     elif e == 4:
-        f += ["PT_BASE read back " + h(v[1])]
+        f += ["PT_BASE read back " + h(v[1]),
+              "for the display's ports" if v[2] else "for the codec's ports", "table gone %d times" % v[3]]
     elif e == 5:
         f += ["faults %d" % v[1], "last FAULT_ST1 " + h(v[2]), "last fault address " + h(v[3])]
     elif e == 6:
         f += ["bytes asked for %d" % v[1]]
     elif e == 7:
         f += ["interrupts %d" % v[1], "first vector %d" % v[2], "last vector %d" % v[3]]
+    elif e == 8:
+        f += ["pauses %d" % v[1], "last FAULT_ST1 " + h(v[2]), "last fault address " + h(v[3])]
+    elif e == 9:
+        f += ["0x100 0x%X" % (v[1] & 0xFFFF), "0x300 0x%X" % (v[1] >> 16),
+              "0x220 " + h(v[2]), "0x234 " + h(v[3])]
     return f
+
+
+def vcu_decode(w, v):
+    event = v[0]
+    details = ["%d (%s)" % (event, VCU_DECODE_EVENT.get(event, "?"))]
+    if event == 1:
+        details += ["codec %d (%s)" % (v[1], VCU_CODEC.get(v[1], "?")),
+                    "%dx%d" % (v[2] & 0xFFFF, v[2] >> 16), "requests %d" % v[3]]
+    elif event == 2:
+        details += ["offset 0x%X" % v[1], VCU_REGISTER_OP.get(v[2], "op %d" % v[2]), "value " + h(v[3])]
+    return details
 
 
 def vcu_lease(w, v):
@@ -1069,13 +1087,11 @@ STEPS.update({
                                             "waited %d ms" % v[3]]),
     0xE8: ("VCU_IRQ", lambda w, v: ["%s (%d)" % (VCU_DOMAIN.get(v[0], "?"), v[0]), "status " + h(v[1])] +
                                       (["IRQ result " + h(v[2])] if v[2] else [])),
-    0xE9: ("VCU_MAP", lambda w, v: ["offset 0x%X" % v[0], "length 0x%X" % v[1]]),
+    0xE9: ("VCU_MAP", lambda w, v: ["offset 0x%X" % v[0], "length 0x%X" % v[1], "maps %d" % v[2]]),
     0xEA: ("VCU_LEASE", vcu_lease),
     0xEB: ("VCU_DEVINFO", lambda w, v: ["%d (%s)" % (v[0], VCU_DEVINFO_KIND.get(v[0], "?")), "bytes %d" % v[1],
                                         "count %d" % v[2], "word 3 " + h(v[3])]),
-    0xEC: ("VCU_DECODE", lambda w, v: ["%d (%s)" % (v[0], VCU_DECODE_EVENT.get(v[0], "?")),
-                                       "codec %d (%s)" % (v[1], VCU_CODEC.get(v[1], "?")),
-                                       "%dx%d" % (v[2] & 0xFFFF, v[2] >> 16), "requests %d" % v[3]]),
+    0xEC: ("VCU_DECODE", vcu_decode),
     0xED: ("VCU_CODEC_POWER", lambda w, v: [VCU_CODEC_ACTION.get(v[0], "?"),
                                              "both engines" if v[0] == 3 else VCU_DOMAIN.get(v[1] + 1, "?"),
                                              "instance %d" % v[2], "Vcore vote %d µV" % v[3]]),
