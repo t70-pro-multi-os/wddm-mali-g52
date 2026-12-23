@@ -332,7 +332,7 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
     MW_ADAPTER *a = ctx->Device->Adapter;
     MW_DMA_PRIVATE *priv = (MW_DMA_PRIVATE *)Arg->pDmaBufferPrivateData;
 
-    if (a->Hdmi.Switch) {
+    if (a->Hdmi.Switch && Arg->pAllocationList != NULL) {
         MW_ALLOCATION *s_ = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
         MW_ALLOCATION *d_ = (MW_ALLOCATION *)Arg->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
         a->Hdmi.LastPresentFlags = (LONG)Arg->Flags.Value;
@@ -362,9 +362,9 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
     if (priv == NULL || Arg->DmaBufferPrivateDataSize < sizeof(*priv))
         return STATUS_INVALID_PARAMETER;
     NTSTATUS Status = STATUS_SUCCESS;
+    const UINT First = Arg->MultipassOffset;
+    const UINT Total = Arg->SubRectCnt;
     if (Arg->Flags.Blt || Arg->Flags.ColorFill) {
-        const UINT First = Arg->MultipassOffset;
-        const UINT Total = Arg->SubRectCnt;
         if ((Total == 0 && First != 0) || (Total != 0 && (First >= Total || Arg->pDstSubRects == NULL)))
             return STATUS_INVALID_PARAMETER;
         if (Arg->pDmaBuffer == NULL || Arg->DmaSize < sizeof(ULONG))
