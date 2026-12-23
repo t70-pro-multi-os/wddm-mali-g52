@@ -23,10 +23,9 @@
 ; A full WDDM adapter with no loadable UMD fails with code 43 (board runs
 ; 1-3, viogpu3d's PR 943 thread).
 ;
-; GPU preemption is left on: from WDDM 1.2 a driver may not turn it off
-; (Microsoft Learn, "GPU preemption"), and this one answers every request
-; (MwPreemptCommand, command.c). Earlier builds wrote EnablePreemption 0 for
-; every adapter of the system; MW_OldSettings takes that back.
+; GPU preemption follows the Windows scheduler. This adapter implements
+; MwPreemptCommand (command.c). Install only the registry settings of this
+; adapter, as required for a Universal INF.
 ;
 ; Windows 10 (19041-19045; models NTARM64.10.0...16299 below) installs
 ; MW_Inst_Win10 instead: there the UMDs stay in the driver store (DIRID 13)
@@ -103,7 +102,6 @@ OpenCL.dll         = 1 ; [opencl]
 FeatureScore = F9
 CopyFiles = MW_CopyFiles, MW_UmdFiles, MW_UmdWowFiles
 CopyFiles = MW_ClFiles, MW_ClLoader ; [opencl]
-DelReg = MW_OldSettings
 AddReg = MW_Settings, MW_Settings_Common
 
 ; Windows 10: the same driver, the UMDs run from the driver store (the
@@ -112,7 +110,6 @@ AddReg = MW_Settings, MW_Settings_Common
 FeatureScore = F9
 CopyFiles = MW_CopyFiles, MW_UmdStoreFiles
 CopyFiles = MW_ClFiles, MW_ClLoader ; [opencl]
-DelReg = MW_OldSettings
 AddReg = MW_Settings_Common, MW_Settings_Win10
 
 [MW_UmdStoreFiles]
@@ -225,10 +222,6 @@ HKR,,VulkanDriverName,%REG_MULTI_SZ%,%13%\malivk.json
 ; given no OpenCL ICD (none is built for them): an x64 process reads the same
 ; value, fails to load an ARM64 DLL, and the loader goes on without it.
 HKR,,OpenCLDriverName,%REG_SZ%,%13%\malicl_arm64.dll ; [opencl]
-
-; The value alone: without its name the whole key would go.
-[MW_OldSettings]
-HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",EnablePreemption
 
 [MW_Inst.Services]
 AddService = maliwddm,0x00000002,MW_Service

@@ -179,10 +179,13 @@ under `Services\maliwddm\Probe\Boot<n>`.
 
 ## Set by the INF
 
-`HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler`,
-`EnablePreemption` = 0. The INF also writes the UMD and OpenGL ICD names
-(`UserModeDriverName`, `OpenGLDriverName` and their `Wow` forms) in the
-adapter's key.
+The INF writes the UMD and OpenGL ICD names (`UserModeDriverName`,
+`OpenGLDriverName` and their `Wow` forms) in the adapter's key.
+
+The Rockchip package sets the system scheduler's `EnablePreemption` value
+to 0. Older MT6789 packages also installed this override. The MT6789 Universal
+INF leaves the scheduler policy to Windows; the driver implements the
+preemption callbacks.
 
 ## Environment and files
 
