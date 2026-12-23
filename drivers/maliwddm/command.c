@@ -362,8 +362,6 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
     if (priv == NULL || Arg->DmaBufferPrivateDataSize < sizeof(*priv))
         return STATUS_INVALID_PARAMETER;
     NTSTATUS Status = STATUS_SUCCESS;
-    RtlZeroMemory(priv, sizeof(*priv));
-    priv->Reserved = MW_DMA_MAGIC;
     if (Arg->Flags.Blt || Arg->Flags.ColorFill) {
         const UINT First = Arg->MultipassOffset;
         const UINT Total = Arg->SubRectCnt;
@@ -379,7 +377,12 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
             Patches += Arg->pAllocationList[i].hDeviceSpecificAllocation != NULL;
         if (Patches > Arg->PatchLocationListOutSize || (Patches != 0 && Arg->pPatchLocationListOut == NULL))
             return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-
+    }
+    /* Written only for a Present this driver accepts: a rejected one leaves
+     * the private data as its owner holds it. */
+    RtlZeroMemory(priv, sizeof(*priv));
+    priv->Reserved = MW_DMA_MAGIC;
+    if (Arg->Flags.Blt || Arg->Flags.ColorFill) {
         MW_PRESENT_OP *op = &priv->Present;
         op->Kind = Arg->Flags.ColorFill ? MW_PRESENT_FILL : MW_PRESENT_BLT;
         op->Color = Arg->Color;
@@ -419,7 +422,9 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
     }
     if (Arg->pDmaBuffer != NULL && Arg->DmaSize >= sizeof(ULONG))
         MarkDmaBuffer(&Arg->pDmaBuffer);
-    a->Presents++;
+    /* A partial Present asks for another buffer; the finished one counts. */
+    if (Status == STATUS_SUCCESS)
+        a->Presents++;
     return Status;
 }
 
