@@ -361,9 +361,25 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
     }
     if (priv == NULL || Arg->DmaBufferPrivateDataSize < sizeof(*priv))
         return STATUS_INVALID_PARAMETER;
+    NTSTATUS Status = STATUS_SUCCESS;
     RtlZeroMemory(priv, sizeof(*priv));
     priv->Reserved = MW_DMA_MAGIC;
     if (Arg->Flags.Blt || Arg->Flags.ColorFill) {
+        const UINT First = Arg->MultipassOffset;
+        const UINT Total = Arg->SubRectCnt;
+        if ((Total == 0 && First != 0) || (Total != 0 && (First >= Total || Arg->pDstSubRects == NULL)))
+            return STATUS_INVALID_PARAMETER;
+        if (Arg->pDmaBuffer == NULL || Arg->DmaSize < sizeof(ULONG))
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        if (Arg->pAllocationList == NULL)
+            return STATUS_INVALID_PARAMETER;
+
+        UINT Patches = 0;
+        for (UINT i = DXGK_PRESENT_SOURCE_INDEX; i <= DXGK_PRESENT_DESTINATION_INDEX; i++)
+            Patches += Arg->pAllocationList[i].hDeviceSpecificAllocation != NULL;
+        if (Patches > Arg->PatchLocationListOutSize || (Patches != 0 && Arg->pPatchLocationListOut == NULL))
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+
         MW_PRESENT_OP *op = &priv->Present;
         op->Kind = Arg->Flags.ColorFill ? MW_PRESENT_FILL : MW_PRESENT_BLT;
         op->Color = Arg->Color;
@@ -381,9 +397,14 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
         op->DstSerial = op->Dst != NULL ? op->Dst->Serial : 0;
         op->SrcRect = Arg->SrcRect;
         op->DstRect = Arg->DstRect;
-        op->NumRects = Arg->SubRectCnt <= MW_MAX_RECTS ? Arg->SubRectCnt : 0;
+        /* Each DMA buffer describes a bounded slice of the dirty rectangles.
+         * DxgkDdiPresent uses MultipassOffset to continue with a new buffer. */
+        op->NumRects = min(Total - First, MW_MAX_RECTS);
         for (ULONG i = 0; i < op->NumRects; i++)
-            op->Rects[i] = Arg->pDstSubRects[i];
+            op->Rects[i] = Arg->pDstSubRects[First + i];
+        Arg->MultipassOffset = First + op->NumRects;
+        if (Arg->MultipassOffset < Total)
+            Status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         /* Both allocations must be resident (and their pages known). */
         for (UINT i = DXGK_PRESENT_SOURCE_INDEX;
              i <= DXGK_PRESENT_DESTINATION_INDEX && Arg->PatchLocationListOutSize > 0; i++) {
@@ -399,7 +420,7 @@ NTSTATUS APIENTRY MwPresent(IN_CONST_HANDLE hContext, DXGKARG_PRESENT *Arg)
     if (Arg->pDmaBuffer != NULL && Arg->DmaSize >= sizeof(ULONG))
         MarkDmaBuffer(&Arg->pDmaBuffer);
     a->Presents++;
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 /* ---- allocations a present may still use ---- */
