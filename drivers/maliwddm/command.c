@@ -1163,6 +1163,11 @@ static BOOLEAN FenceBefore(ULONG A, ULONG B)
     return (LONG)(A - B) < 0;
 }
 
+static BOOLEAN CoveredByPreemption(const MW_ADAPTER *A, const MW_SUBMISSION *Submission)
+{
+    return !FenceBefore(A->PreemptThroughFence, Submission->FenceId);
+}
+
 /* Answer the waiting preemption request: nothing is running. Submissions
  * from before the request go back to the scheduler, which resubmits them
  * with new fences; one that ran part way leaves where it got to in its
@@ -1174,7 +1179,7 @@ static void FinishPreempt(MW_ADAPTER *A)
     while (A->QCount != 0) {
         MW_SUBMISSION *s = &A->Queue[A->QHead];
 
-        if (!FenceBefore(s->FenceId, A->PreemptFence))
+        if (!CoveredByPreemption(A, s))
             break;
         if (s->Next < s->Count && (s->Next != 0 || s->ResumeTail != 0)) {
             MW_CONTEXT *c = s->Ctx;
@@ -1261,7 +1266,7 @@ static void Kick(MW_ADAPTER *A)
         }
         if (A->PreemptPending && A->Slice != 0) {
             /* Nothing is running: answer before anything else starts. */
-            if (FenceBefore(s->FenceId, A->PreemptFence) && s->Next != 0 && s->ResumeTail == 0)
+            if (CoveredByPreemption(A, s) && s->Next != 0 && s->ResumeTail == 0)
                 A->StopsAtBoundary++;
             FinishPreempt(A);
             continue;
@@ -1341,7 +1346,7 @@ static void MaybeStop(MW_ADAPTER *A)
     }
     if (A->RunningSlot != 0 || (now - A->JobStart) / 10000 < A->Slice)
         return;
-    if (A->QCount == 0 || !FenceBefore(A->Queue[A->QHead].FenceId, A->PreemptFence))
+    if (A->QCount == 0 || !CoveredByPreemption(A, &A->Queue[A->QHead]))
         return;
     MkJobSoftStop(&A->Gpu, A->RunningSlot, A->RunningFlag);
     A->StopAsked = TRUE;
@@ -2616,6 +2621,10 @@ static BOOLEAN SyncPreempt(PVOID Context)
         a->PreemptTick = MwTick();
     if (!a->Running && a->QCount == 0)
         a->PreemptIdle++;
+    /* The preemption request identifier is independent of DMA fences.
+     * Snapshot the queue boundary while submit and completion are excluded. */
+    a->PreemptThroughFence = a->QCount != 0 ?
+        a->Queue[(a->QHead + a->QCount - 1U) % MW_QUEUE_DEPTH].FenceId : a->LastCompletedFence;
     a->PreemptPending = TRUE;
     a->PreemptFence = p->Fence;
     if (Reap(a, FALSE) || !a->Running)

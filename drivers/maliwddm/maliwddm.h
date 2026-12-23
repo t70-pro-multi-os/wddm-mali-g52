@@ -1088,7 +1088,8 @@ struct _MW_ADAPTER {
     BOOLEAN StopSlowSeen;
     BOOLEAN RunningFlag;        /* JOB_CHAIN_FLAG of the running chain */
     MW_CONTEXT *RunningCtx;
-    ULONG PreemptFence;
+    ULONG PreemptFence;        /* preemption request identifier for dxgkrnl */
+    ULONG PreemptThroughFence; /* last DMA submission queued at the request */
     ULONG ResetGen;
     ULONG64 PreemptTick;        /* performance counter at the request */
     ULONG64 StopAskedAt;        /* interrupt time the soft-stop was written */
