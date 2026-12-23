@@ -247,6 +247,25 @@ def probation(env):
 
 
 @case
+def scheduler_policy(env):
+    """Migrate the old MT6789 DWORD zero only once, preserving other scheduler values."""
+    path = r"\registry\machine\system\currentcontrolset\control\graphicsdrivers\scheduler"
+    name = "EnablePreemption"
+    for value, kind, expected in ((0, 4, None), (1, 4, 1), (bytes(4), 3, bytes(4))):
+        registry = params()
+        registry.set(path, name, value, kind)
+        b = started(env, registry=registry)
+        assert b.registry.get(path, name) == expected
+        assert b.registry.get(PARAMS, "LegacySchedulerCleaned", disk=True) == 1
+        b.end()
+    registry = b.registry.after_reset()
+    registry.set(path, name, 0)
+    b = started(env, registry=registry)
+    assert b.registry.get(path, name) == 0
+    b.end()
+
+
+@case
 def versions(env):
     """WDDM 2.0 is kept once the desktop has been drawn for 20 s. Two starts in a row that never show a frame end in 1.3,
     which draws as well."""

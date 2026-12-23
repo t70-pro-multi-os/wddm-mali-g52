@@ -246,35 +246,35 @@ static void Arm(void)
     InterlockedExchange(&Trial, TRIAL_ARMED);
 }
 
-/* Older MT6789 INFs wrote Scheduler\EnablePreemption = 0 for every adapter
- * of the system; 49f58b9 dropped that write. The driver answers every
- * preemption request itself, so the override only silences dxgkrnl's calls,
- * here and on other adapters. Delete it once and leave the scheduler to
- * Windows and to whoever sets it afterwards. */
+#ifdef MALI_SOC_MT6789
+/* Older MT6789 packages wrote a DWORD zero. Preserve other scheduler
+ * policies and retry transient registry errors on a later driver load. */
 static void SchedulerLegacyClean(void)
 {
-    DECLARE_CONST_UNICODE_STRING(Scheduler,
+    UNICODE_STRING scheduler = RTL_CONSTANT_STRING(
         L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler");
-    DECLARE_CONST_UNICODE_STRING(Name, L"EnablePreemption");
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"EnablePreemption");
+    struct { KEY_VALUE_PARTIAL_INFORMATION Info; ULONG Pad; } value;
     OBJECT_ATTRIBUTES oa;
     HANDLE key;
-    NTSTATUS Status;
+    ULONG length;
+    NTSTATUS status;
 
     if (ParamRead(L"LegacySchedulerCleaned", 0) != 0)
         return;
-    InitializeObjectAttributes(&oa, &Scheduler, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwOpenKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
-    if (Status == STATUS_OBJECT_NAME_NOT_FOUND) {
-        ParamWrite(L"LegacySchedulerCleaned", 1);
-        return;
+    InitializeObjectAttributes(&oa, &scheduler, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = ZwOpenKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
+    if (NT_SUCCESS(status)) {
+        status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, &value, sizeof(value), &length);
+        if (NT_SUCCESS(status) && value.Info.Type == REG_DWORD && value.Info.DataLength == sizeof(ULONG) &&
+            *(ULONG UNALIGNED *)value.Info.Data == 0)
+            status = ZwDeleteValueKey(key, &name);
+        ZwClose(key);
     }
-    if (!NT_SUCCESS(Status))
-        return;
-    /* Not found is fine: nothing of ours is there to take back. */
-    (void)ZwDeleteValueKey(key, &Name);
-    ZwClose(key);
-    ParamWrite(L"LegacySchedulerCleaned", 1);
+    if (NT_SUCCESS(status) || status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
+        ParamWrite(L"LegacySchedulerCleaned", 1);
 }
+#endif
 
 void MwVersionInit(PUNICODE_STRING RegistryPath)
 {
@@ -306,8 +306,9 @@ void MwVersionInit(PUNICODE_STRING RegistryPath)
     MwWddm2RotOffset = ParamRead(L"Wddm2RotOffset", 1);
     MwWddm2AcquireHandle = ParamRead(L"Wddm2AcquireHandle", 1);
 
-    /* One cleanup of an override this driver's own older INFs wrote. */
+#ifdef MALI_SOC_MT6789
     SchedulerLegacyClean();
+#endif
 
     /* The decision itself is wddm2plan.h's, checked by tests/wddm2-host. */
     in.Want = ParamRead(L"WddmProbe", 0);
