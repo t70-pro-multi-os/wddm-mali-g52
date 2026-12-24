@@ -308,7 +308,8 @@ def presents(env):
     """A blt has what the chains before it left and nothing of the next one's, and a fill comes after it: in the middle of
     the screen or in another surface, only where they may draw. A source that is gone by then costs its blt and no fence."""
     for vcu in False, True:
-        b = started(env, lambda b: vcu and b.soc.vcu.publish(), vcu=vcu).desktop()
+        b = started(env, lambda b: vcu and b.soc.vcu.publish(), vcu=vcu,
+                    registry=params(DEVICE_KEY, ScanOut=1)).desktop()
         b.vsync(1)
         b.swap()
         shape = dict(Width=1024, Height=3, Pitch=PAGE)
@@ -472,12 +473,63 @@ def lost_gpu(env):
 # ---- the panel ----
 
 @case
+def final_flip(env):
+    """A flip submitted just before Windows disables VSync still reaches the fixed framebuffer, without another flip."""
+    b = started(env, registry=params(DEVICE_KEY, ScanOut=0)).desktop()
+    b.vsync(1)
+    b.flip(b.back)
+    b.vsync(0)
+    b.until(lambda: b.shown(b.back), 50, "last flip lost when VSync stopped")
+    assert b.soc.disp[LAYER] == b.soc.fb
+    b.end()
+
+
+@case
+def final_ovl_flip(env):
+    """A flip waiting for the next timed blank also completes if VSync is turned off in mode 2a."""
+    b = started(env, registry=params(DEVICE_KEY, ScanOut=2)).desktop()
+    b.vsync(1)
+    for _ in range(20):
+        b.swap()
+    assert b.step("SCAN_LOCK")
+    b.flip(b.back)
+    b.nt.sleep(3 * MS)
+    b.vsync(0)
+    b.until(lambda: b.shown(b.back), 50, "pending OVL flip lost when VSync stopped")
+    assert not b.soc.torn
+    b.end()
+
+
+@case
+def fixed_framebuffer(env):
+    """The default keeps the panel on LK's buffer through GPU jobs, flips, visibility and child power changes."""
+    for size in (2240, 1400), (1400, 2240):
+        b = started(env, lambda b: b.soc.vcu.publish(), vcu=True, size=size).desktop()
+        assert b.soc.disp[LAYER] == b.soc.fb
+        b.vsync(1)
+        for i in range(12):
+            assert b.draw(i + 1)
+            b.swap()
+            assert b.shown(b.front) and not b.direct(b.front)
+        b.vsync(0)
+        b.visible(0)
+        assert b.shown()
+        b.power(0)
+        b.power(1)
+        b.lit(b.front)
+        assert not any(pa == LAYER for _, pa, _ in b.soc.writes)
+        b.end()
+
+
+@case
 def frames(env):
     """The desktop as LK turned it and the other way round, at 2.0 and at 1.3: black, then the first frame; then 120
     flips, each in the blank, of which OVL0 layer 1's address is all that is written. The panel's rate and the line it is
     at are its own."""
     for size, wddm in ((2240, 1400), 0x2000), ((1400, 2240), 0x1300):
-        b = started(env, size=size, registry=params(WddmProbe=wddm)).desktop()
+        registry = params(WddmProbe=wddm)
+        registry.set(DEVICE_KEY, "ScanOut", 1)
+        b = started(env, size=size, registry=registry).desktop()
         assert b.wddm == wddm, hex(b.wddm)
         b.vsync(1)
         b.swap()
@@ -502,7 +554,8 @@ def iommu(env):
     """Without mtkvcu frames are copied to where OVL0 can read them. With its lease OVL0 reads the primaries' own pages,
     whether mtkvcu starts before the driver or later."""
     for vcu in "absent", "first", "late":
-        b = started(env, lambda b: vcu == "first" and b.soc.vcu.publish(), vcu=vcu != "absent").desktop()
+        b = started(env, lambda b: vcu == "first" and b.soc.vcu.publish(), vcu=vcu != "absent",
+                    registry=params(DEVICE_KEY, ScanOut=1)).desktop()
         b.vsync(1)
         b.swap()
         assert b.direct(b.front) == (vcu == "first"), hex(b.soc.disp[LAYER])

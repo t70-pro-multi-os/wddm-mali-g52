@@ -209,10 +209,12 @@ static BOOLEAN Untimed(const MW_ADAPTER *A, const MW_MTDISP *D)
  * frees one. */
 static BOOLEAN Work(const MW_ADAPTER *A, const MW_MTDISP *D)
 {
+    if (D != NULL && (D->Paused || D->Bugcheck))
+        return FALSE;
     if (D == NULL || D->Mode == MTD_MODE_COPY)
         return !A->VsyncOn && A->FlipSeq != A->ShownSeq && A->ScanAlloc != NULL && A->SourceVisible;
-    return !D->Paused && (D->WantFallback != 0 || Untimed(A, D) ||
-                          (A->FlipSeq != D->TakenSeq && MtsFreeBack(&D->F) != MTS_NO_BACK));
+    return D->WantFallback != 0 || Untimed(A, D) ||
+           (A->FlipSeq != D->TakenSeq && MtsFreeBack(&D->F) != MTS_NO_BACK);
 }
 
 static void Wake(MW_ADAPTER *A, const MW_MTDISP *D)
@@ -768,9 +770,10 @@ void MwScanStart(MW_ADAPTER *A)
         return;
     }
     MtdIoInit(A, D);
-    /* ScanOut: 0 copy only; 1 (the default) 2b if GPU0 has the interrupt,
-     * else 2a; 2 2a, the interrupt left off. */
-    D->Setting = MwSetting(A, L"ScanOut", 1);
+    /* Keep LK's panel address fixed for the T70 display trial. GPU
+     * rendering stays enabled. Explicit ScanOut=1 (2b or 2a) and 2
+     * (2a) still select the OVL paths. */
+    D->Setting = MwSetting(A, L"ScanOut", 0);
     A->ScanSetting = D->Setting != 0;
     D->TakenSeq = A->FlipSeq;
     D->Mode = MTD_MODE_COPY;

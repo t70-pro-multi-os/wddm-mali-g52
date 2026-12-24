@@ -76,7 +76,7 @@ Read at adapter start. Details in [HDMI-HPD.md](HDMI-HPD.md),
 
 | Name | Default | Meaning |
 |---|---|---|
-| `ScanOut` | 1 | The VOP2 reads primaries directly. 0: every frame is copied into the firmware framebuffer. On the MT6789: 1 scan mode 2b (DSI0's frame done) if GPU0 has the interrupt, else 2a (OVL's address switched in the blank); 2: 2a only ([MT6789-DISPLAY.md](MT6789-DISPLAY.md)). |
+| `ScanOut` | MT6789 0, VOP2 1 | 0 copies frames to the firmware framebuffer. 1 selects VOP2 direct scan-out or MT6789 mode 2b with DSI0 interrupts and 2a without them. MT6789 also accepts 2 to select 2a only ([MT6789-DISPLAY.md](MT6789-DISPLAY.md)). |
 | `Gamma` | 1 | MT6789: the gamma ramp (Night light) on CCORR0. 0: not reported. |
 | `GammaDither` | 0 | MT6789: 1 sets DITHER0 to 8 bits while a scaled ramp is on. |
 | `ScanIommu` | 1 | MT6789, 2a and 2b: OVL reads primaries in place through the display IOMMU when its owner leases it. 0: never; only primaries physically contiguous below 4 GB are read in place ([MT6789-DISPLAY.md](MT6789-DISPLAY.md)). |

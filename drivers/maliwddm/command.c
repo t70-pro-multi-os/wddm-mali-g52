@@ -2128,8 +2128,16 @@ static VOID CopyThread(PVOID Context)
         if (copy1 || copy2)
             MwDualCopy(a);
         ExReleaseFastMutex(&a->CopyLock);
-        if (copy0)
+        if (copy0) {
             InterlockedExchange(&a->CopyBusy, 0);
+#ifdef MALI_SOC_MT6789
+            /* A flip can arrive after the last snapshot while CopyBusy
+             * still owns the wake. With VSync disabled no later tick
+             * will pick it up. Recheck after releasing ownership. */
+            if (!a->VsyncOn)
+                MwScanDpc(a);
+#endif
+        }
         if (copy1)
             InterlockedExchange(&a->Hdmi.S2.CopyBusy, 0);
         if (copy2)
@@ -3137,6 +3145,12 @@ NTSTATUS APIENTRY MwControlInterrupt(IN_CONST_HANDLE hAdapter, IN_CONST_DXGK_INT
     } else if (InterlockedExchange(&a->VsyncOn, 0) != 0) {
         KeCancelTimer(&a->VsyncTimer);
         VsyncExCancel(a);
+#ifdef MALI_SOC_MT6789
+        /* DxgkDdiControlInterrupt stops periodic notifications. The
+         * primary already submitted to the cancelled tick is still due.
+         * Reuse the copy worker for both the GOP and OVL paths. */
+        MwScanDpc(a);
+#endif
     }
     return STATUS_SUCCESS;
 }

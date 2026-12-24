@@ -57,7 +57,16 @@ Every flip is copied by the CPU into the GOP framebuffer the panel shows
 (`command.c`, `ShowPrimary`), turned if the path is rotated: at the next
 vsync, or at once while dxgkrnl has the vsync off. No display register is
 written. This is the fallback whenever a check below fails or `ScanOut` is
-0. It can tear: the copy runs while OVL reads.
+0. The T70 trial uses this path by default to keep the layer address fixed
+while testing full-panel flicker. Explicit settings are preserved. The GPU
+still renders. CPU copy bandwidth increases and the copy can tear while OVL
+reads the framebuffer.
+
+When Windows stops VSync notifications, the driver cancels its periodic
+timer and checks for a flip already submitted for that tick. The copy
+thread rechecks for a newer flip after releasing its busy flag. A late flip
+can then finish without a new timer or another desktop update.
+See [DxgkDdiControlInterrupt](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_controlinterrupt).
 
 ## Mode 2a: the layer's address switched in the blank
 
@@ -823,7 +832,7 @@ identity. That is exactly a diagonal 3x3 matrix, which CCORR0 applies:
 
 | Value | Default | |
 |---|---|---|
-| `ScanOut` | 1 | 0: mode 0 only. 1: 2b if GPU0 has the interrupt, else 2a. 2: 2a, the interrupt left off. |
+| `ScanOut` | 0 | 0 keeps the firmware framebuffer. 1 selects 2b if GPU0 has the interrupt, otherwise 2a. 2 selects 2a with the interrupt off. |
 | `Gamma` | 1 | 0: no gamma ramp reported or used. |
 | `GammaDither` | 0 | 1: DITHER0 to 8 bits while a scaled ramp is on. |
 | `ScanIommu` | 1 | 0: never use the display IOMMU's lease; only contiguous primaries below 4 GB are read in place. |
