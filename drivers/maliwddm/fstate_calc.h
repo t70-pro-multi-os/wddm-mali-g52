@@ -6,7 +6,9 @@
  * adapter's steps (FS_IO), its worker thread and the DDIs.
  * docs/MT6789-RUNTIME-POWER.md has the design and the source of each number.
  *
- * One power component, engine node 0 (the job manager): F0 the GPU powered,
+ * Target 0 has its own monitor component. Its child power callback owns
+ * the backlight. Only engine node 0 (the job manager) uses the worker:
+ * F0 the GPU powered,
  * F1 the GPU off. dxgkrnl sees the node's submissions and completions and
  * decides when the component is idle; PoFx then asks for F1, and for F0
  * again before the node is used. Both are answered from a worker thread at
@@ -52,7 +54,11 @@
 #pragma once
 #include "mt6789.h"
 
-#define FS_COMPONENTS           1u
+#define FS_COMPONENTS           2u
+#define FS_PANEL                1u      /* internal panel on VidPN target 0 */
+#define FS_PANEL_TARGET         0u
+#define FS_PANEL_NAME           "T70 internal panel"
+#define FS_PANEL_POWER_UW       0xFFFFFFFFu /* PO_FX_UNKNOWN_POWER */
 #define FS_GPU                  0u      /* engine node 0 */
 #define FS_STATES               2u      /* F0, F1 */
 

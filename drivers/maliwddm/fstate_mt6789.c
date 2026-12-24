@@ -15,6 +15,11 @@
 
 /* {F01AE6C0-703B-41C0-A0C5-937FF36F3427}: the GPU's component, for a PEP. */
 static const GUID MwFsGuid = { 0xf01ae6c0, 0x703b, 0x41c0, { 0xa0, 0xc5, 0x93, 0x7f, 0xf3, 0x6f, 0x34, 0x27 } };
+/* Distinct PoFx component identity for the panel on VidPN target 0. */
+static const GUID MwPanelFsGuid = { 0xa5dc61f6, 0xc6ab, 0x4fae, { 0x90, 0x5a, 0x60, 0x24, 0x6f, 0x8b, 0x33, 0x34 } };
+C_ASSERT(FS_PANEL_POWER_UW == PO_FX_UNKNOWN_POWER);
+#define MW_FS_COUNT (MW_RENDER_ONLY ? 1u : FS_COMPONENTS)
+
 /* GUID_DXGKDDI_POWER_MANAGEMENT_PREPARE_TO_START, _STARTED and _STOPPED
  * (d3dkmddi.h), kept here so that this file does not need INITGUID. */
 static const GUID FsPrepare = { 0xcba549d4, 0xcf3a, 0x445c, { 0x94, 0x68, 0x23, 0x83, 0xfd, 0x52, 0x31, 0x16 } };
@@ -316,7 +321,7 @@ void MwFsStart(MW_ADAPTER *A)
         f->Worker = NT_SUCCESS(st);
         KeReleaseSpinLock(&f->AskLock, irql);
     }
-    MwMt6789Rec(A, MT_STEP_RPM_DECLARE, st, f->Wanted, f->Wanted ? FS_COMPONENTS : 0, FS_F1_LATENCY_US,
+    MwMt6789Rec(A, MT_STEP_RPM_DECLARE, st, f->Wanted, f->Wanted ? MW_FS_COUNT : 0, FS_F1_LATENCY_US,
                 FS_F1_RESIDENCY_MS);
 }
 
@@ -414,13 +419,16 @@ NTSTATUS MwFsQuery(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
     if (Info->Type == DXGKQAITYPE_NUMPOWERCOMPONENTS) {
         if (Info->pOutputData == NULL || Info->OutputDataSize < sizeof(UINT))
             return STATUS_BUFFER_TOO_SMALL;
-        *(UINT *)Info->pOutputData = MwFsWanted(A) ? FS_COMPONENTS : 0;
+        *(UINT *)Info->pOutputData = MwFsWanted(A) ? MW_FS_COUNT : 0;
         return STATUS_SUCCESS;
     }
     if (Info->pInputData == NULL || Info->InputDataSize != sizeof(UINT) || Info->pOutputData == NULL ||
         Info->OutputDataSize < sizeof(DXGK_POWER_RUNTIME_COMPONENT))
         return STATUS_INVALID_PARAMETER;
-    st = FsDescribe(*(const UINT *)Info->pInputData, &d);
+    const UINT index = *(const UINT *)Info->pInputData;
+    if (index >= MW_FS_COUNT || !MwFsWanted(A))
+        return STATUS_INVALID_PARAMETER;
+    st = FsDescribe(index, &d);
     if (!NT_SUCCESS(st))
         return st;
     c = (DXGK_POWER_RUNTIME_COMPONENT *)Info->pOutputData;
@@ -431,11 +439,19 @@ NTSTATUS MwFsQuery(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *Info)
         c->States[i].ResidencyRequirement = d.Residency[i];
         c->States[i].NominalPower = d.PowerUw[i];
     }
-    c->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
-    c->ComponentMapping.EngineDesc.NodeIndex = d.Node;
-    /* Answered from the worker: the lease works at PASSIVE_LEVEL only. */
-    c->Flags.DriverCompletesFStateTransition = 1;
-    c->ComponentGuid = MwFsGuid;
+    if (index == FS_PANEL) {
+        /* dxgkrnl tracks the target separately from its render engine.
+         * MONITOR_REFRESH would require a self-refreshing display. */
+        c->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_MONITOR;
+        c->ComponentMapping.MonitorDesc.VidPnTargetID = FS_PANEL_TARGET;
+        c->ComponentGuid = MwPanelFsGuid;
+    } else {
+        c->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
+        c->ComponentMapping.EngineDesc.NodeIndex = d.Node;
+        /* The MFG power lease is handled by the PASSIVE_LEVEL worker. */
+        c->Flags.DriverCompletesFStateTransition = 1;
+        c->ComponentGuid = MwFsGuid;
+    }
     (void)RtlStringCbCopyA((NTSTRSAFE_PSTR)c->ComponentName, sizeof(c->ComponentName), d.Name);
     c->ProviderCount = 0;
     return STATUS_SUCCESS;
@@ -447,7 +463,7 @@ NTSTATUS APIENTRY MwSetPowerComponentFState(IN_CONST_HANDLE DriverContext, UINT 
 {
     MW_ADAPTER *a = (MW_ADAPTER *)DriverContext;
     MW_FS *f = &a->Mt.Fs;
-    NTSTATUS st = FsCheck(ComponentIndex, FState);
+    NTSTATUS st = ComponentIndex < MW_FS_COUNT ? FsCheck(ComponentIndex, FState) : STATUS_INVALID_PARAMETER;
     BOOLEAN queued = FALSE;
     KIRQL irql;
 
@@ -455,6 +471,10 @@ NTSTATUS APIENTRY MwSetPowerComponentFState(IN_CONST_HANDLE DriverContext, UINT 
         MwMt6789Rec(a, MT_STEP_RPM_REFUSED, st, ComponentIndex, FState, 0, 0);
         return st;
     }
+    /* No driver-completes flag on the monitor. Never queue a GPU job
+     * or touch panel GPIOs for a monitor component notification. */
+    if (ComponentIndex == FS_PANEL)
+        return STATUS_SUCCESS;
     KeAcquireSpinLock(&f->AskLock, &irql);
     if (f->Worker) {
         f->Asked = TRUE;

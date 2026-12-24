@@ -14,6 +14,15 @@ NTSTATUS FsDescribe(ULONG Component, FS_DESC *D)
     if (Component >= FS_COMPONENTS || D == NULL)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(D, sizeof(*D));
+    if (Component == FS_PANEL) {
+        /* A lit video-mode panel still needs scan-out while the engine
+         * sleeps. Its D-state, including the backlight, belongs to the
+         * existing child SetPowerState path. No parallel F1 sequence. */
+        D->States = 1;
+        D->PowerUw[0] = FS_PANEL_POWER_UW;
+        D->Name = FS_PANEL_NAME;
+        return STATUS_SUCCESS;
+    }
     D->States = FS_STATES;
     D->PowerUw[0] = FS_F0_POWER_UW;
     D->Latency[1] = FS_F1_LATENCY_US * US_TO_100NS;
@@ -26,7 +35,9 @@ NTSTATUS FsDescribe(ULONG Component, FS_DESC *D)
 
 NTSTATUS FsCheck(ULONG Component, ULONG F)
 {
-    return Component < FS_COMPONENTS && F < FS_STATES ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    if (Component == FS_PANEL)
+        return F == 0 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    return Component == FS_GPU && F < FS_STATES ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 static void Rec(FS *S, ULONG Step, NTSTATUS St, ULONG A, ULONG B, ULONG C, ULONG D)

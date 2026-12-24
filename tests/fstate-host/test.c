@@ -497,11 +497,16 @@ static void TestDescribe(void)
     CHECK(d.PowerUw[0] == 284000 && d.PowerUw[1] == 0, "power %u %u", d.PowerUw[0], d.PowerUw[1]);
     CHECK(d.Node == 0, "node %u", d.Node);
     CHECK(strlen(d.Name) < 40, "the name fits ComponentName[40]");
-    CHECK(FsDescribe(1, &d) == STATUS_INVALID_PARAMETER, "component 1");
+    CHECK(FsDescribe(FS_PANEL, &d) == STATUS_SUCCESS, "panel");
+    CHECK(d.States == 1 && d.Residency[0] == 0 && d.Latency[0] == 0, "monitor F0 only");
+    CHECK(d.PowerUw[0] == 0xffffffffu && strlen(d.Name) < 40, "unmetered panel");
+    CHECK(FsDescribe(FS_COMPONENTS, &d) == STATUS_INVALID_PARAMETER, "unknown component");
     CHECK(FsDescribe(0, NULL) == STATUS_INVALID_PARAMETER, "no output");
     CHECK(FsCheck(0, 0) == STATUS_SUCCESS && FsCheck(0, 1) == STATUS_SUCCESS, "F0 and F1");
     CHECK(FsCheck(0, 2) == STATUS_INVALID_PARAMETER, "F2");
-    CHECK(FsCheck(1, 0) == STATUS_INVALID_PARAMETER, "component 1");
+    CHECK(FsCheck(FS_PANEL, 0) == STATUS_SUCCESS, "monitor F0");
+    CHECK(FsCheck(FS_PANEL, 1) == STATUS_INVALID_PARAMETER, "monitor has no F1");
+    CHECK(FsCheck(FS_COMPONENTS, 0) == STATUS_INVALID_PARAMETER, "unknown component");
     /* The stock kbase's 25 ticks of 400 us, and the break-even; latency
      * above the fixed delays of a power-on (mt6789-host: 452 us between
      * uses, 892 us with the rails). */

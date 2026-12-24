@@ -681,6 +681,58 @@ def pins(env):
 
 
 @case
+def panel_runtime(env):
+    """Separate target 0 from engine idle. Replay the adapter-only D3/D0 seen on the tablet with the panel lit."""
+    b = started(env).desktop()
+    k = b.K
+    count_type = k["DXGKQAITYPE_NUMPOWERCOMPONENTS"]
+    info_type = k["DXGKQAITYPE_POWERCOMPONENTINFO"]
+    size = k["DXGK_POWER_RUNTIME_COMPONENT"]
+    def component(index):
+        status, out = b.query(info_type, size, struct.pack("<I", index))
+        assert status == 0, (index, hex(status))
+        def field(name):
+            at, n = k["DXGK_POWER_RUNTIME_COMPONENT." + name]
+            return int.from_bytes(out[at:at + n], "little")
+        return field
+
+    status, count = b.query(count_type, 4)
+    assert status == 0
+    # A real engine F1 must save GPU power without blanking a visible child.
+    b.component(1)
+    b.until(lambda: not b.mfg(), 500, "the GPU is still on in F1")
+    assert b.soc.backlight() and b.shown(b.front)
+    b.component(0)
+    assert b.shown(b.front)
+
+    # A device D-state is different: WDDM requires black until visibility
+    # returns. Do not infer that PoFx must choose D3 from an engine F-state.
+    for state in ("PowerDeviceD3", "PowerDeviceD0"):
+        b.good("SetPowerState", b.context, k["DISPLAY_ADAPTER_HW_ID"], k[state], k["PowerActionNone"])
+    assert b.soc.backlight() and b.shown(), "D0 must start hidden even with the backlight lit"
+    b.visible(1)
+    b.until(lambda: b.shown(b.front), 50, "the panel did not return")
+    assert int.from_bytes(count, "little") == 2, "live panel absent from runtime power description"
+    engine, panel = component(0), component(1)
+    assert engine("ComponentMapping.ComponentType") == k["DXGK_POWER_COMPONENT_ENGINE"]
+    assert engine("ComponentMapping.EngineDesc.NodeIndex") == 0 and engine("StateCount") == 2
+    assert panel("ComponentMapping.ComponentType") == k["DXGK_POWER_COMPONENT_MONITOR"]
+    assert panel("ComponentMapping.MonitorDesc.VidPnTargetID") == b.child == 0
+    assert panel("ComponentGuid") not in (0, engine("ComponentGuid"))
+    assert panel("StateCount") == 1 and panel("States[0].NominalPower") != 0
+    assert panel("Flags.Value") == 0 and panel("ProviderCount") == 0
+    before = len(b.fstates), len(b.soc.pin_log)
+    b.good("SetPowerComponentFState", b.context, 1, 0)
+    assert b.ddi("SetPowerComponentFState", b.context, 1, 1) == 0xC000000D
+    assert before == (len(b.fstates), len(b.soc.pin_log)) and b.shown(b.front)
+    assert b.query(info_type, size, struct.pack("<I", 2))[0] == 0xC000000D
+    b.end()
+    b = started(env, registry=params(DEVICE_KEY, RuntimePower=0))
+    assert b.query(count_type, 4) == (0, bytes(4))
+    b.end()
+
+
+@case
 def idle(env):
     """F1 takes the GPU's power away once it has been idle, F0 brings it back for the next chain. If SPM0 refuses that
     once, the chain waits for the next try."""

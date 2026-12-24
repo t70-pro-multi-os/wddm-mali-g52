@@ -23,9 +23,9 @@ SPM0's MFG lease ([MT6789-POWER.md](MT6789-POWER.md)). Between uses
 the PMIC, so a PMIC transfer that is refused cannot cost a frame. The
 rails go off in D3 and at the stop.
 
-## The component
+## Runtime power components
 
-One component, the GPU:
+The first component is the GPU engine.
 
 | | |
 |---|---|
@@ -48,14 +48,35 @@ and no new request comes. TransitionTo_F0_OnDx is not set: D3 can
 come in F1, and the driver handles that (below). NoDebounce is not set:
 PoFx's debounce is wanted.
 
-Not declared, and why:
+### Internal monitor
 
-- A monitor or monitor-refresh component. Nothing asks one of an internal
-  panel. The panel's off and on already follow the child's SetPowerState
-  ([MT6789-PANEL.md](MT6789-PANEL.md)), and a second path would race it.
-  A refresh component needs a panel with self-refresh; this one is a DSI
-  video-mode panel behind an eDP bridge. With no PEP for the GPU there are
-  no constraints for it to report.
+The full MT6789 display adapter also reports component 1. It maps
+`DXGK_POWER_COMPONENT_MONITOR` to VidPN target 0, the same ID that
+`MwQueryChildRelations` reports. Its GUID is
+`{A5DC61F6-C6AB-4FAE-905A-60246F8B3334}`. The monitor has only F0 and
+no GPU provider dependency. The backlight and GPIOs still follow the
+child's SetPowerState. No separate monitor F-state worker touches them.
+Its power draw is unmeasured, so it reports `PO_FX_UNKNOWN_POWER`.
+The DSI panel cannot self-refresh. `MONITOR_REFRESH` would require that
+capability. Render-only builds keep the engine alone.
+
+Build 67 recorded 55 adapter-only D3/D0 pairs in a retained interval of
+about 180 seconds while the child stayed lit. A D0 handoff must output
+black until Windows restores visibility. On an otherwise static desktop
+the display may still be active when the engine is idle. The separate
+mapping lets dxgkrnl track display idleness independently of the engine.
+The ARM64 test replays the black interval and verifies the descriptors.
+It cannot predict the real Windows power manager's D3 decisions.
+For hardware validation compare `PANEL_POWER`, `SCAN_POWER`, and
+`SCAN_VISIBILITY` during screen-on idle and actual sleep.
+
+- [Runtime component mappings](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_power_runtime_component)
+- [Monitor and monitor-refresh components](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ne-d3dkmddi-_dxgk_power_component_type)
+- [WDDM visibility on D0](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/plug-and-play--pnp--start-and-stop-cases)
+- [Idle state power](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_po_fx_component_idle_state)
+
+### Other components
+
 - A component for the copy node. The copy node exists only in WDDM 2.x
   probe builds, and its paging work is done on the CPU (`drivers/maliwddm/wddm2x.c`).
 - A D3-transition component. It is not documented.
