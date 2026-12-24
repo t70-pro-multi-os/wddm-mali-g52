@@ -68,9 +68,18 @@ rem     the last DDI entered, "still in <DDI> after N ms", paging operations.
 rem "check" prints both. If Windows does not come up at all, read them from
 rem Linux (docs/WDDM2.md, section 16).
 rem
-rem Run from an ADMINISTRATOR prompt. etwrec.exe next to this script is used
+rem Windows requests administrator approval if needed. etwrec.exe next to this script is used
 rem to stop the capture if present, logman otherwise.
-net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & exit /b 1)
+setlocal EnableExtensions DisableDelayedExpansion
+set "T70PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "T70PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%T70PS%" -NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 0}; exit 1"
+if not errorlevel 1 goto t70_admin
+if defined T70_ADMIN_CHILD exit /b 5
+"%T70PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0elevate.ps1" -Tool wddm-probe %*
+exit /b %errorlevel%
+:t70_admin
+endlocal
 setlocal enableextensions
 set HERE=%~dp0
 set PARAMS=HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters

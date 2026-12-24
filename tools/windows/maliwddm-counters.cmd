@@ -20,9 +20,18 @@ rem   \RK3576 GPU(gpu0)\Throttled reason   (0 none, 1 thermal, 2 faults)
 rem   \RK3576 GPU(gpu0)\WDDM version       (20 = 2.0, 13 = 1.3)
 rem   \RK3576 GPU(gpu0)\WDDM fallback reason  (docs/WDDM2.md 16.14)
 rem
-rem Run from an ADMINISTRATOR prompt.
+rem Windows requests administrator approval if needed.
 setlocal enableextensions
-net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & exit /b 1)
+setlocal EnableExtensions DisableDelayedExpansion
+set "T70PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "T70PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%T70PS%" -NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 0}; exit 1"
+if not errorlevel 1 goto t70_admin
+if defined T70_ADMIN_CHILD exit /b 5
+"%T70PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0elevate.ps1" -Tool maliwddm-counters %*
+exit /b %errorlevel%
+:t70_admin
+endlocal
 set GUID={f5aa14ca-df31-4bf4-b28d-74063728197c}
 set DIR=
 for /f "usebackq delims=" %%d in (`powershell -NoProfile -Command "$p = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\maliwddm' -ErrorAction SilentlyContinue).ImagePath; if ($p) { $p = $p -replace '^\\SystemRoot', $env:SystemRoot -replace '^\\\?\?\\', ''; Split-Path $p }"`) do set DIR=%%d

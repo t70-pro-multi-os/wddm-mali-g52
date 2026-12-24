@@ -1,5 +1,5 @@
 # common.ps1 - what the device-round scripts share. Dot-sourced by them, not
-# run on its own. Windows PowerShell 5.1 or PowerShell 7, as Administrator.
+# run on its own. Windows PowerShell 5.1 or PowerShell 7 with Windows administrator consent.
 #
 # The bundle the scripts run from (README.md here):
 #   <bundle>\device-round\   these scripts
@@ -56,8 +56,32 @@ function Write-Log([string]$Text) {
   } finally { $fs.Close() }
 }
 
-function Open-Round([string]$Name) {
-  if (-not (Test-Admin)) { Write-Host 'Run this as Administrator.'; exit 2 }
+function Request-RoundAdmin([string]$Name, [System.Collections.IDictionary]$Options) {
+  if (Test-Admin) { return }
+  if ($Options['Relaunched']) { throw 'The Windows administrator token is missing.' }
+  $scripts = @{ A='a-malikm.ps1'; B='b-check.ps1'; R='b-recover.ps1' }
+  $file = Join-Path $PSScriptRoot $scripts[$Name]
+  $line = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Relaunched' -f $file
+  foreach ($flag in 'KeepInstalled','Force','NoPrompt','NoReboot') {
+    if ($Options[$flag]) { $line += " -$flag" }
+  }
+  if ($Options.Keys -contains 'Probation') { $line += ' -Probation ' + [int]$Options['Probation'] }
+  $exe = Join-Path $PSHOME 'powershell.exe'
+  if ($PSVersionTable.PSEdition -eq 'Core') { $exe = Join-Path $PSHOME 'pwsh.exe' }
+  try {
+    $child = Start-Process -FilePath $exe -ArgumentList $line -Verb RunAs -WorkingDirectory (Get-Location).ProviderPath -Wait -PassThru -ErrorAction Stop
+    if ($null -eq $child.ExitCode) { throw 'No exit code from the device round.' }
+    exit $child.ExitCode
+  } catch {
+    $e = $_.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { exit 1223 }
+    throw
+  }
+}
+
+function Open-Round([string]$Name, [System.Collections.IDictionary]$Options) {
+  Request-RoundAdmin $Name $Options
   $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
   $script:Out = Join-Path $Bundle "results\$Name-$stamp"
   New-Item -ItemType Directory -Force $script:Out | Out-Null

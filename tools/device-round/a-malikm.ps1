@@ -33,10 +33,10 @@
 #
 # SPDX-License-Identifier: GPL-2.0
 
-param([switch]$KeepInstalled, [switch]$Force, [ValidateRange(0, 100)][int]$Probation = 3)
+param([switch]$KeepInstalled, [switch]$Force, [ValidateRange(0, 100)][int]$Probation = 3, [switch]$Relaunched)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
-Open-Round 'A' | Out-Null
+Open-Round 'A' $PSBoundParameters | Out-Null
 $pkg = Join-Path $Bundle 'malikm\malikm.inf'
 $mesa = Join-Path $ToolDir 'mesa'
 $arm = Join-Path $ToolDir 'arm64'

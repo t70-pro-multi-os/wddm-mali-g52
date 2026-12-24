@@ -6,11 +6,20 @@ rem
 rem When an older maliwddm is already loaded, restart-device keeps the OLD
 rem image running: reboot afterwards and run m5-wddm-check.cmd.
 rem
-rem Run from an ADMINISTRATOR prompt, ideally over RDP: maliwddm has no
+rem Approve the Windows prompt, ideally over RDP because maliwddm has no
 rem user-mode driver yet, and what the desktop does without one is one of
 rem the things this run measures. If Windows comes up black and RDP does
 rem not work either, boot WinPE from this stick and run m5-wddm-rescue.cmd.
-net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & pause & exit /b 1)
+setlocal EnableExtensions DisableDelayedExpansion
+set "T70PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "T70PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%T70PS%" -NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 0}; exit 1"
+if not errorlevel 1 goto t70_admin
+if defined T70_ADMIN_CHILD exit /b 5
+"%T70PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0elevate.ps1" -Tool m5-wddm-test
+exit /b %errorlevel%
+:t70_admin
+endlocal
 set HERE=%~dp0
 set OUT=%HERE%m5-wddm-out.txt
 set DEV=ACPI\HANA678E\0

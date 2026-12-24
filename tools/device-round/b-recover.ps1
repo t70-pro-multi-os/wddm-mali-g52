@@ -20,10 +20,10 @@
 #
 # SPDX-License-Identifier: GPL-2.0
 
-param([switch]$NoReboot)
+param([switch]$NoReboot, [switch]$Relaunched)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
-Open-Round 'R' | Out-Null
+Open-Round 'R' $PSBoundParameters | Out-Null
 
 Step 'record as it is' { Save-Record 'before' }
 Step 'GPU0 and the display as they are' {

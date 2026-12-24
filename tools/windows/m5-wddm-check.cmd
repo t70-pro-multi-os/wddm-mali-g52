@@ -4,7 +4,16 @@ rem restart-device keeps the old maliwddm image loaded; setupapi says
 rem "restart required"). Runs m5test and saves the device state and the
 rem driver's trace, including Build (the CI run number of the image that
 rem is actually running). Output: m5-wddm-check.txt here.
-net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & pause & exit /b 1)
+setlocal EnableExtensions DisableDelayedExpansion
+set "T70PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "T70PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%T70PS%" -NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 0}; exit 1"
+if not errorlevel 1 goto t70_admin
+if defined T70_ADMIN_CHILD exit /b 5
+"%T70PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0elevate.ps1" -Tool m5-wddm-check
+exit /b %errorlevel%
+:t70_admin
+endlocal
 set HERE=%~dp0
 set OUT=%HERE%m5-wddm-check.txt
 set DEV=ACPI\HANA678E\0

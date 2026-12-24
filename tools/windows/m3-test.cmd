@@ -1,14 +1,23 @@
 @echo off
 rem m3-test: install malikm from this stick, run m3test (the driver alone),
 rem then the D3D11 triangle through Mesa with GALLIUM_DRIVER=panfrost.
-rem Run from an ADMINISTRATOR prompt. Output: m3-out.txt here.
+rem Windows requests administrator approval if needed. Output: m3-out.txt here.
 rem
 rem Expected layout next to this script:
 rem   malikm\malikm.sys .inf .cat     (CI artifact malikm-arm64)
 rem   m3test.exe                      (CI artifact m3test-arm64)
 rem   mesa\libgallium_d3d10.dll, triangle.exe, present.exe  (artifact mesa-d3d10umd-panfrost-arm64)
 rem   vc_redist.arm64.exe             (https://aka.ms/vs/17/release/vc_redist.arm64.exe)
-net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & exit /b 1)
+setlocal EnableExtensions DisableDelayedExpansion
+set "T70PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "T70PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%T70PS%" -NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 0}; exit 1"
+if not errorlevel 1 goto t70_admin
+if defined T70_ADMIN_CHILD exit /b 5
+"%T70PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0elevate.ps1" -Tool m3-test
+exit /b %errorlevel%
+:t70_admin
+endlocal
 set HERE=%~dp0
 set OUT=%HERE%m3-out.txt
 rem GPU0: HANA678E on the MT6789 T70 Pro; RKCP7402 on RK3576; RKCP6402 on RK3566.

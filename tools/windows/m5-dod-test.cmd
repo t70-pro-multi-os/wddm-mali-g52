@@ -1,11 +1,20 @@
 @echo off
 rem m5-dod-test: replace malikm (or m1probe) with malidod, the display-only
-rem driver, and record what it reports. Run from an ADMINISTRATOR prompt.
+rem driver, and record what it reports. Windows requests administrator approval if needed.
 rem Output: m5-dod-out.txt here. Run AFTER m3-test.cmd is done.
 rem
 rem If the screen goes black: wait 30 s, then reboot; the driver is demand
 rem start, so remove it from WinPE or safe mode (pnputil /delete-driver).
-net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & exit /b 1)
+setlocal EnableExtensions DisableDelayedExpansion
+set "T70PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "T70PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%T70PS%" -NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 0}; exit 1"
+if not errorlevel 1 goto t70_admin
+if defined T70_ADMIN_CHILD exit /b 5
+"%T70PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0elevate.ps1" -Tool m5-dod-test
+exit /b %errorlevel%
+:t70_admin
+endlocal
 set HERE=%~dp0
 set OUT=%HERE%m5-dod-out.txt
 set KEY="HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters"

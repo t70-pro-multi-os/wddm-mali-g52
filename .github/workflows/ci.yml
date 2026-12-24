@@ -767,6 +767,7 @@ jobs:
             ConvertTo-Json | Set-Content -Encoding ascii pkg\source.json
           # The WDDM version probe (docs/WDDM2.md, P1).
           Copy-Item tools\windows\wddm-probe.cmd $rel
+          Copy-Item tools\windows\elevate.ps1 $rel
           # The "RK3576 GPU" performance counters: lodctr on the installed manifest.
           Copy-Item tools\windows\maliwddm-counters.cmd $rel
           # The Vulkan check (docs/VULKAN.md section 9).

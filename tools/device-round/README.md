@@ -2,10 +2,9 @@
 
 Scripts for the runs of the drivers on the MT6789 (docs:
 [MT6789.md](../../docs/MT6789.md), [MT6789-POWER.md](../../docs/MT6789-POWER.md),
-[MT6789-RECORD.md](../../docs/MT6789-RECORD.md)). A person at the tablet
-runs them in a PowerShell window opened as Administrator (Start, type
-`powershell`, "Run as administrator"; Windows PowerShell 5.1 or
-PowerShell 7):
+[MT6789-RECORD.md](../../docs/MT6789-RECORD.md)). Run these scripts from Windows PowerShell 5.1 or PowerShell 7.
+Windows requests administrator approval when needed. Cancelling the request
+stops the round before it changes the device.
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File <bundle>\device-round\a-malikm.ps1
@@ -95,13 +94,13 @@ If the tablet stops answering during round A, see "When the tablet hangs".
 ## Round B: the graphics set, the restart, `b-check.ps1`
 
 maliwddm takes GPU0 and the display. The signed graphics set is the one way
-it is installed: `Install.cmd`, as Administrator, stages maliwddm and mtkvcu
+it is installed: `Install.cmd`, after Windows approval, stages maliwddm and mtkvcu
 of one build and puts a new maliwddm on probation, and Windows installs them
 as it restarts. For the user-mode driver's logs make the folder `C:\mali\log`
 before that. After the restart there are two ways it goes:
 
 - **The screen comes up** (the sign-in screen, then the desktop). Sign in,
-  open PowerShell as Administrator and run `b-check.ps1`. Leave the tablet
+  open PowerShell and run `b-check.ps1`. Leave the tablet
   alone while it runs; at the end it asks `화면이 보이면 Y` ("if you can see
   the screen, Y"). Type `Y` and Enter when the screen showed the desktop
   and the tests without anything wrong: that deletes the probation, and
@@ -255,8 +254,7 @@ starts counted for build 1001; the next start, 3 of 3, is refused`). Every
 
 To let the next start of the same build try once anyway (after a change
 outside the driver that should fix the hang, a new firmware say), set the
-override on the driver that is installed, `maliwddm` or `malikm`, in the
-Administrator PowerShell:
+override on the driver that is installed, `maliwddm` or `malikm`, in an elevated PowerShell window.
 
 ```
 reg add HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters /v Mt6789GuardOverride /t REG_DWORD /d 1 /f

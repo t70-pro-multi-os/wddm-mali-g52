@@ -28,10 +28,10 @@
 #
 # SPDX-License-Identifier: GPL-2.0
 
-param([switch]$Force, [switch]$NoPrompt)
+param([switch]$Force, [switch]$NoPrompt, [switch]$Relaunched)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
-Open-Round 'B' | Out-Null
+Open-Round 'B' $PSBoundParameters | Out-Null
 $mesa = Join-Path $ToolDir 'mesa'
 $arm = Join-Path $ToolDir 'arm64'
 $script:bad = 0

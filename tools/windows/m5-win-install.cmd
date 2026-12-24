@@ -12,8 +12,17 @@ rem Only maliumd.dll goes into System32, plus the VC runtime if Windows has
 rem none; d3d11, dxgi, DXCore and the HLSL compiler are Windows' own here,
 rem and mali\tri\sys (copies taken for WinPE) is NOT copied over them.
 rem
-rem Run from an ADMINISTRATOR prompt. Output: m5-win-install-out.txt here.
-net session >nul 2>&1 || (echo Run this from an ADMINISTRATOR command prompt. & pause & exit /b 1)
+rem Windows requests administrator approval if needed. Output: m5-win-install-out.txt here.
+setlocal EnableExtensions DisableDelayedExpansion
+set "T70PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "T70PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%T70PS%" -NoProfile -NonInteractive -Command "if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 0}; exit 1"
+if not errorlevel 1 goto t70_admin
+if defined T70_ADMIN_CHILD exit /b 5
+"%T70PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0elevate.ps1" -Tool m5-win-install
+exit /b %errorlevel%
+:t70_admin
+endlocal
 setlocal
 set HERE=%~dp0
 set OUT=%HERE%m5-win-install-out.txt
@@ -81,5 +90,5 @@ type "%OUT%"
 echo.
 echo Saved to %OUT%
 echo The .etl is on the stick. If the screen is black, wait a minute and power off.
-echo Otherwise REBOOT, then run m5-win-check.cmd from an administrator prompt.
+echo Otherwise REBOOT, then run m5-win-check.cmd and approve the Windows prompt.
 pause
