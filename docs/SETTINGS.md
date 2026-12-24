@@ -111,7 +111,7 @@ Read at adapter start. Details in [PERF.md](PERF.md) and
 | `GpuRailUv` | 0 | The rail in microvolts, measured another way (550000 to 900000). With a firmware reading too, the lower wins. It never turns `GpuClkHigh` on. |
 | `GpuClk` | 0 | The stored start clock, `(parent << 8) \| divider`, written by `m5test clk <p> <d> keep`. 0: 702 MHz with `GpuClkHigh` on, else 594 MHz. |
 | `GpuClkRestoreHoldSec` | 0 (90 s) | Seconds below 75 C before the clock comes back after a thermal drop, at most 3600. |
-| `Mt6789Dvfs` | 0 | MT6789: 0 the fixed point, 390 MHz. 1 DVFS: the stock table by the GPU's busy time, under the thermal cap; without SPM0's version 2 interface (the hop) it runs as 2. 2 shadow: the governor runs and records what it would do, nothing is changed. Read at the first power-on of a start. The default becomes 1 once the tablet has shown DVFS working. [MT6789-POWER.md](MT6789-POWER.md#dvfs). |
+| `Mt6789Dvfs` | 1 | MT6789: 0 the fixed point, 390 MHz. 1 DVFS: the stock table by the GPU's busy time, under the thermal cap; without SPM0's version 2 interface (the hop) it runs as 2. 2 shadow: the governor runs and records what it would do, nothing is changed. Read at the first power-on of a start; set it back to 0 to pin the fixed point. [MT6789-POWER.md](MT6789-POWER.md#dvfs). |
 | `Mt6789DvfsTop` | not set | MT6789: the fastest row DVFS may use, 0 (1100 MHz) to 44 (390 MHz). It only lowers what the chip's segment allows (row 7, 1003 MHz, on the MT6789; row 0 on the MT6789T). |
 | `PerfTemp` | 0 | 1: `m5test prof` reads the temperature sensors even when the guard has not mapped them. |
 | `PerfData` | 1 | 0: do not answer Task Manager's temperature and clock queries (WDDM 2.x). |

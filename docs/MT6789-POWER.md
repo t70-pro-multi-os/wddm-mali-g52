@@ -323,17 +323,17 @@ The switch is the `Mt6789Dvfs` setting ([SETTINGS.md](SETTINGS.md)):
 
 | Value | |
 |---|---|
-| 0, not set | the fixed point, as before DVFS. **The default.** |
-| 1 | DVFS. Without SPM0's version 2 (the hop) it runs as 2. |
+| 0, not set | the fixed point, as before DVFS. |
+| 1 | DVFS. **The default** since SPM0 publishes version 2. Without it the run degrades to 2. |
 | 2 | shadow: the governor runs on the real load and the record says what it would do (OPP entries marked shadow, the summaries); nothing is changed |
 
-The default stays 0 until a tablet round has shown DVFS working: SPM0
-with version 2, a DVFS_START with the hop, changes recorded without a
-failure, the GPU's power and temperature under load no worse than the
-fixed point's (below, "Still open"). Then the default in `mt6789.c`
-(`MwSetting(A, MT_DVFS_VALUE, MT_DVFS_OFF)`) becomes `MT_DVFS_ON`. Shadow
-mode needs no new SPM0 and shows the governor's decisions on the real
-load before anything changes.
+SPM0 publishes version 2 (the hop), so DVFS asked for runs for real and
+the default in `mt6789.c` is `MT_DVFS_ON`. The safety nets stay: a change
+that fails, a register that does not read back, or an opp fault turns DVFS
+off for the rest of the start, and `Mt6789Dvfs=0` pins the fixed point.
+The first tablet round on a version 2 provider is the round to watch: the
+record's DVFS entries and the power and temperature under load are the
+evidence for or against leaving it on (below, "Still open").
 
 **The governor** is GED's loading-based policy, as it runs without frame
 information (`ged_dvfs.c`, default step mode `0x103`):

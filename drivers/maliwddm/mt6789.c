@@ -387,7 +387,7 @@ static void DvfsStart(MW_ADAPTER *A)
     ACPI_EVAL_OUTPUT_BUFFER *out;
     NTSTATUS st = EvalBuffer(A, (ULONG)'NIVD', 0, 4u + 4u * MT_DEVINFO_MAX, &out);
 
-    MtHostDvfsStart(&A->Mt.Host, MwSetting(A, MT_DVFS_VALUE, MT_DVFS_OFF),
+    MtHostDvfsStart(&A->Mt.Host, MwSetting(A, MT_DVFS_VALUE, MT_DVFS_ON),
                     MwSetting(A, MT_DVFS_TOP_VALUE, MT_OPP_COUNT), st, out != NULL ? out->Argument[0].Data : NULL,
                     out != NULL ? out->Argument[0].DataLength : 0);
     if (out != NULL)
