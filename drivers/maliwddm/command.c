@@ -980,6 +980,28 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
                      ? MwDualSourceOfAlloc(A, Op->Dst)
                      : 0;
 
+    BOOLEAN panel = Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) && A->FbVa != NULL;
+#ifdef MALI_SOC_MT6789
+    PUCHAR scan = NULL;
+    LONG scanPitch = 0;
+    /* DXGKARG_PRESENT names a destination, not necessarily the surface
+     * selected by SetVidPnSourceAddress. A hidden VidPN must stay black.
+     * Paint the pinned allocation in both cases until it is displayed. */
+    if (panel) {
+        BOOLEAN visible = A->SourceVisible;
+        const MW_ALLOCATION *current = A->ScanAlloc;
+        BOOLEAN selected = current == Op->Dst;
+        /* A null hAllocation is legal for an address-only mode set.
+         * Keep the visible blit path when there is no handle to compare. */
+        if (!visible || (current != NULL && !selected)) {
+            ULONG count = (ULONG)InterlockedIncrement(&A->OffscreenPrimaryWrites);
+            if (count <= 4 || (count & (count - 1)) == 0)
+                MwMt6789Rec(A, MT_STEP_SCAN_PAINT, STATUS_SUCCESS, (ULONG)visible | ((ULONG)selected << 1),
+                            Op->Kind, count, A->Flips);
+            panel = FALSE;
+        }
+    }
+#endif
     if (dsrc != 0) {
         /* HdmiExtend: a primary of source 1's (or 2's, RK3588 UsbcDp)
          * goes to that source's framebuffer, unrotated (rotation is
@@ -997,7 +1019,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         sw = s2->FbW;
         sh = s2->FbH;
         s2->Blts++;
-    } else if (Op->Dst != NULL && (Op->Dst->Flags & MW_ALLOC_PRIMARY) && A->FbVa != NULL) {
+    } else if (panel) {
         UINT lw, lh;
         A->Hdmi.ToFbFrom = 2;
         MwScanToFb(A);          /* a blt goes to the framebuffer: show it */
@@ -1009,6 +1031,23 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         dstW = (LONG)lw;
         dstH = (LONG)lh;
         dstPitch = (LONG)A->Fb.Pitch;
+#ifdef MALI_SOC_MT6789
+        /* Visibility restore reads the allocation, not the GOP surface.
+         * Keep both in step for a resident primary in panel orientation.
+         * Copy only the dirty spans and never read back write-combined GOP
+         * memory. Rotated presents retain the existing transform path. */
+        if (rot == 0 && DstMdl != NULL && Op->Dst != Op->Src) {
+            LONG w, h, pitch;
+            PUCHAR backing = AllocationVa(Op->Dst, DstMdl, &w, &h, &pitch);
+            if (backing != NULL && w >= dstW && h >= dstH) {
+                scan = dst;
+                scanPitch = dstPitch;
+                dst = backing;
+                dstPitch = pitch;
+                gpuDst = CpuStale(A, Op->Dst->Flags);
+            }
+        }
+#endif
     } else {
         dst = AllocationVa(Op->Dst, DstMdl, &dstW, &dstH, &dstPitch);
         if (dst == NULL) {
@@ -1062,8 +1101,8 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             continue;
         }
         if (i == 0 && Op->Kind == MW_PRESENT_BLT)
-            (void)PtBefore(A, dst == A->FbVa ? 1 : 2, Op->Src, SrcMdl, src, srcPitch, dst, dstPitch,
-                           dst == A->FbVa ? (ULONG64)A->Fb.PhysicAddress.QuadPart : PtPa(Op->Dst, DstMdl),
+            (void)PtBefore(A, panel && !dsrc ? 1 : 2, Op->Src, SrcMdl, src, srcPitch, dst, dstPitch,
+                           panel && !dsrc ? (ULONG64)A->Fb.PhysicAddress.QuadPart : PtPa(Op->Dst, DstMdl),
                            &r, dx, dy);
         /* What the GPU wrote beside the rectangle shares its first and last
          * lines: read from memory again. */
@@ -1079,6 +1118,10 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
                 for (LONG x = 0; x < r.right - r.left; x++)
                     d[x] = Op->Color;
             }
+#ifdef MALI_SOC_MT6789
+            if (scan != NULL)
+                RtlCopyMemory(scan + (SIZE_T)y * scanPitch + (SIZE_T)r.left * 4, d, (SIZE_T)(r.right - r.left) * 4);
+#endif
         }
         if (i == 0 && Op->Kind == MW_PRESENT_BLT)
             PtAfter(A, dst, dstPitch, &r);
@@ -1090,7 +1133,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         A->PresentBlts++;
     else
         A->PresentFills++;
-    if (dst == A->FbVa)
+    if (panel && !dsrc)
         A->PresentsShown++;
     if (rot != 0)
         A->RotPresents++;
@@ -2047,7 +2090,15 @@ static void PresentsInOrder(MW_ADAPTER *A)
             return;
         /* HdmiHpd 3 can move the framebuffer under it (hpd.c UseFb). */
         if (MwHpdFbEnter(A)) {
+#ifdef MALI_SOC_MT6789
+            /* Serialize with visibility, D0 and the flip copy. Take the
+             * mutex before pinning, since unmap holds it to drain pins. */
+            ExAcquireFastMutex(&A->CopyLock);
+#endif
             DoPresent(A, &t.Op);
+#ifdef MALI_SOC_MT6789
+            ExReleaseFastMutex(&A->CopyLock);
+#endif
             MwHpdFbLeave(A);
         }
         (void)MwSynchronize(A, SyncPresentEnd, &t);

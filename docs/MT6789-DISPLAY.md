@@ -68,6 +68,17 @@ thread rechecks for a newer flip after releasing its busy flag. A late flip
 can then finish without a new timer or another desktop update.
 See [DxgkDdiControlInterrupt](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_controlinterrupt).
 
+A primary can be the destination of a blit or fill before Windows selects
+it for the panel. The MT6789 copy worker keeps updates to hidden and
+unselected primaries in their allocations. For a visible, resident primary
+in panel orientation it updates the backing pixels and copies each dirty span
+to the GOP framebuffer. Revealing the source can then replay that update.
+This preserves WDDM black output while the source is hidden.
+
+- [Present destination](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgkarg_present)
+- [Selected surface](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgkarg_setvidpnsourceaddress)
+- [Visibility during display ownership transitions](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/plug-and-play--pnp--start-and-stop-cases)
+
 ## Mode 2a: the layer's address switched in the blank
 
 ### The buffers

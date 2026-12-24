@@ -619,6 +619,8 @@ NTSTATUS MtGuardRun(const MT_GUARD *G, ULONG Build, const MT_GUARD_IO *Io,
 #define MT_STEP_COLOR_SET       0xAEu
 #define MT_STEP_SCAN_IOMMU      0xAFu
 #define MT_STEP_SCAN_FLIP       0xB0u
+#define MT_STEP_SCAN_VISIBILITY 0xB1u
+#define MT_STEP_SCAN_PAINT      0xB2u
 
 /* ---- the power sequence ---- */
 

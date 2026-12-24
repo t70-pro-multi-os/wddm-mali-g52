@@ -939,6 +939,10 @@ NTSTATUS APIENTRY MwSetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
         return MwDualVisibility(dev, Arg->VidPnSourceId, Arg->Visible);
     dev->SourceVisible = Arg->Visible;
     if (Arg->Visible) dev->VisibleOn++; else dev->VisibleOff++;
+#ifdef MALI_SOC_MT6789
+    MwMt6789Rec(dev, MT_STEP_SCAN_VISIBILITY, STATUS_SUCCESS, (ULONG)Arg->Visible,
+                dev->VisibleOn, dev->VisibleOff, dev->Flips);
+#endif
     if (dev->Hdmi.Switch) {
         InterlockedIncrement(Arg->Visible ? &dev->Hdmi.VisOn : &dev->Hdmi.VisOff);
         if (!Arg->Visible) {

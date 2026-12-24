@@ -491,6 +491,53 @@ def lost_gpu(env):
 # ---- the panel ----
 
 @case
+def repaint_primary(env):
+    """A completed blit or fill must survive a visibility off/on cycle without another desktop repaint."""
+    b = started(env).desktop()
+    b.finish(b.blt(b.back, b.front, (0, 0, 48, 1), (0, 0)))
+    b.finish(b.blt(None, b.front, (0, 0, 16, 1), (16, 0), color=0x456789))
+    before = b.pixels(0, 0, 64)
+    assert before[16:32] == (0x456789,) * 16
+    b.visible(0)
+    assert b.shown()
+    b.visible(1)
+    b.until(lambda: b.pixels(0, 0, 64) == before, 50, "visibility restore replaced a completed present with stale pixels")
+    b.end()
+
+
+@case
+def hidden_present(env):
+    """While the VidPN source is hidden no CPU present may relight the panel. Show the updated primary on reveal."""
+    for mode in 0, 1:
+        b = started(env, registry=params(DEVICE_KEY, ScanOut=mode)).desktop()
+        b.visible(0)
+        assert b.shown()
+        b.finish(b.blt(b.back, b.front, (0, 0, b.soc.width, b.soc.height), (0, 0)))
+        assert b.shown(), "hidden primary blit reached the live panel"
+        b.finish(b.blt(None, b.front, (0, 0, 32, 1), (0, 0), color=0x123456))
+        assert b.shown(), "hidden primary fill reached the live panel"
+        b.visible(1)
+        b.until(lambda: b.pixels(0, 0, 1) == (0x123456,), 50, "hidden update was lost on reveal")
+        assert b.pixels(32, 0, 1) == struct.unpack("<I", ctypes.string_at(b.back.pages[0]+128, 4))
+        b.end()
+
+
+@case
+def inactive_present(env):
+    """An update of an unselected primary must wait for the flip that selects it."""
+    for mode in 0, 1:
+        b = started(env, registry=params(DEVICE_KEY, ScanOut=mode)).desktop()
+        b.vsync(1)
+        b.swap()
+        first = b.pixels(0, 0, 16)
+        b.finish(b.blt(None, b.back, (0, 0, 16, 1), (0, 0), color=0))
+        assert b.pixels(0, 0, 16) == first, "black fill of a back primary reached the current frame"
+        b.swap()
+        assert b.pixels(0, 0, 16) == (0,) * 16, "back primary fill was not retained"
+        b.end()
+
+
+@case
 def final_flip(env):
     """A flip submitted just before Windows disables VSync still reaches the fixed framebuffer, without another flip."""
     b = started(env, registry=params(DEVICE_KEY, ScanOut=0)).desktop()

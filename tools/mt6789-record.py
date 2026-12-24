@@ -895,6 +895,10 @@ STEPS = {
     0xCA: ("RPM_STOP", lambda w, v: ["offs %d" % v[0], "ons %d" % v[1], "longest F0 %d us" % v[2],
                                      "entries left out %d" % v[3]]),
     0xB0: ("SCAN_FLIP", scan_flip),
+    0xB1: ("SCAN_VISIBILITY", lambda w, v: ["visible" if v[0] else "hidden", "on %d" % v[1],
+                                           "off %d" % v[2], "flips %d" % v[3]]),
+    0xB2: ("SCAN_PAINT", lambda w, v: ["visible" if v[0] & 1 else "hidden", "selected" if v[0] & 2 else "unselected",
+                                      "kind %d" % v[1], "offscreen updates %d" % v[2], "flips %d" % v[3]]),
 }
 for _n in range(4):
     STEPS[0x23 + _n] = ("MFG_ON(%d)" % _n, mfg_on_off)

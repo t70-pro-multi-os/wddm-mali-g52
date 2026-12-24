@@ -1050,6 +1050,9 @@ struct _MW_ADAPTER {
     ULONG CommitsPinned, CommitsUnpinned, CommitsNoPath, CommitsNotOurs;
     ULONG PresentFlips;
     ULONG VisibleOn, VisibleOff, FlipsNullAlloc, FlipsInvisible, LastFlipFlags, LastFlipContexts;
+#ifdef MALI_SOC_MT6789
+    volatile LONG OffscreenPrimaryWrites;
+#endif
 
     /* Counters for the trace. */
     ULONG Renders, Presents, Submits;
