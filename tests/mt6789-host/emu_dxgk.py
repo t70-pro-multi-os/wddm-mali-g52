@@ -139,6 +139,8 @@ class Env:
             self.K.update(layouts(wdk, tmp, f"{provider.KIND} Header.Size Header.Version Header.Context Header.InterfaceReference "
                                   f"Header.InterfaceDereference {' '.join(provider.METHODS[2:])}\n",
                                   headers=("wdm.h", self.headers[header].name), include=(self.headers[header].parent,)))
+        self.K.update(layouts(wdk, tmp, "MTK_MFG_POWER_INTERFACE_V2 MfgPllHop",
+                              headers=("wdm.h", self.headers["spm"].name), include=(self.headers["spm"].parent,)))
         self.power, self.gpu = emu_t70.models(emu_image.ROOT, tmp, mu)
         self.guids = emu_t70.guids(emu_image.header(wdk, "dispmprt.h"))
         self.levels = emu_nt.levels(emu_image.header(wdk, "wdm.h").read_text(errors="replace"))

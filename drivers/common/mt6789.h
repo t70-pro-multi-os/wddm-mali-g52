@@ -774,26 +774,6 @@ void MtDvfsStop(MT_DVFS *D, MT_POWER *P);
 
 #include "MfgPowerInterface.h"
 
-/* SPM0's MFG power interface, version 2: version 1 and the one operation
- * DVFS needs that the lease's register access cannot do safely
- * (docs/MT6789-POWER.md, "What SPM0 has to add"). Defined here, with the
- * GUID and layout asked of MtkSpm, until MfgPowerInterface.h carries it.
- *
- * MfgPllHop: inside Enter and Leave, MFGPLL running. MFGPLL's PCW to Pcw
- * by frequency hopping (no relock, no mux change, the post-divider and
- * MFGPLL_CON0 left alone), returning once MFGPLL_CON1's PCW reads Pcw.
- * STATUS_INVALID_PARAMETER for a Pcw whose VCO, at the post-divider in
- * MFGPLL_CON1, is outside 1.5 to 3.8 GHz. */
-#ifndef MTK_MFG_POWER_INTERFACE_VERSION_2
-static const GUID GUID_MTK_MFG_POWER_INTERFACE_V2 =
-    {0x1feeb8e3,0x7008,0x4350,{0x9f,0x81,0x7d,0xbe,0x63,0xe1,0xd9,0xa9}};
-#define MTK_MFG_POWER_INTERFACE_VERSION_2 2U
-typedef struct {
-    MTK_MFG_POWER_INTERFACE V1;
-    NTSTATUS (NTAPI *MfgPllHop)(PVOID Context,ULONGLONG Token,ULONG Pcw);
-} MTK_MFG_POWER_INTERFACE_V2;
-#endif
-
 /* When an entry goes to the registry. A flush (ZwFlushKey) writes the whole
  * hive and returns when that is on the disk, tens of ms and up to seconds on
  * the tablet's card, so nobody else may be made to wait for one:

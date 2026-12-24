@@ -200,9 +200,12 @@ def first(power):
     return power.soc_first().decode()
 
 
+HOP = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32)
+
+
 class MtIo(ctypes.Structure):                               # MT_IO, mt6789.h
     _fields_ = [("Ctx", ctypes.c_void_p), ("Rd", RD32), ("Wr", WR32), ("PmicRd", RD16), ("PmicWr", WR16),
-                ("DelayUs", DELAY), ("Rec", ctypes.c_void_p), ("Hop", ctypes.c_void_p)]
+                ("DelayUs", DELAY), ("Rec", ctypes.c_void_p), ("Hop", HOP)]
 
 
 def resources(crs):
@@ -228,7 +231,7 @@ def resources(crs):
 
 
 class T70:
-    def __init__(self, nt, power, gpu, crs, frame, headers, vcu=False, without=()):
+    def __init__(self, nt, power, gpu, crs, frame, headers, vcu=False, without=(), spm_v2=False):
         self.nt, self.power, self.gpu, nt.soc = nt, power, gpu, self
         self.resources = [r for r in resources(crs) if r not in without]
         self.fb, self.fb_size, self.width, self.height, self.pitch = frame
@@ -259,7 +262,7 @@ class T70:
         self.lines = 8 + 199 + 63 + self.height
         self.t0, self.scanning = nt.now, True
         self.pwm_clock, self.stuck = True, None             # stuck: the block (its page) whose every access hangs the SoC
-        self.spm = Spm0(self, headers["spm"])
+        self.spm = Spm0(self, headers["spm"], spm_v2)
         self.vcu = Vcu0(self, headers["vcu"]) if vcu else None
         # MtkGpio's word that a pin's level is written before it becomes an output.
         nt.interfaces[guids(headers["gpio"])["GUID_DEVINTERFACE_MTK_GPIO_OUTPUT_READY"]] = {
@@ -433,6 +436,8 @@ class T70:
 
 class Provider:
     """A driver's interface, asked for with IRP_MN_QUERY_INTERFACE."""
+    version = 1
+
     def __init__(self, soc, name, link, device_guid, interface_guid):
         self.soc, self.nt, self.guid, self.refs, self.token = soc, soc.nt, interface_guid, 0, 0
         self.link, self.device_guid = link, device_guid
@@ -452,12 +457,12 @@ class Provider:
         if self.nt.rd(get(at, q + "InterfaceType"), 16) != self.guid:
             return STATUS["NOT_SUPPORTED"], 0               # passed down, and nobody below knows it
         out = get(at, q + "Interface")
-        if get(at, q + "Version") != 1:
+        if get(at, q + "Version") != self.version:
             return STATUS["NOT_SUPPORTED"], 0
         if get(at, q + "Size") < self.size:
             return STATUS["BUFFER_TOO_SMALL"], 0
         self.table = self.table or {name: self.nt.trap(f"{self.KIND}.{name}", getattr(self, name)) for name in self.METHODS}
-        self.nt.put(out, self.KIND, Header__Size=self.size, Header__Version=1, Header__Context=self.dev,
+        self.nt.put(out, self.KIND, Header__Size=self.size, Header__Version=self.version, Header__Context=self.dev,
                     Header__InterfaceReference=self.table["Reference"], Header__InterfaceDereference=self.table["Dereference"],
                     **{name: va for name, va in self.table.items() if not name.endswith("eference")})
         self.refs += 1
@@ -477,15 +482,33 @@ class Provider:
 
 
 class Spm0(Provider):
-    """MtkSpm's MFG power interface V1, as MfgPowerInterface.h promises it. V2 is not offered."""
+    """MtkSpm V1 or V2 with the power model's frequency hop."""
     KIND = "MTK_MFG_POWER_INTERFACE"
     METHODS = "Reference Dereference Acquire Enter Read32 Write32 PmicRead16 PmicWrite16 Leave Release".split()
 
-    def __init__(self, soc, header):
+    def __init__(self, soc, header, v2):
         g = guids(header)
+        self.version = 2 if v2 else 1
         super().__init__(soc, "SPM0", r"\??\ACPI#HANA679A#0#{50e6e1fd-4b2c-4ffc-ae53-518e156830d5}",
-                         g["GUID_DEVINTERFACE_MTK_MFG_POWER"], g["GUID_MTK_MFG_POWER_INTERFACE_V1"])
+                         g["GUID_DEVINTERFACE_MTK_MFG_POWER"], g[f"GUID_MTK_MFG_POWER_INTERFACE_V{self.version}"])
+        if v2:
+            self.size = self.nt.K["MTK_MFG_POWER_INTERFACE_V2"]
+            self.hop = self.nt.trap("SPM0.MfgPllHop", self.MfgPllHop)
         self.owner, self.poisoned, self.pmic, self.refuse, self.log = None, False, 0, {}, []
+
+    def dispatch(self, irp, at):
+        status, info = super().dispatch(irp, at)
+        if not status and self.version == 2:
+            out = self.nt.get(at, "IO_STACK_LOCATION.Parameters.QueryInterface.Interface")
+            self.nt.put(out, "MTK_MFG_POWER_INTERFACE_V2", MfgPllHop=self.hop)
+        return status, info
+
+    def MfgPllHop(self, context, token, pcw):
+        self.entered(token)
+        self.log.append("MfgPllHop")
+        status = self.refused("MfgPllHop") or self.soc.io.Hop(self.soc.io.Ctx, pcw & 0xFFFFFFFF)
+        self.lawful()
+        return status & 0xFFFFFFFF
 
     def refused(self, name):
         """A test's word on one call: a status, or (n, status) for the n-th only."""

@@ -6,3 +6,4 @@ guard-cases.bin
 guard-cases.json
 dvfs.bin
 record-forms/
+__pycache__/

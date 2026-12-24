@@ -47,4 +47,16 @@ typedef struct {
     VOID (NTAPI *Leave)(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine);
     NTSTATUS (NTAPI *Release)(PVOID Context,ULONGLONG Token);
 } MTK_MFG_POWER_INTERFACE;
+
+/* Version 2 adds the MFGPLL frequency hop for the graphics driver's DVFS:
+   the same lease, gate and token discipline, with a bounded FHCTL sequence
+   between Enter and Leave on the entering thread. The consumer (maliwddm
+   drivers/common/MfgPowerInterface.h) carries the identical definition. */
+static const GUID GUID_MTK_MFG_POWER_INTERFACE_V2 =
+    {0x1feeb8e3,0x7008,0x4350,{0x9f,0x81,0x7d,0xbe,0x63,0xe1,0xd9,0xa9}};
+#define MTK_MFG_POWER_INTERFACE_VERSION_2 2U
+typedef struct {
+    MTK_MFG_POWER_INTERFACE V1;     /* Header.Size = sizeof(V2), Version = 2 */
+    NTSTATUS (NTAPI *MfgPllHop)(PVOID Context,ULONGLONG Token,ULONG Pcw);
+} MTK_MFG_POWER_INTERFACE_V2;
 #endif

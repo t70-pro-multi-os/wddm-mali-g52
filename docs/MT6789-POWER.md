@@ -388,7 +388,7 @@ malikm stays at the fixed point.
 ### What SPM0 has to add
 
 The lease already gives the PMIC selector writes (`0x1526` and `0x1BF4`
-bits 6 to 0, live, with their readback). One thing is missing, the hop.
+bits 6 to 0, live, with their readback). Version 2 adds the MFGPLL hop.
 The efuse words DVFS needs come from LK's devinfo instead ("What the
 firmware has to publish").
 
@@ -408,8 +408,8 @@ and `HP_EN`, the new PCW with `DVFS` bit 31, `MON` polled until it reads
 it, the PCW written back to `CON1`, `HP_EN` cleared).
 
 The exact addition, a version 2 of the MFG power interface with a new
-GUID. `drivers/common/mt6789.h` carries the same definition until
-`MfgPowerInterface.h` does, and queries version 2 first, then 1:
+GUID. The provider and consumer use the same `MfgPowerInterface.h` layout.
+The driver queries version 2 first, then version 1:
 
 ```c
 /* Version 2: version 1, then the MFGPLL hop. */
@@ -580,9 +580,10 @@ driver is another build
 - The stock driver waits up to 5 ms per step and carries on after a
   timeout. This driver stops at the first step that does not complete,
   records it and turns off what it turned on.
-- DVFS is off unless set, and needs SPM0's version 2 for the hop; no
-  per-chip AVS or aging adjustment; without the devinfo segment the top is
-  row 7, not the engineering segment's row 0.
+- DVFS defaults to on. It runs in shadow mode with SPM0 v1 and uses
+  the frequency hop with SPM0 v2. An explicit Mt6789Dvfs=0 keeps the fixed
+  point. There is no per-chip AVS or aging adjustment. Without the devinfo
+  segment the fastest permitted row is 7.
 - A failed change stops DVFS until the next start, at the row it reached;
   the stock module logs it and carries on.
 - Between uses the rails stay on. The stock module turns them off at every

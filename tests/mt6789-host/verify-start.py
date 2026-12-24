@@ -375,6 +375,24 @@ def governor(env):
 
 
 @case
+def governor_v2(env):
+    """The default uses the SPM0 V2 hop under load. Explicit fixed mode never changes the PLL."""
+    for fixed in False, True:
+        reg = params(DEVICE_KEY, Mt6789Dvfs=0) if fixed else params()
+        b = started(env, registry=reg, spm_v2=True).desktop()
+        (status, v), = b.step("DVFS_START")
+        assert status == 0 and (v[0] & 0x3FFFF) == (0x30000 if fixed else 0x30101), v
+        for i in range(100):
+            assert b.draw(i + 1)
+        b.nt.sleep(200 * MS)
+        hops = b.soc.spm.log.count("MfgPllHop")
+        assert hops == 0 if fixed else hops > 0, hops
+        if not fixed:
+            assert b.step("OPP") and all(not st for st, _ in b.step("OPP")), b.step("OPP")
+        b.end()
+
+
+@case
 def lost_job(env):
     """A chain that never ends, and one that faults, cost their own fence and no more: the driver resets the GPU, reports
     the fence, and the next chain runs."""
