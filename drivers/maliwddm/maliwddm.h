@@ -1417,6 +1417,10 @@ PUCHAR MwAllocKva(struct _MW_ALLOCATION *Alloc, PMDL Mdl);
 void MwAllocKvaRelease(struct _MW_ALLOCATION *Alloc);
 void MwDcClean(PVOID Va, SIZE_T Length);            /* cache.asm */
 void MwDcCleanInvalidate(PVOID Va, SIZE_T Length);
+#ifdef MALI_SOC_MT6789
+void MwDcCleanRows(PVOID Va, SIZE_T Bytes, SIZE_T Pitch, SIZE_T Rows);
+void MwDcCleanInvalidateRows(PVOID Va, SIZE_T Bytes, SIZE_T Pitch, SIZE_T Rows);
+#endif
 void MwCommandStop(MW_ADAPTER *A);
 void MwCommandFree(MW_ADAPTER *A);     /* RemoveDevice: the vsync timer */
 void MwCommandGpuStop(MW_ADAPTER *A);  /* PASSIVE: MkGpuStop against the ISR and MMU flushes */

@@ -75,6 +75,19 @@ in panel orientation it updates the backing pixels and copies each dirty span
 to the GOP framebuffer. Revealing the source can then replay that update.
 This preserves WDDM black output while the source is hidden.
 
+Build 99 maintains the cache lines intersecting each clipped present
+rectangle. Both partial boundary lines are included. Each operation ends
+with one DSB for all rows. For a full-width span the existing contiguous
+helper suffices. The fixed-address flip path uses one copy for a tightly
+packed image with equal pitches, and row copies for padded or cropped
+images. The monitor power mapping and scan-out settings are unchanged.
+
+The linked ARM64 test `dirty_spans` updates an 8 by 4 rectangle crossing
+a 64-byte boundary on a 1024 by 16 surface. It checks the source and
+destination line addresses as well as the pixels. This case took 1,536
+cache operations in build 98 and takes 24 in build 99. These are
+instruction counts for this rectangle. They do not measure frame rate.
+
 - [Present destination](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgkarg_present)
 - [Selected surface](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgkarg_setvidpnsourceaddress)
 - [Visibility during display ownership transitions](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/plug-and-play--pnp--start-and-stop-cases)

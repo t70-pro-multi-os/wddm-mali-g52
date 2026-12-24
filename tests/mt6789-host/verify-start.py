@@ -491,6 +491,69 @@ def lost_gpu(env):
 # ---- the panel ----
 
 @case
+def dirty_spans(env):
+    """Cache maintenance for a clipped BLT follows the touched pixels, including both boundary lines."""
+    from unicorn import UC_HOOK_CODE
+    from unicorn.arm64_const import UC_ARM64_REG_X0
+    b = started(env, registry=params(DEVICE_KEY, ScanOut=0)).desktop()
+    nt = b.nt
+    shape = dict(Width=1024, Height=16, Pitch=PAGE)
+    source, target = b.buffer(16 * PAGE, **shape), b.buffer(16 * PAGE, **shape)
+    for y in range(16):
+        ctypes.memset(source.pages[y], 1 + y, PAGE)
+        ctypes.memset(target.pages[y], 0x5a, PAGE)
+    lines = collections.defaultdict(list)
+    def hit(uc, pc, size, name):
+        lines[name].append(uc.reg_read(UC_ARM64_REG_X0))
+    hooks = []
+    for op in "MwDcClean", "MwDcCleanInvalidate":
+        for suffix in "_loop", "Rows_loop":
+            pc = nt.symbols.get(op + suffix)
+            if pc:
+                hooks.append(nt.uc.hook_add(UC_HOOK_CODE, hit, op, pc, pc))
+    # The initial flip ran before the hooks were installed.
+    nt.uc.ctl_flush_tb()
+    # First find the line size used by this ARM64 CPU model.
+    b.finish(b.blt(None, target, (0, 0, 1024, 1), (0, 15), color=0))
+    step = lines["MwDcClean"][1] - lines["MwDcClean"][0]
+    assert 16 <= step <= 256 and step & (step - 1) == 0, step
+    lines.clear()
+    # A 16-row source but only four changed rows and two boundary lines.
+    x = step // 4 - 3
+    b.finish(b.blt(source, target, (0, 0, 1024, 16), (0, 0), [(x, 3, x + 8, 7)]))
+    for hook in hooks:
+        nt.uc.hook_del(hook)
+    for y in range(14):
+        actual = ctypes.string_at(target.pages[y], PAGE)
+        expected = bytearray([0x5a]) * PAGE
+        if 3 <= y < 7:
+            expected[x * 4:(x + 8) * 4] = bytes([1 + y]) * 32
+        assert actual == expected, y
+    clean, inval = lines["MwDcClean"], lines["MwDcCleanInvalidate"]
+    assert (len(clean), len(inval)) == (8, 16), (step, len(clean), len(inval))
+    expected = [y * PAGE + off for y in range(4) for off in (0, step)]
+    for group in (clean, inval[:8], inval[8:]):
+        assert [va - group[0] for va in group] == expected, group
+    assert clean == inval[8:]
+    # Padded rows change alignment on every line. Clip a negative destination
+    # to x=0, and apply the source offset after clipping. Leave padding alone.
+    for pitch in (124, 132, 172):
+        a = b.buffer(PAGE, Width=30, Height=8, Pitch=pitch)
+        c = b.buffer(PAGE, Width=30, Height=8, Pitch=pitch)
+        data = bytes(i % 251 for i in range(PAGE))
+        ctypes.memmove(a.pages[0], data, PAGE)
+        ctypes.memset(c.pages[0], 0xaa, PAGE)
+        b.finish(b.blt(a, c, (3, 1, 30, 7), (-4, 2), [(-4, 2, 6, 8), (19, 2, 23, 8)]))
+        want = bytearray([0xaa] * PAGE)
+        for y in range(2, 8):
+            for x in (*range(6), *range(19, 23)):
+                start = (y - 1) * pitch + (x + 7) * 4
+                want[y * pitch + x * 4:y * pitch + x * 4 + 4] = data[start:start + 4]
+        assert ctypes.string_at(c.pages[0], PAGE) == want, pitch
+    b.end()
+
+
+@case
 def repaint_primary(env):
     """A completed blit or fill must survive a visibility off/on cycle without another desktop repaint."""
     b = started(env).desktop()

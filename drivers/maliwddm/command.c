@@ -1062,6 +1062,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             A->PresentSkips++;
             return;
         }
+#ifndef MALI_SOC_MT6789
         /* A source the GPU drew into: the CPU's caches hold the frame
          * before it (cache.asm). The rows this present reads. */
         if (CpuStale(A, Op->Src->Flags) && srcW > 0 && srcH > 0) {
@@ -1070,6 +1071,7 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             if (bottom > top)
                 MwDcCleanInvalidate(src + (SIZE_T)top * srcPitch, (SIZE_T)(bottom - top) * srcPitch);
         }
+#endif
     }
 
     for (ULONG i = 0; i < n; i++) {
@@ -1081,6 +1083,20 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
             ClipToSource(&r, Op, srcW, srcH, &dx, &dy);
         if (r.right <= r.left || r.bottom <= r.top)
             continue;
+#ifdef MALI_SOC_MT6789
+        /* Each subrectangle is now clipped to both allocations. Touch
+         * only its cache lines (including partial boundary lines). The
+         * DSB belongs after the whole rectangle, not after every row. */
+        SIZE_T rowBytes = (SIZE_T)(r.right - r.left) * 4;
+        SIZE_T rows = (SIZE_T)(r.bottom - r.top);
+        if (Op->Kind == MW_PRESENT_BLT && CpuStale(A, Op->Src->Flags)) {
+            PUCHAR from = src + (SIZE_T)(r.top + dy) * srcPitch + (SIZE_T)(r.left + dx) * 4;
+            if (rowBytes == (SIZE_T)srcPitch)
+                MwDcCleanInvalidate(from, rows * rowBytes);
+            else
+                MwDcCleanInvalidateRows(from, rowBytes, (SIZE_T)srcPitch, rows);
+        }
+#endif
         if (rot != 0) {
             MW_ROT_RECT l;
             l.Left = r.left;
@@ -1106,8 +1122,15 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
                            &r, dx, dy);
         /* What the GPU wrote beside the rectangle shares its first and last
          * lines: read from memory again. */
-        if (gpuDst)
-            MwDcCleanInvalidate(dst + (SIZE_T)r.top * dstPitch, (SIZE_T)(r.bottom - r.top) * dstPitch);
+        if (gpuDst) {
+#ifdef MALI_SOC_MT6789
+            if (rowBytes != (SIZE_T)dstPitch)
+                MwDcCleanInvalidateRows(dst + (SIZE_T)r.top * dstPitch + (SIZE_T)r.left * 4,
+                              rowBytes, (SIZE_T)dstPitch, rows);
+            else
+#endif
+                MwDcCleanInvalidate(dst + (SIZE_T)r.top * dstPitch, (SIZE_T)(r.bottom - r.top) * dstPitch);
+        }
         for (LONG y = r.top; y < r.bottom; y++) {
             ULONG *d = (ULONG *)(dst + (SIZE_T)y * dstPitch) + r.left;
             if (Op->Kind == MW_PRESENT_BLT) {
@@ -1126,8 +1149,15 @@ static void DoPresentPinned(MW_ADAPTER *A, const MW_PRESENT_OP *Op, PMDL SrcMdl,
         if (i == 0 && Op->Kind == MW_PRESENT_BLT)
             PtAfter(A, dst, dstPitch, &r);
         /* To memory, where the GPU reads it. */
-        if (gpuDst)
-            MwDcClean(dst + (SIZE_T)r.top * dstPitch, (SIZE_T)(r.bottom - r.top) * dstPitch);
+        if (gpuDst) {
+#ifdef MALI_SOC_MT6789
+            if (rowBytes != (SIZE_T)dstPitch)
+                MwDcCleanRows(dst + (SIZE_T)r.top * dstPitch + (SIZE_T)r.left * 4,
+                              rowBytes, (SIZE_T)dstPitch, rows);
+            else
+#endif
+                MwDcClean(dst + (SIZE_T)r.top * dstPitch, (SIZE_T)(r.bottom - r.top) * dstPitch);
+        }
     }
     if (Op->Kind == MW_PRESENT_BLT)
         A->PresentBlts++;
@@ -1812,8 +1842,17 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
             else if (PtNonZero(src, (LONG)pitch, 0, (LONG)w, (LONG)h / 2) != 0)
                 A->Pt.FlushLit++;
         }
-        for (ULONG y = 0; y < h; y++)
-            RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+#ifdef MALI_SOC_MT6789
+        /* The T70's native surface is tightly packed. Avoid one kernel
+         * memcpy call per line, but never copy padding or cropped pixels. */
+        if (pitch == A->Fb.Pitch && pitch == (SIZE_T)w * 4)
+            RtlCopyMemory(A->FbVa, src, (SIZE_T)pitch * h);
+        else
+#endif
+        {
+            for (ULONG y = 0; y < h; y++)
+                RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+        }
         PtAfter(A, A->FbVa, (LONG)A->Fb.Pitch, &r);
     }
     MwHpdCloneCopy(A, P, src);              /* HdmiDuplicate's second display */

@@ -23,6 +23,8 @@
 
 	EXPORT MwDcClean
 	EXPORT MwDcCleanInvalidate
+	EXPORT MwDcCleanRows
+	EXPORT MwDcCleanInvalidateRows
 	AREA   s_MwCache, CODE, READONLY
 
 MwDcClean
@@ -58,6 +60,58 @@ MwDcCleanInvalidate_loop
 	cmp   x0, x1
 	blo   MwDcCleanInvalidate_loop
 MwDcCleanInvalidate_done
+	dsb   sy
+	ret
+
+// (x0 first pixel, x1 row bytes, x2 pitch, x3 rows). Each row can
+// have a different alignment. Round its start down and stop at its
+// exclusive end. The final barrier orders every line of every row.
+
+MwDcCleanRows
+	cbz   x1, MwDcCleanRows_done
+	cbz   x3, MwDcCleanRows_done
+	mrs   x4, CTR_EL0
+	ubfx  x4, x4, #16, #4
+	mov   x5, #4
+	lsl   x5, x5, x4
+	sub   x6, x5, #1
+	mov   x7, x0
+MwDcCleanRows_row
+	add   x4, x7, x1
+	bic   x0, x7, x6
+MwDcCleanRows_loop
+	dc    cvac, x0
+	add   x0, x0, x5
+	cmp   x0, x4
+	blo   MwDcCleanRows_loop
+	add   x7, x7, x2
+	subs  x3, x3, #1
+	b.ne  MwDcCleanRows_row
+MwDcCleanRows_done
+	dsb   sy
+	ret
+
+MwDcCleanInvalidateRows
+	cbz   x1, MwDcCleanInvalidateRows_done
+	cbz   x3, MwDcCleanInvalidateRows_done
+	mrs   x4, CTR_EL0
+	ubfx  x4, x4, #16, #4
+	mov   x5, #4
+	lsl   x5, x5, x4
+	sub   x6, x5, #1
+	mov   x7, x0
+MwDcCleanInvalidateRows_row
+	add   x4, x7, x1
+	bic   x0, x7, x6
+MwDcCleanInvalidateRows_loop
+	dc    civac, x0
+	add   x0, x0, x5
+	cmp   x0, x4
+	blo   MwDcCleanInvalidateRows_loop
+	add   x7, x7, x2
+	subs  x3, x3, #1
+	b.ne  MwDcCleanInvalidateRows_row
+MwDcCleanInvalidateRows_done
 	dsb   sy
 	ret
 
